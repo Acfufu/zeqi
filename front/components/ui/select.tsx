@@ -28,14 +28,15 @@ const Select = React.forwardRef<HTMLDivElement, SelectProps>(
     }, [])
 
     const options = React.useMemo<OptionItem[]>(() => {
-      return React.Children.toArray(children)
-        .filter((c) => React.isValidElement(c) && (c as any).type === 'option')
-        .map((c: any) => ({ value: String(c.props.value ?? c.props.children), label: c.props.children }))
+      return React.Children.toArray(children).flatMap((child) => {
+        if (!React.isValidElement<React.ComponentProps<'option'>>(child) || child.type !== 'option') return []
+        return [{ value: String(child.props.value ?? child.props.children), label: child.props.children }]
+      })
     }, [children])
 
     const selected = options.find((o) => String(value ?? '') === String(o.value))
 
-    const emitChange = (val: string) => onChange?.({ target: { value: val } } as any)
+    const emitChange = (val: string) => onChange?.({ target: { value: val } })
 
     const updatePosition = React.useCallback(() => {
       if (buttonRef.current) {

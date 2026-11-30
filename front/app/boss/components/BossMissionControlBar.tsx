@@ -1,6 +1,6 @@
 "use client"
 
-import { memo, useCallback, useEffect, useRef, useState } from "react"
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createSSEWithBackoff } from "@/lib/sse"
 import { API_BASE } from "@/lib/api"
 import { getPlatformDescriptor, type PlatformId } from "@/lib/platforms"
@@ -182,10 +182,10 @@ const BossMissionControlBar = memo(function BossMissionControlBar({
   const [liveLogs, setLiveLogs] = useState<LiveLogEntry[]>([])
   const [showLogs, setShowLogs] = useState(false)
   const [showHistory, setShowHistory] = useState(false)
+  const [lastHistorySignal, setLastHistorySignal] = useState(historyToggleSignal)
 
   const lastJsonRef = useRef<string>("")
   const latestPlatformRef = useRef(platform)
-  latestPlatformRef.current = platform
   const lastAppliedRequestRef = useRef(-Infinity)
   const prevRunningRef = useRef<boolean | null>(null)
   const previousRunKeyRef = useRef<string | null>(null)
@@ -194,19 +194,29 @@ const BossMissionControlBar = memo(function BossMissionControlBar({
   const onStatusSyncRef = useRef(onStatusSync)
   const onTaskCompletedRef = useRef(onTaskCompleted)
   const onMetaSyncRef = useRef(onMetaSync)
-  const lastHistorySignalRef = useRef(historyToggleSignal)
-  onStatusSyncRef.current = onStatusSync
-  onTaskCompletedRef.current = onTaskCompleted
-  onMetaSyncRef.current = onMetaSync
 
-  const fetchStatus = useCallback(async () => {
+  // 外部顶栏「记录」按钮切换历史记录面板
+  if (historyToggleSignal !== lastHistorySignal) {
+    const next = !showHistory
+    setLastHistorySignal(historyToggleSignal)
+    setShowHistory(next)
+    if (next) setShowLogs(false)
+  }
+
+  useLayoutEffect(() => {
+    latestPlatformRef.current = platform
+    onStatusSyncRef.current = onStatusSync
+    onTaskCompletedRef.current = onTaskCompleted
+    onMetaSyncRef.current = onMetaSync
+  }, [platform, onStatusSync, onTaskCompleted, onMetaSync])
+
+  const fetchStatus = useCallback((signal?: AbortSignal) => {
     const requestStartedAt = performance.now()
-    try {
-      const res = await fetch(`${API_BASE}/api/${platformDesc.apiPrefix}/monitor/status`)
+    return fetch(`${API_BASE}/api/${platformDesc.apiPrefix}/monitor/status`, { signal }).then(async (res) => {
       if (!res.ok) return
       const text = await res.text()
       const data: MonitorStatus = JSON.parse(text)
-      if (platform !== latestPlatformRef.current || requestStartedAt < lastAppliedRequestRef.current) return
+      if (signal?.aborted || platform !== latestPlatformRef.current || requestStartedAt < lastAppliedRequestRef.current) return
       lastAppliedRequestRef.current = requestStartedAt
       const runningNow = Boolean(data.isRunning)
 
@@ -249,14 +259,16 @@ const BossMissionControlBar = memo(function BossMissionControlBar({
         // 短任务可能在两次轮询之间结束，完成记录也需要触发数据刷新。
         onTaskCompletedRef.current?.(data.lastRun ?? null)
       }
-    } catch (e) {
-      console.debug(`fetch ${platform} monitor status failed:`, e)
-    }
+    }).catch((e) => {
+      if (!signal?.aborted) console.debug(`fetch ${platform} monitor status failed:`, e)
+    })
   }, [platform, platformDesc.apiPrefix])
 
   // 初始拉取 + 外部主动触发（点击开始/停止/保存后立即同步）
   useEffect(() => {
-    fetchStatus()
+    const controller = new AbortController()
+    void fetchStatus(controller.signal)
+    return () => controller.abort()
   }, [fetchStatus, refreshTrigger])
 
   // 定时兜底轮询：停止中 1s 一次以最快收敛，运行中 4s 一次，空闲 20s 一次（JSON diff 保护下空闲无变更 0 次重渲染）
@@ -346,17 +358,6 @@ const BossMissionControlBar = memo(function BossMissionControlBar({
       logContainerRef.current.scrollTop = logContainerRef.current.scrollHeight
     }
   }, [liveLogs, showLogs])
-
-  // 外部顶栏「记录」按钮切换历史记录面板
-  useEffect(() => {
-    if (historyToggleSignal === lastHistorySignalRef.current) return
-    lastHistorySignalRef.current = historyToggleSignal
-    setShowHistory((prev) => {
-      const next = !prev
-      if (next) setShowLogs(false)
-      return next
-    })
-  }, [historyToggleSignal])
 
   const lastRun = status?.lastRun ?? null
   const recentRuns = status?.recentRuns ?? []

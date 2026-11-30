@@ -114,6 +114,15 @@ type OptionCatalog = {
   jobTypes: string[]
 }
 
+type PreferenceDataResponse = {
+  profile?: PreferenceProfile | null
+  presets?: PresetDefinition[]
+  industryPresets?: IndustryTrackPreset[]
+  dimensions?: DimensionMeta[]
+  resumes?: ResumeSummary[]
+  options?: Partial<OptionCatalog> | null
+}
+
 const LEVEL_OPTIONS = [
   { value: 'JUNIOR', label: '基层 / 初级', hint: '0-3年' },
   { value: 'MID', label: '中层 / 骨干', hint: '3-5年' },
@@ -130,6 +139,7 @@ const REMOTE_OPTIONS = [
 
 const QUICK_EXCLUDE_KEYWORDS = [
   '外包', '驻场', '电销', '客服', '销售', '纯运维', '出差', '传统ERP', '劳务派遣',
+  '培训贷', '付费培训', '招转培', '无底薪',
 ]
 
 const TABS = [
@@ -868,7 +878,7 @@ export default function PreferencesPage() {
     refreshCityDistricts(profile.homeCity)
   }, [profile?.homeCity])
 
-  const hydrateProfileData = (data: Record<string, any>) => {
+  const hydrateProfileData = (data: PreferenceDataResponse) => {
     const rawP = data.profile
     if (!rawP) return
     const p: PreferenceProfile = {
@@ -1705,6 +1715,7 @@ export default function PreferencesPage() {
 
         {selectedTrack && activeDraft && (
           <TrackBindingBar
+            key={selectedTrack.id}
             track={selectedTrack}
             trackCount={tracks.length}
             resumes={resumes}

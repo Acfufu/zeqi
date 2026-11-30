@@ -128,7 +128,7 @@ function PromptSettingsBody({
     return () => {
       cancelled = true
     }
-  }, [loadAttempt])
+  }, [platform, loadAttempt])
 
   const currentDefaultStage1 = stage1Presets[scoringStyle] || stage1Presets.STRICT || ""
   const changes = Object.fromEntries(Object.entries({
@@ -390,10 +390,12 @@ function PromptSettingsBody({
 /** 嵌入在「设置 → 环境配置」中的折叠卡片形态 */
 export function AiAdvisorPromptSettingsCard({ defaultExpanded = false }: { defaultExpanded?: boolean }) {
   const [expanded, setExpanded] = useState(defaultExpanded)
+  const [previousDefault, setPreviousDefault] = useState(defaultExpanded)
 
-  useEffect(() => {
+  if (defaultExpanded !== previousDefault) {
+    setPreviousDefault(defaultExpanded)
     if (defaultExpanded) setExpanded(true)
-  }, [defaultExpanded])
+  }
 
   return (
     <CollapsibleSection
@@ -473,7 +475,7 @@ export function AiAdvisorPromptSettingsModal({
           </button>
         </div>
         <div className="p-5">
-          <PromptSettingsBody platform={platform} compact onSaved={onSaved} />
+          <PromptSettingsBody key={platform} platform={platform} compact onSaved={onSaved} />
         </div>
       </div>
     </div>,

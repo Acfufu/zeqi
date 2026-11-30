@@ -7,7 +7,7 @@ import Image from 'next/image'
 import Link from 'next/link'
 import { createSSEWithBackoff } from '@/lib/sse'
 import { createPortal } from 'react-dom'
-import { BiBriefcase, BiSave, BiSearch, BiMap, BiMoney, BiBuilding, BiTrash, BiPlus, BiPlay, BiStop, BiLogOut, BiImage, BiZoomIn, BiX, BiRadar, BiSlider, BiChevronDown, BiBarChart, BiListUl, BiHistory, BiCog, BiBrain } from 'react-icons/bi'
+import { BiSave, BiPlay, BiStop, BiLogOut, BiImage, BiZoomIn, BiX, BiRadar, BiSlider, BiChevronDown, BiBarChart, BiListUl, BiHistory, BiCog, BiBrain } from 'react-icons/bi'
 import { FileText, Loader2, Send } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -24,7 +24,6 @@ import AiAdvisorPanel from '@/app/boss/analysis/AiAdvisorPanel'
 import TrackFilterBar from '@/app/components/TrackFilterBar'
 import PlatformBoundTracksCard from '@/app/components/PlatformBoundTracksCard'
 import type { JobTrack } from '@/app/preferences/components/job-track-types'
-import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { API_BASE } from '@/lib/api'
 import { fetchBossResumePreview, type BossResumePreview } from './resume-preview'
 
@@ -72,23 +71,6 @@ interface BossOption {
   sortOrder?: number
 }
 
-interface BossOptions {
-  city: BossOption[]
-  industry: BossOption[]
-  experience: BossOption[]
-  jobType: BossOption[]
-  salary: BossOption[]
-  degree: BossOption[]
-  scale: BossOption[]
-  stage: BossOption[]
-}
-
-interface BlacklistItem {
-  id: number
-  value: string
-  type: string
-}
-
 interface ResumeImageInfo {
   exists: boolean
   fileName?: string
@@ -110,29 +92,6 @@ interface BossResumeOption {
   active?: boolean
 }
 
-interface BossFilterDefaults {
-  keywords?: string[]
-  cityCode?: string
-  cityName?: string
-  jobType?: string
-  jobTypeName?: string
-  salary?: string[]
-  salaryNames?: string[]
-  expectedSalaryMinK?: number | null
-  expectedSalaryMaxK?: number | null
-  experience?: string[]
-  experienceNames?: string[]
-  degree?: string[]
-  degreeNames?: string[]
-  industry?: string[]
-  industryNames?: string[]
-  scale?: string[]
-  scaleNames?: string[]
-  stage?: string[]
-  stageNames?: string[]
-  filterDeadHr?: number
-}
-
 function formatNextScanCountdown(nextScanAt?: string | null, nowMs?: number): string {
   if (!nextScanAt) return ''
   const parsed = Date.parse(nextScanAt.replace(' ', 'T'))
@@ -145,20 +104,6 @@ function formatNextScanCountdown(nextScanAt?: string | null, nowMs?: number): st
   const h = Math.floor(mins / 60)
   const rm = mins % 60
   return rm > 0 ? `约 ${h} 小时 ${rm} 分后` : `约 ${h} 小时后`
-}
-
-function normalizeMultiCodes(codes: string[], opts: BossOption[]): string[] {
-  const unlimitedCodes = new Set(['0', ''])
-  for (const o of opts) {
-    if (o.name === '不限') unlimitedCodes.add(String(o.code).trim())
-  }
-  return Array.from(
-    new Set(
-      codes
-        .map((c) => String(c ?? '').trim())
-        .filter((c) => c.length > 0 && !unlimitedCodes.has(c))
-    )
-  ).sort()
 }
 
 const RESCAN_GRADE_OPTIONS = ['S', 'A', 'B', 'C', 'D'] as const
@@ -178,16 +123,7 @@ function parseRescanGrades(raw?: string | null): string[] {
   return RESCAN_GRADE_OPTIONS.filter((g) => set.has(g))
 }
 
-function sameStringArray(a: string[], b: string[]): boolean {
-  if (a.length !== b.length) return false
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false
-  }
-  return true
-}
-
 export default function BossPage() {
-  const { privacyMode } = usePrivacy()
   const [config, setConfig] = useState<BossConfig>({
     keywords: '',
     cityCode: '',
@@ -232,7 +168,6 @@ export default function BossPage() {
   const [scanningNow, setScanningNow] = useState(false)
   const [runMode, setRunMode] = useState<'monitor' | 'full' | 'single'>('monitor')
   const [openingLogin, setOpeningLogin] = useState(false)
-  const [applyingGlobalPref, setApplyingGlobalPref] = useState(false)
   // 融合顶栏中间 4 态紧凑分段：数据洞察 / 岗位列表 / AI 参谋（独立深度研判与备战工作台）/ 平台配置
   const [activeView, setActiveView] = useState<'charts' | 'jobs' | 'advisor' | 'config'>('charts')
   const [advisorFocusJobId, setAdvisorFocusJobId] = useState<number | null>(null)
@@ -252,7 +187,6 @@ export default function BossPage() {
   const [platformTracks, setPlatformTracks] = useState<JobTrack[]>([])
   const [boundTracks, setBoundTracks] = useState<JobTrack[]>([])
   const [selectedTrackId, setSelectedTrackId] = useState<number | null>(null)
-  const [showLegacyFilters, setShowLegacyFilters] = useState(false)
 
   // 支持从首页指挥台直达具体视图、预设筛选或平台配置（纯客户端读取 URL 参数，兼容 Next.js 静态导出）
   useEffect(() => {
@@ -337,19 +271,6 @@ export default function BossPage() {
   const [selectedScale, setSelectedScale] = useState<string[]>([])
   const [selectedStage, setSelectedStage] = useState<string[]>([])
   const [selectedSalary, setSelectedSalary] = useState<string[]>([])
-  const [options, setOptions] = useState<BossOptions>({
-    city: [],
-    industry: [],
-    experience: [],
-    jobType: [],
-    salary: [],
-    degree: [],
-    scale: [],
-    stage: [],
-  })
-  const [blacklist, setBlacklist] = useState<BlacklistItem[]>([])
-  const [newBlacklistKeyword, setNewBlacklistKeyword] = useState('')
-  const [blacklistType, setBlacklistType] = useState('company') // 默认为公司
   const [loading, setLoading] = useState(true)
   const [isLoggedIn, setIsLoggedIn] = useState(false)
   const [hasSavedSession, setHasSavedSession] = useState(false)
@@ -376,7 +297,6 @@ export default function BossPage() {
   } | null>(null)
   const [resumeImageCacheBuster, setResumeImageCacheBuster] = useState<number>(() => Date.now())
   const [showResumePreview, setShowResumePreview] = useState(false)
-  const [globalFilterDefaults, setGlobalFilterDefaults] = useState<BossFilterDefaults | null>(null)
   const [nowClockMs, setNowClockMs] = useState<number>(() => Date.now())
 
   // 加载挂载到 Boss 平台的求职岗位列表（供顶部岗位胶囊与配置区多轨挂载卡使用）
@@ -605,23 +525,8 @@ export default function BossPage() {
   const fetchAllData = async () => {
     const requestStartedAt = performance.now()
     try {
-      const [bossRes, profileRes] = await Promise.allSettled([
-        fetch(`${API_BASE}/api/boss/config`),
-        fetch(`${API_BASE}/api/scoring/profile`),
-      ])
-      if (profileRes.status === 'fulfilled' && profileRes.value.ok) {
-        const profilePayload = await profileRes.value.json().catch(() => null)
-        if (profilePayload?.bossExpectedDefaults) {
-          setGlobalFilterDefaults(profilePayload.bossExpectedDefaults as BossFilterDefaults)
-        }
-      }
-      if (bossRes.status !== 'fulfilled') {
-        throw bossRes.reason
-      }
-      const data = await bossRes.value.json()
-
-      console.log('Fetched data:', data)
-      console.log('Blacklist:', data.blacklist)
+      const response = await fetch(`${API_BASE}/api/boss/config`)
+      const data = await response.json()
 
       const fetchedResumeImage: ResumeImageInfo = data.resumeImage?.exists
         ? data.resumeImage
@@ -694,7 +599,7 @@ export default function BossPage() {
               if (Array.isArray(arr)) {
                 return arr.map((v) => String(v).trim()).filter((v) => v.length > 0).join(', ')
               }
-            } catch (_) {
+            } catch {
               // 非严格 JSON，如 [a,b]，走拆括号与逗号分隔
               const inner = s.slice(1, -1)
               return inner
@@ -717,23 +622,6 @@ export default function BossPage() {
         setSelectedSalary(parseListString(data.config.salary))
       }
       if (data.options) {
-        // 按 sort_order 或固定名称顺序排序；都没有时按名称兜底
-        const CITY_ORDER = [
-          // 顶层：全国 + 一线（北上广深）
-          '全国','北京','上海','广州','深圳',
-          // 准一线（图片顺序，从上到下）
-          '杭州','成都','南京',
-          '武汉','苏州','重庆','天津',
-          '长沙','青岛','宁波','无锡',
-          '西安','郑州','合肥','厦门','东莞',
-          // 二线（图片顺序）
-          '济南','福州','佛山','昆明','大连','沈阳','常州','哈尔滨','南昌','泉州',
-          '南通','烟台','温州','贵阳','南宁','石家庄','长春','嘉兴','珠海','太原',
-          '绍兴','金华','潍坊','徐州','惠州','台州','扬州','中山','乌鲁木齐','兰州',
-          // 省会补充（图片底部出现的省会/直辖市）
-          '海口','呼和浩特','银川'
-        ]
-        const orderMap = new Map<string, number>(CITY_ORDER.map((n, i) => [n, i + 1]))
         // 城市排序：仅在后端提供 sortOrder 时按其排序；否则保留后端返回顺序
         const cityList = data.options.city || []
         const cityHasOrder = cityList.some((o: BossOption) => o.sortOrder != null || o.sort_order != null)
@@ -757,30 +645,6 @@ export default function BossPage() {
         if (!hasUnlimitedCity) {
           sortedCity = [{ id: -1, type: 'city', name: '不限', code: '0', sortOrder: 0 }, ...sortedCity]
         }
-
-        // 行业排序：仅在后端提供 sortOrder 时按其排序；否则保留后端返回顺序
-        const industryList = data.options.industry || []
-        const industryHasOrder = industryList.some((o: BossOption) => o.sortOrder != null || o.sort_order != null)
-        const sortedIndustry = industryHasOrder
-          ? [...industryList]
-              .map((o, idx) => ({ o, idx }))
-              .sort((a, b) => {
-                const ar = a.o.sortOrder ?? a.o.sort_order
-                const br = b.o.sortOrder ?? b.o.sort_order
-                if (ar == null && br == null) return a.idx - b.idx
-                if (ar == null) return 1
-                if (br == null) return -1
-                if (ar !== br) return ar - br
-                return a.idx - b.idx
-              })
-              .map(({ o }) => o)
-          : industryList
-
-        setOptions({
-          ...data.options,
-          city: sortedCity,
-          industry: sortedIndustry,
-        })
 
         // 将配置中的中文值映射为代码，用于UI显示与选择匹配
         const toCodes = (opts: BossOption[], items: string[]) => {
@@ -818,22 +682,13 @@ export default function BossPage() {
         const normalizedFilterDeadHr = (data.config?.filterDeadHr ?? 0)
         setConfig(prev => ({ ...prev, filterDeadHr: normalizedFilterDeadHr }))
 
-        // 其它多选选项：将中文名称转换为代码以匹配 MultiSelect 的 selected
+        // 兼容旧配置里的选项名称，统一转换为平台编码。
         setSelectedIndustry(toCodes(data.options.industry || [], parseListString(data.config?.industry)))
         setSelectedExperience(toCodes(data.options.experience || [], parseListString(data.config?.experience)))
         setSelectedDegree(toCodes(data.options.degree || [], parseListString(data.config?.degree)))
         setSelectedScale(toCodes(data.options.scale || [], parseListString(data.config?.scale)))
         setSelectedStage(toCodes(data.options.stage || [], parseListString(data.config?.stage)))
         setSelectedSalary(toCodes(data.options.salary || [], parseListString(data.config?.salary)))
-      }
-      if (data.blacklist) {
-        // 兼容处理：将type为'boss'的旧数据视为'company'
-        const normalizedBlacklist = data.blacklist.map((item: BlacklistItem) => ({
-          ...item,
-          type: item.type === 'boss' ? 'company' : item.type
-        }))
-        console.log('Normalized blacklist:', normalizedBlacklist)
-        setBlacklist(normalizedBlacklist)
       }
     } catch (error) {
       console.error('Failed to fetch data:', error)
@@ -958,55 +813,6 @@ export default function BossPage() {
     : effectiveResume?.source === 'ACTIVE_RESUME' ? '简历中心全局默认'
     : '历史版本'
 
-  const handleAddBlacklist = async () => {
-    if (!newBlacklistKeyword.trim()) {
-      // 输入为空：不弹框，直接返回
-      return
-    }
-
-    try {
-      const response = await fetch(`${API_BASE}/api/boss/config/blacklist`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          value: newBlacklistKeyword,
-          type: blacklistType, // 使用选中的类型
-        }),
-      })
-
-      if (response.ok) {
-        setNewBlacklistKeyword('')
-        fetchAllData()
-      } else {
-        // 添加失败：不弹框
-        console.warn('添加黑名单失败：后端返回非 2xx 状态')
-      }
-    } catch (error) {
-      console.error('Failed to add blacklist:', error)
-      // 添加失败：不弹框
-    }
-  }
-
-  const handleDeleteBlacklist = async (id: number) => {
-    try {
-      const response = await fetch(`${API_BASE}/api/boss/config/blacklist/${id}`, {
-        method: 'DELETE',
-      })
-
-      if (response.ok) {
-        fetchAllData()
-      } else {
-        // 删除失败：不弹框
-        console.warn('删除黑名单失败：后端返回非 2xx 状态')
-      }
-    } catch (error) {
-      console.error('Failed to delete blacklist:', error)
-      // 删除失败：不弹框
-    }
-  }
-
   const handleStartDelivery = async (explicitTrackId?: number | null) => {
     setShowRunMenu(false)
     const hasTrack = typeof explicitTrackId === 'number' && explicitTrackId > 0
@@ -1052,38 +858,6 @@ export default function BossPage() {
       })
       setShowSaveDialog(true)
       setIsDelivering(false)
-    }
-  }
-
-  const handleApplyGlobalPreference = async () => {
-    try {
-      setApplyingGlobalPref(true)
-      const res = await fetch(`${API_BASE}/api/scoring/apply-to-boss`, { method: 'POST' })
-      const data = await res.json().catch(() => ({}))
-      if (data.success) {
-        await fetchAllData()
-        setSaveResult({
-          success: true,
-          title: '已套用全局求职偏好默认条件',
-          message: data.message || '已套用求职偏好默认条件，可以继续调整 Boss 专属筛选。',
-        })
-      } else {
-        setSaveResult({
-          success: false,
-          title: '套用失败',
-          message: data.message || '无法读取全局求职偏好，请先前往「求职偏好」页面保存配置',
-        })
-      }
-      setShowSaveDialog(true)
-    } catch (error) {
-      setSaveResult({
-        success: false,
-        title: '套用失败',
-        message: `无法连接后端服务（${API_BASE}）`,
-      })
-      setShowSaveDialog(true)
-    } finally {
-      setApplyingGlobalPref(false)
     }
   }
 
@@ -1215,139 +989,6 @@ export default function BossPage() {
     return <div className="flex items-center justify-center h-screen">加载中...</div>
   }
 
-  // 与全局「求职偏好」逐字段比对（10 项 Boss 抓取条件，100% 复用后端 computeExpectedBossFilterDefaults 映射结果）
-  const parseDisplayKeywords = (raw: string) =>
-    raw
-      .split(/[,，、;\n]/)
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0)
-
-  const expectedKeywords = (globalFilterDefaults?.keywords ?? []).map((s) => s.trim()).filter(Boolean)
-  const currentKeywords = parseDisplayKeywords(keywordsDisplay)
-  const keywordsOverridden =
-    globalFilterDefaults != null &&
-    !sameStringArray(
-      currentKeywords.map((s) => s.toLowerCase()),
-      expectedKeywords.map((s) => s.toLowerCase())
-    )
-
-  const expectedCityCode = (globalFilterDefaults?.cityCode ?? '').trim()
-  const currentCityCode = (config.cityCode ?? '').trim()
-  const cityOverridden =
-    globalFilterDefaults != null &&
-    expectedCityCode.length > 0 &&
-    currentCityCode !== expectedCityCode
-
-  const expectedJobType = (globalFilterDefaults?.jobType ?? '').trim()
-  const currentJobType = (config.jobType ?? '').trim()
-  const jobTypeOverridden =
-    globalFilterDefaults != null &&
-    expectedJobType.length > 0 &&
-    currentJobType !== expectedJobType
-
-  const expectedSalaryCodes = normalizeMultiCodes(globalFilterDefaults?.salary ?? [], options.salary)
-  const currentSalaryCodes = normalizeMultiCodes(selectedSalary, options.salary)
-  const salaryOverridden =
-    globalFilterDefaults != null && !sameStringArray(currentSalaryCodes, expectedSalaryCodes)
-
-  const expectedExpCodes = normalizeMultiCodes(globalFilterDefaults?.experience ?? [], options.experience)
-  const currentExpCodes = normalizeMultiCodes(selectedExperience, options.experience)
-  const experienceOverridden =
-    globalFilterDefaults != null && !sameStringArray(currentExpCodes, expectedExpCodes)
-
-  const expectedDegCodes = normalizeMultiCodes(globalFilterDefaults?.degree ?? [], options.degree)
-  const currentDegCodes = normalizeMultiCodes(selectedDegree, options.degree)
-  const degreeOverridden =
-    globalFilterDefaults != null && !sameStringArray(currentDegCodes, expectedDegCodes)
-
-  const expectedIndCodes = normalizeMultiCodes(globalFilterDefaults?.industry ?? [], options.industry)
-  const currentIndCodes = normalizeMultiCodes(selectedIndustry, options.industry)
-  const industryOverridden =
-    globalFilterDefaults != null && !sameStringArray(currentIndCodes, expectedIndCodes)
-
-  const expectedScaleCodes = normalizeMultiCodes(globalFilterDefaults?.scale ?? [], options.scale)
-  const currentScaleCodes = normalizeMultiCodes(selectedScale, options.scale)
-  const scaleOverridden =
-    globalFilterDefaults != null && !sameStringArray(currentScaleCodes, expectedScaleCodes)
-
-  const expectedStageCodes = normalizeMultiCodes(globalFilterDefaults?.stage ?? [], options.stage)
-  const currentStageCodes = normalizeMultiCodes(selectedStage, options.stage)
-  const stageOverridden =
-    globalFilterDefaults != null && !sameStringArray(currentStageCodes, expectedStageCodes)
-
-  const expectedDeadHr = Number(globalFilterDefaults?.filterDeadHr ?? 0)
-  const currentDeadHr = Number(config.filterDeadHr ?? 0)
-  const deadHrOverridden = globalFilterDefaults != null && currentDeadHr !== expectedDeadHr
-
-  const overriddenFlags = [
-    keywordsOverridden,
-    cityOverridden,
-    jobTypeOverridden,
-    salaryOverridden,
-    experienceOverridden,
-    degreeOverridden,
-    industryOverridden,
-    scaleOverridden,
-    stageOverridden,
-    deadHrOverridden,
-  ]
-  const overriddenFilterCount = overriddenFlags.filter(Boolean).length
-  const syncedFilterCount = overriddenFlags.length - overriddenFilterCount
-
-  const salaryGlobalText = (() => {
-    if (privacyMode) return '**~**K（已隐私隐藏）'
-    const names = globalFilterDefaults?.salaryNames ?? []
-    const minK = globalFilterDefaults?.expectedSalaryMinK
-    const maxK = globalFilterDefaults?.expectedSalaryMaxK
-    const rangePrefix = minK != null || maxK != null ? `${minK ?? '?'}~${maxK ?? '?'}K` : ''
-    if (names.length === 0) return rangePrefix || '不限'
-    return rangePrefix ? `${rangePrefix}（${names.join('、')}）` : names.join('、')
-  })()
-
-  const formatNamesOrUnlimited = (names?: string[]) =>
-    names && names.length > 0 ? names.join('、') : '不限'
-
-  const renderFieldHeader = (
-    label: string,
-    htmlFor: string | undefined,
-    isOverridden: boolean,
-    onRevert: () => void,
-    tip?: string
-  ) => (
-    <div className="flex h-5 items-center justify-between gap-2">
-      <div className="inline-flex items-center gap-1.5 min-w-0">
-        <Label htmlFor={htmlFor} className="text-sm font-medium leading-none">
-          {label}
-        </Label>
-        {tip && <InfoTip content={tip} />}
-      </div>
-      {globalFilterDefaults != null &&
-        (isOverridden ? (
-          <div className="flex items-center gap-1.5 shrink-0">
-            <span className="rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 px-2 py-0.2 text-[10.5px] font-semibold">
-              已覆写
-            </span>
-            <Tooltip content="将此项还原为全局求职偏好默认值（点击上方「保存配置」生效）">
-              <button
-                type="button"
-                onClick={onRevert}
-                className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline"
-              >
-                ↺ 还原
-              </button>
-            </Tooltip>
-          </div>
-        ) : (
-          <span className="inline-flex items-center gap-1 text-[10.5px] text-emerald-700/80 dark:text-emerald-400/85 shrink-0">
-            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-            同全局
-          </span>
-        ))}
-    </div>
-  )
-
-  const overrideInputClass =
-    'border-amber-400/80 bg-amber-50/40 dark:border-amber-500/50 dark:bg-amber-950/15'
   const countdownText = formatNextScanCountdown(monitorStatus?.nextScanAt, nowClockMs)
   const selectedRescanGrades = parseRescanGrades(config.monitorRescanGrades)
   const highDetailBudgetRisk =
@@ -2714,185 +2355,6 @@ export default function BossPage() {
             </Card>
           </div>
         </div>
-      )}
-    </div>
-  )
-}
-
-// 多选下拉组件（简单版），按代码选择并显示名称
-function MultiSelect({
-  options,
-  selected,
-  onChange,
-  placeholder,
-  onClose,
-  className,
-}: {
-  options: BossOption[]
-  selected: string[]
-  onChange: (v: string[]) => void
-  placeholder?: string
-  onClose?: () => void
-  className?: string
-}) {
-  const [open, setOpen] = useState(false)
-  const [mounted, setMounted] = useState(false)
-  const wrapperRef = useRef<HTMLDivElement>(null)
-  const buttonRef = useRef<HTMLButtonElement>(null)
-  const dropdownRef = useRef<HTMLDivElement>(null)
-  const [dropdownPosition, setDropdownPosition] = useState({ top: 0, left: 0, width: 0 })
-
-  // 确保组件已挂载（解决 SSR 问题）
-  useEffect(() => {
-    setMounted(true)
-  }, [])
-
-  // 计算下拉框位置
-  const updatePosition = useCallback(() => {
-    if (buttonRef.current) {
-      const rect = buttonRef.current.getBoundingClientRect()
-      setDropdownPosition({
-        top: rect.bottom + 8,
-        left: rect.left,
-        width: rect.width,
-      })
-    }
-  }, [])
-
-  // 打开时计算位置
-  useEffect(() => {
-    if (open) {
-      updatePosition()
-      // 监听滚动和窗口大小变化，更新位置
-      const handleUpdate = () => updatePosition()
-      window.addEventListener('scroll', handleUpdate, true)
-      window.addEventListener('resize', handleUpdate)
-      return () => {
-        window.removeEventListener('scroll', handleUpdate, true)
-        window.removeEventListener('resize', handleUpdate)
-      }
-    }
-  }, [open, updatePosition])
-
-  // 点击组件外部或焦点移出时关闭下拉
-  useEffect(() => {
-    const handleOutsideClick = (e: MouseEvent) => {
-      if (!open) return
-      const target = e.target as Node
-      // 检查点击是否在按钮或下拉框内
-      const clickedButton = wrapperRef.current?.contains(target)
-      const clickedDropdown = dropdownRef.current?.contains(target)
-
-      console.log('[MultiSelect] 外部点击检测', {
-        clickedButton,
-        clickedDropdown,
-        targetElement: (target as HTMLElement)?.tagName,
-        targetClass: (target as HTMLElement)?.className
-      })
-
-      if (!clickedButton && !clickedDropdown) {
-        console.log('[MultiSelect] 检测到外部点击，关闭下拉框')
-        setOpen(false)
-        onClose?.()
-      } else {
-        console.log('[MultiSelect] 点击在组件内部，保持打开')
-      }
-    }
-    const handleEscape = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        console.log('[MultiSelect] ESC 键关闭')
-        setOpen(false)
-        onClose?.()
-      }
-    }
-
-    if (open) {
-      console.log('[MultiSelect] 下拉框打开，注册监听器')
-      // 使用 setTimeout 确保 DOM 已更新
-      setTimeout(() => {
-        document.addEventListener('mousedown', handleOutsideClick)
-        document.addEventListener('keydown', handleEscape)
-      }, 0)
-    }
-
-    return () => {
-      if (open) {
-        console.log('[MultiSelect] 移除监听器')
-      }
-      document.removeEventListener('mousedown', handleOutsideClick)
-      document.removeEventListener('keydown', handleEscape)
-    }
-  }, [open, onClose])
-
-  const toggle = (code: string) => {
-    console.log('[MultiSelect] toggle 被调用', { code, currentSelected: selected })
-    if (selected.includes(code)) {
-      const newSelected = selected.filter((c) => c !== code)
-      console.log('[MultiSelect] 取消选择，新值:', newSelected)
-      onChange(newSelected)
-    } else {
-      const newSelected = [...selected, code]
-      console.log('[MultiSelect] 添加选择，新值:', newSelected)
-      onChange(newSelected)
-    }
-  }
-
-  const selectedNames = options
-    .filter((o) => selected.includes(o.code))
-    .map((o) => o.name)
-
-  return (
-    <div className="relative" ref={wrapperRef}>
-      <button
-        ref={buttonRef}
-        type="button"
-        onClick={() => { const next = !open; setOpen(next); if (!next) onClose?.() }}
-        className={`flex h-10 w-full items-center justify-between rounded-xl border border-[#cbd5e1] dark:border-white/[0.16] bg-[#f8fafc] focus:bg-white dark:bg-[#0d111a] px-3.5 py-2 text-sm text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:shadow-none transition-colors duration-150 hover:border-slate-400/80 dark:hover:border-white/25 focus:outline-none focus:ring-2 focus:ring-blue-500/25 focus:border-blue-500/70 ${className || ''}`}
-      >
-        <span className={`truncate text-sm ${selectedNames.length === 0 ? 'text-slate-400 dark:text-slate-500' : ''}`}>
-          {selectedNames.length > 0 ? selectedNames.join('，') : (placeholder || '请选择')}
-        </span>
-        <span className={`ml-2 text-[10px] text-muted-foreground transition-transform duration-200 ${open ? 'rotate-180' : ''}`}>▼</span>
-      </button>
-      {open && mounted && createPortal(
-        <div
-          ref={dropdownRef}
-          className="dropdown-panel p-1.5"
-          style={{
-            top: `${dropdownPosition.top}px`,
-            left: `${dropdownPosition.left}px`,
-            width: `${dropdownPosition.width}px`,
-          }}
-        >
-          <div className="flex flex-col gap-1">
-            {options.map((opt) => {
-              const checked = selected.includes(opt.code)
-              return (
-                <div
-                  key={opt.id}
-                  className={`group flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 cursor-pointer transition-colors text-sm ${
-                    checked
-                      ? 'bg-[#00BEBD]/12 text-[#007a79] dark:bg-[#00BEBD]/20 dark:text-[#2dd4bf] font-medium'
-                      : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.07]'
-                  }`}
-                  onClick={() => toggle(opt.code)}
-                >
-                  <span
-                    className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border text-[10px] transition-colors ${
-                      checked
-                        ? 'bg-[#00BEBD] border-[#00BEBD] text-white'
-                        : 'border-slate-300 dark:border-white/25 bg-white dark:bg-transparent'
-                    }`}
-                  >
-                    {checked ? '✓' : ''}
-                  </span>
-                  <span className="text-sm truncate">{opt.name}</span>
-                </div>
-              )
-            })}
-          </div>
-        </div>,
-        document.body
       )}
     </div>
   )

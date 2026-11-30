@@ -67,6 +67,55 @@ class NotificationSystemTest {
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     @Test
+    void truncationPreservesSurrogatePairsWithinBothLimits() {
+        String prefix = "A中";
+        String emoji = "📈";
+        String text = prefix + emoji + "🍀✨".repeat(80);
+        String byteSuffix = "\n> ...(内容较长已截断，请打开择栖查看全部)";
+        int prefixBytes = (prefix + emoji + byteSuffix).getBytes(StandardCharsets.UTF_8).length;
+
+        for (int maxBytes = 0; maxBytes < prefixBytes + 8; maxBytes++) {
+            String result = HttpNotificationSupport.truncateUtf8(text, maxBytes);
+            assertTrue(StandardCharsets.UTF_8.newEncoder().canEncode(result));
+            assertTrue(result.getBytes(StandardCharsets.UTF_8).length <= maxBytes);
+        }
+        assertEquals(prefix + emoji + byteSuffix, HttpNotificationSupport.truncateUtf8(text, prefixBytes));
+        assertEquals(prefix + byteSuffix, HttpNotificationSupport.truncateUtf8(text, prefixBytes - 1));
+        assertEquals(prefix, HttpNotificationSupport.truncateUtf8(text, 7));
+        assertEquals(text, HttpNotificationSupport.truncateUtf8(text, text.getBytes(StandardCharsets.UTF_8).length));
+
+        String charSuffix = "\n...(已截断，请打开择栖查看全部)";
+        int charLimit = prefix.length() + emoji.length() + charSuffix.length();
+        assertEquals(prefix + emoji + charSuffix, HttpNotificationSupport.truncateChars(text, charLimit));
+        assertEquals(prefix + charSuffix, HttpNotificationSupport.truncateChars(text, charLimit - 1));
+        assertEquals(prefix, HttpNotificationSupport.truncateChars(text, prefix.length() + 1));
+    }
+
+    @Test
+    void serverChanValidatesBothSendKeyFormatsBeforeSending() {
+        var sender = new ServerChanChannelSender();
+        assertNull(sender.validateConfig(Map.of("sendKey", " SCT12345abc ")));
+        assertNull(sender.validateConfig(Map.of("sendKey", "sctp9876tXYZ_-")));
+        for (String invalid : List.of("", "SCTa bc", "SCTa?x=1", "SCTa#frag", "SCTa/b",
+                "https://sctapi.ftqq.com/SCT12345abc.send", "sctpNotAnId", "sctp9876t")) {
+            assertNotNull(sender.validateConfig(Map.of("sendKey", invalid)));
+        }
+    }
+
+    @Test
+    void genericWebhookValidatesOptionalAuthHeaderBeforeSending() {
+        var sender = new GenericWebhookChannelSender();
+        String url = "https://example.test/notify";
+        assertNull(sender.validateConfig(Map.of("webhookUrl", url)));
+        for (String name : List.of("", "Authorization", "X-API-Key", "X_Custom+Auth")) {
+            assertNull(sender.validateConfig(Map.of("webhookUrl", url, "authHeader", name)));
+        }
+        for (String name : List.of("X Header", " X-Header", "X:Header", "认证", "X-Header\n", "Host")) {
+            assertNotNull(sender.validateConfig(Map.of("webhookUrl", url, "authHeader", name)));
+        }
+    }
+
+    @Test
     void channelSendersBuildValidPayloadsSignaturesAndEndpoints() throws Exception {
         NotificationMessage msg = NotificationMessage.builder()
                 .eventType(NotificationModels.EVENT_HIGH_SCORE_JOB)

@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import {
   ArrowDown,
   ArrowUp,
@@ -49,6 +49,7 @@ export default function ResumeProfileEditor({
 }) {
   // 1. 打招呼精炼简介
   const [greetingDraft, setGreetingDraft] = useState(summaryText || '')
+  const [formSource, setFormSource] = useState({ resumeId: resume.id, summaryText, draft })
 
   // 2. 结构化画像编辑态
   const [editingProfile, setEditingProfile] = useState(false)
@@ -79,14 +80,6 @@ export default function ResumeProfileEditor({
   const [projTechText, setProjTechText] = useState('')
   const [projHighlightsText, setProjHighlightsText] = useState('')
 
-  useEffect(() => {
-    setGreetingDraft(summaryText || '')
-    setEditingProfile(false)
-    setEditingProjIndex(null)
-    setAddingProject(false)
-    syncProfileForm(draft)
-  }, [resume.id, summaryText, draft])
-
   const syncProfileForm = (d: ParsedResumeDraft) => {
     setUserDegree(d.userDegree || '')
     setYearsText(d.yearsOfExperience != null ? String(d.yearsOfExperience) : '')
@@ -98,6 +91,15 @@ export default function ResumeProfileEditor({
     setBonusSkills(d.bonusSkills || [])
     setCoreSkillInput('')
     setBonusSkillInput('')
+  }
+
+  if (formSource.resumeId !== resume.id || formSource.summaryText !== summaryText || formSource.draft !== draft) {
+    setFormSource({ resumeId: resume.id, summaryText, draft })
+    setGreetingDraft(summaryText || '')
+    setEditingProfile(false)
+    setEditingProjIndex(null)
+    setAddingProject(false)
+    syncProfileForm(draft)
   }
 
   const handleSaveGreeting = async () => {

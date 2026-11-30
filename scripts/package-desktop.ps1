@@ -158,6 +158,7 @@ $JdkHome = Resolve-Jdk21Home
 $env:JAVA_HOME = $JdkHome
 $env:Path = "$JdkHome\bin;$env:USERPROFILE\.cargo\bin;$env:Path"
 $NodeExe = Resolve-NodeExe
+$env:Path = "$([IO.Path]::GetDirectoryName($NodeExe));$env:Path"
 
 $EditionName = if ($IncludeChrome -or $ChromeDir) { 'ZeQi-Portable-Full' } else { 'ZeQi-Portable-Lite' }
 $ProjectDist = if ($env:ZEQI_DIST_ROOT) {
@@ -310,12 +311,31 @@ $SourceDb = Join-Path $RepoRoot 'db\zeqi.db'
 if (-not (Test-Path $SourceDb)) {
     throw "未找到源数据库 $SourceDb"
 }
-$SqliteJar = Get-ChildItem "$env:USERPROFILE\.gradle\caches" -Recurse -Filter 'sqlite-jdbc-*.jar' -ErrorAction SilentlyContinue |
-    Select-Object -First 1
-if (-not $SqliteJar) {
-    throw '未在 Gradle 缓存中找到 sqlite-jdbc JAR，请先执行一次 gradlew bootJar'
+Assert-NoReparsePoint $SourceDb
+$TemplateToolsDir = Join-Path $StageRoot 'template-tools'
+Assert-NoReparsePoint $TemplateToolsDir
+New-Item -ItemType Directory -Path $TemplateToolsDir | Out-Null
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$bootArchive = [IO.Compression.ZipFile]::OpenRead((Join-Path $AppDir 'zeqi.jar'))
+try {
+    # 直接使用随便携包分发的 SQLite 驱动和它依赖的日志接口。
+    $runtimeLibs = @($bootArchive.Entries | Where-Object {
+        $_.FullName -match '^BOOT-INF/lib/(sqlite-jdbc|slf4j-api)-[^/]+\.jar$' -and
+        $_.Name -notmatch '-(sources|javadoc)\.jar$'
+    })
+    if (@($runtimeLibs | Where-Object Name -like 'sqlite-jdbc-*').Count -ne 1) {
+        throw '后端运行包中应包含一份 sqlite-jdbc 驱动，请重新构建 bootJar'
+    }
+    $TemplateClasspath = foreach ($entry in $runtimeLibs) {
+        $libraryPath = Join-Path $TemplateToolsDir $entry.Name
+        Assert-NoReparsePoint $libraryPath
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $libraryPath)
+        $libraryPath
+    }
+} finally {
+    $bootArchive.Dispose()
 }
-& (Join-Path $JdkHome 'bin\java.exe') -cp $SqliteJar.FullName (Join-Path $RepoRoot 'scripts\BuildCleanTemplateDb.java') $SourceDb (Join-Path $TemplateDir 'zeqi.db')
+& (Join-Path $JdkHome 'bin\java.exe') -cp ($TemplateClasspath -join [IO.Path]::PathSeparator) (Join-Path $RepoRoot 'scripts\BuildCleanTemplateDb.java') $SourceDb (Join-Path $TemplateDir 'zeqi.db')
 if ($LASTEXITCODE -ne 0) { throw '生成纯净模板库失败' }
 
 # 7. 可选：内置便携 Chrome（剥离 Installer 等冗余目录）
@@ -408,7 +428,6 @@ if (-not $SkipZip) {
     $StagedZip = Join-Path $StageRoot $ZipName
     Write-Host "`n正在生成分发压缩包: $ZipPath ..." -ForegroundColor Yellow
     Compress-Archive -LiteralPath $OutDir -DestinationPath $StagedZip -CompressionLevel Optimal
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [IO.Compression.ZipFile]::OpenRead($StagedZip)
     try {
         foreach ($relative in $RequiredFiles) {

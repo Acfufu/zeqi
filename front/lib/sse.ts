@@ -10,7 +10,7 @@ export type BackoffConfig = {
 export type SSEBackoffOptions = {
   listeners: SSEListener[];
   onOpen?: () => void;
-  onError?: (error: any, attempt: number, delayMs: number) => void;
+  onError?: (error: unknown, attempt: number, delayMs: number) => void;
   backoff?: BackoffConfig;
 };
 
@@ -22,7 +22,7 @@ type Subscriber = {
   id: number;
   listeners: SSEListener[];
   onOpen?: () => void;
-  onError?: (error: any, attempt: number, delayMs: number) => void;
+  onError?: SSEBackoffOptions['onError'];
 };
 
 type SharedSSEChannel = {

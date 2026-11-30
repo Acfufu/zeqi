@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useId, useState } from "react"
+import { useId, useState, useSyncExternalStore } from "react"
 import { useTheme } from "next-themes"
 import type { DimensionScore } from "./BossJobDetailDrawer"
 
@@ -24,6 +24,8 @@ export type RadarCompareSeries = {
   dimensions?: Record<string, DimensionScore> | null
 }
 
+const emptySubscribe = () => () => {}
+
 export default function Radar10DimChart({
   aiDimensions,
   preScreenDimensions,
@@ -43,13 +45,9 @@ export default function Radar10DimChart({
 }) {
   const gradId = `radar-fill-${useId().replace(/:/g, "")}`
   const { theme, resolvedTheme } = useTheme()
-  const [mounted, setMounted] = useState(false)
+  const mounted = useSyncExternalStore(emptySubscribe, () => true, () => false)
   const [showPreOverlay, setShowPreOverlay] = useState(defaultShowPreOverlay)
   const [hoverSeriesId, setHoverSeriesId] = useState<string | null>(null)
-
-  useEffect(() => {
-    setMounted(true)
-  }, [])
 
   const isCeladon = mounted ? (theme === "celadon" || resolvedTheme === "celadon") : true
   const isCompareMode = Array.isArray(compareSeries) && compareSeries.length > 0

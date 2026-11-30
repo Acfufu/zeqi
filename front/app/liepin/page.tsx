@@ -1,20 +1,17 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import Link from 'next/link'
-import { BiRadar, BiSave, BiSearch, BiSlider } from 'react-icons/bi'
+import { BiRadar, BiSave, BiSlider } from 'react-icons/bi'
 import { Send } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { CollapsibleSection } from '@/components/ui/collapsible-section'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Select } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { InfoTip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
-import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { PlatformWorkbenchShell } from '@/app/components/workbench'
 
 interface LiepinConfig {
@@ -32,23 +29,6 @@ interface LiepinConfig {
   monitorDetailCooldownHours?: number
   monitorRescanGrades?: string
   dailyDeliverLimit?: number
-}
-
-interface LiepinOption {
-  id: number
-  type: string
-  name: string
-  code: string
-}
-
-interface GlobalDefaults {
-  keywords?: string[]
-  cityName?: string
-  matchedCityName?: string
-  cityCode?: string
-  salaryCode?: string
-  expectedSalaryMinK?: number | null
-  expectedSalaryMaxK?: number | null
 }
 
 const DEFAULT_LIEPIN_CONFIG: LiepinConfig = {
@@ -111,22 +91,15 @@ function normalizeLoadedConfig(raw: Partial<LiepinConfig>): LiepinConfig {
 }
 
 export default function LiepinPage() {
-  const { privacyMode } = usePrivacy()
   const [config, setConfig] = useState<LiepinConfig>(DEFAULT_LIEPIN_CONFIG)
   // 独立记录后端已持久化的生效配置，杜绝草稿未保存时顶栏模式错位
   const [savedConfig, setSavedConfig] = useState<LiepinConfig>(DEFAULT_LIEPIN_CONFIG)
-  const [cityOptions, setCityOptions] = useState<LiepinOption[]>([])
-  const [isCustomCity, setIsCustomCity] = useState(false)
-  const [globalDefaults, setGlobalDefaults] = useState<GlobalDefaults | null>(null)
   const [loadingConfig, setLoadingConfig] = useState(true)
   const [configLoaded, setConfigLoaded] = useState(false)
   const [configLoadError, setConfigLoadError] = useState<string | null>(null)
   const [showMonitorAdvanced, setShowMonitorAdvanced] = useState(false)
   const [configSavedSeq, setConfigSavedSeq] = useState(0)
   const [savingConfig, setSavingConfig] = useState(false)
-  const [applyingGlobal, setApplyingGlobal] = useState(false)
-  const [configSubTab, setConfigSubTab] = useState<'monitor' | 'filters'>('monitor')
-  const [showLegacyFilters, setShowLegacyFilters] = useState(false)
   const [configFeedback, setConfigFeedback] = useState<{ success: boolean; text: string } | null>(null)
 
   const hasUnsavedChanges = useMemo(
@@ -143,21 +116,10 @@ export default function LiepinPage() {
         return false
       }
       const data = await res.json()
-      const cities: LiepinOption[] = Array.isArray(data.options?.city) ? data.options.city : []
-      setCityOptions(cities)
       if (data.config) {
         const normalized = normalizeLoadedConfig(data.config)
         setConfig(normalized)
         setSavedConfig(normalized)
-        if (normalized.city && cities.length > 0) {
-          const exists = cities.some((c) => c.name === normalized.city || c.code === normalized.city)
-          setIsCustomCity(!exists)
-        } else {
-          setIsCustomCity(false)
-        }
-      }
-      if (data.globalDefaults) {
-        setGlobalDefaults(data.globalDefaults)
       }
       setConfigLoaded(true)
       return true
@@ -212,32 +174,6 @@ export default function LiepinPage() {
       setConfigFeedback({ success: false, text: '保存配置失败：网络或后端服务异常。' })
     } finally {
       setSavingConfig(false)
-    }
-  }
-
-  const handleApplyGlobalPreferences = async () => {
-    try {
-      setApplyingGlobal(true)
-      setConfigFeedback(null)
-      const res = await fetch(`${API_BASE}/api/liepin/config/apply-preferences`, { method: 'POST' })
-      const data = await res.json().catch(() => ({}))
-      if (res.ok && data.success) {
-        await fetchConfig()
-        setConfigSavedSeq((n) => n + 1)
-        setConfigFeedback({
-          success: true,
-          text: data.message || '已将全局求职偏好的关键词、城市与期望薪资同步到猎聘配置',
-        })
-      } else {
-        setConfigFeedback({
-          success: false,
-          text: data.message || '套用全局偏好失败，请先在「全局偏好」设置目标岗位与城市',
-        })
-      }
-    } catch {
-      setConfigFeedback({ success: false, text: '请求套用全局偏好接口失败' })
-    } finally {
-      setApplyingGlobal(false)
     }
   }
 

@@ -19,7 +19,8 @@ import static com.zeqi.application.notification.channel.HttpNotificationSupport.
 @Component
 public class ServerChanChannelSender implements NotificationChannelSender {
 
-    private static final Pattern SC3_KEY_PATTERN = Pattern.compile("^sctp(\\d+)t", Pattern.CASE_INSENSITIVE);
+    private static final Pattern TURBO_KEY_PATTERN = Pattern.compile("SCT[A-Za-z0-9_-]+");
+    private static final Pattern SC3_KEY_PATTERN = Pattern.compile("sctp([0-9]+)t[A-Za-z0-9_-]+", Pattern.CASE_INSENSITIVE);
 
     @Override
     public String channelType() {
@@ -38,8 +39,12 @@ public class ServerChanChannelSender implements NotificationChannelSender {
 
     @Override
     public String validateConfig(Map<String, Object> config) {
-        if (str(config, "sendKey").isEmpty()) {
+        String sendKey = str(config, "sendKey");
+        if (sendKey.isEmpty()) {
             return "请填写 Server酱 SendKey（SCT... 或 sctp...）";
+        }
+        if (!TURBO_KEY_PATTERN.matcher(sendKey).matches() && !SC3_KEY_PATTERN.matcher(sendKey).matches()) {
+            return "请从 Server酱复制以 SCT 或 sctp 开头的 SendKey，仅填写密钥本身";
         }
         return null;
     }
@@ -62,7 +67,7 @@ public class ServerChanChannelSender implements NotificationChannelSender {
     public static String resolveEndpoint(String sendKey) {
         String key = sendKey.trim();
         Matcher m = SC3_KEY_PATTERN.matcher(key);
-        if (m.find()) {
+        if (m.matches()) {
             return "https://" + m.group(1) + ".push.ft07.com/send/" + key + ".send";
         }
         return "https://sctapi.ftqq.com/" + key + ".send";

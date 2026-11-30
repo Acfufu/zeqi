@@ -55,29 +55,21 @@ type Props = {
   onApply: (changes: AppliedResumeChanges, saveImmediately: boolean) => Promise<void> | void
 }
 
-export default function ResumeParseReviewModal({
-  open,
+export default function ResumeParseReviewModal({ open, payload, ...props }: Props) {
+  if (!open || !payload?.draft || !payload.resume || typeof document === 'undefined') return null
+  return <ResumeParseReviewForm key={`${payload.resume.id}:${payload.resume.updatedAt ?? ''}`} payload={payload} {...props} />
+}
+
+function ResumeParseReviewForm({
   payload,
   currentProfile,
   saving = false,
   onClose,
   onApply,
-}: Props) {
-  const draft = payload?.draft
-  const resume = payload?.resume
-  const sanitizeSummary = payload?.sanitizeSummary
+}: Omit<Props, 'open' | 'payload'> & { payload: ResumeReviewPayload }) {
+  const { draft, resume, sanitizeSummary } = payload
 
-  const [selected, setSelected] = useState<Record<string, boolean>>({})
-  const [strategies, setStrategies] = useState<Record<string, MergeStrategy>>({
-    targetLevels: 'merge',
-    targetRoles: 'merge',
-    coreSkills: 'merge',
-    bonusSkills: 'merge',
-  })
-  const [expandMarkdown, setExpandMarkdown] = useState(false)
-
-  useEffect(() => {
-    if (!open || !draft) return
+  const [selected, setSelected] = useState<Record<string, boolean>>(() => {
     const nextSelected: Record<string, boolean> = {}
     if (draft.userDegree) {
       nextSelected.userDegree = draft.userDegree !== (currentProfile.userDegree || '')
@@ -108,18 +100,12 @@ export default function ResumeParseReviewModal({
       nextSelected.greetingIntroduce =
         draft.summaryText.trim() !== (currentProfile.greetingIntroduce || '').trim()
     }
-    setSelected(nextSelected)
-    setStrategies({
-      targetLevels: 'merge',
-      targetRoles: 'merge',
-      coreSkills: 'merge',
-      bonusSkills: 'merge',
-    })
-    setExpandMarkdown(false)
-  }, [open, payload?.resume?.id, draft])
+    return nextSelected
+  })
+  const [strategies, setStrategies] = useState<Record<string, MergeStrategy>>({})
+  const [expandMarkdown, setExpandMarkdown] = useState(false)
 
   useEffect(() => {
-    if (!open) return
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !saving) onClose()
     }
@@ -130,16 +116,12 @@ export default function ResumeParseReviewModal({
       document.body.style.overflow = prevOverflow
       window.removeEventListener('keydown', onKeyDown)
     }
-  }, [open, onClose, saving])
+  }, [onClose, saving])
 
   const selectedCount = useMemo(
     () => Object.values(selected).filter(Boolean).length,
     [selected]
   )
-
-  if (!open || !payload || !draft || !resume || typeof document === 'undefined') {
-    return null
-  }
 
   const toggleField = (key: string) => {
     setSelected((prev) => ({ ...prev, [key]: !prev[key] }))

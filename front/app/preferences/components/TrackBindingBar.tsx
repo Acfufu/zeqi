@@ -78,10 +78,6 @@ export default function TrackBindingBar({
   const menuRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    setShowActionsMenu(false)
-  }, [track.id])
-
-  useEffect(() => {
     if (!showActionsMenu) return
     const handleOutside = (e: MouseEvent) => {
       if (!menuRef.current?.contains(e.target as Node)) {

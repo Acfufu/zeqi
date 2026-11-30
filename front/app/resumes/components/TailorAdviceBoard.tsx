@@ -27,6 +27,7 @@ import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { InfoTip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
+import { useLocalStorageValue } from '@/lib/useLocalStorageValue'
 import {
   ResumeSummary,
   ResumeTailorWorkbenchResult,
@@ -39,6 +40,9 @@ const PLATFORM_LABELS: Record<string, string> = {
   '51job': '51job',
   custom: '外部 JD',
 }
+
+const EMPTY_KEYWORDS: ResumeTailorWorkbenchResult['keywordAlignments'] = []
+const EMPTY_REWRITES: ResumeTailorWorkbenchResult['rewriteSuggestions'] = []
 
 function highlightPlaceholders(text: string): React.ReactNode {
   if (!text) return null
@@ -69,6 +73,16 @@ function statusPillClass(bucket?: string): string {
       return 'bg-slate-200/80 dark:bg-white/10 text-slate-600 dark:text-slate-400 border-slate-300/60'
     default:
       return 'bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/30'
+  }
+}
+
+function parseDoneIndexes(raw: string | null): number[] {
+  if (!raw) return []
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed.filter((value): value is number => typeof value === 'number') : []
+  } catch {
+    return []
   }
 }
 
@@ -119,50 +133,41 @@ export default function TailorAdviceBoard({
 }) {
   const savedGreeting = summaryText ?? tailorReport?.tailoredGreeting ?? ''
   const [greetingDraft, setGreetingDraft] = useState(savedGreeting)
+  const [greetingSource, setGreetingSource] = useState({ resumeId: resume.id, savedGreeting })
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
-  const [doneIndexes, setDoneIndexes] = useState<number[]>([])
 
   const legacyKey = `zeqi_advice_checked_${resume.id}`
   const reportVersion = tailorReport?.generatedAt ?? JSON.stringify(tailorReport?.rewriteSuggestions ?? [])
   const storageKey = `${legacyKey}_${reportVersion}`
   const canMigrateChecks = !!tailorReport && !tailorReport.sourceResumeUpdatedAt && !tailorReport.sourceJobInputHash
+  const [savedChecks, setSavedChecks] = useLocalStorageValue(storageKey, canMigrateChecks ? legacyKey : undefined)
+  const doneIndexes = useMemo(() => parseDoneIndexes(savedChecks), [savedChecks])
 
-  useEffect(() => {
+  if (greetingSource.resumeId !== resume.id || greetingSource.savedGreeting !== savedGreeting) {
+    setGreetingSource({ resumeId: resume.id, savedGreeting })
     setGreetingDraft(savedGreeting)
-  }, [resume.id, savedGreeting])
+  }
 
   useEffect(() => {
+    if (!canMigrateChecks) return
     try {
-      let raw = localStorage.getItem(storageKey)
-      if (!raw && canMigrateChecks) {
-        raw = localStorage.getItem(legacyKey)
+      if (!localStorage.getItem(storageKey)) {
+        const raw = localStorage.getItem(legacyKey)
         if (raw) {
           localStorage.setItem(storageKey, raw)
           localStorage.removeItem(legacyKey)
         }
       }
-      if (raw) {
-        const parsed = JSON.parse(raw)
-        if (Array.isArray(parsed)) {
-          setDoneIndexes(parsed.filter((n) => typeof n === 'number'))
-          return
-        }
-      }
     } catch {
       // ignore
     }
-    setDoneIndexes([])
   }, [canMigrateChecks, legacyKey, storageKey])
 
   const toggleRewriteDone = (idx: number) => {
-    setDoneIndexes((prev) => {
+    setSavedChecks((raw) => {
+      const prev = parseDoneIndexes(raw)
       const next = prev.includes(idx) ? prev.filter((x) => x !== idx) : [...prev, idx]
-      try {
-        localStorage.setItem(storageKey, JSON.stringify(next))
-      } catch {
-        // ignore
-      }
-      return next
+      return JSON.stringify(next)
     })
   }
 
@@ -177,12 +182,12 @@ export default function TailorAdviceBoard({
     }
   }
 
-  const keywords = tailorReport?.keywordAlignments || []
+  const keywords = tailorReport?.keywordAlignments ?? EMPTY_KEYWORDS
   const matchedKeywords = useMemo(() => keywords.filter((k) => k.status === 'MATCHED'), [keywords])
   const emphasizeKeywords = useMemo(() => keywords.filter((k) => k.status !== 'MATCHED' && k.status !== 'GAP'), [keywords])
   const gapKeywords = useMemo(() => keywords.filter((k) => k.status === 'GAP'), [keywords])
 
-  const rewrites = tailorReport?.rewriteSuggestions || []
+  const rewrites = tailorReport?.rewriteSuggestions ?? EMPTY_REWRITES
   const priorityOrder = tailorReport?.priorityOrder || []
   const trims = tailorReport?.trimSuggestions || []
 

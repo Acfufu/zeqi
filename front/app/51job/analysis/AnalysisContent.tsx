@@ -1,6 +1,7 @@
 "use client"
 
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
+import { StatisticsChart } from "@/components/ui/statistics-chart"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -61,33 +62,6 @@ import { API_BASE } from "@/lib/api"
 const CATEGORY_COLORS = [
   "#3b82f6","#10b981","#f59e0b","#ef4444","#6366f1","#22c55e","#fb7185","#a78bfa","#f97316","#06b6d4"
 ]
-
-function ChartCanvas({ type, labels, data, title, color = "#3b82f6", colors }:{ type:"pie"|"bar"|"line"; labels:string[]; data:number[]; title?:string; color?:string; colors?:string[] }) {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null)
-  const chartRef = useRef<any | null>(null)
-  const toSolid = (hex:string)=>hex
-  async function ensureChart():Promise<any>{
-    if (typeof window !== "undefined" && (window as any).Chart) return (window as any).Chart
-    return new Promise((resolve,reject)=>{
-      const existing = document.querySelector("script[data-chartjs-cdn='true']") as HTMLScriptElement | null
-      if (existing){ existing.addEventListener("load",()=>resolve((window as any).Chart)); existing.addEventListener("error",()=>reject(new Error("Chart.js CDN load error"))); return }
-      const script = document.createElement("script"); script.src = "https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"; script.async = true; script.setAttribute("data-chartjs-cdn","true"); script.addEventListener("load",()=>resolve((window as any).Chart)); script.addEventListener("error",()=>reject(new Error("Chart.js CDN load error"))); document.head.appendChild(script)
-    })
-  }
-  useEffect(()=>{
-    const ctx = canvasRef.current?.getContext("2d"); if (!ctx) return
-    if (chartRef.current){ chartRef.current.destroy(); chartRef.current=null }
-    let cancelled=false
-    const pieColorsBase=["#3b82f6","#10b981","#f59e0b","#ef4444","#6366f1","#22c55e","#fb7185","#a78bfa","#f97316","#06b6d4"]
-    const backgroundColor = (()=>{ if (type==="pie"){ const arr=(colors&&colors.length?colors:pieColorsBase).slice(0,labels.length); return arr } if (type==="bar"&&colors&&colors.length){ return colors.slice(0,data.length).map(c=>toSolid(c)) } return toSolid(color ?? "#3b82f6") })()
-    const borderColor = (()=>{ if (type==="pie") return undefined; if (type==="bar"&&colors&&colors.length) return colors.slice(0,data.length); return color })()
-    const dataset:any = { label:title||"", data, backgroundColor, borderColor }
-    if (type==="line"){ dataset.fill=false; dataset.pointBackgroundColor=toSolid(color); dataset.pointBorderColor=toSolid(color) }
-    ;(async()=>{ try{ const Chart = await ensureChart(); if (cancelled) return; chartRef.current = new Chart(ctx,{ type, data:{ labels, datasets:[dataset] }, options:{ responsive:true, maintainAspectRatio:false, plugins:{ legend:{ display: type==="pie" }, title:{ display:!!title, text:title } }, scales: type!=="pie" ? { x:{ ticks:{ autoSkip:true } }, y:{ beginAtZero:true } } : undefined } }) }catch(e){ console.error("Failed to create chart:",e) } })()
-    return ()=>{ cancelled=true; if (chartRef.current){ chartRef.current.destroy(); chartRef.current=null } }
-  },[type,labels,data,title,color,colors])
-  return <canvas ref={canvasRef} className="w-full h-64" />
-}
 
 export default function AnalysisContent({ showHeader = false }:{ showHeader?: boolean }) {
   const [stats,setStats]=useState<StatsResponse|null>(null)
@@ -226,12 +200,12 @@ export default function AnalysisContent({ showHeader = false }:{ showHeader?: bo
 
       {/* 图表区 */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-        <Card><CardHeader className="pb-2"><CardTitle className="text-base flex items-center gap-2"><BiPieChart /><span>投递状态分布</span><InfoTip content="已投递 / 未投递占比" /></CardTitle></CardHeader><CardContent>{stats?(<ChartCanvas type="pie" labels={stats.charts.byStatus.map(x=>x.name)} data={stats.charts.byStatus.map(x=>x.value)} />):(<div className="h-64 flex items-center justify-center border-2 border-dashed rounded-lg text-muted-foreground">加载中...</div>)}</CardContent></Card>
-        <Card><CardHeader className="pb-2"><CardTitle className="text-base flex items-center gap-2"><BiBarChart /><span>行业TOP10</span><InfoTip content="岗位按行业聚合" /></CardTitle></CardHeader><CardContent>{stats?(<ChartCanvas type="bar" labels={stats.charts.byIndustry.map(x=>x.name)} data={stats.charts.byIndustry.map(x=>x.value)} colors={CATEGORY_COLORS} />):(<div className="h-64 flex items-center justify-center border-2 border-dashed rounded-lg text-muted-foreground">加载中...</div>)}</CardContent></Card>
-        <Card><CardHeader className="pb-2"><CardTitle className="text-base flex items-center gap-2"><BiBarChart /><span>公司岗位数TOP10</span><InfoTip content="按公司名称聚合" /></CardTitle></CardHeader><CardContent>{stats?(<ChartCanvas type="bar" labels={stats.charts.byCompany.map(x=>x.name)} data={stats.charts.byCompany.map(x=>x.value)} colors={CATEGORY_COLORS} />):(<div className="h-64 flex items-center justify-center border-2 border-dashed rounded-lg text-muted-foreground">加载中...</div>)}</CardContent></Card>
-        <Card><CardHeader className="pb-2"><CardTitle className="text-base flex items-center gap-2"><BiBarChart /><span>经验分布</span><InfoTip content="不同经验要求的岗位数" /></CardTitle></CardHeader><CardContent>{stats?(<ChartCanvas type="bar" labels={stats.charts.byExperience.map(x=>x.name)} data={stats.charts.byExperience.map(x=>x.value)} colors={CATEGORY_COLORS} />):(<div className="h-64 flex items-center justify-center border-2 border-dashed rounded-lg text-muted-foreground">加载中...</div>)}</CardContent></Card>
-        <Card><CardHeader className="pb-2"><CardTitle className="text-base flex items-center gap-2"><BiBarChart /><span>学历分布</span><InfoTip content="不同学历要求的岗位数" /></CardTitle></CardHeader><CardContent>{stats?(<ChartCanvas type="bar" labels={stats.charts.byDegree.map(x=>x.name)} data={stats.charts.byDegree.map(x=>x.value)} colors={CATEGORY_COLORS} />):(<div className="h-64 flex items-center justify-center border-2 border-dashed rounded-lg text-muted-foreground">加载中...</div>)}</CardContent></Card>
-        <Card><CardHeader className="pb-2"><CardTitle className="text-base flex items-center gap-2"><BiLineChart /><span>薪资区间分布</span><InfoTip content="基于中位数 K 的桶聚合" /></CardTitle></CardHeader><CardContent>{stats?(<ChartCanvas type="line" labels={stats.charts.salaryBuckets.map(x=>x.bucket)} data={stats.charts.salaryBuckets.map(x=>x.value)} color="#ef4444" />):(<div className="h-64 flex items-center justify-center border-2 border-dashed rounded-lg text-muted-foreground">加载中...</div>)}</CardContent></Card>
+        <Card><CardHeader className="pb-2"><CardTitle className="text-base flex items-center gap-2"><BiPieChart /><span>投递状态分布</span><InfoTip content="已投递 / 未投递占比" /></CardTitle></CardHeader><CardContent>{stats?(<StatisticsChart type="pie" labels={stats.charts.byStatus.map(x=>x.name)} data={stats.charts.byStatus.map(x=>x.value)} />):(<div className="h-64 flex items-center justify-center border-2 border-dashed rounded-lg text-muted-foreground">加载中...</div>)}</CardContent></Card>
+        <Card><CardHeader className="pb-2"><CardTitle className="text-base flex items-center gap-2"><BiBarChart /><span>行业TOP10</span><InfoTip content="岗位按行业聚合" /></CardTitle></CardHeader><CardContent>{stats?(<StatisticsChart type="bar" labels={stats.charts.byIndustry.map(x=>x.name)} data={stats.charts.byIndustry.map(x=>x.value)} colors={CATEGORY_COLORS} />):(<div className="h-64 flex items-center justify-center border-2 border-dashed rounded-lg text-muted-foreground">加载中...</div>)}</CardContent></Card>
+        <Card><CardHeader className="pb-2"><CardTitle className="text-base flex items-center gap-2"><BiBarChart /><span>公司岗位数TOP10</span><InfoTip content="按公司名称聚合" /></CardTitle></CardHeader><CardContent>{stats?(<StatisticsChart type="bar" labels={stats.charts.byCompany.map(x=>x.name)} data={stats.charts.byCompany.map(x=>x.value)} colors={CATEGORY_COLORS} />):(<div className="h-64 flex items-center justify-center border-2 border-dashed rounded-lg text-muted-foreground">加载中...</div>)}</CardContent></Card>
+        <Card><CardHeader className="pb-2"><CardTitle className="text-base flex items-center gap-2"><BiBarChart /><span>经验分布</span><InfoTip content="不同经验要求的岗位数" /></CardTitle></CardHeader><CardContent>{stats?(<StatisticsChart type="bar" labels={stats.charts.byExperience.map(x=>x.name)} data={stats.charts.byExperience.map(x=>x.value)} colors={CATEGORY_COLORS} />):(<div className="h-64 flex items-center justify-center border-2 border-dashed rounded-lg text-muted-foreground">加载中...</div>)}</CardContent></Card>
+        <Card><CardHeader className="pb-2"><CardTitle className="text-base flex items-center gap-2"><BiBarChart /><span>学历分布</span><InfoTip content="不同学历要求的岗位数" /></CardTitle></CardHeader><CardContent>{stats?(<StatisticsChart type="bar" labels={stats.charts.byDegree.map(x=>x.name)} data={stats.charts.byDegree.map(x=>x.value)} colors={CATEGORY_COLORS} />):(<div className="h-64 flex items-center justify-center border-2 border-dashed rounded-lg text-muted-foreground">加载中...</div>)}</CardContent></Card>
+        <Card><CardHeader className="pb-2"><CardTitle className="text-base flex items-center gap-2"><BiLineChart /><span>薪资区间分布</span><InfoTip content="基于中位数 K 的桶聚合" /></CardTitle></CardHeader><CardContent>{stats?(<StatisticsChart type="line" labels={stats.charts.salaryBuckets.map(x=>x.bucket)} data={stats.charts.salaryBuckets.map(x=>x.value)} color="#ef4444" />):(<div className="h-64 flex items-center justify-center border-2 border-dashed rounded-lg text-muted-foreground">加载中...</div>)}</CardContent></Card>
       </div>
 
       {/* 列表 */}

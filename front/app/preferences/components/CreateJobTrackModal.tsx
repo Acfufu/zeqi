@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useState } from 'react'
+import { useState } from 'react'
 import { Briefcase, Check, FileText, Loader2, Sparkles, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -37,47 +37,35 @@ type Props = {
 
 const ALL_PLATFORM_CODES = TRACK_PLATFORM_OPTIONS.map((p) => p.code)
 
-export default function CreateJobTrackModal({
-  open,
+export default function CreateJobTrackModal({ open, ...props }: Props) {
+  return open ? <CreateJobTrackForm {...props} /> : null
+}
+
+function CreateJobTrackForm({
   submitting,
   resumes,
   industryPresets,
   existingCount,
   onClose,
   onSubmit,
-}: Props) {
-  const masterResumes = useMemo(
-    () => resumes.filter((r) => (r.resumeKind || 'MASTER').toUpperCase() !== 'TAILORED'),
-    [resumes]
-  )
+}: Omit<Props, 'open'>) {
+  const masterResumes = resumes.filter((r) => (r.resumeKind || 'MASTER').toUpperCase() !== 'TAILORED')
 
   const [name, setName] = useState('')
-  const [colorTag, setColorTag] = useState<TrackColorKey>('indigo')
+  const [colorTag, setColorTag] = useState<TrackColorKey>(
+    () => TRACK_COLOR_LIST[existingCount % TRACK_COLOR_LIST.length]?.key ?? 'indigo'
+  )
   const [industryPreset, setIndustryPreset] = useState<string>('GENERAL')
-  const [resumeId, setResumeId] = useState<number | null>(null)
+  const [chosenResumeId, setChosenResumeId] = useState<number | null>()
+  const resumeId = chosenResumeId === undefined
+    ? masterResumes[0]?.id ?? null
+    : masterResumes.find((resume) => resume.id === chosenResumeId)?.id ?? null
   const [platforms, setPlatforms] = useState<string[]>([...ALL_PLATFORM_CODES])
   const [keywordsInput, setKeywordsInput] = useState('')
   const [inheritBaseline, setInheritBaseline] = useState(true)
   const [applyResumeDraft, setApplyResumeDraft] = useState(true)
   const [quotaWeight, setQuotaWeight] = useState(1)
   const [error, setError] = useState<string | null>(null)
-
-  useEffect(() => {
-    if (!open) return
-    const nextColor = TRACK_COLOR_LIST[existingCount % TRACK_COLOR_LIST.length]?.key ?? 'indigo'
-    setName('')
-    setColorTag(nextColor)
-    setIndustryPreset('GENERAL')
-    setResumeId(masterResumes[0]?.id ?? null)
-    setPlatforms([...ALL_PLATFORM_CODES])
-    setKeywordsInput('')
-    setInheritBaseline(true)
-    setApplyResumeDraft(true)
-    setQuotaWeight(1)
-    setError(null)
-  }, [open, existingCount, masterResumes])
-
-  if (!open) return null
 
   const togglePlatform = (code: string) => {
     setPlatforms((prev) =>
@@ -246,7 +234,7 @@ export default function CreateJobTrackModal({
             </div>
             <select
               value={resumeId ?? ''}
-              onChange={(e) => setResumeId(e.target.value ? Number(e.target.value) : null)}
+              onChange={(e) => setChosenResumeId(e.target.value ? Number(e.target.value) : null)}
               className="h-9 w-full rounded-xl border border-slate-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-3 text-xs font-medium text-foreground outline-none focus:border-teal-500 privacy-mask-strong"
             >
               <option value="">暂不指定（沿用全局默认简历）</option>

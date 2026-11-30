@@ -1,6 +1,6 @@
 "use client"
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import Link from "next/link"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -370,6 +370,10 @@ const AnalysisContent = memo(function AnalysisContent({
   const [externalDrawerJob, setExternalDrawerJob] = useState<BossJob | null>(null)
 
   const detailRequestRef = useRef(0)
+  useLayoutEffect(() => {
+    detailRequestRef.current += 1
+  }, [platform, selectedTrackId])
+
   const handleOpenJobDetailById = useCallback(
     async (jobId: number) => {
       const request = ++detailRequestRef.current
@@ -399,7 +403,7 @@ const AnalysisContent = memo(function AnalysisContent({
         }
       }
     },
-    [items, platform]
+    [items, platform, selectedTrackId]
   )
 
   // 支持从跨平台关联链接（?tab=jobs&jobId=...）直达打开对应岗位的详情抽屉

@@ -1,6 +1,7 @@
 "use client"
 
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
+import { StatisticsChart } from "@/components/ui/statistics-chart"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -78,132 +79,6 @@ const CATEGORY_COLORS = [
   "#f472b6",
   "#64748b",
 ]
-
-function ChartCanvas({
-  type,
-  labels,
-  data,
-  title,
-  color = "#3b82f6",
-  colors,
-}: {
-  type: "pie" | "bar" | "line"
-  labels: string[]
-  data: number[]
-  title?: string
-  color?: string
-  colors?: string[]
-}) {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null)
-  const chartRef = useRef<any | null>(null)
-  const toSolid = (hex: string) => hex
-
-  async function ensureChart(): Promise<any> {
-    if (typeof window !== "undefined" && (window as any).Chart) return (window as any).Chart
-    return new Promise((resolve, reject) => {
-      const existing = document.querySelector("script[data-chartjs-cdn='true']") as HTMLScriptElement | null
-      if (existing) {
-        existing.addEventListener("load", () => resolve((window as any).Chart))
-        existing.addEventListener("error", () => reject(new Error("Chart.js CDN load error")))
-        return
-      }
-      const script = document.createElement("script")
-      script.src = "https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"
-      script.async = true
-      script.setAttribute("data-chartjs-cdn", "true")
-      script.addEventListener("load", () => resolve((window as any).Chart))
-      script.addEventListener("error", () => reject(new Error("Chart.js CDN load error")))
-      document.head.appendChild(script)
-    })
-  }
-
-  useEffect(() => {
-    const ctx = canvasRef.current?.getContext("2d")
-    if (!ctx) return
-
-    if (chartRef.current) {
-      chartRef.current.destroy()
-      chartRef.current = null
-    }
-
-    let cancelled = false
-
-    const pieColorsBase = [
-      "#3b82f6",
-      "#10b981",
-      "#f59e0b",
-      "#ef4444",
-      "#6366f1",
-      "#22c55e",
-      "#fb7185",
-      "#a78bfa",
-      "#f97316",
-      "#06b6d4",
-    ]
-
-    const backgroundColor = (() => {
-      if (type === "pie") {
-        const arr = (colors && colors.length ? colors : pieColorsBase).slice(0, labels.length)
-        return arr
-      }
-      if (type === "bar" && colors && colors.length) {
-        return colors.slice(0, data.length).map((c) => toSolid(c))
-      }
-      return toSolid(color ?? "#3b82f6")
-    })()
-
-    const borderColor = (() => {
-      if (type === "pie") return undefined
-      if (type === "bar" && colors && colors.length) return colors.slice(0, data.length)
-      return color
-    })()
-
-    const dataset: any = {
-      label: title || "",
-      data,
-      backgroundColor,
-      borderColor,
-    }
-
-    if (type === "line") {
-      dataset.fill = false
-      dataset.pointBackgroundColor = toSolid(color)
-      dataset.pointBorderColor = toSolid(color)
-    }
-
-    ;(async () => {
-      try {
-        const Chart = await ensureChart()
-        if (cancelled) return
-        chartRef.current = new Chart(ctx, {
-          type,
-          data: { labels, datasets: [dataset] },
-          options: {
-            responsive: true,
-            maintainAspectRatio: false,
-            plugins: {
-              legend: { display: type === "pie" },
-              title: { display: !!title, text: title },
-            },
-            scales: type !== "pie" ? { x: { ticks: { autoSkip: true } }, y: { beginAtZero: true } } : undefined,
-          },
-        })
-      } catch (error) {
-        console.error("Failed to create chart:", error)
-      }
-    })()
-
-    return () => {
-      cancelled = true
-      if (chartRef.current) {
-        chartRef.current.destroy()
-        chartRef.current = null
-      }
-    }
-  }, [type, labels, data, title, color, colors])
-
-  return <canvas ref={canvasRef} className="w-full h-64" />
-}
 
 export default function AnalysisContent({ showHeader = false }: { showHeader?: boolean }) {
   const [stats, setStats] = useState<StatsResponse | null>(null)
@@ -640,7 +515,7 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
             <CardTitle className="text-base flex items-center gap-2"><BiBarChart className="text-primary" /><span>按城市</span><InfoTip content="热门城市岗位数排行" /></CardTitle>
           </CardHeader>
           <CardContent>
-            <ChartCanvas type="bar" title="按城市" labels={(stats?.charts?.byCity || []).map(x => x.name)} data={(stats?.charts?.byCity || []).map(x => x.value)} colors={CATEGORY_COLORS} />
+            <StatisticsChart type="bar" title="按城市" labels={(stats?.charts?.byCity || []).map(x => x.name)} data={(stats?.charts?.byCity || []).map(x => x.value)} colors={CATEGORY_COLORS} />
           </CardContent>
         </Card>
         <Card>
@@ -648,7 +523,7 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
             <CardTitle className="text-base flex items-center gap-2"><BiPieChart className="text-primary" /><span>按公司</span><InfoTip content="公司维度分布" /></CardTitle>
           </CardHeader>
           <CardContent>
-            <ChartCanvas type="pie" title="按公司" labels={(stats?.charts?.byCompany || []).map(x => x.name)} data={(stats?.charts?.byCompany || []).map(x => x.value)} colors={CATEGORY_COLORS} />
+            <StatisticsChart type="pie" title="按公司" labels={(stats?.charts?.byCompany || []).map(x => x.name)} data={(stats?.charts?.byCompany || []).map(x => x.value)} colors={CATEGORY_COLORS} />
           </CardContent>
         </Card>
         <Card>
@@ -656,7 +531,7 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
             <CardTitle className="text-base flex items-center gap-2"><BiBarChart className="text-primary" /><span>按行业</span><InfoTip content="行业维度分布" /></CardTitle>
           </CardHeader>
           <CardContent>
-            <ChartCanvas type="bar" title="按行业" labels={(stats?.charts?.byIndustry || []).map(x => x.name)} data={(stats?.charts?.byIndustry || []).map(x => x.value)} colors={CATEGORY_COLORS} />
+            <StatisticsChart type="bar" title="按行业" labels={(stats?.charts?.byIndustry || []).map(x => x.name)} data={(stats?.charts?.byIndustry || []).map(x => x.value)} colors={CATEGORY_COLORS} />
           </CardContent>
         </Card>
         <Card>
@@ -668,7 +543,7 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
               const arr = (stats?.charts?.byExperience && stats.charts.byExperience.length > 0)
                 ? stats.charts.byExperience
                 : fallbackByExperience
-              return <ChartCanvas type="line" title="经验趋势" labels={arr.map(x => x.name)} data={arr.map(x => x.value)} color="#3b82f6" />
+              return <StatisticsChart type="line" title="经验趋势" labels={arr.map(x => x.name)} data={arr.map(x => x.value)} color="#3b82f6" />
             })()}
           </CardContent>
         </Card>
@@ -685,7 +560,7 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
                 : (computedSalaryBuckets.length ? computedSalaryBuckets : fallbackSalaryBuckets)
               const labels = buckets.map(x => x.bucket)
               const data = buckets.map(x => x.value)
-              return <ChartCanvas type="bar" title="薪资分布" labels={labels} data={data} colors={CATEGORY_COLORS} />
+              return <StatisticsChart type="bar" title="薪资分布" labels={labels} data={data} colors={CATEGORY_COLORS} />
             })()}
           </CardContent>
         </Card>
@@ -694,7 +569,7 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
             <CardTitle className="text-base flex items-center gap-2"><BiPieChart className="text-primary" /><span>按状态</span><InfoTip content="已投递与未投递占比" /></CardTitle>
           </CardHeader>
           <CardContent>
-            <ChartCanvas type="pie" title="按状态" labels={(stats?.charts?.byStatus || []).map(x => x.name)} data={(stats?.charts?.byStatus || []).map(x => x.value)} colors={["#10b981", "#64748b"]} />
+            <StatisticsChart type="pie" title="按状态" labels={(stats?.charts?.byStatus || []).map(x => x.name)} data={(stats?.charts?.byStatus || []).map(x => x.value)} colors={["#10b981", "#64748b"]} />
           </CardContent>
         </Card>
         <Card>
@@ -706,7 +581,7 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
               const arr = (stats?.charts?.byExperience && stats.charts.byExperience.length > 0)
                 ? stats.charts.byExperience
                 : fallbackByExperience
-              return <ChartCanvas type="bar" title="按经验" labels={arr.map(x => x.name)} data={arr.map(x => x.value)} colors={CATEGORY_COLORS} />
+              return <StatisticsChart type="bar" title="按经验" labels={arr.map(x => x.name)} data={arr.map(x => x.value)} colors={CATEGORY_COLORS} />
             })()}
           </CardContent>
         </Card>
@@ -719,7 +594,7 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
               const arr = (stats?.charts?.byDegree && stats.charts.byDegree.length > 0)
                 ? stats.charts.byDegree
                 : fallbackByDegree
-              return <ChartCanvas type="bar" title="按学历" labels={arr.map(x => x.name)} data={arr.map(x => x.value)} colors={CATEGORY_COLORS} />
+              return <StatisticsChart type="bar" title="按学历" labels={arr.map(x => x.name)} data={arr.map(x => x.value)} colors={CATEGORY_COLORS} />
             })()}
           </CardContent>
         </Card>

@@ -1,12 +1,12 @@
 "use client";
 
-import { useEffect, useState } from "react";
 import "./globals.css";
 import Sidebar from "./components/Sidebar";
 import ContentArea from "./components/ContentArea";
 import DesktopThemeSync from "./components/DesktopThemeSync";
 import { PrivacyProvider } from "./components/PrivacyProvider";
 import { ThemeProvider } from "next-themes";
+import { useLocalStorageValue } from "@/lib/useLocalStorageValue";
 
 const SIDEBAR_COLLAPSED_KEY = "zeqi_sidebar_collapsed_v1";
 
@@ -15,23 +15,11 @@ export default function RootLayout({
 }: Readonly<{
   children: React.ReactNode;
 }>) {
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-
-  useEffect(() => {
-    try {
-      const saved = window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY);
-      if (saved === "1") setSidebarCollapsed(true);
-    } catch {}
-  }, []);
+  const [savedSidebarCollapsed, setSavedSidebarCollapsed] = useLocalStorageValue(SIDEBAR_COLLAPSED_KEY);
+  const sidebarCollapsed = savedSidebarCollapsed === "1";
 
   const toggleSidebar = () => {
-    setSidebarCollapsed((prev) => {
-      const next = !prev;
-      try {
-        window.localStorage.setItem(SIDEBAR_COLLAPSED_KEY, next ? "1" : "0");
-      } catch {}
-      return next;
-    });
+    setSavedSidebarCollapsed((current) => current === "1" ? "0" : "1");
   };
 
   return (

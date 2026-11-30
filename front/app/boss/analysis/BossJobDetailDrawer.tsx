@@ -369,7 +369,8 @@ export default function BossJobDetailDrawer({
 }) {
   const platformDesc = getPlatformDescriptor(platform)
   const [copiedField, setCopiedField] = useState<string | null>(null)
-  const [viewTrackId, setViewTrackId] = useState<number | null>(selectedTrackId ?? null)
+  const initialTrackId = selectedTrackId ?? job?.bestTrackId ?? job?.trackScores?.[0]?.trackId ?? null
+  const [viewTrackId, setViewTrackId] = useState(initialTrackId)
   const [trackOverrideJob, setTrackOverrideJob] = useState<BossJob | null>(null)
   const [loadingTrackView, setLoadingTrackView] = useState(false)
   const [intelRefreshTick, setIntelRefreshTick] = useState(0)
@@ -377,11 +378,10 @@ export default function BossJobDetailDrawer({
 
   useEffect(() => {
     trackViewSeqRef.current += 1
-    const initial = selectedTrackId ?? job?.bestTrackId ?? job?.trackScores?.[0]?.trackId ?? null
-    setViewTrackId(initial)
+    setViewTrackId(initialTrackId)
     setTrackOverrideJob(null)
     setLoadingTrackView(false)
-  }, [job?.id, selectedTrackId, job?.bestTrackId])
+  }, [platform, job?.id, initialTrackId])
 
   const handleSwitchDrawerTrack = async (nextTrackId: number) => {
     if (!job || nextTrackId === viewTrackId) return

@@ -1,20 +1,17 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import Link from 'next/link'
-import { BiRadar, BiSave, BiSearch, BiSlider } from 'react-icons/bi'
+import { BiRadar, BiSave, BiSlider } from 'react-icons/bi'
 import { Send } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { CollapsibleSection } from '@/components/ui/collapsible-section'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Select } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { InfoTip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
-import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { PlatformWorkbenchShell } from '@/app/components/workbench'
 
 interface ZhilianConfig {
@@ -32,20 +29,6 @@ interface ZhilianConfig {
   monitorDetailCooldownHours?: number
   monitorRescanGrades?: string
   dailyDeliverLimit?: number
-}
-
-interface Option {
-  name: string
-  code: string
-}
-
-interface GlobalDefaults {
-  keywords?: string[]
-  cityName?: string
-  cityCode?: string
-  salary?: string
-  expectedSalaryMinK?: number | null
-  expectedSalaryMaxK?: number | null
 }
 
 const DEFAULT_ZHILIAN_CONFIG: ZhilianConfig = {
@@ -108,20 +91,14 @@ function normalizeLoadedConfig(raw: Partial<ZhilianConfig>): ZhilianConfig {
 }
 
 export default function ZhilianPage() {
-  const { privacyMode } = usePrivacy()
   const [config, setConfig] = useState<ZhilianConfig>(DEFAULT_ZHILIAN_CONFIG)
   // 独立记录后端已持久化的生效配置，避免草稿未保存时顶栏错误宣称「纯采集」却仍触发已保存的自动投递
   const [savedConfig, setSavedConfig] = useState<ZhilianConfig>(DEFAULT_ZHILIAN_CONFIG)
-  const [cityOptions, setCityOptions] = useState<Option[]>([])
-  const [globalDefaults, setGlobalDefaults] = useState<GlobalDefaults | null>(null)
   const [loadingConfig, setLoadingConfig] = useState(true)
   const [configLoaded, setConfigLoaded] = useState(false)
   const [configLoadError, setConfigLoadError] = useState<string | null>(null)
   const [configSavedSeq, setConfigSavedSeq] = useState(0)
   const [savingConfig, setSavingConfig] = useState(false)
-  const [applyingGlobal, setApplyingGlobal] = useState(false)
-  const [configSubTab, setConfigSubTab] = useState<'monitor' | 'filters'>('monitor')
-  const [showLegacyFilters, setShowLegacyFilters] = useState(false)
   const [showMonitorAdvanced, setShowMonitorAdvanced] = useState(false)
   const [configFeedback, setConfigFeedback] = useState<{ success: boolean; text: string } | null>(null)
 
@@ -143,12 +120,6 @@ export default function ZhilianPage() {
         const normalized = normalizeLoadedConfig(data.config)
         setConfig(normalized)
         setSavedConfig(normalized)
-      }
-      if (Array.isArray(data.options?.city)) {
-        setCityOptions(data.options.city)
-      }
-      if (data.globalDefaults) {
-        setGlobalDefaults(data.globalDefaults)
       }
       setConfigLoaded(true)
       return true
@@ -203,31 +174,6 @@ export default function ZhilianPage() {
       setConfigFeedback({ success: false, text: '保存配置失败：网络或后端服务异常。' })
     } finally {
       setSavingConfig(false)
-    }
-  }
-
-  const handleApplyGlobalPreferences = async () => {
-    try {
-      setApplyingGlobal(true)
-      setConfigFeedback(null)
-      const res = await fetch(`${API_BASE}/api/zhilian/config/apply-preferences`, { method: 'POST' })
-      const data = await res.json().catch(() => ({}))
-      if (res.ok && data.success) {
-        await fetchConfig()
-        setConfigFeedback({
-          success: true,
-          text: data.message || '已将全局求职偏好的关键词、城市与期望薪资同步到智联配置',
-        })
-      } else {
-        setConfigFeedback({
-          success: false,
-          text: data.message || '套用全局偏好失败，请先在「全局偏好」设置目标岗位与城市',
-        })
-      }
-    } catch {
-      setConfigFeedback({ success: false, text: '请求套用全局偏好接口失败' })
-    } finally {
-      setApplyingGlobal(false)
     }
   }
 

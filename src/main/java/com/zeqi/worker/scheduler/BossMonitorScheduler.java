@@ -167,13 +167,6 @@ public class BossMonitorScheduler {
             resp.put("message", "Boss直聘当前未选择参与采集的求职岗位，请先在「平台配置」中勾选至少 1 个求职岗位（或点击岗位右侧的 ▷ 仅扫此岗）");
             return resp;
         }
-        if (!playwrightManager.ensureLoggedInOrWake("boss")) {
-            resp.put("success", false);
-            resp.put("message", playwrightManager.isPlatformReady("boss")
-                    ? "本地 Boss 登录态已失效，已在受控浏览器打开登录页，请扫码后重试"
-                    : "请先在浏览器中登录 Boss直聘");
-            return resp;
-        }
         if (bossJobService.isRunning()) {
             resp.put("success", false);
             resp.put("message", "Boss任务正在运行中，请稍候或先停止当前任务");
@@ -182,6 +175,13 @@ public class BossMonitorScheduler {
         if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning("boss")) {
             resp.put("success", false);
             resp.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
+            return resp;
+        }
+        if (!playwrightManager.ensureLoggedInOrWake("boss")) {
+            resp.put("success", false);
+            resp.put("message", playwrightManager.isPlatformReady("boss")
+                    ? "本地 Boss 登录态已失效，已在受控浏览器打开登录页，请扫码后重试"
+                    : "请先在浏览器中登录 Boss直聘");
             return resp;
         }
         pausedByRisk = false;

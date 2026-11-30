@@ -1,20 +1,17 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import Link from 'next/link'
-import { BiRadar, BiSave, BiSearch, BiSlider } from 'react-icons/bi'
+import { BiRadar, BiSave, BiSlider } from 'react-icons/bi'
 import { Send } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { CollapsibleSection } from '@/components/ui/collapsible-section'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Select } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { InfoTip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
-import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { PlatformWorkbenchShell } from '@/app/components/workbench'
 
 interface Job51Config {
@@ -37,16 +34,6 @@ interface Job51Config {
 interface Job51Option {
   name: string
   code: string
-}
-
-interface GlobalDefaults {
-  keywords?: string[]
-  cityName?: string
-  matchedCityName?: string
-  cityCode?: string
-  matchedSalaryNames?: string[]
-  expectedSalaryMinK?: number | null
-  expectedSalaryMaxK?: number | null
 }
 
 const MAX_SALARY_SELECTIONS = 5
@@ -129,12 +116,11 @@ function normalizeLoadedConfig(
   raw: Partial<Job51Config>,
   areaOptions: Job51Option[],
   salaryOptions: Job51Option[]
-): { normalized: Job51Config; selectedSalaryCodes: string[]; customArea: boolean } {
+): { normalized: Job51Config; selectedSalaryCodes: string[] } {
   const rawAreas = parseMultiTokensFromDb(raw.jobArea)
   const firstArea = rawAreas[0] || ''
   const matchedArea = areaOptions.find((o) => o.code === firstArea || o.name === firstArea)
   const resolvedArea = matchedArea ? matchedArea.code : firstArea
-  const customArea = Boolean(firstArea && !matchedArea && areaOptions.length > 0)
 
   const rawSalaries = parseMultiTokensFromDb(raw.salary)
   const salaryCodes = rawSalaries
@@ -162,27 +148,21 @@ function normalizeLoadedConfig(
     monitorRescanGrades: raw.monitorRescanGrades || 'S,A',
     dailyDeliverLimit: raw.dailyDeliverLimit ?? 30,
   }
-  return { normalized, selectedSalaryCodes: salaryCodes, customArea }
+  return { normalized, selectedSalaryCodes: salaryCodes }
 }
 
 export default function Job51Page() {
-  const { privacyMode } = usePrivacy()
   const [config, setConfig] = useState<Job51Config>(DEFAULT_JOB51_CONFIG)
   // 独立记录后端已持久化的生效配置，杜绝未保存草稿导致顶栏模式错位
   const [savedConfig, setSavedConfig] = useState<Job51Config>(DEFAULT_JOB51_CONFIG)
   const [areaOptions, setAreaOptions] = useState<Job51Option[]>([])
   const [salaryOptions, setSalaryOptions] = useState<Job51Option[]>([])
   const [selectedSalaries, setSelectedSalaries] = useState<string[]>([])
-  const [isCustomArea, setIsCustomArea] = useState(false)
-  const [globalDefaults, setGlobalDefaults] = useState<GlobalDefaults | null>(null)
   const [loadingConfig, setLoadingConfig] = useState(true)
   const [configLoaded, setConfigLoaded] = useState(false)
   const [configLoadError, setConfigLoadError] = useState<string | null>(null)
   const [configSavedSeq, setConfigSavedSeq] = useState(0)
   const [savingConfig, setSavingConfig] = useState(false)
-  const [applyingGlobal, setApplyingGlobal] = useState(false)
-  const [configSubTab, setConfigSubTab] = useState<'monitor' | 'filters'>('monitor')
-  const [showLegacyFilters, setShowLegacyFilters] = useState(false)
   const [showMonitorAdvanced, setShowMonitorAdvanced] = useState(false)
   const [configFeedback, setConfigFeedback] = useState<{ success: boolean; text: string } | null>(null)
 
@@ -205,14 +185,10 @@ export default function Job51Page() {
       setAreaOptions(areas)
       setSalaryOptions(salaries)
       if (data.config) {
-        const { normalized, selectedSalaryCodes, customArea } = normalizeLoadedConfig(data.config, areas, salaries)
+        const { normalized, selectedSalaryCodes } = normalizeLoadedConfig(data.config, areas, salaries)
         setConfig(normalized)
         setSavedConfig(normalized)
         setSelectedSalaries(selectedSalaryCodes)
-        setIsCustomArea(customArea)
-      }
-      if (data.globalDefaults) {
-        setGlobalDefaults(data.globalDefaults)
       }
       setConfigLoaded(true)
       return true
@@ -228,22 +204,6 @@ export default function Job51Page() {
   useEffect(() => {
     void fetchConfig()
   }, [fetchConfig])
-
-  const toggleSalaryCode = (code: string) => {
-    if (privacyMode) return
-    setSelectedSalaries((prev) => {
-      const exists = prev.includes(code)
-      let next: string[]
-      if (exists) {
-        next = prev.filter((c) => c !== code)
-      } else {
-        if (prev.length >= MAX_SALARY_SELECTIONS) return prev
-        next = [...prev, code]
-      }
-      setConfig((c) => ({ ...c, salary: JSON.stringify(next) }))
-      return next
-    })
-  }
 
   const handleSaveConfig = async (afterSave?: () => void) => {
     if (!configLoaded) {
@@ -275,7 +235,7 @@ export default function Job51Page() {
       if (res.ok) {
         const savedEntity = await res.json().catch(() => null)
         if (savedEntity && typeof savedEntity === 'object') {
-          const { normalized, selectedSalaryCodes, customArea } = normalizeLoadedConfig(
+          const { normalized, selectedSalaryCodes } = normalizeLoadedConfig(
             savedEntity,
             areaOptions,
             salaryOptions
@@ -283,7 +243,6 @@ export default function Job51Page() {
           setConfig(normalized)
           setSavedConfig(normalized)
           setSelectedSalaries(selectedSalaryCodes)
-          setIsCustomArea(customArea)
         }
         try {
           await fetch(`${API_BASE}/api/cookie/save?platform=51job`, { method: 'POST' })
@@ -299,32 +258,6 @@ export default function Job51Page() {
       setConfigFeedback({ success: false, text: '保存配置失败：网络或后端服务异常。' })
     } finally {
       setSavingConfig(false)
-    }
-  }
-
-  const handleApplyGlobalPreferences = async () => {
-    try {
-      setApplyingGlobal(true)
-      setConfigFeedback(null)
-      const res = await fetch(`${API_BASE}/api/51job/config/apply-preferences`, { method: 'POST' })
-      const data = await res.json().catch(() => ({}))
-      if (res.ok && data.success) {
-        await fetchConfig()
-        setConfigSavedSeq((n) => n + 1)
-        setConfigFeedback({
-          success: true,
-          text: data.message || '已将全局求职偏好的关键词、城市与期望薪资同步到 51job 配置',
-        })
-      } else {
-        setConfigFeedback({
-          success: false,
-          text: data.message || '套用全局偏好失败，请先在「全局偏好」设置目标岗位与城市',
-        })
-      }
-    } catch {
-      setConfigFeedback({ success: false, text: '请求套用全局偏好接口失败' })
-    } finally {
-      setApplyingGlobal(false)
     }
   }
 

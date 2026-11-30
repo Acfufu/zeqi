@@ -395,17 +395,12 @@ const LocalChart = memo(function LocalChart({
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const chartRef = useRef<Chart | null>(null)
   const chartSigRef = useRef<string>("")
-  const pluginDataRef = useRef<LocalChartPluginData | undefined>(pluginData)
-  const overlayPluginRef = useRef<Plugin | null>(null)
-  if (!overlayPluginRef.current) {
-    overlayPluginRef.current = createDynamicOverlayPlugin(pluginDataRef)
-  }
-
-  pluginDataRef.current = pluginData
+  const pluginDataRef = useRef<LocalChartPluginData | undefined>(undefined)
 
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
+    pluginDataRef.current = pluginData
     const nextAxis = (config.options as { indexAxis?: string } | undefined)?.indexAxis ?? "x"
     const nextSig = `${config.type}:${nextAxis}`
 
@@ -428,7 +423,7 @@ const LocalChart = memo(function LocalChart({
         animation: { duration: 260 },
         ...config.options,
       },
-      plugins: overlayPluginRef.current ? [overlayPluginRef.current] : undefined,
+      plugins: [createDynamicOverlayPlugin(pluginDataRef)],
     })
   }, [config, pluginData])
 

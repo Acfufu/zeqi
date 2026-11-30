@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import Link from 'next/link'
 import { createPortal } from 'react-dom'
 import { ArrowRight, Check, ChevronDown, Loader2, MapPin, ShieldAlert, SlidersHorizontal, UserRound, X } from 'lucide-react'
@@ -64,6 +64,7 @@ export default function PersonalBaselineCard({
   onSaveBaseline,
 }: Props) {
   const [open, setOpen] = useState(false)
+  const [lastOpenSignal, setLastOpenSignal] = useState(0)
   const [showAdvancedDays, setShowAdvancedDays] = useState(false)
   const [userDegree, setUserDegree] = useState(baseline.userDegree || '')
   const [homeCity, setHomeCity] = useState(baseline.homeCity || '')
@@ -92,16 +93,14 @@ export default function PersonalBaselineCard({
     setShowAdvancedDays(false)
   }
 
-  useEffect(() => {
-    if (externalOpenSignal > 0) {
-      syncFromProps()
-      setOpen(true)
-    }
-  }, [externalOpenSignal])
-
   const openModal = () => {
     syncFromProps()
     setOpen(true)
+  }
+
+  if (externalOpenSignal !== lastOpenSignal) {
+    setLastOpenSignal(externalOpenSignal)
+    if (externalOpenSignal > 0) openModal()
   }
 
   const summaryParts = [
@@ -147,7 +146,7 @@ export default function PersonalBaselineCard({
         <UserRound className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
         <span>通用设置</span>
         {summaryParts.length > 0 && (
-          <span className="hidden md:inline-flex items-center text-[11px] font-normal text-muted-foreground border-l border-slate-200 dark:border-white/15 pl-1.5 max-w-[140px] truncate">
+          <span className="hidden md:inline-flex items-center text-[11px] font-normal text-muted-foreground border-l border-slate-200 dark:border-white/15 pl-1.5 max-w-[140px] truncate privacy-mask">
             {summaryParts.join(' · ')}
           </span>
         )}
@@ -191,7 +190,7 @@ export default function PersonalBaselineCard({
               {/* 1. 本人实际学历 */}
               <div className="space-y-1.5">
                 <Label className="text-xs font-semibold">本人实际学历</Label>
-                <div className="flex flex-wrap gap-1.5">
+                <div className="flex flex-wrap gap-1.5 privacy-mask">
                   {DEGREE_OPTS.map((opt) => {
                     const active = userDegree === opt.value
                     return (
@@ -240,7 +239,7 @@ export default function PersonalBaselineCard({
                       value={homeCity}
                       onChange={(e) => setHomeCity(e.target.value)}
                       placeholder="如：南宁、深圳、杭州、全国"
-                      className="h-8 text-xs bg-white dark:bg-white/5"
+                      className="h-8 text-xs bg-white dark:bg-white/5 privacy-mask"
                     />
                     <datalist id="baseline-city-list">
                       {cities.slice(0, 60).map((c) => (
@@ -255,7 +254,7 @@ export default function PersonalBaselineCard({
                       value={districtsDraft}
                       onChange={(e) => setDistrictsDraft(e.target.value)}
                       placeholder="如：青秀区, 高新区"
-                      className="h-8 text-xs bg-white dark:bg-white/5"
+                      className="h-8 text-xs bg-white dark:bg-white/5 privacy-mask"
                     />
                   </div>
                 </div>

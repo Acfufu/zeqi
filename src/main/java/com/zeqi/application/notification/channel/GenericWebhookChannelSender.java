@@ -5,6 +5,7 @@ import com.zeqi.application.notification.dto.NotificationModels.NotificationMess
 import com.zeqi.application.notification.dto.NotificationModels.SendResult;
 import org.springframework.stereotype.Component;
 
+import java.net.http.HttpRequest;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -35,7 +36,18 @@ public class GenericWebhookChannelSender implements NotificationChannelSender {
 
     @Override
     public String validateConfig(Map<String, Object> config) {
-        return validateHttpUrl(str(config, "webhookUrl"), "Webhook URL");
+        String urlError = validateHttpUrl(str(config, "webhookUrl"), "Webhook URL");
+        if (urlError != null) return urlError;
+
+        Object headerName = config.get("authHeader");
+        if (headerName != null && !headerName.toString().isEmpty()) {
+            try {
+                HttpRequest.newBuilder().header(headerName.toString(), "");
+            } catch (IllegalArgumentException e) {
+                return "请填写有效的认证请求头名称，例如 Authorization 或 X-API-Key";
+            }
+        }
+        return null;
     }
 
     @Override

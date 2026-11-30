@@ -158,13 +158,6 @@ public class LiepinMonitorScheduler {
             resp.put("message", "猎聘当前未选择参与采集的求职岗位，请先在「平台配置」中勾选至少 1 个求职岗位（或点击岗位右侧的 ▷ 仅扫此岗）");
             return resp;
         }
-        if (!playwrightManager.ensureLoggedInOrWake(PLATFORM)) {
-            resp.put("success", false);
-            resp.put("message", playwrightManager.isPlatformReady(PLATFORM)
-                    ? "猎聘未登录或会话已失效，请点击登录并扫码后重试"
-                    : "请先在浏览器中登录猎聘");
-            return resp;
-        }
         if (liepinJobService.isRunning()) {
             resp.put("success", false);
             resp.put("message", "猎聘任务正在运行中，请稍候或先停止当前任务");
@@ -173,6 +166,13 @@ public class LiepinMonitorScheduler {
         if (monitorCoordinator.isAnotherPlatformRunning(PLATFORM)) {
             resp.put("success", false);
             resp.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
+            return resp;
+        }
+        if (!playwrightManager.ensureLoggedInOrWake(PLATFORM)) {
+            resp.put("success", false);
+            resp.put("message", playwrightManager.isPlatformReady(PLATFORM)
+                    ? "猎聘未登录或会话已失效，请点击登录并扫码后重试"
+                    : "请先在浏览器中登录猎聘");
             return resp;
         }
         pausedByRisk = false;

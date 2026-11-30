@@ -208,28 +208,43 @@ public final class HttpNotificationSupport {
     }
 
     public static String truncateUtf8(String text, int maxBytes) {
-        if (text == null) return "";
-        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
-        if (bytes.length <= maxBytes) return text;
+        if (text == null || maxBytes <= 0) return "";
+        if (text.getBytes(StandardCharsets.UTF_8).length <= maxBytes) return text;
         String suffix = "\n> ...(内容较长已截断，请打开择栖查看全部)";
-        int limit = Math.max(0, maxBytes - suffix.getBytes(StandardCharsets.UTF_8).length);
-        StringBuilder sb = new StringBuilder();
-        int used = 0;
-        for (int i = 0; i < text.length(); i++) {
-            String ch = text.substring(i, i + 1);
-            int len = ch.getBytes(StandardCharsets.UTF_8).length;
-            if (used + len > limit) break;
-            sb.append(ch);
-            used += len;
+        int suffixBytes = suffix.getBytes(StandardCharsets.UTF_8).length;
+        if (suffixBytes > maxBytes) {
+            suffix = "";
+            suffixBytes = 0;
         }
-        return sb.append(suffix).toString();
+        int remaining = maxBytes - suffixBytes;
+        int end = 0;
+        while (end < text.length()) {
+            int codePoint = text.codePointAt(end);
+            int bytes = utf8Length(codePoint);
+            if (bytes > remaining) break;
+            remaining -= bytes;
+            end += Character.charCount(codePoint);
+        }
+        return text.substring(0, end) + suffix;
+    }
+
+    private static int utf8Length(int codePoint) {
+        if (codePoint <= 0x7F) return 1;
+        if (codePoint <= 0x7FF) return 2;
+        // 与 String.getBytes 一致，已存在的孤立代理项编码为单字节替代字符。
+        if (codePoint >= Character.MIN_SURROGATE && codePoint <= Character.MAX_SURROGATE) return 1;
+        return Character.isBmpCodePoint(codePoint) ? 3 : 4;
     }
 
     public static String truncateChars(String text, int maxChars) {
-        if (text == null) return "";
+        if (text == null || maxChars <= 0) return "";
         if (text.length() <= maxChars) return text;
         String suffix = "\n...(已截断，请打开择栖查看全部)";
-        int keep = Math.max(0, maxChars - suffix.length());
+        if (suffix.length() > maxChars) suffix = "";
+        int keep = maxChars - suffix.length();
+        if (keep > 0 && Character.isSurrogatePair(text.charAt(keep - 1), text.charAt(keep))) {
+            keep--;
+        }
         return text.substring(0, keep) + suffix;
     }
 
