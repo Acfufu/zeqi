@@ -1,0 +1,43 @@
+择栖 (ZeQi) 版权声明与补充通告
+================================
+
+Required Notice: Copyright (c) 2026 banbanzhige (https://github.com/banbanzhige/zeqi)
+Required Notice: ZeQi (择栖) is licensed under the PolyForm Noncommercial License 1.0.0 (https://polyformproject.org/licenses/noncommercial/1.0.0).
+
+许可说明（简要中文参考，以 LICENSE 原文为准）
+----------------------------------------------
+1. 个人非商业免费使用：
+   本软件依据 PolyForm Noncommercial License 1.0.0 公开源码并授权使用。个人求职者
+   可以免费下载、运行、学习、修改及在非商业前提下分发本软件（分发时须保留本 NOTICE
+   中的 Required Notice 行与 LICENSE 文本或官方链接）。
+2. 禁止未经授权的商业使用：
+   未经版权人书面商业授权，严禁将本软件（无论原版或修改版）用于任何商业用途，包括
+   但不限于：收费转卖/倒卖安装包、打包作为付费课程/社群/求职辅导机构的附赠工具、
+   搭建收费网站或会员服务、集成至商业产品等。
+3. 商业授权联系：
+   版权人：banbanzhige
+   联系邮箱：banbanzhige@gmail.com
+   项目主页：https://github.com/banbanzhige/zeqi
+
+品牌与视觉素材保留声明（Trademark & Brand Assets）
+----------------------------------------------
+PolyForm Noncommercial License 1.0.0 仅授予本软件代码在非商业用途下的使用、修改与
+分发许可，不授予「择栖」「ZeQi」名称、Slogan「良禽择善木而栖」以及本仓库原创品牌
+视觉素材（包括但不限于「墨羽栖枝」徽标、插画、横幅与图标资源）的商标或品牌使用权。
+
+任何非官方修改版本或二次分发版本，必须更换独立名称与视觉标识，不得以任何方式暗示
+获得官方背书、关联或冒充「择栖 (ZeQi)」官方发布版本。
+
+English Summary
+----------------------------------------------
+ZeQi is provided under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
+Personal, noncommercial use is free of charge. Commercial use, resale, paid
+bundling, or commercial SaaS deployment requires a separate written commercial
+license from banbanzhige.
+
+The names "ZeQi" and "择栖", the slogan "良禽择善木而栖", and original brand
+artwork/logos remain the property of banbanzhige and are not licensed for use
+in confusingly similar or unofficial distributions.
+
+Contact: banbanzhige <banbanzhige@gmail.com>
+Repository: https://github.com/banbanzhige/zeqi

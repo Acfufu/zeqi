@@ -262,6 +262,12 @@ Copy-Item -LiteralPath $TauriExe -Destination (Join-Path $OutDir 'ZeQi.exe') -Fo
 Copy-Item -LiteralPath $BootJar.FullName -Destination (Join-Path $AppDir 'zeqi.jar') -Force
 Copy-Item -LiteralPath $NodeExe -Destination (Join-Path $NodeDir 'node.exe') -Force
 Copy-Item -LiteralPath $PatchrightPkg -Destination (Join-Path $DriverDir 'package') -Recurse -Force
+foreach ($legalFile in @('LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md')) {
+    $legalSource = Join-Path $RepoRoot $legalFile
+    if (-not (Test-Path -LiteralPath $legalSource)) { throw "缺少分发合规文件：$legalFile" }
+    Assert-NoReparsePoint $legalSource
+    Copy-Item -LiteralPath $legalSource -Destination (Join-Path $OutDir $legalFile) -Force
+}
 $VersionMarker = Join-Path $RepoRoot 'build\patchright-driver\.version'
 if (Test-Path $VersionMarker) {
     Assert-NoReparsePoint $VersionMarker
@@ -387,6 +393,10 @@ $ReadmeText = @"
 4. 你的全部个人数据（数据库、登录态、图片简历、日志）统一保存在本目录的 data\ 文件夹内：
    - 升级新版本时，保留 data\ 文件夹，覆盖其他文件即可无损升级；
    - 如遇到报错，右键托盘点击「打开日志目录」，查看或脱敏提供 launcher.log 与 zeqi.log 以便排查。
+5. 许可与防倒卖声明：
+   本软件依据 PolyForm Noncommercial License 1.0.0 面向个人求职免费提供，严禁任何商业用途或收费转卖
+   （如你通过付费渠道购得本安装包，请警惕倒卖）。官方主页：https://github.com/banbanzhige/zeqi
+   完整许可与第三方开源声明请查阅同目录的 LICENSE、NOTICE 与 THIRD_PARTY_NOTICES.md。
 "@
 [System.IO.File]::WriteAllText((Join-Path $OutDir '使用说明.txt'), $ReadmeText, [System.Text.UTF8Encoding]::new($false))
 
@@ -409,8 +419,8 @@ foreach ($it in $Items) {
 Write-Host ("  {0,-38} {1,8:N2} MB" -f '目录总计（解压后）', (Get-DirSizeMB $OutDir)) -ForegroundColor Cyan
 
 Assert-NoReparsePoint $StageRoot -Tree
-$RequiredFiles = @('ZeQi.exe', 'app/zeqi.jar', 'app/template/zeqi.db', 'runtime/jre/bin/java.exe',
-    'runtime/node/node.exe', 'runtime/patchright-driver/package/cli.js')
+$RequiredFiles = @('ZeQi.exe', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'app/zeqi.jar', 'app/template/zeqi.db',
+    'runtime/jre/bin/java.exe', 'runtime/node/node.exe', 'runtime/patchright-driver/package/cli.js')
 if ($IncludeChrome -or $ChromeDir) { $RequiredFiles += 'runtime/chrome/chrome.exe' }
 foreach ($relative in $RequiredFiles) {
     $file = Get-Item -LiteralPath (Join-Path $OutDir $relative)

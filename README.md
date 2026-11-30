@@ -6,7 +6,7 @@
   <a href="#quick-start"><img src="https://img.shields.io/badge/Windows_%E6%A1%8C%E9%9D%A2%E7%89%88-%E5%BC%80%E7%AE%B1%E5%8D%B3%E7%94%A8-196B67?style=flat&labelColor=2C3E3B" alt="Windows 桌面版 · 开箱即用" /></a>
   <a href="#features"><img src="https://img.shields.io/badge/%E6%94%AF%E6%8C%81%E5%B9%B3%E5%8F%B0-Boss%20%7C%20%E6%99%BA%E8%81%94%20%7C%20%E7%8C%8E%E8%81%98%20%7C%2051job-0F766E?style=flat&labelColor=2C3E3B" alt="支持平台" /></a>
   <a href="#features"><img src="https://img.shields.io/badge/%E6%95%B0%E6%8D%AE%E9%9A%90%E7%A7%81-100%25_%E6%9C%AC%E5%9C%B0%E8%BF%90%E8%A1%8C-C84B37?style=flat&labelColor=2C3E3B" alt="数据隐私" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Proprietary-2A6F68?style=flat&labelColor=2C3E3B" alt="License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm_Noncommercial_1.0.0-2A6F68?style=flat&labelColor=2C3E3B" alt="License: PolyForm Noncommercial 1.0.0" /></a>
 </p>
 
 <!-- 仓库转为 Public 且发布首个 Release 后，可按需取消注释以下动态 GitHub 徽章：
@@ -166,7 +166,7 @@
 <details>
 <summary><b>Q3 · Windows 首次运行提示“已保护你的电脑 (SmartScreen)”怎么办？</b></summary>
 
-个人开源软件未购买商业代码签名证书，首次打开新下载的 `.exe` 属于正常系统提示。点击「更多信息」→「仍要运行」即可，也可核对 Release 页面附带的 `SHA256SUMS` 校验值或自行源码构建。
+个人独立开发的免费软件未购买商业代码签名证书，首次打开新下载的 `.exe` 属于正常系统提示。点击「更多信息」→「仍要运行」即可，也可核对 Release 页面附带的 `SHA256SUMS` 校验值或自行源码构建。
 
 </details>
 
@@ -252,7 +252,10 @@ zeqi/
 
 <a id="license"></a>
 
-## <img src="doc/assets/icons/seal.svg" width="22" height="22" alt="" />&nbsp;&nbsp;使用须知与开源协议
+## <img src="doc/assets/icons/seal.svg" width="22" height="22" alt="" />&nbsp;&nbsp;使用须知与许可协议
 
 - **合规与免责**：请遵守各招聘平台服务条款，合理控制采集频次与每日额度，切勿部署至公网服务器。本软件按“现状”提供，开发者不对账号风控或平台页面调整承担责任；如遇页面改版导致解析异常，欢迎提 [Issue](https://github.com/banbanzhige/zeqi/issues)。
-- **授权说明**：本项目为自有实现，版权与授权条款见 [`LICENSE`](LICENSE)，未经书面许可不得复制、分发或商用。
+- **许可协议（个人免费 · 禁止商用）**：本项目依据 [`PolyForm Noncommercial License 1.0.0`](LICENSE) 公开源码，**个人求职及非商业用途永久免费**；严禁未经书面授权用于任何商业用途（包括但不限于收费转卖安装包、作为付费课程/社群/辅导机构附赠工具、闭源套壳或搭建收费服务）。如需商业授权，请联系 `banbanzhige`（详见 [`NOTICE`](NOTICE)）。
+- **品牌与第三方声明**：「择栖」「ZeQi」名称及原创品牌视觉素材保留权利，非官方分发请更换标识（见 [`NOTICE`](NOTICE)）；第三方开源依赖与便携包内嵌运行时许可见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)；参与贡献请阅读 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
+
+> `Required Notice: Copyright (c) 2026 banbanzhige (https://github.com/banbanzhige/zeqi)`
