@@ -1,0 +1,7 @@
+${AnsiColor.BRIGHT_CYAN}   _____      ___  _
+${AnsiColor.BRIGHT_CYAN}  /__  /___  / _ \(_)
+${AnsiColor.CYAN}    / // _ \/ / / / /
+${AnsiColor.BRIGHT_BLUE}   / //  __/ /_/ / /
+${AnsiColor.BRIGHT_BLUE}  /____\___/\___\_/_/   ${AnsiStyle.BOLD}择栖 · 良禽择善木而栖${AnsiStyle.NORMAL}
+${AnsiColor.DEFAULT}
+${AnsiStyle.BOLD}${AnsiColor.BRIGHT_GREEN}ZeQi ${application.formatted-version}  |  Spring Boot ${spring-boot.formatted-version}${AnsiStyle.NORMAL}${AnsiColor.DEFAULT}

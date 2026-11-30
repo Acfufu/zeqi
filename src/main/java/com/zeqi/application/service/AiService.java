@@ -1,0 +1,1376 @@
+package com.zeqi.application.service;
+
+import com.zeqi.application.entity.AiEntity;
+import com.zeqi.application.mapper.AiMapper;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.net.InetSocketAddress;
+import java.net.ProxySelector;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.regex.Pattern;
+
+/**
+ * AI 服务（Spring 管理）
+ * 兼容 OpenAI Chat Completions / Responses API、自建中转站（如 OneAPI / NewAPI）、
+ * DeepSeek / 通义 / 硅基流动 / Ollama 等主流 OpenAI 兼容端点。
+ */
+@Service
+@Slf4j
+@RequiredArgsConstructor
+public class AiService {
+    public static final String CONFIG_KEY_REASONING_EFFORT = "AI_REASONING_EFFORT";
+    private static final Set<String> SUPPORTED_REASONING_EFFORTS = Set.of("none", "minimal", "low", "medium", "high", "xhigh");
+    private static final int DEFAULT_TIMEOUT_SECONDS = 60;
+    private static final int DEFAULT_DEEP_TIMEOUT_SECONDS = 120;
+    private static final Pattern THINK_BLOCK_PATTERN = Pattern.compile("(?is)<think>.*?</think>");
+    private static final Pattern CODE_FENCE_START = Pattern.compile("(?is)^\\s*```(?:json)?\\s*");
+    private static final Pattern CODE_FENCE_END = Pattern.compile("(?is)\\s*```\\s*$");
+
+    private final ConfigService configService;
+    private final AiMapper aiMapper;
+
+    public record WebCitation(
+            String title,
+            String url,
+            String snippet
+    ) {}
+
+    public record AiChatResult(
+            String content,
+            String modelUsed,
+            String endpointUsed,
+            int promptTokens,
+            int completionTokens,
+            int totalTokens,
+            long elapsedMs,
+            String reasoningEffortApplied,
+            boolean webSearchApplied,
+            List<WebCitation> citations
+    ) {
+        public AiChatResult(
+                String content,
+                String modelUsed,
+                String endpointUsed,
+                int promptTokens,
+                int completionTokens,
+                int totalTokens,
+                long elapsedMs
+        ) {
+            this(content, modelUsed, endpointUsed, promptTokens, completionTokens, totalTokens, elapsedMs, null, false, List.of());
+        }
+
+        public AiChatResult(
+                String content,
+                String modelUsed,
+                String endpointUsed,
+                int promptTokens,
+                int completionTokens,
+                int totalTokens,
+                long elapsedMs,
+                String reasoningEffortApplied
+        ) {
+            this(content, modelUsed, endpointUsed, promptTokens, completionTokens, totalTokens, elapsedMs, reasoningEffortApplied, false, List.of());
+        }
+    }
+
+    /**
+     * 发送 AI 请求（非流式）并返回回复内容（向后兼容旧打招呼调用）。
+     */
+    public String sendRequest(String content) {
+        return sendChatCompletion(null, content, false, DEFAULT_TIMEOUT_SECONDS).content();
+    }
+
+    /**
+     * 发送带模型原生联网搜索（Responses API web_search 工具）的请求；
+     * 若当前网关或模型不支持 web_search（返回 400/404/422），自动返回 webSearchApplied=false 而不抛异常阻断主流程。
+     */
+    public AiChatResult sendWebSearchCompletion(
+            String systemPrompt,
+            String userPrompt,
+            int timeoutSeconds
+    ) {
+        var cfg = configService.getAiConfigs();
+        String baseUrl = cfg.get("BASE_URL");
+        String apiKey = cfg.get("API_KEY");
+        String model = cfg.get("MODEL");
+        String reasoningEffort = normalizeReasoningEffort(configService.getConfigValue(CONFIG_KEY_REASONING_EFFORT));
+        return sendWebSearchCompletionWithConfig(baseUrl, apiKey, model, null, reasoningEffort, systemPrompt, userPrompt, timeoutSeconds);
+    }
+
+    public AiChatResult sendWebSearchCompletionWithConfig(
+            String baseUrl,
+            String apiKey,
+            String model,
+            String overrideProxy,
+            String reasoningEffort,
+            String systemPrompt,
+            String userPrompt,
+            int timeoutSeconds
+    ) {
+        if (baseUrl == null || baseUrl.isBlank() || apiKey == null || apiKey.isBlank() || model == null || model.isBlank()) {
+            throw new IllegalStateException("模型尚未配置（BASE_URL / API_KEY / MODEL），无法执行原生联网背调");
+        }
+        int effectiveTimeout = Math.max(15, timeoutSeconds > 0 ? timeoutSeconds : DEFAULT_TIMEOUT_SECONDS);
+        String responsesEndpoint = buildResponsesEndpoint(baseUrl);
+        long startMs = System.currentTimeMillis();
+        try {
+            JSONObject payload = buildWebSearchResponsesPayload(model.trim(), systemPrompt, userPrompt, reasoningEffort);
+            HttpResponse<String> resp = sendRawJson(responsesEndpoint, apiKey.trim(), overrideProxy, payload, effectiveTimeout);
+            if (resp.statusCode() == 400 && reasoningEffort != null && isParameterCompatibilityError(resp.body())) {
+                JSONObject plainPayload = buildWebSearchResponsesPayload(model.trim(), systemPrompt, userPrompt, null);
+                resp = sendRawJson(responsesEndpoint, apiKey.trim(), overrideProxy, plainPayload, effectiveTimeout);
+            }
+            if (resp.statusCode() == 200) {
+                return parseSuccessResponse(resp.body(), responsesEndpoint, true, model.trim(), startMs, reasoningEffort, true);
+            }
+            log.warn("模型原生联网搜索接口未启用或返回非 200 (status={}, endpoint={}): {}",
+                    resp.statusCode(), responsesEndpoint, truncate(resp.body(), 320));
+            return new AiChatResult("", model.trim(), responsesEndpoint, -1, -1, -1,
+                    Math.max(1L, System.currentTimeMillis() - startMs), null, false, List.of());
+        } catch (Exception e) {
+            log.warn("模型原生联网搜索调用异常 (endpoint={}): {}", responsesEndpoint, e.getMessage());
+            return new AiChatResult("", model.trim(), responsesEndpoint, -1, -1, -1,
+                    Math.max(1L, System.currentTimeMillis() - startMs), null, false, List.of());
+        }
+    }
+
+    public static JSONObject buildWebSearchResponsesPayload(
+            String model,
+            String systemPrompt,
+            String userPrompt,
+            String reasoningEffort
+    ) {
+        JSONObject req = buildRequestPayload(model, systemPrompt, userPrompt, true, false, false, reasoningEffort);
+        JSONArray tools = new JSONArray();
+        JSONObject ws = new JSONObject();
+        ws.put("type", "web_search");
+        tools.put(ws);
+        req.put("tools", tools);
+        return req;
+    }
+
+    private HttpResponse<String> sendRawJson(
+            String endpoint,
+            String apiKey,
+            String overrideProxy,
+            JSONObject payload,
+            int timeoutSeconds
+    ) throws Exception {
+        URI uri = URI.create(endpoint);
+        HttpClient client = buildHttpClient(uri, overrideProxy, timeoutSeconds);
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(uri)
+                .timeout(Duration.ofSeconds(timeoutSeconds))
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .header("Authorization", "Bearer " + apiKey)
+                .header("api-key", apiKey)
+                .POST(HttpRequest.BodyPublishers.ofString(payload.toString()))
+                .build();
+        return client.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    /**
+     * 发送系统+用户双角色结构化请求，自动适配 Chat Completions / Responses API、推理强度与模型参数差异。
+     */
+    public AiChatResult sendChatCompletion(
+            String systemPrompt,
+            String userPrompt,
+            boolean expectJson,
+            int timeoutSeconds
+    ) {
+        var cfg = configService.getAiConfigs();
+        String reasoningEffort = configService.getConfigValue(CONFIG_KEY_REASONING_EFFORT);
+        return sendChatCompletionWithConfig(
+                cfg.get("BASE_URL"),
+                cfg.get("API_KEY"),
+                cfg.get("MODEL"),
+                null,
+                reasoningEffort,
+                systemPrompt,
+                userPrompt,
+                expectJson,
+                timeoutSeconds > 0 ? timeoutSeconds : DEFAULT_DEEP_TIMEOUT_SECONDS
+        );
+    }
+
+    /**
+     * 发送多模态识图请求（同时兼容 Chat Completions image_url 与 Responses API input_image）。
+     * 若当前模型为纯文本模型不支持识图，抛出明确提示而非模糊底层错误。
+     */
+    public AiChatResult sendVisionCompletion(
+            String systemPrompt,
+            String userPrompt,
+            List<String> imageDataUrls,
+            int timeoutSeconds
+    ) {
+        var cfg = configService.getAiConfigs();
+        String baseUrl = cfg.get("BASE_URL");
+        String apiKey = cfg.get("API_KEY");
+        String model = cfg.get("MODEL");
+        if (baseUrl == null || baseUrl.isBlank() || apiKey == null || apiKey.isBlank() || model == null || model.isBlank()) {
+            throw new IllegalStateException("尚未配置 AI 模型（BASE_URL / API_KEY / MODEL）");
+        }
+        if (imageDataUrls == null || imageDataUrls.isEmpty()) {
+            throw new IllegalArgumentException("请至少提供一张需要识别的图片");
+        }
+
+        int effectiveTimeout = Math.max(20, timeoutSeconds > 0 ? timeoutSeconds : 90);
+        boolean preferResponses = shouldPreferResponsesEndpoint(baseUrl, model);
+        String primaryEndpoint = preferResponses
+                ? buildResponsesEndpoint(baseUrl)
+                : buildChatCompletionsEndpoint(baseUrl);
+        String fallbackEndpoint = preferResponses
+                ? buildChatCompletionsEndpoint(baseUrl)
+                : buildResponsesEndpoint(baseUrl);
+        long startMs = System.currentTimeMillis();
+
+        try {
+            JSONObject primaryPayload = buildVisionPayload(model.trim(), systemPrompt, userPrompt, imageDataUrls, preferResponses);
+            HttpResponse<String> resp = sendRawJson(primaryEndpoint, apiKey.trim(), null, primaryPayload, effectiveTimeout);
+            if (resp.statusCode() == 200) {
+                return parseSuccessResponse(resp.body(), primaryEndpoint, preferResponses, model.trim(), startMs, null);
+            }
+
+            int status = resp.statusCode();
+            String errBody = resp.body();
+            if (!primaryEndpoint.equals(fallbackEndpoint) && shouldTryFallbackEndpoint(status, errBody)) {
+                boolean fbResponses = isResponsesEndpoint(fallbackEndpoint);
+                JSONObject fbPayload = buildVisionPayload(model.trim(), systemPrompt, userPrompt, imageDataUrls, fbResponses);
+                HttpResponse<String> fbResp = sendRawJson(fallbackEndpoint, apiKey.trim(), null, fbPayload, effectiveTimeout);
+                if (fbResp.statusCode() == 200) {
+                    return parseSuccessResponse(fbResp.body(), fallbackEndpoint, fbResponses, model.trim(), startMs, null);
+                }
+                status = fbResp.statusCode();
+                errBody = fbResp.body();
+            }
+
+            String lower = errBody != null ? errBody.toLowerCase(Locale.ROOT) : "";
+            if (status == 400 || status == 415 || status == 422
+                    || lower.contains("image") || lower.contains("vision") || lower.contains("multimodal")) {
+                throw new IllegalStateException("当前模型（" + model.trim()
+                        + "）暂不支持识图。截图仍可正常本地存档，如需自动识图请切换多模态模型（如 GPT-4o / Gemini / Claude / Qwen-VL）。");
+            }
+            throw new RuntimeException("AI 识图请求失败（HTTP " + status + "）：" + truncate(errBody, 300));
+        } catch (IllegalStateException | IllegalArgumentException e) {
+            throw e;
+        } catch (Exception e) {
+            log.warn("AI 识图调用异常 (model={}): {}", model, e.getMessage());
+            throw new RuntimeException("AI 识图调用失败：" + summarizeError(e.getMessage()), e);
+        }
+    }
+
+    public static JSONObject buildVisionPayload(
+            String model,
+            String systemPrompt,
+            String userPrompt,
+            List<String> imageDataUrls,
+            boolean useResponsesFormat
+    ) {
+        JSONObject req = new JSONObject();
+        req.put("model", model);
+        if (useResponsesFormat) {
+            if (systemPrompt != null && !systemPrompt.isBlank()) {
+                req.put("instructions", systemPrompt);
+            }
+            JSONArray content = new JSONArray();
+            content.put(new JSONObject().put("type", "input_text").put("text", userPrompt != null ? userPrompt : ""));
+            for (String url : imageDataUrls) {
+                if (url != null && !url.isBlank()) {
+                    content.put(new JSONObject().put("type", "input_image").put("image_url", url));
+                }
+            }
+            JSONArray input = new JSONArray();
+            input.put(new JSONObject().put("role", "user").put("content", content));
+            req.put("input", input);
+        } else {
+            JSONArray messages = new JSONArray();
+            if (systemPrompt != null && !systemPrompt.isBlank()) {
+                messages.put(new JSONObject().put("role", "system").put("content", systemPrompt));
+            }
+            JSONArray content = new JSONArray();
+            content.put(new JSONObject().put("type", "text").put("text", userPrompt != null ? userPrompt : ""));
+            for (String url : imageDataUrls) {
+                if (url != null && !url.isBlank()) {
+                    content.put(new JSONObject()
+                            .put("type", "image_url")
+                            .put("image_url", new JSONObject().put("url", url)));
+                }
+            }
+            messages.put(new JSONObject().put("role", "user").put("content", content));
+            req.put("messages", messages);
+        }
+        return req;
+    }
+
+    /**
+     * 从配置的 OpenAI 兼容网关（OpenAI / DeepSeek / OneAPI / NewAPI / Ollama）拉取可用模型列表。
+     */
+    public Map<String, Object> fetchAvailableModels(
+            String overrideBaseUrl,
+            String overrideApiKey,
+            String overrideProxy
+    ) {
+        Map<String, Object> resp = new LinkedHashMap<>();
+        GatewayConfig gateway;
+        try {
+            gateway = resolveGateway(overrideBaseUrl, overrideApiKey, null);
+        } catch (IllegalArgumentException e) {
+            resp.put("success", false);
+            resp.put("message", e.getMessage());
+            return resp;
+        }
+
+        String endpoint = buildModelsEndpoint(gateway.baseUrl());
+        long startMs = System.currentTimeMillis();
+        try {
+            URI uri = URI.create(endpoint);
+            HttpClient client = buildHttpClient(uri, overrideProxy, 20);
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(uri)
+                    .timeout(Duration.ofSeconds(20))
+                    .header("Accept", "application/json")
+                    .header("Authorization", "Bearer " + gateway.apiKey())
+                    .header("api-key", gateway.apiKey())
+                    .GET()
+                    .build();
+            HttpResponse<String> httpResp = client.send(req, HttpResponse.BodyHandlers.ofString());
+            long elapsedMs = Math.max(1L, System.currentTimeMillis() - startMs);
+            if (httpResp.statusCode() != 200) {
+                resp.put("success", false);
+                resp.put("endpointUsed", endpoint);
+                resp.put("message", String.format("获取模型列表失败（HTTP %d）：%s",
+                        httpResp.statusCode(), summarizeError(httpResp.body())));
+                return resp;
+            }
+
+            List<Map<String, String>> models = parseModelsResponse(httpResp.body());
+            resp.put("success", true);
+            resp.put("models", models);
+            resp.put("count", models.size());
+            resp.put("endpointUsed", endpoint);
+            resp.put("elapsedMs", elapsedMs);
+            resp.put("message", models.isEmpty()
+                    ? "接口连接成功，但网关未返回模型列表（你仍可手动输入模型名）"
+                    : String.format("成功获取 %d 个可用模型（耗时 %dms）", models.size(), elapsedMs));
+            return resp;
+        } catch (Exception e) {
+            log.warn("拉取可用模型列表异常 (endpoint={}): {}", endpoint, e.getMessage());
+            resp.put("success", false);
+            resp.put("endpointUsed", endpoint);
+            resp.put("message", "获取模型列表失败：" + summarizeError(e.getMessage()));
+            return resp;
+        }
+    }
+
+    /**
+     * 测试 LLM 连通性（支持前端传入未保存的表单覆盖值与思考强度，也支持留空读取已保存配置）。
+     */
+    public Map<String, Object> testConnection(
+            String overrideBaseUrl,
+            String overrideApiKey,
+            String overrideModel,
+            String overrideProxy
+    ) {
+        return testConnection(overrideBaseUrl, overrideApiKey, overrideModel, overrideProxy, null);
+    }
+
+    public Map<String, Object> testConnection(
+            String overrideBaseUrl,
+            String overrideApiKey,
+            String overrideModel,
+            String overrideProxy,
+            String overrideReasoningEffort
+    ) {
+        Map<String, Object> resp = new LinkedHashMap<>();
+        String effort = overrideReasoningEffort != null
+                ? overrideReasoningEffort
+                : configService.getConfigValue(CONFIG_KEY_REASONING_EFFORT);
+        String requestedEffort = normalizeReasoningEffort(effort);
+
+        GatewayConfig gateway;
+        try {
+            gateway = resolveGateway(overrideBaseUrl, overrideApiKey, overrideModel);
+        } catch (IllegalArgumentException e) {
+            resp.put("success", false);
+            resp.put("message", e.getMessage());
+            return resp;
+        }
+        String model = gateway.model();
+        if (model == null || model.isBlank()) {
+            resp.put("success", false);
+            resp.put("message", "请先填写 AI 模型名称");
+            return resp;
+        }
+
+        try {
+            AiChatResult result = sendChatCompletionWithConfig(
+                    gateway.baseUrl(),
+                    gateway.apiKey(),
+                    model,
+                    overrideProxy,
+                    requestedEffort,
+                    "You are a concise connectivity probe. Reply with valid JSON only.",
+                    "请仅回复 JSON: {\"ok\":true,\"reply\":\"pong\"}",
+                    true,
+                    30
+            );
+            String resolvedModel = firstNonBlank(result.modelUsed(), model);
+            String effortHint = "";
+            if (requestedEffort != null) {
+                effortHint = result.reasoningEffortApplied() != null
+                        ? "，推理强度：" + result.reasoningEffortApplied()
+                        : "（该模型未接受推理强度参数，已自动兼容降级）";
+            }
+            resp.put("success", true);
+            resp.put("modelUsed", resolvedModel);
+            resp.put("endpointUsed", result.endpointUsed());
+            resp.put("elapsedMs", result.elapsedMs());
+            resp.put("totalTokens", result.totalTokens());
+            resp.put("reasoningEffortApplied", result.reasoningEffortApplied());
+            resp.put("message", String.format(
+                    "LLM 连接成功！模型：%s，耗时 %dms（端点：%s）%s",
+                    resolvedModel,
+                    result.elapsedMs(),
+                    shortEndpointMode(result.endpointUsed()),
+                    effortHint
+            ));
+            return resp;
+        } catch (Exception e) {
+            resp.put("success", false);
+            resp.put("message", "LLM 连接失败：" + summarizeError(e.getMessage()));
+            return resp;
+        }
+    }
+
+    public AiChatResult sendChatCompletionWithConfig(
+            String baseUrl,
+            String apiKey,
+            String model,
+            String overrideProxy,
+            String systemPrompt,
+            String userPrompt,
+            boolean expectJson,
+            int timeoutSeconds
+    ) {
+        return sendChatCompletionWithConfig(
+                baseUrl, apiKey, model, overrideProxy, null,
+                systemPrompt, userPrompt, expectJson, timeoutSeconds
+        );
+    }
+
+    /**
+     * 使用指定配置发送聊天补全请求，支持：
+     * 1. 本地/内网地址自动绕过 AI_PROXY（确保本机兼容网关 / Ollama 127.0.0.1 直连不撞外网代理）；
+     * 2. 自动兼容 Chat Completions 与 Responses API，并在端点/参数 400/404 时自愈回退；
+     * 3. 兼容推理模型思考强度参数（reasoning.effort / reasoning_effort），非推理模型遇到 400 自动剥离降级。
+     */
+    public AiChatResult sendChatCompletionWithConfig(
+            String baseUrl,
+            String apiKey,
+            String model,
+            String overrideProxy,
+            String reasoningEffort,
+            String systemPrompt,
+            String userPrompt,
+            boolean expectJson,
+            int timeoutSeconds
+    ) {
+        if (baseUrl == null || baseUrl.isBlank()) {
+            throw new IllegalStateException("缺少必要配置: BASE_URL");
+        }
+        if (apiKey == null || apiKey.isBlank()) {
+            throw new IllegalStateException("缺少必要配置: API_KEY");
+        }
+        if (model == null || model.isBlank()) {
+            throw new IllegalStateException("缺少必要配置: MODEL");
+        }
+
+        int effectiveTimeout = Math.max(10, timeoutSeconds);
+        String normalizedEffort = normalizeReasoningEffort(reasoningEffort);
+        boolean preferResponses = shouldPreferResponsesEndpoint(baseUrl, model);
+        String primaryEndpoint = preferResponses
+                ? buildResponsesEndpoint(baseUrl)
+                : buildChatCompletionsEndpoint(baseUrl);
+        String fallbackEndpoint = preferResponses
+                ? buildChatCompletionsEndpoint(baseUrl)
+                : buildResponsesEndpoint(baseUrl);
+
+        boolean allowTemperature = !isRestrictedParameterModel(model);
+        boolean allowResponseFormat = expectJson && !preferResponses && !isRestrictedParameterModel(model);
+
+        long startMs = System.currentTimeMillis();
+        try {
+            return executeWithFallbacks(
+                    primaryEndpoint,
+                    fallbackEndpoint,
+                    apiKey.trim(),
+                    model.trim(),
+                    overrideProxy,
+                    normalizedEffort,
+                    systemPrompt,
+                    userPrompt,
+                    allowTemperature,
+                    allowResponseFormat,
+                    effectiveTimeout,
+                    startMs
+            );
+        } catch (Exception e) {
+            log.error("调用 AI 服务异常 (model={}, endpoint={})", model, primaryEndpoint, e);
+            throw e instanceof RuntimeException ? (RuntimeException) e : new RuntimeException(e);
+        }
+    }
+
+    private AiChatResult executeWithFallbacks(
+            String primaryEndpoint,
+            String fallbackEndpoint,
+            String apiKey,
+            String model,
+            String overrideProxy,
+            String reasoningEffort,
+            String systemPrompt,
+            String userPrompt,
+            boolean allowTemperature,
+            boolean allowResponseFormat,
+            int timeoutSeconds,
+            long startMs
+    ) throws Exception {
+        boolean isPrimaryResponses = isResponsesEndpoint(primaryEndpoint);
+        HttpResponse<String> response = invokeHttp(
+                primaryEndpoint, apiKey, model, overrideProxy, reasoningEffort, systemPrompt, userPrompt,
+                isPrimaryResponses, allowTemperature, allowResponseFormat, timeoutSeconds
+        );
+
+        if (response.statusCode() == 200) {
+            return parseSuccessResponse(response.body(), primaryEndpoint, isPrimaryResponses, model, startMs, reasoningEffort);
+        }
+
+        int status = response.statusCode();
+        String errBody = response.body();
+        log.warn("AI 主端点返回非 200: status={}, endpoint={}, body={}", status, primaryEndpoint, truncate(errBody, 600));
+
+        // 1) 参数不兼容（如 temperature / response_format / reasoning_effort / reasoning 限制）先在同端点剥离可选参数重试
+        if (status == 400 && (allowTemperature || allowResponseFormat || reasoningEffort != null) && isParameterCompatibilityError(errBody)) {
+            log.warn("检测到参数兼容性错误，剥离 temperature/response_format/reasoning 重试同一端点: {}", primaryEndpoint);
+            HttpResponse<String> strippedResp = invokeHttp(
+                    primaryEndpoint, apiKey, model, overrideProxy, null, systemPrompt, userPrompt,
+                    isPrimaryResponses, false, false, timeoutSeconds
+            );
+            if (strippedResp.statusCode() == 200) {
+                return parseSuccessResponse(strippedResp.body(), primaryEndpoint, isPrimaryResponses, model, startMs, null);
+            }
+            status = strippedResp.statusCode();
+            errBody = strippedResp.body();
+        }
+
+        // 2) 端点协议不兼容（Chat Completions ↔ Responses API）时自动切换备用端点重试一次（先尝试保留 reasoningEffort，失败再剥离）
+        if (!primaryEndpoint.equals(fallbackEndpoint) && shouldTryFallbackEndpoint(status, errBody)) {
+            boolean isFallbackResponses = isResponsesEndpoint(fallbackEndpoint);
+            log.warn("自动切换兼容端点重试: {} -> {}", primaryEndpoint, fallbackEndpoint);
+            HttpResponse<String> fbResp = invokeHttp(
+                    fallbackEndpoint, apiKey, model, overrideProxy, reasoningEffort, systemPrompt, userPrompt,
+                    isFallbackResponses, false, false, timeoutSeconds
+            );
+            if (fbResp.statusCode() == 200) {
+                return parseSuccessResponse(fbResp.body(), fallbackEndpoint, isFallbackResponses, model, startMs, reasoningEffort);
+            }
+            if (fbResp.statusCode() == 400 && reasoningEffort != null && isParameterCompatibilityError(fbResp.body())) {
+                HttpResponse<String> fbPlain = invokeHttp(
+                        fallbackEndpoint, apiKey, model, overrideProxy, null, systemPrompt, userPrompt,
+                        isFallbackResponses, false, false, timeoutSeconds
+                );
+                if (fbPlain.statusCode() == 200) {
+                    return parseSuccessResponse(fbPlain.body(), fallbackEndpoint, isFallbackResponses, model, startMs, null);
+                }
+                fbResp = fbPlain;
+            }
+            log.error("AI 备用端点仍失败: status={}, endpoint={}, body={}", fbResp.statusCode(), fallbackEndpoint, truncate(fbResp.body(), 600));
+            throw new RuntimeException("AI请求失败，状态码: " + fbResp.statusCode() + ", 详情: " + truncate(fbResp.body(), 500));
+        }
+
+        throw new RuntimeException("AI请求失败，状态码: " + status + ", 详情: " + truncate(errBody, 500));
+    }
+
+    private HttpResponse<String> invokeHttp(
+            String endpoint,
+            String apiKey,
+            String model,
+            String overrideProxy,
+            String reasoningEffort,
+            String systemPrompt,
+            String userPrompt,
+            boolean useResponsesFormat,
+            boolean includeTemperature,
+            boolean includeJsonResponseFormat,
+            int timeoutSeconds
+    ) throws Exception {
+        URI uri = URI.create(endpoint);
+        HttpClient client = buildHttpClient(uri, overrideProxy, timeoutSeconds);
+
+        JSONObject requestData = buildRequestPayload(
+                model, systemPrompt, userPrompt, useResponsesFormat,
+                includeTemperature, includeJsonResponseFormat, reasoningEffort
+        );
+
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(uri)
+                .timeout(Duration.ofSeconds(timeoutSeconds))
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .header("Authorization", "Bearer " + apiKey)
+                .header("api-key", apiKey)
+                .POST(HttpRequest.BodyPublishers.ofString(requestData.toString()))
+                .build();
+
+        return client.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    /**
+     * 构造 Chat Completions / Responses 请求体（公开便于单测断言 reasoning_effort 与 reasoning.effort 字段）。
+     */
+    public static JSONObject buildRequestPayload(
+            String model,
+            String systemPrompt,
+            String userPrompt,
+            boolean useResponsesFormat,
+            boolean includeTemperature,
+            boolean includeJsonResponseFormat,
+            String reasoningEffort
+    ) {
+        JSONObject requestData = new JSONObject();
+        requestData.put("model", model);
+        if (includeTemperature) {
+            requestData.put("temperature", 0.35);
+        }
+        String normalizedEffort = normalizeReasoningEffort(reasoningEffort);
+
+        if (useResponsesFormat) {
+            if (systemPrompt != null && !systemPrompt.isBlank()) {
+                requestData.put("instructions", systemPrompt);
+            }
+            requestData.put("input", userPrompt != null ? userPrompt : "");
+            if (normalizedEffort != null) {
+                JSONObject reasoning = new JSONObject();
+                reasoning.put("effort", normalizedEffort);
+                requestData.put("reasoning", reasoning);
+            }
+        } else {
+            JSONArray messages = new JSONArray();
+            if (systemPrompt != null && !systemPrompt.isBlank()) {
+                JSONObject sys = new JSONObject();
+                sys.put("role", "system");
+                sys.put("content", systemPrompt);
+                messages.put(sys);
+            }
+            JSONObject usr = new JSONObject();
+            usr.put("role", "user");
+            usr.put("content", userPrompt != null ? userPrompt : "");
+            messages.put(usr);
+            requestData.put("messages", messages);
+            if (includeJsonResponseFormat) {
+                JSONObject rf = new JSONObject();
+                rf.put("type", "json_object");
+                requestData.put("response_format", rf);
+            }
+            if (normalizedEffort != null) {
+                requestData.put("reasoning_effort", normalizedEffort);
+            }
+        }
+        return requestData;
+    }
+
+    private AiChatResult parseSuccessResponse(
+            String rawBody,
+            String endpoint,
+            boolean isResponses,
+            String requestedModel,
+            long startMs,
+            String appliedEffort
+    ) {
+        return parseSuccessResponse(rawBody, endpoint, isResponses, requestedModel, startMs, appliedEffort, false);
+    }
+
+    private AiChatResult parseSuccessResponse(
+            String rawBody,
+            String endpoint,
+            boolean isResponses,
+            String requestedModel,
+            long startMs,
+            String appliedEffort,
+            boolean requestedWebSearch
+    ) {
+        JSONObject responseObject = new JSONObject(rawBody);
+        String requestId = responseObject.optString("id");
+        long created = responseObject.optLong("created", responseObject.optLong("created_at", 0));
+        String usedModel = firstNonBlank(responseObject.optString("model", null), requestedModel);
+
+        String responseContent = extractResponseText(responseObject, isResponses);
+        if (responseContent == null || responseContent.isBlank()) {
+            throw new RuntimeException("AI 返回内容为空（模型：" + usedModel + "）");
+        }
+
+        List<WebCitation> citations = extractWebCitations(responseObject);
+        boolean searchExecuted = requestedWebSearch && (hasWebSearchCallItem(responseObject) || !citations.isEmpty());
+
+        JSONObject usageObject = responseObject.optJSONObject("usage");
+        int promptTokens = usageObject != null
+                ? usageObject.optInt("prompt_tokens", usageObject.optInt("input_tokens", -1)) : -1;
+        int completionTokens = usageObject != null
+                ? usageObject.optInt("completion_tokens", usageObject.optInt("output_tokens", -1)) : -1;
+        int totalTokens = usageObject != null ? usageObject.optInt("total_tokens", -1) : -1;
+        if (totalTokens < 0 && promptTokens >= 0 && completionTokens >= 0) {
+            totalTokens = promptTokens + completionTokens;
+        }
+
+        long elapsedMs = Math.max(1L, System.currentTimeMillis() - startMs);
+        LocalDateTime createdTime = created > 0
+                ? Instant.ofEpochSecond(created).atZone(ZoneId.systemDefault()).toLocalDateTime()
+                : LocalDateTime.now();
+        DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+        log.info("AI响应: id={}, time={}, model={}, endpoint={}, effort={}, webSearch={}({}), elapsedMs={}, tokens={}/{}/{}",
+                requestId, createdTime.format(formatter), usedModel, shortEndpointMode(endpoint),
+                appliedEffort != null ? appliedEffort : "auto",
+                searchExecuted, citations.size(),
+                elapsedMs, promptTokens, completionTokens, totalTokens);
+
+        return new AiChatResult(responseContent, usedModel, endpoint, promptTokens, completionTokens, totalTokens,
+                elapsedMs, appliedEffort, searchExecuted, citations);
+    }
+
+    /**
+     * 从 OpenAI Responses API（output[].content[].annotations / web_search_call）、Chat Completions annotations
+     * 或 Gemini groundingMetadata 中提取真实网页引用链接（严格防幻觉白名单来源）。
+     */
+    public static List<WebCitation> extractWebCitations(JSONObject root) {
+        if (root == null) return List.of();
+        Map<String, WebCitation> byUrl = new LinkedHashMap<>();
+
+        // 1. OpenAI Responses API: output[].content[].annotations[] (type=url_citation)
+        JSONArray output = root.optJSONArray("output");
+        if (output != null) {
+            for (int i = 0; i < output.length(); i++) {
+                JSONObject item = output.optJSONObject(i);
+                if (item == null) continue;
+                JSONArray content = item.optJSONArray("content");
+                if (content != null) {
+                    for (int j = 0; j < content.length(); j++) {
+                        JSONObject part = content.optJSONObject(j);
+                        if (part == null) continue;
+                        collectAnnotations(part.optJSONArray("annotations"), byUrl);
+                    }
+                }
+                JSONObject action = item.optJSONObject("action");
+                if (action != null) {
+                    collectSources(action.optJSONArray("sources"), byUrl);
+                }
+            }
+        }
+
+        // 2. Chat Completions: choices[0].message.annotations[] 或 citations[]
+        JSONArray choices = root.optJSONArray("choices");
+        if (choices != null && !choices.isEmpty()) {
+            JSONObject first = choices.optJSONObject(0);
+            if (first != null) {
+                JSONObject msg = first.optJSONObject("message");
+                if (msg != null) {
+                    collectAnnotations(msg.optJSONArray("annotations"), byUrl);
+                }
+            }
+        }
+        collectSources(root.optJSONArray("citations"), byUrl);
+
+        // 3. Gemini groundingMetadata.groundingChunks[].web
+        JSONObject grounding = root.optJSONObject("groundingMetadata");
+        if (grounding == null) {
+            JSONArray candidates = root.optJSONArray("candidates");
+            if (candidates != null && !candidates.isEmpty() && candidates.optJSONObject(0) != null) {
+                grounding = candidates.optJSONObject(0).optJSONObject("groundingMetadata");
+            }
+        }
+        if (grounding != null) {
+            JSONArray chunks = grounding.optJSONArray("groundingChunks");
+            if (chunks != null) {
+                for (int i = 0; i < chunks.length(); i++) {
+                    JSONObject c = chunks.optJSONObject(i);
+                    JSONObject web = c != null ? c.optJSONObject("web") : null;
+                    if (web != null) {
+                        addCitation(byUrl, web.optString("title", ""), web.optString("uri", web.optString("url", "")), "");
+                    }
+                }
+            }
+        }
+        return new ArrayList<>(byUrl.values());
+    }
+
+    private static boolean hasWebSearchCallItem(JSONObject root) {
+        if (root == null) return false;
+        JSONArray output = root.optJSONArray("output");
+        if (output == null) return false;
+        for (int i = 0; i < output.length(); i++) {
+            JSONObject item = output.optJSONObject(i);
+            if (item == null) continue;
+            String t = item.optString("type", "").toLowerCase(Locale.ROOT);
+            if (t.contains("web_search")) return true;
+        }
+        return false;
+    }
+
+    private static void collectAnnotations(JSONArray anns, Map<String, WebCitation> byUrl) {
+        if (anns == null) return;
+        for (int i = 0; i < anns.length(); i++) {
+            JSONObject a = anns.optJSONObject(i);
+            if (a == null) continue;
+            JSONObject nested = a.optJSONObject("url_citation");
+            JSONObject src = nested != null ? nested : a;
+            String url = src.optString("url", "");
+            String title = src.optString("title", "");
+            String snippet = src.optString("snippet", src.optString("text", ""));
+            addCitation(byUrl, title, url, snippet);
+        }
+    }
+
+    private static void collectSources(JSONArray arr, Map<String, WebCitation> byUrl) {
+        if (arr == null) return;
+        for (int i = 0; i < arr.length(); i++) {
+            Object el = arr.opt(i);
+            if (el instanceof String s) {
+                addCitation(byUrl, "", s, "");
+            } else if (el instanceof JSONObject obj) {
+                addCitation(byUrl, obj.optString("title", ""), obj.optString("url", ""), obj.optString("snippet", ""));
+            }
+        }
+    }
+
+    private static void addCitation(Map<String, WebCitation> byUrl, String title, String rawUrl, String snippet) {
+        if (rawUrl == null || rawUrl.isBlank()) return;
+        String url = rawUrl.trim();
+        if (!url.startsWith("http://") && !url.startsWith("https://")) return;
+        byUrl.putIfAbsent(url, new WebCitation(
+                title != null ? title.trim() : "",
+                url,
+                snippet != null ? truncate(snippet.replaceAll("\\s+", " ").trim(), 280) : ""
+        ));
+    }
+
+    /**
+     * 统一解析 Chat Completions 与 OpenAI Responses API（含 output[].content[].text 与数组内容块）响应正文。
+     */
+    public static String extractResponseText(JSONObject root, boolean preferResponses) {
+        if (root == null) return "";
+        if (preferResponses) {
+            String fromResp = extractFromResponsesPayload(root);
+            if (!fromResp.isBlank()) return fromResp;
+            String fromChat = extractFromChatChoices(root);
+            if (!fromChat.isBlank()) return fromChat;
+        } else {
+            String fromChat = extractFromChatChoices(root);
+            if (!fromChat.isBlank()) return fromChat;
+            String fromResp = extractFromResponsesPayload(root);
+            if (!fromResp.isBlank()) return fromResp;
+        }
+        return "";
+    }
+
+    private static String extractFromResponsesPayload(JSONObject root) {
+        String outputText = root.optString("output_text", "");
+        if (!outputText.isBlank()) {
+            return outputText;
+        }
+        JSONArray output = root.optJSONArray("output");
+        if (output == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < output.length(); i++) {
+            JSONObject item = output.optJSONObject(i);
+            if (item == null) continue;
+            String directText = item.optString("text", "");
+            if (!directText.isBlank() && !"reasoning".equalsIgnoreCase(item.optString("type"))) {
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(directText);
+            }
+            JSONArray content = item.optJSONArray("content");
+            if (content != null) {
+                for (int j = 0; j < content.length(); j++) {
+                    JSONObject part = content.optJSONObject(j);
+                    if (part == null) continue;
+                    String partType = part.optString("type", "");
+                    if ("output_text".equalsIgnoreCase(partType) || "text".equalsIgnoreCase(partType) || partType.isBlank()) {
+                        String text = part.optString("text", "");
+                        if (!text.isBlank()) {
+                            if (sb.length() > 0) sb.append('\n');
+                            sb.append(text);
+                        }
+                    }
+                }
+            }
+        }
+        return sb.toString().trim();
+    }
+
+    private static String extractFromChatChoices(JSONObject root) {
+        JSONArray choices = root.optJSONArray("choices");
+        if (choices == null || choices.isEmpty()) return "";
+        JSONObject first = choices.optJSONObject(0);
+        if (first == null) return "";
+        JSONObject msg = first.optJSONObject("message");
+        if (msg == null) {
+            return first.optString("text", "").trim();
+        }
+        Object contentObj = msg.opt("content");
+        if (contentObj instanceof String s) {
+            return s.trim();
+        }
+        if (contentObj instanceof JSONArray arr) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject part = arr.optJSONObject(i);
+                if (part != null) {
+                    String text = part.optString("text", "");
+                    if (!text.isBlank()) {
+                        if (sb.length() > 0) sb.append('\n');
+                        sb.append(text);
+                    }
+                }
+            }
+            return sb.toString().trim();
+        }
+        return "";
+    }
+
+    /**
+     * 从可能夹杂思考标签（<think>）、Markdown 代码块或前后解释文案的模型回复中稳健提取首个完整 JSON 对象。
+     */
+    public static JSONObject extractJsonObject(String rawText) {
+        if (rawText == null || rawText.isBlank()) {
+            throw new IllegalArgumentException("AI 返回为空，无法解析 JSON");
+        }
+        String cleaned = THINK_BLOCK_PATTERN.matcher(rawText).replaceAll("").trim();
+        cleaned = CODE_FENCE_START.matcher(cleaned).replaceFirst("");
+        cleaned = CODE_FENCE_END.matcher(cleaned).replaceFirst("").trim();
+
+        if (cleaned.startsWith("{") && cleaned.endsWith("}")) {
+            try {
+                return new JSONObject(cleaned);
+            } catch (Exception ignore) {
+                // 继续走平衡括号扫描
+            }
+        }
+
+        int start = -1;
+        int depth = 0;
+        boolean inString = false;
+        boolean escaped = false;
+        for (int i = 0; i < cleaned.length(); i++) {
+            char c = cleaned.charAt(i);
+            if (inString) {
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') {
+                    inString = false;
+                }
+                continue;
+            }
+            if (c == '"') {
+                inString = true;
+            } else if (c == '{') {
+                if (depth == 0) start = i;
+                depth++;
+            } else if (c == '}') {
+                if (depth > 0) {
+                    depth--;
+                    if (depth == 0 && start >= 0) {
+                        String candidate = cleaned.substring(start, i + 1);
+                        try {
+                            return new JSONObject(candidate);
+                        } catch (Exception ignore) {
+                            start = -1;
+                        }
+                    }
+                }
+            }
+        }
+        throw new IllegalArgumentException("未能从 AI 回复中解析出合法 JSON 对象");
+    }
+
+    /**
+     * 判断目标主机是否为本机或局域网私有地址（本地兼容网关 / Ollama 自动绕过 AI_PROXY）。
+     */
+    public static boolean isLocalOrPrivateHost(String host) {
+        if (host == null || host.isBlank()) return false;
+        String h = host.trim().toLowerCase(Locale.ROOT);
+        if (h.startsWith("[") && h.endsWith("]")) {
+            h = h.substring(1, h.length() - 1);
+        }
+        if ("localhost".equals(h) || "::1".equals(h) || "0.0.0.0".equals(h) || h.endsWith(".local")) {
+            return true;
+        }
+        if (h.startsWith("127.") || h.startsWith("10.") || h.startsWith("192.168.")) {
+            return true;
+        }
+        if (h.startsWith("172.")) {
+            String[] parts = h.split("\\.");
+            if (parts.length >= 2) {
+                try {
+                    int second = Integer.parseInt(parts[1]);
+                    return second >= 16 && second <= 31;
+                } catch (NumberFormatException ignore) {
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    private HttpClient buildHttpClient(URI targetUri, String overrideProxy, int timeoutInSeconds) {
+        HttpClient.Builder builder = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(Math.min(30, Math.max(5, timeoutInSeconds))));
+
+        if (targetUri != null && isLocalOrPrivateHost(targetUri.getHost())) {
+            log.debug("检测到本地/局域网 AI 端点 ({})，自动直连绕过 AI_PROXY", targetUri.getHost());
+            return builder.build();
+        }
+
+        String proxyUrl = overrideProxy != null ? overrideProxy : configService.getConfigValue("AI_PROXY");
+        if (proxyUrl == null || proxyUrl.isBlank()) {
+            proxyUrl = System.getenv("AI_PROXY");
+        }
+        if (proxyUrl != null && !proxyUrl.isBlank()) {
+            try {
+                String normalized = proxyUrl.trim();
+                if (!normalized.contains("://")) {
+                    normalized = "http://" + normalized;
+                }
+                URI proxyUri = URI.create(normalized);
+                if (proxyUri.getHost() != null && proxyUri.getPort() > 0) {
+                    builder.proxy(ProxySelector.of(new InetSocketAddress(proxyUri.getHost(), proxyUri.getPort())));
+                    log.debug("AI 请求使用显式代理: {}:{}", proxyUri.getHost(), proxyUri.getPort());
+                }
+            } catch (Exception e) {
+                log.warn("解析 AI_PROXY 失败（将回退默认网络出口）: {} -> {}", proxyUrl, e.getMessage());
+            }
+        }
+        return builder.build();
+    }
+
+    public record GatewayConfig(String baseUrl, String apiKey, String model) {
+        @Override
+        public String toString() { return "GatewayConfig[baseUrl=" + baseUrl + ", model=" + model + "]"; }
+    }
+
+    public GatewayConfig resolveGateway(String overrideBaseUrl, String overrideApiKey, String overrideModel) {
+        return resolveGateway(configService.getAiGatewaySettings(), overrideBaseUrl, overrideApiKey, overrideModel);
+    }
+
+    public static GatewayConfig resolveGateway(Map<String, String> saved, String overrideBaseUrl,
+                                               String overrideApiKey, String overrideModel) {
+        String savedUrl = saved.get("BASE_URL");
+        String savedKey = Objects.toString(saved.get("API_KEY"), "").trim();
+        String baseUrl = normalizeBaseUrl(overrideBaseUrl != null ? overrideBaseUrl : savedUrl);
+        if (baseUrl.isBlank()) throw new IllegalArgumentException("请先填写 API Base URL");
+        gatewayOrigin(baseUrl);
+        boolean sameOrigin = sameGatewayOrigin(baseUrl, savedUrl);
+        String apiKey = Objects.toString(overrideApiKey, "").trim();
+        if (apiKey.isEmpty()) apiKey = sameOrigin ? savedKey : "";
+        if (apiKey.isEmpty()) throw new IllegalArgumentException("请填写当前网关的 API Key");
+        String model = firstNonBlank(overrideModel, sameOrigin ? saved.get("MODEL") : null);
+        return new GatewayConfig(baseUrl, apiKey, model == null ? "" : model.trim());
+    }
+
+    static boolean sameGatewayOrigin(String first, String second) {
+        if (first == null || second == null || first.isBlank() || second.isBlank()) return false;
+        try {
+            return gatewayOrigin(first).equals(gatewayOrigin(second));
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    static String gatewayOrigin(String baseUrl) {
+        try {
+            URI uri = URI.create(baseUrl.trim());
+            String scheme = Objects.toString(uri.getScheme(), "").toLowerCase(Locale.ROOT);
+            if (("http".equals(scheme) || "https".equals(scheme)) && uri.getHost() != null
+                    && uri.getRawUserInfo() == null && uri.getRawQuery() == null && uri.getRawFragment() == null) {
+                int port = uri.getPort() >= 0 ? uri.getPort() : "https".equals(scheme) ? 443 : 80;
+                return scheme + "://" + uri.getHost().toLowerCase(Locale.ROOT) + ":" + port;
+            }
+        } catch (IllegalArgumentException ignored) {
+            // 无效地址由调用方显示统一提示。
+        }
+        throw new IllegalArgumentException("API Base URL 必须是有效的 HTTP 或 HTTPS 网关地址");
+    }
+
+    private static String normalizeBaseUrl(String baseUrl) {
+        if (baseUrl == null) return "";
+        String trimmed = baseUrl.trim();
+        while (trimmed.endsWith("/")) {
+            trimmed = trimmed.substring(0, trimmed.length() - 1);
+        }
+        return trimmed;
+    }
+
+    public static String buildModelsEndpoint(String baseUrl) {
+        String normalized = normalizeBaseUrl(baseUrl);
+        if (normalized.endsWith("/models")) {
+            return normalized;
+        }
+        if (normalized.endsWith("/chat/completions")) {
+            return normalized.substring(0, normalized.length() - "/chat/completions".length()) + "/models";
+        }
+        if (normalized.endsWith("/responses")) {
+            return normalized.substring(0, normalized.length() - "/responses".length()) + "/models";
+        }
+        if (normalized.endsWith("/v1") || normalized.contains("/v1/")) {
+            return normalized + "/models";
+        }
+        return normalized + "/v1/models";
+    }
+
+    /**
+     * 规范化推理/思考强度档位（auto/空白 返回 null，表示不显式传参沿用网关默认）。
+     */
+    public static String normalizeReasoningEffort(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String lower = raw.trim().toLowerCase(Locale.ROOT);
+        if ("auto".equals(lower) || "default".equals(lower)) return null;
+        return SUPPORTED_REASONING_EFFORTS.contains(lower) ? lower : null;
+    }
+
+    /**
+     * 解析 OpenAI 标准 (/v1/models -> data[]) 与 Ollama Bridge (models[]) 模型列表响应。
+     */
+    public static List<Map<String, String>> parseModelsResponse(String rawBody) {
+        if (rawBody == null || rawBody.isBlank()) return List.of();
+        String trimmed = rawBody.trim();
+        Map<String, Map<String, String>> dedup = new LinkedHashMap<>();
+
+        if (trimmed.startsWith("[")) {
+            JSONArray arr = new JSONArray(trimmed);
+            for (int i = 0; i < arr.length(); i++) {
+                addModelEntry(dedup, arr.opt(i));
+            }
+        } else {
+            JSONObject root = new JSONObject(trimmed);
+            JSONArray data = root.optJSONArray("data");
+            if (data != null) {
+                for (int i = 0; i < data.length(); i++) {
+                    addModelEntry(dedup, data.opt(i));
+                }
+            }
+            JSONArray models = root.optJSONArray("models");
+            if (models != null) {
+                for (int i = 0; i < models.length(); i++) {
+                    addModelEntry(dedup, models.opt(i));
+                }
+            }
+        }
+
+        List<Map<String, String>> list = new ArrayList<>(dedup.values());
+        list.sort(Comparator.comparing(m -> m.getOrDefault("id", "").toLowerCase(Locale.ROOT)));
+        return list;
+    }
+
+    private static void addModelEntry(Map<String, Map<String, String>> dedup, Object item) {
+        if (item instanceof String s && !s.isBlank()) {
+            String id = s.trim();
+            dedup.putIfAbsent(id, Map.of("id", id, "ownedBy", ""));
+        } else if (item instanceof JSONObject obj) {
+            String id = firstNonBlank(obj.optString("id", null), obj.optString("name", null));
+            if (id != null && !id.isBlank()) {
+                String owner = obj.optString("owned_by", obj.optString("provider", "")).trim();
+                dedup.putIfAbsent(id, Map.of("id", id, "ownedBy", owner));
+            }
+        }
+    }
+
+    static String buildChatCompletionsEndpoint(String baseUrl) {
+        String normalized = normalizeBaseUrl(baseUrl);
+        if (normalized.endsWith("/chat/completions")) {
+            return normalized;
+        }
+        if (normalized.endsWith("/responses")) {
+            return normalized.substring(0, normalized.length() - "/responses".length()) + "/chat/completions";
+        }
+        if (normalized.endsWith("/v1") || normalized.contains("/v1/")) {
+            return normalized + "/chat/completions";
+        }
+        return normalized + "/v1/chat/completions";
+    }
+
+    static String buildResponsesEndpoint(String baseUrl) {
+        String normalized = normalizeBaseUrl(baseUrl);
+        if (normalized.endsWith("/responses")) {
+            return normalized;
+        }
+        if (normalized.endsWith("/chat/completions")) {
+            return normalized.substring(0, normalized.length() - "/chat/completions".length()) + "/responses";
+        }
+        if (normalized.endsWith("/v1") || normalized.contains("/v1/")) {
+            return normalized + "/responses";
+        }
+        return normalized + "/v1/responses";
+    }
+
+    private static boolean isResponsesEndpoint(String endpoint) {
+        return endpoint != null && endpoint.endsWith("/responses");
+    }
+
+    private static boolean shouldPreferResponsesEndpoint(String baseUrl, String model) {
+        String normalized = normalizeBaseUrl(baseUrl);
+        if (normalized.endsWith("/responses")) return true;
+        if (normalized.endsWith("/chat/completions")) return false;
+        if (model == null) return false;
+        String m = model.toLowerCase(Locale.ROOT);
+        return m.contains("codex");
+    }
+
+    private static boolean isRestrictedParameterModel(String model) {
+        if (model == null) return false;
+        String m = model.toLowerCase(Locale.ROOT);
+        return m.startsWith("o1") || m.startsWith("o3") || m.startsWith("o4")
+                || m.contains("/o1") || m.contains("/o3") || m.contains("/o4")
+                || m.contains("gpt-5") || m.contains("codex") || m.contains("reasoner");
+    }
+
+    private static boolean isParameterCompatibilityError(String body) {
+        if (body == null) return false;
+        String s = body.toLowerCase(Locale.ROOT);
+        return s.contains("temperature")
+                || s.contains("response_format")
+                || s.contains("reasoning_effort")
+                || s.contains("reasoning")
+                || s.contains("effort")
+                || s.contains("unsupported")
+                || s.contains("unknown parameter")
+                || s.contains("not supported");
+    }
+
+    private static boolean shouldTryFallbackEndpoint(int status, String body) {
+        if (status == 404 || status == 405 || status == 501) return true;
+        if (status != 400 && status != 422) return false;
+        if (body == null) return false;
+        String s = body.toLowerCase(Locale.ROOT);
+        return s.contains("/responses")
+                || s.contains("responses api")
+                || s.contains("not a chat model")
+                || s.contains("chat/completions")
+                || s.contains("reasoning.summary")
+                || (s.contains("reasoning") && s.contains("unsupported_value"))
+                || s.contains("only supported in v1/responses");
+    }
+
+    private static String shortEndpointMode(String endpoint) {
+        if (endpoint == null) return "-";
+        return endpoint.endsWith("/responses") ? "/responses" : "/chat/completions";
+    }
+
+    private static String firstNonBlank(String a, String b) {
+        if (a != null && !a.isBlank()) return a.trim();
+        return (b != null && !b.isBlank()) ? b.trim() : null;
+    }
+
+    private static String truncate(String s, int maxLen) {
+        if (s == null) return "";
+        return s.length() <= maxLen ? s : s.substring(0, maxLen) + "...";
+    }
+
+    private static String summarizeError(String raw) {
+        if (raw == null || raw.isBlank()) return "未知网络或服务异常";
+        return truncate(raw.replaceAll("\\s+", " ").trim(), 220);
+    }
+
+    // ================= 合并的 AI 配置管理方法 =================
+
+    @Transactional(readOnly = true)
+    public AiEntity getAiConfig() {
+        var list = aiMapper.selectList(null);
+        AiEntity aiEntity = (list == null || list.isEmpty()) ? null : list.get(list.size() - 1);
+        if (aiEntity == null) {
+            aiEntity = createDefaultConfig();
+        }
+        return aiEntity;
+    }
+
+    @Transactional(readOnly = true)
+    public java.util.List<AiEntity> getAllAiConfigs() {
+        return aiMapper.selectList(null);
+    }
+
+    @Transactional(readOnly = true)
+    public AiEntity getAiConfigById(Long id) {
+        return aiMapper.selectById(id);
+    }
+
+    @Transactional
+    public AiEntity saveOrUpdateAiConfig(String introduce, String prompt) {
+        var list = aiMapper.selectList(null);
+        AiEntity aiEntity = (list == null || list.isEmpty()) ? null : list.get(list.size() - 1);
+
+        if (aiEntity == null) {
+            aiEntity = new AiEntity();
+            aiEntity.setIntroduce(introduce != null ? introduce : "");
+            aiEntity.setPrompt(prompt != null ? prompt : "");
+            aiEntity.setCreatedAt(java.time.LocalDateTime.now());
+            aiEntity.setUpdatedAt(java.time.LocalDateTime.now());
+            aiMapper.insert(aiEntity);
+            log.info("创建新的AI配置，ID: {}", aiEntity.getId());
+        } else {
+            AiEntity patch = new AiEntity();
+            patch.setId(aiEntity.getId());
+            patch.setIntroduce(introduce);
+            patch.setPrompt(prompt);
+            patch.setUpdatedAt(LocalDateTime.now());
+            aiMapper.updateById(patch);
+            if (introduce != null) aiEntity.setIntroduce(introduce);
+            if (prompt != null) aiEntity.setPrompt(prompt);
+            aiEntity.setUpdatedAt(patch.getUpdatedAt());
+            log.info("更新AI配置，ID: {}", aiEntity.getId());
+        }
+
+        return aiEntity;
+    }
+
+    @Transactional
+    public boolean deleteAiConfig(Long id) {
+        int result = aiMapper.deleteById(id);
+        if (result > 0) {
+            log.info("删除AI配置成功，ID: {}", id);
+            return true;
+        }
+        return false;
+    }
+
+    @Transactional
+    protected AiEntity createDefaultConfig() {
+        AiEntity aiEntity = new AiEntity();
+        aiEntity.setIntroduce("请在此填写您的技能介绍");
+        aiEntity.setPrompt("请在此填写AI提示词模板");
+        aiEntity.setCreatedAt(java.time.LocalDateTime.now());
+        aiEntity.setUpdatedAt(java.time.LocalDateTime.now());
+        aiMapper.insert(aiEntity);
+        log.info("创建默认AI配置，ID: {}", aiEntity.getId());
+        return aiEntity;
+    }
+}

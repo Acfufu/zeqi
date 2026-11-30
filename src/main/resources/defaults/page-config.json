@@ -1,0 +1,83 @@
+{
+  "boss_config": [
+    {
+      "debugger": 0,
+      "wait_time": 10,
+      "keywords": "[\"大模型\",\"Python\",\"Golang\",\"Java\"]",
+      "city_code": "上海",
+      "industry": "[互联网,互联网/AI,电子商务,计算机软件]",
+      "job_type": "不限",
+      "experience": "[3-5年,5-10年]",
+      "degree": "[不限]",
+      "salary": "[20-50K]",
+      "scale": "[20-99人,100-499人,500-999人,1000-9999人,10000人以上]",
+      "stage": "[不限]",
+      "say_hi": "您好，我对贵司这个岗位非常感兴趣，过往经历与岗位要求较为匹配，期待有机会与您进一步沟通！",
+      "expected_salary_min": 15,
+      "expected_salary_max": 30,
+      "enable_ai": 0,
+      "send_img_resume": 0,
+      "filter_dead_hr": 1,
+      "dead_status": "[\"2周内活跃\",\"本月活跃\",\"2月内活跃\",\"半年前活跃\"]",
+      "allow_repeat_chat": 0,
+      "repeat_chat_messages": null
+    }
+  ],
+  "liepin_config": [
+    {
+      "keywords": "[\"大模型\",\"Python\",\"Golang\",\"Java\"]",
+      "city": "上海",
+      "salary_code": "15$30"
+    }
+  ],
+  "job51_config": [
+    {
+      "keywords": "[\"java\", \"python\", \"go\", \"golang\", \"大模型\", \"软件工程师\"]",
+      "job_area": "[\"上海\"]",
+      "salary": "[\"不限\"]"
+    }
+  ],
+  "zhilian_config": [
+    {
+      "keywords": "[\"大模型\",\"Java\",\"Python\",\"Golang\"]",
+      "city_code": "538",
+      "salary": "20000,40000"
+    }
+  ],
+  "ai": [
+    {
+      "introduce": "请在「求职偏好」或此处填写你的真实技术栈、项目经验与核心优势，AI 将基于该背景生成定制打招呼语与岗位深度研判。",
+      "prompt": "我目前在找工作,%s,我期望的的岗位方向是【%s】,目前我需要投递的岗位名称是【%s】,这个岗位的要求是【%s】,如果这个岗位和我的期望与经历基本符合，注意是基本符合，那么请帮我写一个给HR打招呼的文本发给我，如果这个岗位和我的期望经历完全不相干，直接返回false给我，注意只要返回我需要的内容即可，不要有其他的语气助词，重点要突出我和岗位的匹配度以及我的优势，我自己写的招呼语是：【%s】,你可以参照我自己写的根据岗位情况进行适当调整"
+    }
+  ],
+  "boss_blacklist": [
+    {
+      "type": "job",
+      "value": "视觉"
+    },
+    {
+      "type": "job",
+      "value": "设计"
+    },
+    {
+      "type": "job",
+      "value": "外包"
+    },
+    {
+      "type": "job",
+      "value": "现场"
+    },
+    {
+      "type": "job",
+      "value": "驻场"
+    },
+    {
+      "type": "job",
+      "value": "劳务派遣"
+    },
+    {
+      "type": "recruiter",
+      "value": "猎头"
+    }
+  ]
+}

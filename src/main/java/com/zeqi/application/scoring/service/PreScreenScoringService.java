@@ -1,0 +1,1731 @@
+package com.zeqi.application.scoring.service;
+
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.zeqi.application.entity.BossJobDataEntity;
+import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.dto.ScoringModels.*;
+import com.zeqi.application.scoring.entity.JobEvaluationEntity;
+import com.zeqi.application.scoring.mapper.JobEvaluationMapper;
+import com.zeqi.application.scoring.mapper.UserPreferenceProfileMapper;
+import com.zeqi.application.scoring.entity.UserPreferenceProfileEntity;
+import com.zeqi.application.scoring.platform.PlatformJobAdapter;
+import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
+import com.zeqi.application.service.BossService;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.time.Duration;
+import java.time.LocalDateTime;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.IntSupplier;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+
+/**
+ * 本地确定性规则预筛选打分引擎（0 AI Token，毫秒级重算）。
+ * <p>
+ * 严格遵循 v2.0 规范：
+ * 1. 只认真计算本地有硬信号的维度，project_funding / industry_outlook 及无依据维度诚实标为 UNKNOWN；
+ * 2. 同一负面信号只归口一处扣分（宽薪资归 A3、大小周归 A5、独立风险归 riskPenalty），杜绝双重惩罚；
+ * 3. 只修改权重时直接基于已存分项 JSON 毫秒级重算，零 AI 调用、零重解析；
+ * 4. 所有写库重算统一经由已保存偏好版本校验 + 单写锁 + 单事务原子提交 + SQLITE_BUSY 整事务重试，
+ *    杜绝旧任务覆盖新偏好与 SQLITE_BUSY_SNAPSHOT 冲突；
+ * 5. 偏好输入改变时重算本地 PRE_SCREEN，并将受影响的 AI_DEEP 报告标为 stale_flag = 1（绝不覆盖 AI 分项）。
+ */
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class PreScreenScoringService {
+
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+    public static final String PRE_SCREEN_VERSION = "pre-v2.8";
+    /** 同步整库原子重算上限；超出时交由单一后台串行线程整库原子完成，杜绝半新半旧混排 */
+    public static final int SYNC_RESCORE_LIMIT = 2000;
+    private static final int MAX_SQLITE_RETRY_ATTEMPTS = 5;
+
+    /** 全局串行写入锁，彻底避免并行请求争抢 SQLite 单写锁（与 Phase 3 写库共用） */
+    private static final ReentrantLock WRITE_LOCK = ScoringWriteLock.LOCK;
+    private static final ExecutorService DEFAULT_RESCORE_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "prescreen-rescore-worker");
+        t.setDaemon(true);
+        return t;
+    });
+    private static final ConcurrentHashMap<String, Pattern> TERM_PATTERN_CACHE = new ConcurrentHashMap<>();
+    private static final List<String> NEGATION_PREFIXES = List.of(
+            "非", "不是", "并非", "绝非", "无", "无需", "不用", "不需要", "不要求", "无要求",
+            "不接受", "不涉及", "拒绝", "谢绝", "严禁", "免", "不含", "非属", "不属",
+            "不搞", "不做", "不安排", "无须", "不需", "没有", "禁止", "杜绝", "不"
+    );
+    private static final List<String> VENDOR_MANAGEMENT_VERBS = List.of(
+            "管理", "对接", "协调", "统筹", "评估", "评审", "引入", "审核", "监督",
+            "监控", "管控", "配合", "沟通", "协同", "考核", "合作", "指导", "跟进", "选型", "采购", "招采"
+    );
+    private static final List<String> VENDOR_NOUNS = List.of(
+            "供应商", "厂商", "服务商", "合作方", "伙伴", "采购", "质量", "管理"
+    );
+
+    private final BossService bossService;
+    private final JobEvaluationMapper evaluationMapper;
+
+    @Autowired
+    private UserPreferenceProfileMapper profileMapper;
+
+    @Autowired
+    private PlatformTransactionManager transactionManager;
+
+    @Autowired(required = false)
+    private JobChangeLogService jobChangeLogService;
+
+    @Autowired(required = false)
+    private PlatformJobAdapterRegistry adapterRegistry;
+
+    @Autowired(required = false)
+    private JobTrackService jobTrackService;
+
+    public void setJobTrackServiceForTesting(JobTrackService jobTrackService) {
+        this.jobTrackService = jobTrackService;
+    }
+
+    private long resolveDefaultTrackId() {
+        return jobTrackService != null ? jobTrackService.resolveTrackIdOrDefault(null) : com.zeqi.application.scoring.dto.JobTrackModels.DEFAULT_TRACK_ID;
+    }
+
+    public void setJobChangeLogService(JobChangeLogService jobChangeLogService) {
+        this.jobChangeLogService = jobChangeLogService;
+    }
+
+    public void setAdapterRegistry(PlatformJobAdapterRegistry adapterRegistry) {
+        this.adapterRegistry = adapterRegistry;
+    }
+
+    private List<BossJobDataEntity> loadPlatformScoringViews(String platform) {
+        String p = ScoringModels.normalizePlatform(platform);
+        if (adapterRegistry != null && adapterRegistry.find(p).isPresent()) {
+            return adapterRegistry.listScoringViews(p);
+        }
+        return ScoringModels.PLATFORM_BOSS.equals(p) && bossService != null
+                ? bossService.listAllBossJobs() : Collections.emptyList();
+    }
+
+    private List<BossJobDataEntity> loadTrackScoringViews(String platform, PreferenceProfileDto profile, long trackId) {
+        List<BossJobDataEntity> jobs = loadPlatformScoringViews(platform);
+        if (jobTrackService == null) return jobs;
+        var track = jobTrackService.getTrackEntityById(trackId);
+        if (track == null || !Objects.equals(track.getProfileId(), profile.getId())) return List.of();
+        long defaultTrackId = resolveDefaultTrackId();
+        List<String> keywords = JobTrackService.resolveTrackKeywords(track, profile);
+        return jobs.stream().filter(job -> JobTrackService.jobBelongsToTrack(job, trackId, defaultTrackId, keywords)).toList();
+    }
+
+    private void refreshPlatformStaleness(String platform, int warnDays) {
+        String p = ScoringModels.normalizePlatform(platform);
+        if (adapterRegistry != null && adapterRegistry.find(p).isPresent()) {
+            adapterRegistry.getRequired(p).refreshObservationStaleness(warnDays);
+        } else if (ScoringModels.PLATFORM_BOSS.equals(p) && bossService != null) {
+            bossService.refreshObservationStaleness(warnDays);
+        }
+    }
+
+    private Set<String> loadBlackCompanies(String platform) {
+        String p = ScoringModels.normalizePlatform(platform);
+        if (adapterRegistry != null && adapterRegistry.find(p).isPresent()) {
+            return safeSet(adapterRegistry.getRequired(p).getBlackCompanies());
+        }
+        return bossService != null ? safeSet(bossService.getBlackCompanies()) : Set.of();
+    }
+
+    private Set<String> loadBlackJobs(String platform) {
+        String p = ScoringModels.normalizePlatform(platform);
+        if (adapterRegistry != null && adapterRegistry.find(p).isPresent()) {
+            return safeSet(adapterRegistry.getRequired(p).getBlackJobs());
+        }
+        return bossService != null ? safeSet(bossService.getBlackJobs()) : Set.of();
+    }
+
+    private Set<String> loadBlackRecruiters(String platform) {
+        String p = ScoringModels.normalizePlatform(platform);
+        if (adapterRegistry != null && adapterRegistry.find(p).isPresent()) {
+            return safeSet(adapterRegistry.getRequired(p).getBlackRecruiters());
+        }
+        return bossService != null ? safeSet(bossService.getBlackRecruiters()) : Set.of();
+    }
+
+    private final Map<Long, PendingRescore> pendingRescores = new ConcurrentHashMap<>();
+    private volatile ExecutorService rescoreExecutor = DEFAULT_RESCORE_EXECUTOR;
+
+    private record PendingRescore(long revision) {}
+
+    public record RescoreSummary(int syncedNow, int deferredCount, int totalJobs, boolean asyncInProgress) {}
+
+    public boolean isRescoringInProgress() {
+        return !pendingRescores.isEmpty();
+    }
+
+    public boolean isRescoringInProgress(long trackId) {
+        return pendingRescores.containsKey(trackId);
+    }
+
+    /** Allows deterministic scheduling in regression tests. */
+    public void setRescoreExecutorForTesting(ExecutorService executor) {
+        this.rescoreExecutor = executor;
+    }
+
+    public static boolean isEvaluationCurrent(JobEvaluationEntity eval, PreferenceProfileDto profile) {
+        return isEvaluationCurrent(eval, profile, profile.getScoringRevision());
+    }
+
+    private static boolean isEvaluationCurrent(JobEvaluationEntity eval, PreferenceProfileDto profile, Long revision) {
+        return eval != null
+                && !Integer.valueOf(1).equals(eval.getStaleFlag())
+                && PRE_SCREEN_VERSION.equals(eval.getPromptVersion())
+                && (eval.getAnalyzedAt() == null || !eval.getAnalyzedAt().toLocalDate().isBefore(java.time.LocalDate.now()))
+                && Objects.equals(revision, eval.getScoringRevision())
+                && Objects.equals(profile.getProfileInputHash(), eval.getProfileInputHash());
+    }
+
+    private boolean isCurrentProfile(PreferenceProfileDto profile) {
+        if (profileMapper == null) return true; // Isolated scoring tests omit persistence.
+        UserPreferenceProfileEntity saved = profile.getId() == null ? null : profileMapper.selectById(profile.getId());
+        return saved != null && Objects.equals(saved.getScoringRevision(), profile.getScoringRevision());
+    }
+
+    /**
+     * 同公司本地有效在招岗位薪资分布上下文（用于辅助评估岗位核心度）。
+     * 采用中点分位且要求至少 3 个存在薪资差异的样本，防止 2 个同薪岗互相误判为“前 30%”。
+     */
+    public record CompanyPeerStats(int activeCount, List<Double> sortedMedians) {
+        public Double salaryPercentile(Double medianK) {
+            if (medianK == null || sortedMedians == null || sortedMedians.size() < 3) return null;
+            double min = sortedMedians.get(0);
+            double max = sortedMedians.get(sortedMedians.size() - 1);
+            if (max - min <= 0.01) {
+                // 所有样本薪资完全相同，无法区分高低位，返回中性空值
+                return null;
+            }
+            long strictlyLess = 0;
+            long equal = 0;
+            for (Double m : sortedMedians) {
+                if (m < medianK - 0.0001) strictlyLess++;
+                else if (Math.abs(m - medianK) <= 0.0001) equal++;
+            }
+            return (strictlyLess + 0.5 * equal) / sortedMedians.size();
+        }
+    }
+
+    /** Updates compatible AI reports independently of the completeness of the pre-screen snapshot. */
+    public int recalculateWeightsOnly(PreferenceProfileDto profile) {
+        Long trackFilter = jobTrackService != null ? resolveDefaultTrackId() : null;
+        return recalculateWeightsOnlyInternal(profile, trackFilter);
+    }
+
+    public int recalculateWeightsOnly(PreferenceProfileDto profile, long trackId) {
+        long effectiveTrackId = trackId > 0 ? trackId : resolveDefaultTrackId();
+        return recalculateWeightsOnlyInternal(profile, effectiveTrackId);
+    }
+
+    private int recalculateWeightsOnlyInternal(PreferenceProfileDto profile, Long trackFilter) {
+        return runInWriteLockTransaction(() -> {
+            if (!isCurrentProfile(profile)) return 0;
+            List<JobEvaluationEntity> evaluations = trackFilter != null
+                    ? evaluationMapper.selectList(new QueryWrapper<JobEvaluationEntity>().eq("track_id", trackFilter))
+                    : evaluationMapper.selectList(null);
+            Map<String, JobEvaluationEntity> bossScores = new HashMap<>();
+            for (JobEvaluationEntity evaluation : evaluations) {
+                if (ScoringModels.PLATFORM_BOSS.equals(evaluation.getPlatform())
+                        && ScoringModels.STAGE_PRE_SCREEN.equals(evaluation.getEvalStage())) {
+                    bossScores.put(evaluation.getJobKey(), evaluation);
+                }
+            }
+            Long previousRevision = profile.getScoringRevision() == null ? null : profile.getScoringRevision() - 1;
+            boolean completePreScreen = true;
+            List<BossJobDataEntity> bossJobs = trackFilter == null ? bossService.listAllBossJobs()
+                    : loadTrackScoringViews(ScoringModels.PLATFORM_BOSS, profile, trackFilter);
+            for (BossJobDataEntity job : bossJobs) {
+                String key = BossService.buildBossJobKey(job);
+                if (key.isBlank()) continue;
+                JobEvaluationEntity evaluation = bossScores.get(key);
+                if ((!isEvaluationCurrent(evaluation, profile, previousRevision) && !isEvaluationCurrent(evaluation, profile))
+                        || parseDimensions(evaluation.getDimensionScoresJson()).isEmpty()) {
+                    completePreScreen = false;
+                    break;
+                }
+            }
+
+            LocalDateTime now = LocalDateTime.now();
+            int updated = 0;
+            for (JobEvaluationEntity evaluation : evaluations) {
+                boolean aiDeep = ScoringModels.STAGE_AI_DEEP.equals(evaluation.getEvalStage());
+                if (aiDeep && (Integer.valueOf(1).equals(evaluation.getStaleFlag())
+                        || !Objects.equals(evaluation.getProfileInputHash(), profile.getProfileInputHash()))) continue;
+                if (!completePreScreen && !aiDeep) continue;
+                Map<String, DimensionScore> dimensions = parseDimensions(evaluation.getDimensionScoresJson());
+                if (dimensions.isEmpty()) continue;
+                ScoreAggregationResult score = reweightEvaluation(evaluation, dimensions, profile);
+                evaluation.setTotalScore(score.getTotalScore());
+                evaluation.setSubjectiveScore(score.getSubjectiveScore());
+                evaluation.setObjectiveScore(score.getObjectiveScore());
+                evaluation.setRiskPenalty(score.getRiskPenalty());
+                evaluation.setGrade(score.getGrade());
+                evaluation.setQuadrantLabel(score.getQuadrantLabel());
+                evaluation.setCoverageRatio(score.getCoverageRatio());
+                evaluation.setOverallConfidence(score.getOverallConfidence());
+                if (aiDeep || ScoringModels.STAGE_PRE_SCREEN.equals(evaluation.getEvalStage())) {
+                    evaluation.setScoringRevision(profile.getScoringRevision());
+                }
+                evaluation.setUpdatedAt(now);
+                evaluationMapper.updateById(evaluation);
+                updated++;
+            }
+            // 返回 0 让调用方在预筛快照不完整时执行整库重算。
+            return completePreScreen ? updated : 0;
+        });
+    }
+
+    static ScoreAggregationResult reweightEvaluation(JobEvaluationEntity evaluation, Map<String, DimensionScore> dimensions, PreferenceProfileDto profile) {
+        return ScoringAggregator.aggregate(
+                dimensions, profile.getWeights(),
+                evaluation.getRiskPenalty() != null ? evaluation.getRiskPenalty() : 0,
+                Integer.valueOf(1).equals(evaluation.getVetoTriggered()),
+                parseStringList(evaluation.getVetoReasonsJson()), evaluation.getEvalStage());
+    }
+
+    public int markAiDeepReportsStale(PreferenceProfileDto profile) {
+        return markAiDeepReportsStale(profile, resolveDefaultTrackId());
+    }
+
+    public int markAiDeepReportsStale(PreferenceProfileDto profile, long trackId) {
+        long effectiveTrackId = trackId > 0 ? trackId : resolveDefaultTrackId();
+        return runInWriteLockTransaction(() -> {
+            if (!isCurrentProfile(profile)) return 0;
+            UpdateWrapper<JobEvaluationEntity> update = new UpdateWrapper<>();
+            update.eq("eval_stage", ScoringModels.STAGE_AI_DEEP)
+                    .eq("track_id", effectiveTrackId)
+                    .and(where -> where.isNull("profile_input_hash")
+                            .or().ne("profile_input_hash", profile.getProfileInputHash()))
+                    .set("stale_flag", 1)
+                    .set("updated_at", LocalDateTime.now());
+            return evaluationMapper.update(null, update);
+        });
+    }
+
+    public int rescoreAllBossJobs(PreferenceProfileDto profile) {
+        return rescoreAllJobs(ScoringModels.PLATFORM_BOSS, profile, resolveDefaultTrackId());
+    }
+
+    public int rescoreAllJobs(String platform, PreferenceProfileDto profile) {
+        return rescoreAllJobs(platform, profile, resolveDefaultTrackId());
+    }
+
+    public int rescoreAllJobs(String platform, PreferenceProfileDto profile, long trackId) {
+        if (profile == null) return 0;
+        long effectiveTrackId = trackId > 0 ? trackId : resolveDefaultTrackId();
+        String p = ScoringModels.normalizePlatform(platform);
+        int updated = runInWriteLockTransaction(() -> {
+            if (!isCurrentProfile(profile)) return 0;
+            int warnDays = profile.getUnseenWarnDays() != null ? profile.getUnseenWarnDays() : 7;
+            refreshPlatformStaleness(p, warnDays);
+            List<BossJobDataEntity> jobs = loadTrackScoringViews(p, profile, effectiveTrackId);
+            return executePlatformRescoreBatch(p, jobs, jobs, profile, effectiveTrackId);
+        });
+        if (updated > 0 && ScoringModels.PLATFORM_BOSS.equals(p)) {
+            long revision = revisionOf(profile);
+            pendingRescores.computeIfPresent(effectiveTrackId, (id, task) -> task.revision() < revision ? null : task);
+        }
+        return updated;
+    }
+
+    /** 偏好保存或手动重算时，重算全部已注册平台的本地预筛评分 */
+    public int rescoreAllPlatforms(PreferenceProfileDto profile) {
+        return rescoreAllPlatforms(profile, resolveDefaultTrackId());
+    }
+
+    public int rescoreAllPlatforms(PreferenceProfileDto profile, long trackId) {
+        if (profile == null) return 0;
+        long effectiveTrackId = trackId > 0 ? trackId : resolveDefaultTrackId();
+        int total = 0;
+        List<String> platforms = adapterRegistry != null
+                ? adapterRegistry.listAllAdapters().stream().map(PlatformJobAdapter::platform).toList()
+                : List.of(ScoringModels.PLATFORM_BOSS);
+        for (String p : platforms) {
+            total += rescoreAllJobs(p, profile, effectiveTrackId);
+        }
+        return total;
+    }
+
+    public RescoreSummary rescoreBossJobsConsistent(PreferenceProfileDto profile) {
+        return rescoreJobsConsistent(ScoringModels.PLATFORM_BOSS, profile, SYNC_RESCORE_LIMIT, resolveDefaultTrackId());
+    }
+
+    public RescoreSummary rescoreBossJobsConsistent(PreferenceProfileDto profile, int syncLimit) {
+        return rescoreJobsConsistent(ScoringModels.PLATFORM_BOSS, profile, syncLimit, resolveDefaultTrackId());
+    }
+
+    public RescoreSummary rescoreJobsConsistent(String platform, PreferenceProfileDto profile) {
+        return rescoreJobsConsistent(platform, profile, SYNC_RESCORE_LIMIT, resolveDefaultTrackId());
+    }
+
+    public RescoreSummary rescoreJobsConsistent(String platform, PreferenceProfileDto profile, long trackId) {
+        return rescoreJobsConsistent(platform, profile, SYNC_RESCORE_LIMIT, trackId);
+    }
+
+    public RescoreSummary rescoreJobsConsistent(String platform, PreferenceProfileDto profile, int syncLimit) {
+        return rescoreJobsConsistent(platform, profile, syncLimit, resolveDefaultTrackId());
+    }
+
+    public RescoreSummary rescoreJobsConsistent(String platform, PreferenceProfileDto profile, int syncLimit, long trackId) {
+        if (profile == null || !isCurrentProfile(profile)) return new RescoreSummary(0, 0, 0, false);
+        long effectiveTrackId = trackId > 0 ? trackId : resolveDefaultTrackId();
+        String p = ScoringModels.normalizePlatform(platform);
+        int total = loadTrackScoringViews(p, profile, effectiveTrackId).size();
+        int limit = syncLimit > 0 ? syncLimit : SYNC_RESCORE_LIMIT;
+        if (total <= limit) {
+            int updated = total == 0 ? 0 : rescoreAllJobs(p, profile, effectiveTrackId);
+            return new RescoreSummary(updated, 0, total, false);
+        }
+
+        if (!ScoringModels.PLATFORM_BOSS.equals(p)) {
+            int updated = rescoreAllJobs(p, profile, effectiveTrackId);
+            return new RescoreSummary(updated, 0, total, false);
+        }
+
+        PendingRescore request = new PendingRescore(revisionOf(profile));
+        PendingRescore scheduled = pendingRescores.compute(effectiveTrackId, (id, previous) ->
+                previous != null && previous.revision() >= request.revision() ? previous : request);
+        if (scheduled != request) return new RescoreSummary(0, total, total, true);
+
+        try {
+            rescoreExecutor.submit(() -> {
+                try {
+                    if (pendingRescores.get(effectiveTrackId) == request) rescoreAllJobs(p, profile, effectiveTrackId);
+                } catch (RuntimeException e) {
+                    log.warn("后台预筛重算失败（偏好版本 {}）", request.revision(), e);
+                } finally {
+                    pendingRescores.remove(effectiveTrackId, request);
+                }
+            });
+        } catch (RuntimeException e) {
+            pendingRescores.remove(effectiveTrackId, request);
+            throw e;
+        }
+        return new RescoreSummary(0, total, total, true);
+    }
+
+    private static long revisionOf(PreferenceProfileDto profile) {
+        return profile.getScoringRevision() != null ? profile.getScoringRevision() : 0L;
+    }
+
+    public int rescoreCompanyBossJobs(String companyName, PreferenceProfileDto profile) {
+        return rescoreCompanyJobs(ScoringModels.PLATFORM_BOSS, companyName, profile, resolveDefaultTrackId());
+    }
+
+    public int rescoreCompanyJobs(String platform, String companyName, PreferenceProfileDto profile) {
+        return rescoreCompanyJobs(platform, companyName, profile, resolveDefaultTrackId());
+    }
+
+    public int rescoreCompanyJobs(String platform, String companyName, PreferenceProfileDto profile, long trackId) {
+        if (profile == null || companyName == null || companyName.isBlank()) return 0;
+        long effectiveTrackId = trackId > 0 ? trackId : resolveDefaultTrackId();
+        String p = ScoringModels.normalizePlatform(platform);
+        String companyKey = normalizeCompanyKey(companyName);
+        return runInWriteLockTransaction(() -> {
+            if (!isCurrentProfile(profile)) return 0;
+            List<BossJobDataEntity> jobs = loadTrackScoringViews(p, profile, effectiveTrackId);
+            if (hasIncompatibleSnapshots(jobs, loadPreScreenMap(p, effectiveTrackId), profile)) return 0;
+            List<BossJobDataEntity> peers = jobs.stream()
+                    .filter(job -> companyKey.equals(normalizeCompanyKey(job.getCompanyName())))
+                    .toList();
+            return executePlatformRescoreBatch(p, jobs, peers, profile, effectiveTrackId);
+        });
+    }
+
+    public int rescoreMissingPreScreenOnly(PreferenceProfileDto profile) {
+        return rescoreMissingPreScreenOnly(ScoringModels.PLATFORM_BOSS, profile, resolveDefaultTrackId());
+    }
+
+    public int rescoreMissingPreScreenOnly(String platform, PreferenceProfileDto profile) {
+        return rescoreMissingPreScreenOnly(platform, profile, resolveDefaultTrackId());
+    }
+
+    public int rescoreMissingPreScreenOnly(String platform, PreferenceProfileDto profile, long trackId) {
+        if (profile == null) return 0;
+        long effectiveTrackId = trackId > 0 ? trackId : resolveDefaultTrackId();
+        String p = ScoringModels.normalizePlatform(platform);
+        return runInWriteLockTransaction(() -> {
+            if (!isCurrentProfile(profile)) return 0;
+            List<BossJobDataEntity> jobs = loadTrackScoringViews(p, profile, effectiveTrackId);
+            Map<String, JobEvaluationEntity> existing = loadPreScreenMap(p, effectiveTrackId);
+            if (hasIncompatibleSnapshots(jobs, existing, profile)) return 0;
+            List<BossJobDataEntity> missing = jobs.stream()
+                    .filter(job -> {
+                        String key = BossService.buildBossJobKey(job);
+                        return !key.isBlank() && !existing.containsKey(key);
+                    })
+                    .toList();
+            return executePlatformRescoreBatch(p, jobs, missing, profile, effectiveTrackId);
+        });
+    }
+
+    private static boolean hasIncompatibleSnapshots(
+            List<BossJobDataEntity> jobs, Map<String, JobEvaluationEntity> existing, PreferenceProfileDto profile) {
+        for (BossJobDataEntity job : jobs) {
+            JobEvaluationEntity evaluation = existing.get(BossService.buildBossJobKey(job));
+            if (evaluation != null && !isEvaluationCurrent(evaluation, profile)) return true;
+        }
+        return false;
+    }
+
+    private int runInWriteLockTransaction(IntSupplier action) {
+        WRITE_LOCK.lock();
+        try {
+            for (int attempt = 1; ; attempt++) {
+                try {
+                    if (transactionManager == null) return action.getAsInt();
+                    TransactionTemplate transaction = new TransactionTemplate(transactionManager);
+                    return transaction.execute(status -> {
+                        // Acquire the write lock before any reads without touching a real row.
+                        evaluationMapper.update(null, new UpdateWrapper<JobEvaluationEntity>()
+                                .setSql("id = id").apply("1 = 0"));
+                        return action.getAsInt();
+                    });
+                } catch (RuntimeException e) {
+                    if (!isSqliteBusyException(e) || attempt >= MAX_SQLITE_RETRY_ATTEMPTS) throw e;
+                    try {
+                        Thread.sleep(50L * attempt * attempt);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw e;
+                    }
+                }
+            }
+        } finally {
+            WRITE_LOCK.unlock();
+        }
+    }
+
+    private static boolean isSqliteBusyException(Throwable t) {
+        Throwable cur = t;
+        int depth = 0;
+        while (cur != null && depth < 12) {
+            String msg = cur.getMessage();
+            if (msg != null) {
+                String upper = msg.toUpperCase(Locale.ROOT);
+                if (upper.contains("SQLITE_BUSY") || upper.contains("DATABASE IS LOCKED") || upper.contains("DATABASE TABLE IS LOCKED")) {
+                    return true;
+                }
+            }
+            cur = cur.getCause();
+            depth++;
+        }
+        return false;
+    }
+
+    private int executePlatformRescoreBatch(
+            String platform,
+            List<BossJobDataEntity> allJobsForPeerStats,
+            List<BossJobDataEntity> batchJobs,
+            PreferenceProfileDto profile,
+            long trackId
+    ) {
+        if (batchJobs.isEmpty()) return 0;
+        String p = ScoringModels.normalizePlatform(platform);
+
+        Set<String> blackCompanies = loadBlackCompanies(p);
+        Set<String> blackJobs = loadBlackJobs(p);
+        Set<String> blackRecruiters = loadBlackRecruiters(p);
+
+        int demoteDays = profile.getUnseenDemoteDays() != null ? profile.getUnseenDemoteDays() : 14;
+        LocalDateTime now = LocalDateTime.now();
+        Map<String, CompanyPeerStats> peerStatsMap = buildCompanyPeerStats(allJobsForPeerStats, demoteDays, now);
+        Map<String, JobEvaluationEntity> existingByKey = loadPreScreenMap(p, trackId);
+        Map<String, List<JobChangeItemDto>> recentChangesMap = jobChangeLogService != null
+                ? jobChangeLogService.loadRecentChangesByJobKey(p, 14)
+                : Collections.emptyMap();
+
+        int count = 0;
+        for (BossJobDataEntity job : batchJobs) {
+            String jobKey = BossService.buildBossJobKey(job);
+            if (jobKey.isBlank()) continue;
+
+            CompanyPeerStats peer = job.getCompanyName() != null
+                    ? peerStatsMap.get(normalizeCompanyKey(job.getCompanyName()))
+                    : null;
+
+            JobEvaluationEntity computed = evaluateSingleJob(
+                    p, job, profile, blackCompanies, blackJobs, blackRecruiters, peer,
+                    recentChangesMap.getOrDefault(jobKey, Collections.emptyList()), now
+            );
+            computed.setTrackId(trackId);
+
+            JobEvaluationEntity existing = existingByKey.get(jobKey);
+            if (existing == null) {
+                computed.setCreatedAt(now);
+                evaluationMapper.insert(computed);
+            } else {
+                computed.setId(existing.getId());
+                computed.setCreatedAt(existing.getCreatedAt());
+                evaluationMapper.updateById(computed);
+            }
+            count++;
+        }
+        return count;
+    }
+
+    private Map<String, JobEvaluationEntity> loadPreScreenMap(String platform, long trackId) {
+        QueryWrapper<JobEvaluationEntity> qw = new QueryWrapper<>();
+        qw.eq("platform", ScoringModels.normalizePlatform(platform))
+                .eq("eval_stage", ScoringModels.STAGE_PRE_SCREEN)
+                .eq("track_id", trackId);
+        Map<String, JobEvaluationEntity> existingByKey = new HashMap<>();
+        for (JobEvaluationEntity e : evaluationMapper.selectList(qw)) {
+            if (e.getJobKey() != null) {
+                existingByKey.put(e.getJobKey(), e);
+            }
+        }
+        return existingByKey;
+    }
+
+    /**
+     * 纯本地评估单条 Boss 岗位（无副作用，可直接供单元测试调用）。
+     */
+    public JobEvaluationEntity evaluateSingleBossJob(
+            BossJobDataEntity job,
+            PreferenceProfileDto profile,
+            Set<String> blackCompanies,
+            Set<String> blackJobs,
+            Set<String> blackRecruiters,
+            CompanyPeerStats peerStats,
+            LocalDateTime now
+    ) {
+        return evaluateSingleJob(ScoringModels.PLATFORM_BOSS, job, profile, blackCompanies, blackJobs, blackRecruiters, peerStats, Collections.emptyList(), now);
+    }
+
+    public JobEvaluationEntity evaluateSingleBossJob(
+            BossJobDataEntity job,
+            PreferenceProfileDto profile,
+            Set<String> blackCompanies,
+            Set<String> blackJobs,
+            Set<String> blackRecruiters,
+            CompanyPeerStats peerStats,
+            List<JobChangeItemDto> recentChanges,
+            LocalDateTime now
+    ) {
+        return evaluateSingleJob(ScoringModels.PLATFORM_BOSS, job, profile, blackCompanies, blackJobs, blackRecruiters, peerStats, recentChanges, now);
+    }
+
+    public JobEvaluationEntity evaluateSingleJob(
+            String platform,
+            BossJobDataEntity job,
+            PreferenceProfileDto profile,
+            Set<String> blackCompanies,
+            Set<String> blackJobs,
+            Set<String> blackRecruiters,
+            CompanyPeerStats peerStats,
+            List<JobChangeItemDto> recentChanges,
+            LocalDateTime now
+    ) {
+        String normPlatform = ScoringModels.normalizePlatform(platform);
+        String jobKey = BossService.buildBossJobKey(job);
+        List<String> labels = parseStringList(job.getJobLabels());
+        BossService.SalaryInfo salaryInfo = BossService.parseSalary(job.getSalary());
+
+        // 1. 硬红线判定
+        List<String> vetoReasons = evaluateHardVetos(job, salaryInfo, profile, blackCompanies, blackJobs, blackRecruiters);
+        boolean vetoTriggered = !vetoReasons.isEmpty();
+
+        // 2. 10 维本地打分（无依据诚实标 UNKNOWN）
+        Map<String, DimensionScore> dims = new LinkedHashMap<>();
+        List<String> reasons = new ArrayList<>();
+
+        DimensionScore dRole = scoreRoleSkillFit(job, labels, profile, reasons);
+        DimensionScore dGrowth = scorePersonalGrowthFit(job, profile, reasons);
+        DimensionScore dSalary = scoreSalaryFit(job, salaryInfo, profile, reasons);
+        DimensionScore dLoc = scoreLocationFit(job, profile, reasons);
+        DimensionScore dWelfare = scoreWelfareFit(job, labels, reasons);
+        DimensionScore dFreshness = scoreJobFreshness(job, recentChanges, now, reasons);
+        DimensionScore dCore = scoreRoleCoreness(job, salaryInfo, peerStats, reasons);
+        DimensionScore dStability = scoreCompanyStability(job, profile, reasons);
+        DimensionScore dFunding = unknownDimension(
+                ScoringModels.DIM_PROJECT_FUNDING,
+                "本地数据无法核实部门预算与项目资金，待 AI 深度查证"
+        );
+        DimensionScore dIndustry = unknownDimension(
+                ScoringModels.DIM_INDUSTRY_OUTLOOK,
+                "行业中长期景气度需结合最新行业报告，待 AI 深度查证"
+        );
+
+        dims.put(dRole.getKey(), dRole);
+        dims.put(dGrowth.getKey(), dGrowth);
+        dims.put(dSalary.getKey(), dSalary);
+        dims.put(dLoc.getKey(), dLoc);
+        dims.put(dWelfare.getKey(), dWelfare);
+        dims.put(dCore.getKey(), dCore);
+        dims.put(dStability.getKey(), dStability);
+        dims.put(dFreshness.getKey(), dFreshness);
+        dims.put(dFunding.getKey(), dFunding);
+        dims.put(dIndustry.getKey(), dIndustry);
+
+        // 3. 独立风险惩罚（与维度内部扣分严格互斥，杜绝双重扣分）
+        List<String> riskNotes = new ArrayList<>();
+        double riskPenalty = evaluateIndependentRiskPenalty(job, profile, now, riskNotes);
+
+        // 4. 聚合总分与互斥等级
+        ScoreAggregationResult agg = ScoringAggregator.aggregate(
+                dims, profile.getWeights(), riskPenalty, vetoTriggered, vetoReasons, ScoringModels.STAGE_PRE_SCREEN
+        );
+
+        // 整理精简推荐理由（最多 4 条展示在列表首屏）
+        List<String> topReasons = new ArrayList<>();
+        if (vetoTriggered) {
+            topReasons.add("红线：" + vetoReasons.get(0));
+        }
+        for (String r : reasons) {
+            if (topReasons.size() >= 3) break;
+            topReasons.add(r);
+        }
+        if (!riskNotes.isEmpty() && topReasons.size() < 4) {
+            topReasons.add("风险：" + riskNotes.get(0));
+        }
+
+        JobEvaluationEntity entity = new JobEvaluationEntity();
+        entity.setPlatform(normPlatform);
+        entity.setSourceRowId(job.getId());
+        entity.setJobKey(jobKey);
+        entity.setTrackId(com.zeqi.application.scoring.dto.JobTrackModels.DEFAULT_TRACK_ID);
+        entity.setCompanyName(job.getCompanyName());
+        entity.setEvalStage(ScoringModels.STAGE_PRE_SCREEN);
+        entity.setTotalScore(agg.getTotalScore());
+        entity.setSubjectiveScore(agg.getSubjectiveScore());
+        entity.setObjectiveScore(agg.getObjectiveScore());
+        entity.setRiskPenalty(agg.getRiskPenalty());
+        entity.setGrade(agg.getGrade());
+        entity.setQuadrantLabel(agg.getQuadrantLabel());
+        entity.setVetoTriggered(vetoTriggered ? 1 : 0);
+        entity.setVetoReasonsJson(toJson(vetoReasons));
+        entity.setCoverageRatio(agg.getCoverageRatio());
+        entity.setOverallConfidence(agg.getOverallConfidence());
+        entity.setRecommendReasonsJson(toJson(topReasons));
+        entity.setDimensionScoresJson(toJson(dims));
+        entity.setRedFlagsJson(toJson(riskNotes));
+        entity.setProfileInputHash(profile.getProfileInputHash());
+        entity.setScoringRevision(profile.getScoringRevision());
+        entity.setStaleFlag(0);
+        entity.setPromptVersion(PRE_SCREEN_VERSION);
+        entity.setAnalyzedAt(now);
+        entity.setUpdatedAt(now);
+        return entity;
+    }
+
+    public static Map<String, CompanyPeerStats> buildCompanyPeerStats(List<BossJobDataEntity> jobs) {
+        return buildCompanyPeerStats(jobs, 14, LocalDateTime.now());
+    }
+
+    /**
+     * 统计同社近期有效在招岗位（排除平台确认关闭、用户忽略及超过沉降窗口未见的旧岗）。
+     */
+    public static Map<String, CompanyPeerStats> buildCompanyPeerStats(
+            List<BossJobDataEntity> jobs,
+            int unseenDemoteDays,
+            LocalDateTime now
+    ) {
+        Map<String, List<BossJobDataEntity>> grouped = new HashMap<>();
+        LocalDateTime cutoff = (now != null) ? now.minusDays(Math.max(1, unseenDemoteDays)) : null;
+        for (BossJobDataEntity j : jobs) {
+            if (j.getCompanyName() == null || j.getCompanyName().isBlank()) continue;
+            if (BossService.isPlatformClosed(j) || BossService.isUserIgnored(j)) continue;
+            LocalDateTime recencyRef = j.getLastSeenAt() != null ? j.getLastSeenAt() : j.getCreatedAt();
+            if (cutoff != null && recencyRef != null && recencyRef.isBefore(cutoff)) continue;
+            grouped.computeIfAbsent(normalizeCompanyKey(j.getCompanyName()), k -> new ArrayList<>()).add(j);
+        }
+        Map<String, CompanyPeerStats> res = new HashMap<>();
+        for (Map.Entry<String, List<BossJobDataEntity>> entry : grouped.entrySet()) {
+            List<Double> medians = new ArrayList<>();
+            for (BossJobDataEntity j : entry.getValue()) {
+                BossService.SalaryInfo info = BossService.parseSalary(j.getSalary());
+                if (info != null && info.medianK != null) {
+                    medians.add(info.medianK);
+                }
+            }
+            Collections.sort(medians);
+            res.put(entry.getKey(), new CompanyPeerStats(entry.getValue().size(), medians));
+        }
+        return res;
+    }
+
+    public static String normalizeCompanyKey(String companyName) {
+        if (companyName == null) return "";
+        return companyName.trim().toLowerCase(Locale.ROOT)
+                .replaceAll("[\\s·•・()（）]", "");
+    }
+
+    // ==================== 硬红线判定 ====================
+
+    private List<String> evaluateHardVetos(
+            BossJobDataEntity job,
+            BossService.SalaryInfo salaryInfo,
+            PreferenceProfileDto profile,
+            Set<String> blackCompanies,
+            Set<String> blackJobs,
+            Set<String> blackRecruiters
+    ) {
+        List<String> reasons = new ArrayList<>();
+        HardVetoRules rules = profile.getHardVetoRules() != null ? profile.getHardVetoRules() : new HardVetoRules();
+
+        String company = safe(job.getCompanyName());
+        String jobName = safe(job.getJobName());
+        String hrPos = safe(job.getHrPosition());
+        String jd = safe(job.getJobDescription());
+
+        if (rules.isVetoBlacklist()) {
+            if (containsAny(company, blackCompanies)) reasons.add("命中公司黑名单");
+            if (containsAny(jobName, blackJobs)) reasons.add("命中职位黑名单");
+            if (containsAny(hrPos, blackRecruiters)) reasons.add("命中招聘者黑名单");
+        }
+        if (rules.isVetoOutsource()) {
+            if (hasPositiveOutsourceSignal(company, jobName, jd)) {
+                reasons.add("命中外包/驻场红线");
+            }
+        }
+        if (rules.isVetoHeadhunter()) {
+            if (hrPos.contains("猎头") || hrPos.contains("獵頭")) {
+                reasons.add("命中猎头代招红线");
+            }
+        }
+        if (rules.isVetoBelowFloorSalary() && profile.getHardFloorSalaryK() != null && profile.getHardFloorSalaryK() > 0) {
+            if (salaryInfo != null && salaryInfo.maxK != null && salaryInfo.maxK < profile.getHardFloorSalaryK()) {
+                reasons.add("薪资上限(" + salaryInfo.maxK + "K)低于底薪红线(" + profile.getHardFloorSalaryK() + "K)");
+            }
+        }
+        if (rules.isVetoSingleRest()) {
+            if (containsPositiveTerm(jd, "单休")) {
+                reasons.add("明确单休");
+            }
+        }
+        return reasons;
+    }
+
+    /**
+     * 外包/驻场硬红线判定：
+     * 1. 排除否定句式（非外包、无需驻场、不要求驻场、非劳务派遣等）；
+     * 2. 排除甲方管理/对接外包供应商等非本岗位用工方式描述（如「甲方直招，负责管理外包供应商」「对接外包团队」）；
+     * 3. 仅当确切描述本岗位用工性质为外包/驻场/劳务派遣/人力外派时触发硬红线。
+     */
+    public static boolean hasPositiveOutsourceSignal(String company, String jobName, String jd) {
+        String[] terms = { "外包", "驻场", "劳务派遣", "人力外派" };
+        String safeCompany = safe(company);
+        if (!safeCompany.isBlank()) {
+            for (String term : terms) {
+                if (containsPositiveTerm(safeCompany, term)) {
+                    return true;
+                }
+            }
+        }
+        String safeTitle = safe(jobName);
+        if (!safeTitle.isBlank()) {
+            for (String term : terms) {
+                if (containsDirectEmploymentOutsource(safeTitle, term)) {
+                    return true;
+                }
+            }
+        }
+        String safeJd = safe(jd);
+        if (!safeJd.isBlank()) {
+            for (String term : terms) {
+                if (containsDirectEmploymentOutsource(safeJd, term)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsDirectEmploymentOutsource(String text, String term) {
+        if (text == null || text.isBlank() || term == null || term.isBlank()) return false;
+        String lower = text.toLowerCase(Locale.ROOT);
+        String target = term.trim().toLowerCase(Locale.ROOT);
+        int idx = lower.indexOf(target);
+        while (idx >= 0) {
+            if (!isPrecededByNegation(lower, idx)
+                    && !isVendorManagementContext(lower, idx, idx + target.length())) {
+                return true;
+            }
+            idx = lower.indexOf(target, idx + target.length());
+        }
+        return false;
+    }
+
+    private static boolean isVendorManagementContext(String lower, int matchStart, int matchEnd) {
+        // 检查词后紧跟的供应商/管理名词（如：外包供应商、外包厂商、外包服务商、外包管理）
+        String suffix = lower.substring(matchEnd, Math.min(lower.length(), matchEnd + 6));
+        for (String noun : VENDOR_NOUNS) {
+            if (suffix.startsWith(noun)) {
+                return true;
+            }
+        }
+        // 检查同一分句内词前紧邻的甲方管理/协同动词（如：管理外包团队、对接外包、配合驻场客户、与外包团队协同）
+        int windowStart = Math.max(0, matchStart - 10);
+        String prefix = lower.substring(windowStart, matchStart);
+        int sepIdx = Math.max(
+                Math.max(prefix.lastIndexOf('，'), prefix.lastIndexOf(',')),
+                Math.max(Math.max(prefix.lastIndexOf('。'), prefix.lastIndexOf('；')),
+                        Math.max(prefix.lastIndexOf(';'), prefix.lastIndexOf('\n')))
+        );
+        if (sepIdx >= 0) {
+            prefix = prefix.substring(sepIdx + 1);
+        }
+        for (String verb : VENDOR_MANAGEMENT_VERBS) {
+            if (prefix.contains(verb)) {
+                return true;
+            }
+        }
+        if ((prefix.endsWith("与") || prefix.endsWith("和") || prefix.endsWith("对"))
+                && (suffix.startsWith("团队") || suffix.startsWith("人员") || suffix.startsWith("开发"))) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * 判断文本中是否存在未被否定词修饰的关键词出现（如“非外包/无需驻场/无单休/不出差”返回 false）。
+     */
+    public static boolean containsPositiveTerm(String text, String term) {
+        if (text == null || text.isBlank() || term == null || term.isBlank()) return false;
+        String lower = text.toLowerCase(Locale.ROOT);
+        String target = term.trim().toLowerCase(Locale.ROOT);
+        int idx = lower.indexOf(target);
+        while (idx >= 0) {
+            if (!isPrecededByNegation(lower, idx)) {
+                return true;
+            }
+            idx = lower.indexOf(target, idx + target.length());
+        }
+        return false;
+    }
+
+    private static boolean isPrecededByNegation(String text, int matchStart) {
+        if (matchStart <= 0) return false;
+        int windowStart = Math.max(0, matchStart - 8);
+        String prefix = text.substring(windowStart, matchStart);
+        // 若前置窗口内有句号/分号/逗号/换行等分句边界，仅保留当前短语
+        int sepIdx = Math.max(
+                Math.max(prefix.lastIndexOf('，'), prefix.lastIndexOf(',')),
+                Math.max(Math.max(prefix.lastIndexOf('。'), prefix.lastIndexOf('；')),
+                        Math.max(prefix.lastIndexOf(';'), prefix.lastIndexOf('\n')))
+        );
+        if (sepIdx >= 0) {
+            prefix = prefix.substring(sepIdx + 1);
+        }
+        String trimmed = prefix.replaceAll("[\\s:：/、\"'“”‘’()（）\\[\\]【】]+$", "");
+        if (trimmed.endsWith("不得不")) {
+            return false;
+        }
+        for (String neg : NEGATION_PREFIXES) {
+            if (trimmed.endsWith(neg) || trimmed.contains(neg + "属") || trimmed.contains(neg + "任何")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 技能/岗位词匹配：
+     * - 含 ASCII 字母数字的词（如 Java / Go / AI / C++ / RAG）使用 ASCII 词边界，
+     *   避免 Java 误命中 JavaScript、AI 误命中 email/detail、Go 误命中 good/golang，
+     *   同时允许紧邻中文字符（如「精通Java开发」「AI应用开发」）。
+     * - 纯中文词使用精确子串匹配。
+     */
+    public static boolean matchesTerm(String haystackLower, String rawTerm) {
+        if (haystackLower == null || haystackLower.isBlank() || rawTerm == null || rawTerm.isBlank()) return false;
+        String term = rawTerm.trim().toLowerCase(Locale.ROOT);
+        boolean startsAscii = isAsciiAlphaNum(term.charAt(0));
+        boolean endsAscii = isAsciiAlphaNum(term.charAt(term.length() - 1));
+        boolean endsPlusOrHash = term.endsWith("+") || term.endsWith("#");
+        if (!startsAscii && !endsAscii && !endsPlusOrHash) {
+            return haystackLower.contains(term);
+        }
+        Pattern pat = TERM_PATTERN_CACHE.computeIfAbsent(term, t -> {
+            String left = isAsciiAlphaNum(t.charAt(0)) ? "(?<![a-z0-9])" : "";
+            char last = t.charAt(t.length() - 1);
+            String right = (isAsciiAlphaNum(last) || last == '+' || last == '#') ? "(?![a-z0-9+#])" : "";
+            return Pattern.compile(left + Pattern.quote(t) + right);
+        });
+        return pat.matcher(haystackLower).find();
+    }
+
+    private static boolean isAsciiAlphaNum(char ch) {
+        return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
+    }
+
+    // ==================== 9 维本地规则打分 ====================
+
+    private DimensionScore scoreRoleSkillFit(
+            BossJobDataEntity job,
+            List<String> labels,
+            PreferenceProfileDto profile,
+            List<String> topReasons
+    ) {
+        List<String> targetRoles = profile.getTargetRoles() != null ? profile.getTargetRoles() : Collections.emptyList();
+        List<String> coreSkills = profile.getCoreSkills() != null ? profile.getCoreSkills() : Collections.emptyList();
+        List<String> bonusSkills = profile.getBonusSkills() != null ? profile.getBonusSkills() : Collections.emptyList();
+
+        String titleLower = safe(job.getJobName()).toLowerCase(Locale.ROOT);
+        String bodyLower = (safe(job.getJobName()) + " " + safe(job.getJobDescription()) + " " + String.join(" ", labels))
+                .toLowerCase(Locale.ROOT);
+
+        if (targetRoles.isEmpty() && coreSkills.isEmpty() && bodyLower.isBlank()) {
+            return unknownDimension(ScoringModels.DIM_ROLE_SKILL_FIT, "尚未填写目标岗位或核心技能，无法计算技能匹配度");
+        }
+
+        double score = 30.0;
+        List<String> notes = new ArrayList<>();
+
+        // 1. 目标岗位方向匹配（最多 +32 分，ASCII 词采用边界匹配防子串误命中）
+        if (!targetRoles.isEmpty()) {
+            int roleHits = 0;
+            for (String role : targetRoles) {
+                if (matchesTerm(titleLower, role)) {
+                    roleHits += 2;
+                } else if (matchesTerm(bodyLower, role)) {
+                    roleHits += 1;
+                }
+            }
+            double rolePts = Math.min(32.0, roleHits * 16.0);
+            score += rolePts;
+            if (roleHits >= 2) notes.add("标题直中目标方向");
+            else if (roleHits == 1) notes.add("JD关联目标方向");
+        } else {
+            score += 16.0;
+        }
+
+        // 2. 核心技能命中率（最多 +32 分，避免 Java 命中 JavaScript / AI 命中 email 等）
+        if (!coreSkills.isEmpty()) {
+            int hit = 0;
+            List<String> hitNames = new ArrayList<>();
+            for (String skill : coreSkills) {
+                if (CrossIndustrySkillCatalog.matchesProfileSkill(bodyLower, skill)) {
+                    hit++;
+                    if (hitNames.size() < 3) hitNames.add(skill);
+                }
+            }
+            double ratio = (double) hit / Math.min(coreSkills.size(), 6);
+            double skillPts = Math.min(32.0, ratio * 32.0);
+            score += skillPts;
+            if (hit > 0) {
+                notes.add("核心技能命中 " + hit + "/" + coreSkills.size() + "(" + String.join("/", hitNames) + ")");
+                topReasons.add("技能命中 " + hit + "/" + coreSkills.size());
+            } else {
+                notes.add("未命中设定核心技能");
+            }
+        } else {
+            score += 14.0;
+        }
+
+        // 3. 加分技能（最多 +6 分）
+        if (!bonusSkills.isEmpty()) {
+            long bHit = bonusSkills.stream().filter(s -> CrossIndustrySkillCatalog.matchesProfileSkill(bodyLower, s)).count();
+            score += Math.min(6.0, bHit * 3.0);
+        }
+
+        // 4. 经验/职级兼容度微调（支持多选职级，命中任一期望职级即加分）
+        List<String> targetLevels = profile.getTargetLevels() != null && !profile.getTargetLevels().isEmpty()
+                ? profile.getTargetLevels()
+                : (profile.getTargetLevel() != null ? List.of(profile.getTargetLevel()) : List.of("SENIOR"));
+        int minAbsDelta = compareExperienceToTargetLevels(job.getExperience(), targetLevels);
+        if (minAbsDelta == 0) {
+            score += 4.0;
+        } else if (minAbsDelta >= 2) {
+            score -= 8.0;
+            notes.add("经验要求(" + safe(job.getExperience()) + ")与期望职级跨度较大");
+        }
+
+        // 5. 参考全局意向行业偏好（命中加分）
+        List<String> prefIndustries = profile.getPreferredIndustries() != null ? profile.getPreferredIndustries() : Collections.emptyList();
+        String jobIndustry = safe(job.getIndustry());
+        if (!prefIndustries.isEmpty() && !jobIndustry.isBlank()) {
+            boolean indHit = prefIndustries.stream().anyMatch(ind ->
+                    jobIndustry.contains(ind) || ind.contains(jobIndustry));
+            if (indHit) {
+                score += 5.0;
+                notes.add("命中意向行业(" + jobIndustry + ")");
+            }
+        }
+
+        // 6. 本人实际学历门槛核查（若岗位要求严格高于本人实际学历，明确扣分并提示门槛风险）
+        int degreeGap = compareJobDegreeToUserDegree(job.getDegree(), profile.getUserDegree());
+        if (degreeGap > 0) {
+            score -= 14.0;
+            notes.add("学历门槛高于本人(" + safe(job.getDegree()) + " > " + safe(profile.getUserDegree()) + ")");
+            topReasons.add("学历门槛风险(要" + safe(job.getDegree()) + ")");
+        }
+
+        double finalScore = ScoringAggregator.round1(ScoringAggregator.clamp(score, 10.0, 100.0));
+        String confidence = !safe(job.getJobDescription()).isBlank() && (!coreSkills.isEmpty() || !targetRoles.isEmpty())
+                ? "HIGH" : "MEDIUM";
+        return scoredDimension(
+                ScoringModels.DIM_ROLE_SKILL_FIT,
+                finalScore,
+                confidence,
+                notes.isEmpty() ? "基础岗位方向匹配" : String.join("；", notes)
+        );
+    }
+
+    private DimensionScore scorePersonalGrowthFit(
+            BossJobDataEntity job,
+            PreferenceProfileDto profile,
+            List<String> topReasons
+    ) {
+        String jd = safe(job.getJobDescription());
+        String title = safe(job.getJobName());
+        if (jd.length() < 20 && title.isBlank()) {
+            return unknownDimension(ScoringModels.DIM_PERSONAL_GROWTH_FIT, "岗位描述信息过少，暂无法判断成长空间");
+        }
+        String text = (title + " " + jd).toLowerCase(Locale.ROOT);
+
+        double score = 58.0;
+        List<String> posHits = new ArrayList<>();
+        List<String> negHits = new ArrayList<>();
+
+        String[] positives = {"架构", "从0到1", "0到1", "主导", "技术负责", "高并发", "分布式", "大模型", "llm", "agent", "rag", "自研", "核心系统", "平台化", "带团队", "技术演进"};
+        for (String kw : positives) {
+            if (matchesTerm(text, kw)) {
+                posHits.add(kw);
+                score += 6.0;
+            }
+        }
+        String[] negatives = {"外包", "驻场", "打杂", "纯维护", "简单维护", "客服", "电销"};
+        for (String kw : negatives) {
+            if (containsPositiveTerm(text, kw)) {
+                negHits.add(kw);
+                score -= 14.0;
+            }
+        }
+
+        if (posHits.isEmpty() && negHits.isEmpty()) {
+            return unknownDimension(ScoringModels.DIM_PERSONAL_GROWTH_FIT, "JD 未体现明确技术/职责成长信号，待 AI 深度分析");
+        }
+
+        double finalScore = ScoringAggregator.round1(ScoringAggregator.clamp(score, 15.0, 96.0));
+        if (posHits.size() >= 2 && finalScore >= 76.0) {
+            topReasons.add("成长线索：" + String.join("/", posHits.subList(0, Math.min(2, posHits.size()))));
+        }
+        String reason = (!posHits.isEmpty() ? "正向信号：" + String.join("、", posHits.subList(0, Math.min(4, posHits.size()))) : "")
+                + (!negHits.isEmpty() ? (posHits.isEmpty() ? "" : "；") + "负向信号：" + String.join("、", negHits) : "");
+        return scoredDimension(ScoringModels.DIM_PERSONAL_GROWTH_FIT, finalScore, "MEDIUM", reason);
+    }
+
+    private DimensionScore scoreSalaryFit(
+            BossJobDataEntity job,
+            BossService.SalaryInfo info,
+            PreferenceProfileDto profile,
+            List<String> topReasons
+    ) {
+        if (info == null || info.medianK == null) {
+            return unknownDimension(ScoringModels.DIM_SALARY_FIT, "薪资标注为面议或无法解析");
+        }
+        double minExp = profile.getExpectedSalaryMinK() != null ? profile.getExpectedSalaryMinK() : 15.0;
+        double maxExp = profile.getExpectedSalaryMaxK() != null ? profile.getExpectedSalaryMaxK() : Math.max(minExp + 10.0, 30.0);
+        double floor = profile.getHardFloorSalaryK() != null ? profile.getHardFloorSalaryK() : Math.max(1.0, minExp * 0.8);
+
+        // 折算月均（把 14/15/16 薪折入等价月薪 K）
+        double effectiveMonthlyK = info.medianK * (info.months != null ? info.months : 12) / 12.0;
+        double score;
+        String bandNote;
+
+        if (effectiveMonthlyK >= maxExp) {
+            double excessRatio = Math.min(1.0, (effectiveMonthlyK - maxExp) / Math.max(5.0, maxExp * 0.4));
+            score = 90.0 + excessRatio * 10.0;
+            bandNote = "高于期望上限";
+            topReasons.add("薪资超期望(" + job.getSalary() + ")");
+        } else if (effectiveMonthlyK >= minExp) {
+            double pos = maxExp > minExp ? (effectiveMonthlyK - minExp) / (maxExp - minExp) : 0.5;
+            score = 74.0 + pos * 16.0;
+            bandNote = "落入期望区间";
+            topReasons.add("薪资达标(" + job.getSalary() + ")");
+        } else if (effectiveMonthlyK >= floor) {
+            double pos = minExp > floor ? (effectiveMonthlyK - floor) / (minExp - floor) : 0.5;
+            score = 46.0 + pos * 26.0;
+            bandNote = "略低于期望下限";
+        } else {
+            double ratio = floor > 0 ? effectiveMonthlyK / floor : 0.0;
+            score = 15.0 + Math.min(1.0, ratio) * 28.0;
+            bandNote = "低于底薪预期";
+        }
+
+        // 宽薪资跨度只在本维度内部折价，绝不在 riskPenalty 重复扣分
+        String spreadNote = "";
+        if (info.minK != null && info.maxK != null && info.minK > 0 && ((double) info.maxK / info.minK) >= 1.8) {
+            score -= 8.0;
+            spreadNote = "；薪资跨度偏宽(" + info.minK + "-" + info.maxK + "K)，已折价8分";
+        }
+
+        double finalScore = ScoringAggregator.round1(ScoringAggregator.clamp(score, 10.0, 100.0));
+        String reason = String.format("挂牌 %s（折合月均 %.1fK），%s%s", job.getSalary(), effectiveMonthlyK, bandNote, spreadNote);
+        return scoredDimension(ScoringModels.DIM_SALARY_FIT, finalScore, "HIGH", reason);
+    }
+
+    private DimensionScore scoreLocationFit(
+            BossJobDataEntity job,
+            PreferenceProfileDto profile,
+            List<String> topReasons
+    ) {
+        String loc = safe(job.getLocation());
+        String addr = safe(job.getCompanyAddress());
+        String jd = safe(job.getJobDescription());
+        String homeCity = safe(profile.getHomeCity());
+        List<String> districts = profile.getPreferredDistricts() != null ? profile.getPreferredDistricts() : Collections.emptyList();
+
+        if (loc.isBlank() && addr.isBlank()) {
+            return unknownDimension(ScoringModels.DIM_LOCATION_FIT, "岗位未提供城市与办公地址");
+        }
+
+        String fullLoc = (loc + " " + addr).toLowerCase(Locale.ROOT);
+        String jdLower = jd.toLowerCase(Locale.ROOT);
+        boolean isFullRemote = fullLoc.contains("远程")
+                || containsPositiveTerm(jdLower, "远程办公")
+                || containsPositiveTerm(jdLower, "居家办公")
+                || containsPositiveTerm(jdLower, "全远程")
+                || containsPositiveTerm(jdLower, "纯远程")
+                || matchesTerm(jdLower, "wfh");
+        boolean isHybrid = containsPositiveTerm(jdLower, "混合办公") || matchesTerm(jdLower, "hybrid");
+        boolean onsiteOnly = "ONSITE_ONLY".equals(profile.getRemotePreference());
+
+        double score;
+        List<String> notes = new ArrayList<>();
+
+        if (homeCity.isBlank()) {
+            score = 72.0;
+            notes.add("地点：" + (loc.isBlank() ? addr : loc));
+        } else if (fullLoc.contains(homeCity.toLowerCase(Locale.ROOT))) {
+            score = 74.0;
+            notes.add("同城(" + homeCity + ")");
+        } else if (!onsiteOnly && isFullRemote) {
+            score = 76.0;
+            notes.add("跨城但支持全远程办公");
+        } else if (!onsiteOnly && isHybrid) {
+            score = 42.0;
+            notes.add("跨城且仅支持混合办公（仍需部分到岗）");
+        } else {
+            score = 26.0;
+            notes.add("与常住城市(" + homeCity + ")不一致");
+        }
+
+        String matchedDistrict = null;
+        for (String d : districts) {
+            if (!d.isBlank() && fullLoc.contains(d.toLowerCase(Locale.ROOT))) {
+                matchedDistrict = d;
+                break;
+            }
+        }
+        if (matchedDistrict != null) {
+            score += 20.0;
+            notes.add("命中意向商圈/区(" + matchedDistrict + ")");
+            topReasons.add("商圈匹配(" + matchedDistrict + ")");
+        }
+
+        if (!onsiteOnly && (isFullRemote || isHybrid)) {
+            if ("PREFER_REMOTE".equals(profile.getRemotePreference())) {
+                score += isFullRemote ? 14.0 : 8.0;
+                notes.add(isFullRemote ? "符合远程办公偏好" : "支持混合办公");
+            } else {
+                score += isFullRemote ? 6.0 : 3.0;
+                notes.add(isFullRemote ? "支持远程办公" : "支持混合办公");
+            }
+        }
+
+        double finalScore = ScoringAggregator.round1(ScoringAggregator.clamp(score, 10.0, 100.0));
+        return scoredDimension(ScoringModels.DIM_LOCATION_FIT, finalScore, homeCity.isBlank() ? "LOW" : "HIGH", String.join("；", notes));
+    }
+
+    private DimensionScore scoreWelfareFit(
+            BossJobDataEntity job,
+            List<String> labels,
+            List<String> topReasons
+    ) {
+        String text = (safe(job.getJobDescription()) + " " + String.join(" ", labels)).toLowerCase(Locale.ROOT);
+        if (text.isBlank()) {
+            return unknownDimension(ScoringModels.DIM_WELFARE_FIT, "岗位未披露福利与作息信息");
+        }
+
+        double score = 60.0;
+        List<String> pos = new ArrayList<>();
+        List<String> neg = new ArrayList<>();
+
+        if (text.contains("双休") || text.contains("周末双休")) { score += 16; pos.add("双休"); }
+        if (text.contains("全额公积金") || text.contains("六险一金") || text.contains("六险二金")) { score += 14; pos.add("高标准五险一金"); }
+        else if (text.contains("五险一金")) { score += 8; pos.add("五险一金"); }
+        if (text.contains("弹性")) { score += 8; pos.add("弹性工时"); }
+        if (text.contains("年终奖") || text.contains("股票") || text.contains("期权")) { score += 6; pos.add("年终/激励"); }
+        if (text.contains("餐补") || text.contains("房补") || text.contains("交通补") || text.contains("免费三餐")) { score += 6; pos.add("生活补贴"); }
+        if (text.contains("带薪年假") || text.contains("补充医疗") || text.contains("定期体检")) { score += 5; pos.add("年假/体检"); }
+
+        // 大小周/单休/高压加班只在本维度内扣分，绝不在 riskPenalty 重复扣分
+        if (containsPositiveTerm(text, "大小周")) { score -= 20; neg.add("大小周"); }
+        if (containsPositiveTerm(text, "单休")) { score -= 35; neg.add("单休"); }
+        if (containsPositiveTerm(text, "996") || containsPositiveTerm(text, "高强度加班") || containsPositiveTerm(text, "接受加班")) { score -= 18; neg.add("加班强度信号"); }
+
+        if (pos.isEmpty() && neg.isEmpty()) {
+            return unknownDimension(ScoringModels.DIM_WELFARE_FIT, "JD 及标签未提及作息与福利细节");
+        }
+
+        double finalScore = ScoringAggregator.round1(ScoringAggregator.clamp(score, 10.0, 98.0));
+        if (pos.size() >= 2 && neg.isEmpty()) {
+            topReasons.add("福利：" + String.join("/", pos.subList(0, Math.min(2, pos.size()))));
+        }
+        String reason = (!pos.isEmpty() ? "亮点：" + String.join("、", pos) : "")
+                + (!neg.isEmpty() ? (pos.isEmpty() ? "" : "；") + "扣分：" + String.join("、", neg) : "");
+        return scoredDimension(ScoringModels.DIM_WELFARE_FIT, finalScore, "MEDIUM", reason);
+    }
+
+    /**
+     * 第 10 维：岗位新鲜度与活跃度（A 轴主观匹配，支持 0–10 星权重自由调节）。
+     * 综合真实空置挂牌天数、HR 活跃度走势与近 14 天复扫异动（涨薪/放宽门槛/重启/降薪）给出本地确定性评分。
+     */
+    private DimensionScore scoreJobFreshness(
+            BossJobDataEntity job,
+            List<JobChangeItemDto> recentChanges,
+            LocalDateTime now,
+            List<String> topReasons
+    ) {
+        if (BossService.isPlatformClosed(job)) {
+            return scoredDimension(ScoringModels.DIM_JOB_FRESHNESS, 10.0, "HIGH", "岗位已停止招聘 / 招满归档");
+        }
+        LocalDateTime refNow = now != null ? now : LocalDateTime.now();
+        String hrActive = BossService.recentHrStatus(job, refNow);
+        int hrRank = JobChangeLogService.hrHeatRank(hrActive);
+        boolean veryActiveHr = hrRank >= 4;
+        boolean warmHr = hrRank >= 3;
+        boolean coldHr = hrRank == 0 || hrRank == 1;
+
+        boolean hasMultiObservation = job.getFirstSeenAt() != null && job.getLastSeenAt() != null;
+        LocalDateTime discovered = job.getFirstSeenAt() != null ? job.getFirstSeenAt() : job.getCreatedAt();
+        Long spanDays = discovered != null ? Math.max(1L, Duration.between(discovered, refNow).toDays() + 1L) : null;
+        long observedDays = hasMultiObservation
+                ? Duration.between(job.getFirstSeenAt(), job.getLastSeenAt()).toDays() + 1L : 0L;
+
+        if (spanDays == null && hrRank < 0 && (recentChanges == null || recentChanges.isEmpty())) {
+            return unknownDimension(ScoringModels.DIM_JOB_FRESHNESS, "缺少发现时间与 HR 活跃度信息");
+        }
+
+        List<String> notes = new ArrayList<>();
+        double score = 72.0;
+        boolean isBaseline = BossService.isBaselineJob(job);
+        boolean platformFresh = BossService.isPlatformMarkedFresh(job);
+
+        if (spanDays != null) {
+            if (spanDays <= 3) {
+                if (!isBaseline) {
+                    score = 90.0;
+                    notes.add("增量新发现(" + spanDays + "天)");
+                } else if (platformFresh) {
+                    score = 88.0;
+                    notes.add("平台标「最新」(追踪" + spanDays + "天)");
+                } else {
+                    score = 72.0;
+                    notes.add("建库基线(已追踪" + spanDays + "天，原发布日未知)");
+                }
+            } else if (spanDays <= 7) {
+                if (!isBaseline) {
+                    score = 82.0;
+                    notes.add("近期新岗(" + spanDays + "天)");
+                } else if (platformFresh) {
+                    score = 82.0;
+                    notes.add("平台标「最新」(追踪" + spanDays + "天)");
+                } else {
+                    score = 72.0;
+                    notes.add("建库基线(已追踪" + spanDays + "天，原发布日未知)");
+                }
+            } else if (spanDays <= 14) {
+                score = 72.0;
+                notes.add("常规在招(" + spanDays + "天)");
+            } else if (observedDays < 30) {
+                score = veryActiveHr ? 65.0 : 58.0;
+                notes.add("发现距今" + spanDays + "天");
+            } else {
+                // 长期空置≥30天：区分「HR仍活跃（可能高门槛难招）」与「HR偏冷（疑似僵尸岗）」
+                if (warmHr) {
+                    score = 52.0;
+                    notes.add("长挂" + spanDays + "天但HR仍活跃(待甄别)");
+                } else if (coldHr) {
+                    score = 26.0;
+                    notes.add("持续观测" + observedDays + "天且HR偏冷(疑似僵尸)");
+                } else {
+                    score = 58.0;
+                    notes.add("持续观测" + observedDays + "天，当前 HR 活跃度待确认");
+                }
+            }
+        }
+
+        // HR 活跃度修正
+        if (hrRank == 4) {
+            score += 8.0;
+            notes.add("HR" + hrActive);
+        } else if (hrRank == 3) {
+            score += 3.0;
+            notes.add("HR" + hrActive);
+        } else if (hrRank == 1) {
+            score -= 12.0;
+            notes.add("HR活跃偏低(" + hrActive + ")");
+        } else if (hrRank == 0) {
+            score -= 24.0;
+            notes.add("HR长期不活跃(" + hrActive + ")");
+        }
+
+        // 近期复扫异动修正（涨薪/放宽门槛/重启代表诚意与急招，降薪代表预算收缩）
+        if (recentChanges != null && !recentChanges.isEmpty()) {
+            Set<String> seenTypes = new LinkedHashSet<>();
+            for (JobChangeItemDto ch : recentChanges) {
+                if (ch == null || ch.getChangeType() == null || !seenTypes.add(ch.getChangeType())) continue;
+                switch (ch.getChangeType()) {
+                    case JobChangeLogService.TYPE_SALARY_UP -> {
+                        score += 12.0;
+                        notes.add("复扫捕获涨薪↑");
+                        topReasons.add("近期涨薪↑");
+                    }
+                    case JobChangeLogService.TYPE_REQ_RELAXED -> {
+                        score += 10.0;
+                        notes.add("复扫捕获门槛放宽");
+                        topReasons.add("门槛放宽");
+                    }
+                    case JobChangeLogService.TYPE_REOPENED -> {
+                        score += 8.0;
+                        notes.add("停招/沉寂后重启");
+                        topReasons.add("重启急招");
+                    }
+                    case JobChangeLogService.TYPE_HR_WARMED -> {
+                        score += 5.0;
+                        notes.add("HR近期升温");
+                    }
+                    case JobChangeLogService.TYPE_SALARY_DOWN -> {
+                        score -= 15.0;
+                        notes.add("复扫捕获降薪↓");
+                    }
+                    case JobChangeLogService.TYPE_HR_COOLED -> {
+                        score -= 8.0;
+                        notes.add("HR近期转冷");
+                    }
+                    default -> {}
+                }
+            }
+        }
+
+        double finalScore = ScoringAggregator.round1(ScoringAggregator.clamp(score, 10.0, 98.0));
+        if (finalScore >= 90.0 && spanDays != null && spanDays <= 7 && veryActiveHr && !coldHr && (!isBaseline || platformFresh)) {
+            topReasons.add("新出热岗");
+        }
+        String confidence = (isBaseline && !platformFresh && (spanDays == null || spanDays <= 7))
+                ? "MEDIUM"
+                : (hasMultiObservation && hrRank >= 0 ? "HIGH" : "MEDIUM");
+        return scoredDimension(ScoringModels.DIM_JOB_FRESHNESS, finalScore, confidence,
+                notes.isEmpty() ? "综合挂牌时长与 HR 活跃度评估" : String.join("；", notes));
+    }
+
+    private DimensionScore scoreRoleCoreness(
+            BossJobDataEntity job,
+            BossService.SalaryInfo salaryInfo,
+            CompanyPeerStats peerStats,
+            List<String> topReasons
+    ) {
+        String hrPos = safe(job.getHrPosition());
+        String text = (safe(job.getJobName()) + " " + safe(job.getJobDescription())).toLowerCase(Locale.ROOT);
+
+        double score = 56.0;
+        int signalCount = 0;
+        List<String> notes = new ArrayList<>();
+
+        if (hrPos.contains("CTO") || hrPos.contains("VP") || hrPos.contains("总监") || hrPos.contains("创始人")
+                || hrPos.contains("CEO") || hrPos.contains("首席") || hrPos.contains("负责人") || hrPos.contains("架构师")) {
+            score += 20;
+            signalCount++;
+            notes.add("业务/技术负责人直招(" + hrPos + ")");
+            topReasons.add("负责人直招");
+        } else if (hrPos.contains("经理") || hrPos.contains("主管") || hrPos.contains("组长") || hrPos.toLowerCase(Locale.ROOT).contains("lead")) {
+            score += 10;
+            signalCount++;
+            notes.add("团队管理层直招(" + hrPos + ")");
+        }
+
+        Double percentile = (peerStats != null && salaryInfo != null) ? peerStats.salaryPercentile(salaryInfo.medianK) : null;
+        if (percentile != null) {
+            signalCount++;
+            if (percentile >= 0.7) {
+                score += 14;
+                notes.add("薪资居同社在招岗前30%(共" + peerStats.activeCount() + "岗)");
+            } else if (percentile <= 0.25) {
+                score -= 10;
+                notes.add("薪资居同社在招岗后25%(共" + peerStats.activeCount() + "岗)");
+            } else {
+                notes.add("薪资居同社中位(共" + peerStats.activeCount() + "岗)");
+            }
+        }
+
+        if (text.contains("核心业务") || text.contains("核心团队") || text.contains("主力产品") || text.contains("主航道") || text.contains("商业化")) {
+            score += 10;
+            signalCount++;
+            notes.add("JD提及核心业务/商业化");
+        }
+        if (containsPositiveTerm(text, "外包") || containsPositiveTerm(text, "驻场")
+                || containsPositiveTerm(text, "劳务派遣") || containsPositiveTerm(text, "临时支持")) {
+            score -= 26;
+            signalCount++;
+            notes.add("存在外包/边缘支撑表述");
+        }
+
+        if (signalCount == 0) {
+            return unknownDimension(ScoringModels.DIM_ROLE_CORENESS, "本地暂无直招职级或同社对比信号，待 AI 深度查证");
+        }
+
+        double finalScore = ScoringAggregator.round1(ScoringAggregator.clamp(score, 15.0, 95.0));
+        String confidence = signalCount >= 2 ? "MEDIUM" : "LOW";
+        return scoredDimension(ScoringModels.DIM_ROLE_CORENESS, finalScore, confidence, String.join("；", notes));
+    }
+
+    private DimensionScore scoreCompanyStability(BossJobDataEntity job, PreferenceProfileDto profile, List<String> topReasons) {
+        String stage = safe(job.getFinancingStage());
+        String scale = safe(job.getCompanyScale());
+        if (stage.isBlank() && scale.isBlank()) {
+            return unknownDimension(ScoringModels.DIM_COMPANY_STABILITY, "缺少公司融资阶段与规模信息");
+        }
+
+        double score = 58.0;
+        if (stage.contains("已上市")) score = 84.0;
+        else if (stage.contains("D轮") || stage.contains("以上")) score = 78.0;
+        else if (stage.contains("C轮")) score = 72.0;
+        else if (stage.contains("不需要融资")) score = (scale.contains("1000") || scale.contains("10000")) ? 80.0 : 68.0;
+        else if (stage.contains("B轮")) score = 65.0;
+        else if (stage.contains("A轮")) score = 56.0;
+        else if (stage.contains("天使")) score = 46.0;
+        else if (stage.contains("未融资")) score = 48.0;
+
+        if (scale.contains("10000")) score += 8.0;
+        else if (scale.contains("1000-9999")) score += 5.0;
+        else if (scale.contains("500-999")) score += 2.0;
+        else if (scale.contains("0-20")) score -= 10.0;
+
+        // 参考全局偏好中勾选的公司规模/融资阶段
+        List<String> prefNotes = new ArrayList<>();
+        if (profile != null && profile.getPreferredScales() != null && !profile.getPreferredScales().isEmpty() && !scale.isBlank()) {
+            if (profile.getPreferredScales().stream().anyMatch(s -> scale.contains(s) || s.contains(scale))) {
+                score += 3.0;
+                prefNotes.add("符合偏好规模");
+            }
+        }
+        if (profile != null && profile.getPreferredStages() != null && !profile.getPreferredStages().isEmpty() && !stage.isBlank()) {
+            if (profile.getPreferredStages().stream().anyMatch(s -> stage.contains(s) || s.contains(stage))) {
+                score += 3.0;
+                prefNotes.add("符合偏好融资");
+            }
+        }
+
+        double finalScore = ScoringAggregator.round1(ScoringAggregator.clamp(score, 20.0, 92.0));
+        if (finalScore >= 82.0) {
+            topReasons.add((stage.isBlank() ? "" : stage) + (scale.isBlank() ? "" : "·" + scale));
+        }
+        String suffix = prefNotes.isEmpty() ? "" : "；" + String.join("、", prefNotes);
+        String reason = String.format("基于基础资料(%s / %s)%s，尚未联网核查财报与舆情",
+                stage.isBlank() ? "融资未知" : stage,
+                scale.isBlank() ? "规模未知" : scale,
+                suffix);
+        return scoredDimension(ScoringModels.DIM_COMPANY_STABILITY, finalScore, "LOW", reason);
+    }
+
+    // ==================== 独立风险扣分（绝不与维度重复扣分） ====================
+
+    static boolean freshnessWeighted(PreferenceProfileDto profile) {
+        return profile == null || profile.getWeights() == null
+                || profile.getWeights().getOrDefault(ScoringModels.DIM_JOB_FRESHNESS, 0.0) > 0.0001;
+    }
+
+    private double evaluateIndependentRiskPenalty(
+            BossJobDataEntity job,
+            PreferenceProfileDto profile,
+            LocalDateTime now,
+            List<String> riskNotes
+    ) {
+        double penalty = 0.0;
+
+        // 注：HR 长期不活跃与挂牌≥30天空置已归口至第 10 维「岗位新鲜度与活跃度」独立打分，
+        // 仅在用户将该维度设为 0 星（关闭新鲜度权重）时才保留极端僵尸岗兜底风险扣分，彻底杜绝双重扣分。
+        if (!freshnessWeighted(profile)) {
+            String hrActive = BossService.recentHrStatus(job, now != null ? now : LocalDateTime.now());
+            if (hrActive.contains("年") || hrActive.contains("半年前")) {
+                penalty += 10.0;
+                riskNotes.add("HR长期不活跃(" + hrActive + ")");
+            }
+            if (job.getFirstSeenAt() != null && job.getLastSeenAt() != null) {
+                long days = Duration.between(job.getFirstSeenAt(), job.getLastSeenAt()).toDays();
+                if (days >= 30 && JobChangeLogService.hrHeatRank(hrActive) < 3
+                        && (hrActive.contains("月") || hrActive.contains("周"))) {
+                    penalty += 6.0;
+                    riskNotes.add("持续观测超" + days + "天且HR活跃偏低");
+                }
+            }
+        }
+
+        if (safe(job.getJobDescription()).length() < 30) {
+            penalty += 6.0;
+            riskNotes.add("岗位描述过于简略");
+        }
+
+        // 负向排雷词独立于硬红线计分，解除红线后仍保留原扣分。
+        List<String> excludes = profile != null && profile.getExcludeKeywords() != null
+                ? profile.getExcludeKeywords() : Collections.emptyList();
+        if (!excludes.isEmpty()) {
+            String haystack = (safe(job.getCompanyName()) + " " + safe(job.getJobName()) + " " + safe(job.getJobDescription()))
+                    .toLowerCase(Locale.ROOT);
+            List<String> matched = new ArrayList<>();
+            for (String kw : excludes) {
+                if (kw == null || kw.isBlank()) continue;
+                String trimmed = kw.trim();
+                boolean hit = isAsciiAlphaNum(trimmed.toLowerCase(Locale.ROOT).charAt(0))
+                        ? matchesTerm(haystack, trimmed)
+                        : containsPositiveTerm(haystack, trimmed);
+                if (hit) {
+                    matched.add(trimmed);
+                }
+            }
+            if (!matched.isEmpty()) {
+                penalty += Math.min(16.0, matched.size() * 8.0);
+                riskNotes.add(0, "命中排雷词(" + String.join("/", matched.subList(0, Math.min(2, matched.size()))) + ")");
+            }
+        }
+
+        return Math.min(20.0, penalty);
+    }
+
+    /**
+     * 比较岗位学历要求与本人实际学历：返回 >0 表示岗位门槛严格高于本人学历
+     */
+    public static int compareJobDegreeToUserDegree(String jobDegree, String userDegree) {
+        int userRank = degreeRank(userDegree);
+        int jobRank = degreeRank(jobDegree);
+        if (userRank <= 0 || jobRank <= 0) return 0;
+        return jobRank - userRank;
+    }
+
+    private static int degreeRank(String degree) {
+        if (degree == null || degree.isBlank() || degree.contains("不限")) return 0;
+        if (degree.contains("博士")) return 5;
+        if (degree.contains("硕士") || degree.contains("研究生")) return 4;
+        if (degree.contains("本科")) return 3;
+        if (degree.contains("大专") || degree.contains("专科")) return 2;
+        if (degree.contains("高中") || degree.contains("中专") || degree.contains("中技")) return 1;
+        return 0;
+    }
+
+    // ==================== 工具方法 ====================
+
+    private static DimensionScore scoredDimension(String key, double score, String confidence, String reason) {
+        DimensionMeta meta = ScoringModels.DIMENSION_META_MAP.get(key);
+        return DimensionScore.builder()
+                .key(key)
+                .label(meta != null ? meta.getLabel() : key)
+                .axis(meta != null ? meta.getAxis() : ScoringModels.AXIS_SUBJECTIVE)
+                .status(ScoringModels.STATUS_SCORED)
+                .score(score)
+                .confidence(confidence)
+                .reason(reason)
+                .build();
+    }
+
+    private static DimensionScore unknownDimension(String key, String reason) {
+        DimensionMeta meta = ScoringModels.DIMENSION_META_MAP.get(key);
+        return DimensionScore.builder()
+                .key(key)
+                .label(meta != null ? meta.getLabel() : key)
+                .axis(meta != null ? meta.getAxis() : ScoringModels.AXIS_OBJECTIVE)
+                .status(ScoringModels.STATUS_UNKNOWN)
+                .score(null)
+                .confidence("UNKNOWN")
+                .reason(reason)
+                .build();
+    }
+
+    private static int compareExperienceToTargetLevels(String expRaw, List<String> targetLevels) {
+        if (expRaw == null || expRaw.isBlank() || expRaw.contains("不限")) return 0;
+        int jobLvl;
+        if (expRaw.contains("10年以上")) jobLvl = 4;
+        else if (expRaw.contains("5-10")) jobLvl = 3;
+        else if (expRaw.contains("3-5")) jobLvl = 2;
+        else if (expRaw.contains("1-3") || expRaw.contains("1年以下") || expRaw.contains("1年以内") || expRaw.contains("应届") || expRaw.contains("在校")) jobLvl = 1;
+        else return 0;
+
+        if (targetLevels == null || targetLevels.isEmpty()) return 0;
+        int minAbs = Integer.MAX_VALUE;
+        for (String level : targetLevels) {
+            int userLvl = switch (level != null ? level : "SENIOR") {
+                case "JUNIOR" -> 1;
+                case "MID" -> 2;
+                case "SENIOR" -> 3;
+                case "STAFF_EXPERT", "MANAGER" -> 4;
+                default -> 3;
+            };
+            minAbs = Math.min(minAbs, Math.abs(jobLvl - userLvl));
+        }
+        return minAbs == Integer.MAX_VALUE ? 0 : minAbs;
+    }
+
+    private static boolean containsAny(String text, Set<String> terms) {
+        if (text == null || text.isBlank() || terms == null || terms.isEmpty()) return false;
+        for (String term : terms) {
+            if (term != null && !term.isBlank() && text.contains(term)) return true;
+        }
+        return false;
+    }
+
+    private static Set<String> safeSet(Set<String> s) {
+        return s != null ? s : Collections.emptySet();
+    }
+
+    private static String safe(String s) {
+        return s == null ? "" : s.trim();
+    }
+
+    public static Map<String, DimensionScore> parseDimensions(String json) {
+        if (json == null || json.isBlank()) return new LinkedHashMap<>();
+        try {
+            return MAPPER.readValue(json, new TypeReference<>() {});
+        } catch (Exception e) {
+            return new LinkedHashMap<>();
+        }
+    }
+
+    public static List<String> parseStringList(String json) {
+        if (json == null || json.isBlank()) return new ArrayList<>();
+        String trimmed = json.trim();
+        if (trimmed.startsWith("[")) {
+            try {
+                List<String> parsed = MAPPER.readValue(trimmed, new TypeReference<>() {});
+                return parsed != null ? parsed : new ArrayList<>();
+            } catch (Exception ignored) {
+                // fall through to delimited fallback
+            }
+        }
+        // 兼容旧版或非 Boss 平台以逗号/分号分隔写入的标签串（如 "双休,五险一金"）
+        List<String> out = new ArrayList<>();
+        for (String token : trimmed.split("[,，;；、|]+")) {
+            String clean = token.trim();
+            if (!clean.isEmpty()) {
+                out.add(clean);
+            }
+        }
+        return out;
+    }
+
+    private static String toJson(Object obj) {
+        try {
+            return MAPPER.writeValueAsString(obj);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+}

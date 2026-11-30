@@ -1,0 +1,961 @@
+package com.zeqi.application.service;
+
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.zeqi.application.entity.Job51ConfigEntity;
+import com.zeqi.application.entity.Job51Entity;
+import com.zeqi.application.entity.Job51OptionEntity;
+import com.zeqi.application.mapper.Job51ConfigMapper;
+import com.zeqi.application.mapper.Job51Mapper;
+import com.zeqi.application.mapper.Job51OptionMapper;
+import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.platform.Job51PlatformJobAdapter;
+import com.zeqi.application.scoring.service.JobChangeLogService;
+import com.zeqi.worker.job51.Job51;
+import com.zeqi.worker.job51.Job51Config;
+import jakarta.annotation.PostConstruct;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+
+import javax.sql.DataSource;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.Statement;
+import java.sql.Types;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.*;
+import java.util.stream.Collectors;
+
+/**
+ * 51job（前程无忧）数据服务（Phase 5-B3 升级版）：
+ * 统一管理 51job 配置、观测生命周期 Upsert、复扫异动日志、PlatformAttemptBudget 持久化预算与投递状态写回。
+ */
+@Service
+@Slf4j
+@RequiredArgsConstructor
+public class Job51Service {
+    private final Job51ConfigMapper job51ConfigMapper;
+    private final Job51OptionMapper job51OptionMapper;
+    private final Job51Mapper job51Mapper;
+    private final DataSource dataSource;
+
+    @Autowired(required = false)
+    private JobChangeLogService jobChangeLogService;
+
+    public record UpsertObservationResult(
+            Job51Entity entity,
+            boolean isNew,
+            boolean changed
+    ) {}
+
+    // ==================== 配置读写 ====================
+
+    /** 获取第一条配置（通常只有一条） */
+    public Job51ConfigEntity getFirstConfig() {
+        QueryWrapper<Job51ConfigEntity> wrapper = new QueryWrapper<>();
+        wrapper.orderByAsc("id");
+        wrapper.last("LIMIT 1");
+        return job51ConfigMapper.selectOne(wrapper);
+    }
+
+    /** 从专表构建 Job51Config（默认纯采集模式 autoDeliver=false） */
+    public Job51Config loadJob51Config() {
+        Job51ConfigEntity entity = getFirstConfig();
+        Job51Config config = new Job51Config();
+        if (entity == null) {
+            log.warn("job51_config 表为空，使用默认纯采集空配置");
+            config.setKeywords(new ArrayList<>());
+            config.setJobArea(new ArrayList<>());
+            config.setSalary(new ArrayList<>());
+            config.setAutoDeliver(Boolean.FALSE);
+            config.setMonitorEnabled(Boolean.FALSE);
+            return config;
+        }
+
+        config.setKeywords(parseListString(entity.getKeywords()));
+
+        List<String> areaInputs = parseListString(entity.getJobArea());
+        List<String> areaCodes = new ArrayList<>();
+        for (String input : areaInputs) {
+            if (input == null || input.isBlank() || "不限".equals(input.trim()) || "全国".equals(input.trim())) continue;
+            String code = normalizeOptionCode("jobArea", input);
+            if (code != null && !code.isBlank() && !"0".equals(code)) {
+                areaCodes.add(code);
+            }
+        }
+        config.setJobArea(areaCodes);
+
+        List<String> salaryInputs = parseListString(entity.getSalary());
+        List<String> salaryCodes = new ArrayList<>();
+        for (String input : salaryInputs) {
+            if (input == null || input.isBlank() || "不限".equals(input.trim())) continue;
+            String code = normalizeOptionCode("salary", input);
+            if (code != null && !code.isBlank()) {
+                salaryCodes.add(code);
+            }
+        }
+        config.setSalary(salaryCodes);
+
+        // Phase 5：默认安全纯采集模式（auto_deliver == 1 才允许自动投递）
+        config.setAutoDeliver(Integer.valueOf(1).equals(entity.getAutoDeliver()));
+        config.setMonitorEnabled(Integer.valueOf(1).equals(entity.getMonitorEnabled()));
+        config.setMonitorIntervalMinutes(positiveOr(entity.getMonitorIntervalMinutes(), Job51Config.DEFAULT_MONITOR_INTERVAL_MINUTES, 10));
+        config.setMonitorActiveHours(nonBlankOr(entity.getMonitorActiveHours(), Job51Config.DEFAULT_MONITOR_ACTIVE_HOURS));
+        config.setMonitorMaxScan(positiveOr(entity.getMonitorMaxScan(), Job51Config.DEFAULT_MONITOR_MAX_SCAN, 5));
+        config.setMonitorDetailClickLimit(nonNegativeOr(entity.getMonitorDetailClickLimit(), Job51Config.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT));
+        config.setMonitorDailyDetailLimit(nonNegativeOr(entity.getMonitorDailyDetailLimit(), Job51Config.DEFAULT_MONITOR_DAILY_DETAIL_LIMIT));
+        config.setMonitorDetailCooldownHours(positiveOr(entity.getMonitorDetailCooldownHours(), Job51Config.DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS, 1));
+        config.setMonitorRescanGrades(parseRescanGrades(entity.getMonitorRescanGrades()));
+        config.setDailyDeliverLimit(positiveOr(entity.getDailyDeliverLimit(), Job51Config.DEFAULT_DAILY_DELIVER_LIMIT, 1));
+        return config;
+    }
+
+    private static int positiveOr(Integer v, int fallback, int min) {
+        return (v == null || v < min) ? fallback : v;
+    }
+
+    private static int nonNegativeOr(Integer v, int fallback) {
+        return (v == null || v < 0) ? fallback : v;
+    }
+
+    private static String nonBlankOr(String v, String fallback) {
+        return (v == null || v.trim().isEmpty()) ? fallback : v.trim();
+    }
+
+    private static List<String> parseRescanGrades(String raw) {
+        if (raw == null) return List.of("S", "A");
+        String s = raw.trim();
+        if (s.isEmpty() || "NONE".equalsIgnoreCase(s)) return Collections.emptyList();
+        if (s.startsWith("[") && s.endsWith("]")) s = s.substring(1, s.length() - 1);
+        List<String> valid = List.of("S", "A", "B", "C", "D");
+        Set<String> parsed = Arrays.stream(s.split("[,，、;；\\s]+"))
+                .map(t -> t.replace("\"", "").replace("'", "").trim().toUpperCase(Locale.ROOT))
+                .filter(valid::contains)
+                .collect(Collectors.toSet());
+        if (parsed.isEmpty()) return List.of("S", "A");
+        return valid.stream().filter(parsed::contains).toList();
+    }
+
+    public List<String> parseListString(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return new ArrayList<>();
+        String s = raw.trim().replace('，', ',');
+
+        if (s.startsWith("[") && s.endsWith("]")) {
+            try {
+                String content = s.substring(1, s.length() - 1).trim();
+                if (content.isEmpty()) return new ArrayList<>();
+
+                List<String> result = new ArrayList<>();
+                boolean inQuotes = false;
+                StringBuilder current = new StringBuilder();
+                for (int i = 0; i < content.length(); i++) {
+                    char c = content.charAt(i);
+                    if (c == '"' && (i == 0 || content.charAt(i - 1) != '\\')) {
+                        inQuotes = !inQuotes;
+                    } else if (c == ',' && !inQuotes) {
+                        String token = cleanToken(current.toString());
+                        if (!token.isEmpty()) result.add(token);
+                        current = new StringBuilder();
+                    } else {
+                        current.append(c);
+                    }
+                }
+                String token = cleanToken(current.toString());
+                if (!token.isEmpty()) result.add(token);
+                return result;
+            } catch (Exception e) {
+                log.warn("解析 JSON 数组失败，尝试简单分割: {}", e.getMessage());
+            }
+        }
+
+        return Arrays.stream(s.split(","))
+                .map(String::trim)
+                .filter(str -> !str.isEmpty())
+                .collect(Collectors.toList());
+    }
+
+    private static String cleanToken(String raw) {
+        String token = raw == null ? "" : raw.trim();
+        if (token.length() >= 2 && ((token.startsWith("\"") && token.endsWith("\""))
+                || (token.startsWith("'") && token.endsWith("'")))) {
+            token = token.substring(1, token.length() - 1);
+        }
+        return token.replace("\\\"", "\"").trim();
+    }
+
+    // ==================== 选项相关 ====================
+
+    public List<Job51OptionEntity> getOptionsByType(String type) {
+        if (job51OptionMapper == null) return Collections.emptyList();
+        QueryWrapper<Job51OptionEntity> wrapper = new QueryWrapper<>();
+        wrapper.eq("type", type);
+        wrapper.orderByAsc("sort_order", "id");
+        return job51OptionMapper.selectList(wrapper);
+    }
+
+    /** 按类型和输入（代码或名称，兼容“市”后缀）归一化为代码 */
+    public String normalizeOptionCode(String type, String input) {
+        if (input == null || input.trim().isEmpty()) return "";
+        if (job51OptionMapper == null) return input.trim();
+        String v = input.trim();
+        QueryWrapper<Job51OptionEntity> byCode = new QueryWrapper<>();
+        byCode.eq("type", type).eq("code", v);
+        Job51OptionEntity c = job51OptionMapper.selectOne(byCode);
+        if (c != null) return c.getCode();
+
+        QueryWrapper<Job51OptionEntity> byName = new QueryWrapper<>();
+        byName.eq("type", type).eq("name", v);
+        Job51OptionEntity n = job51OptionMapper.selectOne(byName);
+        if (n != null) return n.getCode();
+
+        if ("jobArea".equals(type) && v.endsWith("市") && v.length() > 1) {
+            String trimmed = v.substring(0, v.length() - 1);
+            QueryWrapper<Job51OptionEntity> byTrimmed = new QueryWrapper<>();
+            byTrimmed.eq("type", type).eq("name", trimmed);
+            Job51OptionEntity t = job51OptionMapper.selectOne(byTrimmed);
+            if (t != null) return t.getCode();
+        }
+        return v;
+    }
+
+    // ==================== 表初始化与配置持久化 ====================
+
+    @PostConstruct
+    public void ensureJob51OptionTableAndData() {
+        ensureJob51OptionTable();
+        ensureJob51DataTable();
+    }
+
+    private void ensureJob51OptionTable() {
+        if (dataSource == null) return;
+        String createSql = "CREATE TABLE IF NOT EXISTS job51_option (" +
+                " id INTEGER PRIMARY KEY AUTOINCREMENT," +
+                " type VARCHAR(50)," +
+                " name VARCHAR(100)," +
+                " code VARCHAR(100)," +
+                " sort_order INTEGER," +
+                " created_at DATETIME," +
+                " updated_at DATETIME" +
+                ")";
+        try (Connection conn = dataSource.getConnection(); Statement stmt = conn.createStatement()) {
+            stmt.execute(createSql);
+        } catch (Exception e) {
+            log.warn("创建 job51_option 表失败: {}", e.getMessage());
+        }
+    }
+
+    public Job51ConfigEntity updateConfig(Job51ConfigEntity config) {
+        if (config == null) return null;
+        return saveOrUpdateFirstSelective(config);
+    }
+
+    /** 保存或选择性更新第一条配置（涵盖全部 P5 监控与安全开关字段） */
+    public Job51ConfigEntity saveOrUpdateFirstSelective(Job51ConfigEntity incoming) {
+        Job51ConfigEntity first = getFirstConfig();
+        LocalDateTime now = LocalDateTime.now();
+        if (first == null) {
+            Job51ConfigEntity toInsert = new Job51ConfigEntity();
+            toInsert.setKeywords(incoming.getKeywords());
+            toInsert.setJobArea(incoming.getJobArea());
+            toInsert.setSalary(incoming.getSalary());
+            toInsert.setAutoDeliver(incoming.getAutoDeliver() != null ? incoming.getAutoDeliver() : 0);
+            toInsert.setMonitorEnabled(incoming.getMonitorEnabled() != null ? incoming.getMonitorEnabled() : 0);
+            toInsert.setMonitorIntervalMinutes(incoming.getMonitorIntervalMinutes() != null ? incoming.getMonitorIntervalMinutes() : Job51Config.DEFAULT_MONITOR_INTERVAL_MINUTES);
+            toInsert.setMonitorActiveHours(nonBlank(incoming.getMonitorActiveHours()) ? incoming.getMonitorActiveHours() : Job51Config.DEFAULT_MONITOR_ACTIVE_HOURS);
+            toInsert.setMonitorMaxScan(incoming.getMonitorMaxScan() != null ? incoming.getMonitorMaxScan() : Job51Config.DEFAULT_MONITOR_MAX_SCAN);
+            toInsert.setMonitorDetailClickLimit(incoming.getMonitorDetailClickLimit() != null ? incoming.getMonitorDetailClickLimit() : Job51Config.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT);
+            toInsert.setMonitorDailyDetailLimit(incoming.getMonitorDailyDetailLimit() != null ? incoming.getMonitorDailyDetailLimit() : Job51Config.DEFAULT_MONITOR_DAILY_DETAIL_LIMIT);
+            toInsert.setMonitorDetailCooldownHours(incoming.getMonitorDetailCooldownHours() != null ? incoming.getMonitorDetailCooldownHours() : Job51Config.DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS);
+            toInsert.setMonitorRescanGrades(nonBlank(incoming.getMonitorRescanGrades()) ? incoming.getMonitorRescanGrades() : "S,A");
+            toInsert.setDailyDeliverLimit(incoming.getDailyDeliverLimit() != null ? incoming.getDailyDeliverLimit() : Job51Config.DEFAULT_DAILY_DELIVER_LIMIT);
+            toInsert.setCreatedAt(now);
+            toInsert.setUpdatedAt(now);
+            job51ConfigMapper.insert(toInsert);
+            return getFirstConfig();
+        }
+        if (incoming.getKeywords() != null) first.setKeywords(incoming.getKeywords());
+        if (incoming.getJobArea() != null) first.setJobArea(incoming.getJobArea());
+        if (incoming.getSalary() != null) first.setSalary(incoming.getSalary());
+        if (incoming.getAutoDeliver() != null) first.setAutoDeliver(incoming.getAutoDeliver());
+        if (incoming.getMonitorEnabled() != null) first.setMonitorEnabled(incoming.getMonitorEnabled());
+        if (incoming.getMonitorIntervalMinutes() != null) first.setMonitorIntervalMinutes(incoming.getMonitorIntervalMinutes());
+        if (incoming.getMonitorActiveHours() != null) first.setMonitorActiveHours(incoming.getMonitorActiveHours());
+        if (incoming.getMonitorMaxScan() != null) first.setMonitorMaxScan(incoming.getMonitorMaxScan());
+        if (incoming.getMonitorDetailClickLimit() != null) first.setMonitorDetailClickLimit(incoming.getMonitorDetailClickLimit());
+        if (incoming.getMonitorDailyDetailLimit() != null) first.setMonitorDailyDetailLimit(incoming.getMonitorDailyDetailLimit());
+        if (incoming.getMonitorDetailCooldownHours() != null) first.setMonitorDetailCooldownHours(incoming.getMonitorDetailCooldownHours());
+        if (incoming.getMonitorRescanGrades() != null) first.setMonitorRescanGrades(incoming.getMonitorRescanGrades());
+        if (incoming.getDailyDeliverLimit() != null) first.setDailyDeliverLimit(incoming.getDailyDeliverLimit());
+        first.setUpdatedAt(now);
+        job51ConfigMapper.updateById(first);
+        return job51ConfigMapper.selectById(first.getId());
+    }
+
+    // ==================== 51job 岗位数据表、观测 Upsert 与持久化预算 ====================
+
+    /** 创建 job51_data 表（如不存在） */
+    public void ensureJob51DataTable() {
+        if (dataSource == null) return;
+        String createSql = "CREATE TABLE IF NOT EXISTS job51_data (" +
+                " job_id            BIGINT PRIMARY KEY," +
+                " job_title         VARCHAR(200)," +
+                " job_link          VARCHAR(300)," +
+                " job_salary_text   VARCHAR(100)," +
+                " job_area          VARCHAR(100)," +
+                " job_edu_req       VARCHAR(50)," +
+                " job_exp_req       VARCHAR(50)," +
+                " job_publish_time  VARCHAR(50)," +
+                " comp_id           BIGINT," +
+                " comp_name         VARCHAR(200)," +
+                " comp_industry     VARCHAR(100)," +
+                " comp_scale        VARCHAR(50)," +
+                " hr_id             VARCHAR(64)," +
+                " hr_name           VARCHAR(50)," +
+                " hr_title          VARCHAR(100)," +
+                " delivered         INTEGER DEFAULT 0," +
+                " create_time       TEXT," +
+                " update_time       TEXT" +
+                ")";
+        try (Connection conn = dataSource.getConnection(); Statement stmt = conn.createStatement()) {
+            stmt.execute(createSql);
+            try { stmt.execute("ALTER TABLE job51_data ADD COLUMN delivered INTEGER DEFAULT 0"); } catch (Exception ignored) {}
+            try { stmt.execute("ALTER TABLE job51_data DROP COLUMN account_id"); } catch (Exception ignored) {}
+            log.info("确保 job51_data 表已存在");
+        } catch (Exception e) {
+            log.warn("创建 job51_data 表失败: {}", e.getMessage());
+        }
+    }
+
+    public Job51Entity getJob51ById(Long jobId) {
+        if (jobId == null || job51Mapper == null) return null;
+        return job51Mapper.selectById(jobId);
+    }
+
+    public long countAllJobs() {
+        if (job51Mapper == null) return 0L;
+        Long c = job51Mapper.selectCount(null);
+        return c != null ? c : 0L;
+    }
+
+    public long countTodayDeliveredJobs() {
+        return countDeliveredOn(LocalDate.now());
+    }
+
+    private long countDeliveredOn(LocalDate day) {
+        if (job51Mapper == null) return 0L;
+        Long c = job51Mapper.selectCount(
+                new QueryWrapper<Job51Entity>()
+                        .and(w -> w.eq("delivery_status", "已投递").or().eq("delivered", 1))
+                        .isNotNull("delivered_at")
+                        .apply(
+                                "date(CASE WHEN typeof(delivered_at) IN ('integer', 'real') " +
+                                "THEN datetime(CASE WHEN ABS(delivered_at) >= 100000000000 THEN delivered_at / 1000.0 ELSE delivered_at END, 'unixepoch', 'localtime') " +
+                                "ELSE delivered_at END) = {0}",
+                                day.toString()
+                        )
+        );
+        return c != null ? c : 0L;
+    }
+
+    public void recordDeliverAttempt() {
+        reserveDeliverAttempt(Long.MAX_VALUE);
+    }
+
+    public long countTodayDeliverAttempts() {
+        LocalDate today = LocalDate.now();
+        if (dataSource == null) return countDeliveredOn(today);
+        return PlatformAttemptBudget.count(dataSource, ScoringModels.PLATFORM_JOB51,
+                PlatformAttemptBudget.Kind.DELIVERY, today, () -> countDeliveredOn(today));
+    }
+
+    public boolean reserveDeliverAttempt(long limit) {
+        if (limit <= 0) return false;
+        LocalDate today = LocalDate.now();
+        if (dataSource == null) return countDeliveredOn(today) < limit;
+        return PlatformAttemptBudget.reserve(dataSource, ScoringModels.PLATFORM_JOB51,
+                PlatformAttemptBudget.Kind.DELIVERY, today, limit, () -> countDeliveredOn(today));
+    }
+
+    public long countTodayDetailFetches() {
+        LocalDate today = LocalDate.now();
+        if (dataSource == null) return countDetailRowsOn(today);
+        return PlatformAttemptBudget.count(dataSource, ScoringModels.PLATFORM_JOB51,
+                PlatformAttemptBudget.Kind.DETAIL, today, () -> countDetailRowsOn(today));
+    }
+
+    public boolean reserveDetailAttempt(int limit) {
+        if (limit <= 0) return false;
+        LocalDate today = LocalDate.now();
+        if (dataSource == null) return countDetailRowsOn(today) < limit;
+        return PlatformAttemptBudget.reserve(dataSource, ScoringModels.PLATFORM_JOB51,
+                PlatformAttemptBudget.Kind.DETAIL, today, limit, () -> countDetailRowsOn(today));
+    }
+
+    private long countDetailRowsOn(LocalDate day) {
+        if (job51Mapper == null) return 0L;
+        Long c = job51Mapper.selectCount(
+                new QueryWrapper<Job51Entity>()
+                        .apply("date(last_detail_fetched_at) = {0}", day.toString())
+        );
+        return c != null ? c : 0L;
+    }
+
+    /**
+     * 观测生命周期 Upsert（以 job_id 主键精确匹配，绝不串岗；列表入库绝不占用详情日预算）。
+     */
+    public UpsertObservationResult upsertObservedJob(Job51Entity incoming, String sourceKeyword, boolean markBaseline) {
+        if (incoming == null || incoming.getJobId() == null || job51Mapper == null) return null;
+        LocalDateTime now = LocalDateTime.now();
+        String nowIso = now.toString();
+        Job51Entity existing = job51Mapper.selectById(incoming.getJobId());
+
+        if (existing == null) {
+            incoming.setFirstSeenAt(now);
+            incoming.setLastSeenAt(now);
+            incoming.setSeenCount(1);
+            incoming.setObservationStatus("ACTIVE");
+            incoming.setUserIgnored(0);
+            incoming.setUserArchived(0);
+            incoming.setIsBaseline(markBaseline ? 1 : 0);
+            if (incoming.getDelivered() == null) incoming.setDelivered(0);
+            if (incoming.getDeliveryStatus() == null || incoming.getDeliveryStatus().isBlank()) {
+                incoming.setDeliveryStatus(Integer.valueOf(1).equals(incoming.getDelivered()) ? "已投递" : "未投递");
+            }
+            if (incoming.getDeliveredAtUnknown() == null) incoming.setDeliveredAtUnknown(0);
+            if (sourceKeyword != null && !sourceKeyword.isBlank()) {
+                incoming.setSearchKeywords(mergeSearchKeywords(null, sourceKeyword));
+            }
+            if (incoming.getCreateTime() == null || incoming.getCreateTime().isBlank()) {
+                incoming.setCreateTime(nowIso);
+            }
+            incoming.setUpdateTime(nowIso);
+            job51Mapper.insert(incoming);
+            return new UpsertObservationResult(incoming, true, false);
+        }
+
+        Job51Entity update = new Job51Entity();
+        update.setJobId(existing.getJobId());
+        update.setLastSeenAt(now);
+        update.setSeenCount((existing.getSeenCount() != null ? existing.getSeenCount() : 1) + 1);
+        if (existing.getFirstSeenAt() == null) {
+            LocalDateTime legacyCreated = parseLegacyDateTime(existing.getCreateTime());
+            update.setFirstSeenAt(legacyCreated != null ? legacyCreated : now);
+        }
+        if (sourceKeyword != null && !sourceKeyword.isBlank()) {
+            update.setSearchKeywords(mergeSearchKeywords(existing.getSearchKeywords(), sourceKeyword));
+        }
+        if (nonBlank(incoming.getTrackIdsJson())) {
+            update.setTrackIdsJson(com.zeqi.application.scoring.service.JobTrackService.mergeTrackIdsJsonList(
+                    existing.getTrackIdsJson(), incoming.getTrackIdsJson()));
+        }
+        String curObs = existing.getObservationStatus() != null ? existing.getObservationStatus().trim() : "";
+        if (!Integer.valueOf(1).equals(existing.getUserIgnored())
+                && !Integer.valueOf(1).equals(existing.getUserArchived())
+                && !"CLOSED_CONFIRMED".equalsIgnoreCase(curObs)) {
+            update.setObservationStatus("ACTIVE");
+        }
+
+        if (nonBlank(incoming.getJobTitle())) update.setJobTitle(incoming.getJobTitle().trim());
+        if (nonBlank(incoming.getJobLink()) && !nonBlank(existing.getJobLink())) update.setJobLink(incoming.getJobLink().trim());
+        if (nonBlank(incoming.getJobSalaryText())) update.setJobSalaryText(incoming.getJobSalaryText().trim());
+        if (nonBlank(incoming.getJobArea())) update.setJobArea(incoming.getJobArea().trim());
+        if (nonBlank(incoming.getJobEduReq())) update.setJobEduReq(incoming.getJobEduReq().trim());
+        if (nonBlank(incoming.getJobExpReq())) update.setJobExpReq(incoming.getJobExpReq().trim());
+        if (nonBlank(incoming.getJobPublishTime())) update.setJobPublishTime(incoming.getJobPublishTime().trim());
+        if (incoming.getCompId() != null && existing.getCompId() == null) update.setCompId(incoming.getCompId());
+        if (nonBlank(incoming.getCompName()) && !nonBlank(existing.getCompName())) update.setCompName(incoming.getCompName().trim());
+        if (nonBlank(incoming.getCompIndustry()) && !nonBlank(existing.getCompIndustry())) update.setCompIndustry(incoming.getCompIndustry().trim());
+        if (nonBlank(incoming.getCompScale()) && !nonBlank(existing.getCompScale())) update.setCompScale(incoming.getCompScale().trim());
+        if (nonBlank(incoming.getFinancingStage()) && !nonBlank(existing.getFinancingStage())) update.setFinancingStage(incoming.getFinancingStage().trim());
+        if (nonBlank(incoming.getHrId()) && !nonBlank(existing.getHrId())) update.setHrId(incoming.getHrId().trim());
+        if (nonBlank(incoming.getHrName()) && !nonBlank(existing.getHrName())) update.setHrName(incoming.getHrName().trim());
+        if (nonBlank(incoming.getHrTitle()) && !nonBlank(existing.getHrTitle())) update.setHrTitle(incoming.getHrTitle().trim());
+        if (nonBlank(incoming.getHrActiveStatus())) {
+            update.setHrActiveStatus(incoming.getHrActiveStatus().trim());
+            update.setHrStatusObservedAt(now);
+        }
+        if (nonBlank(incoming.getBusinessDistrict()) && !nonBlank(existing.getBusinessDistrict())) {
+            update.setBusinessDistrict(incoming.getBusinessDistrict().trim());
+        }
+        if (incoming.getLongitude() != null && incoming.getLatitude() != null
+                && (existing.getLongitude() == null || existing.getLatitude() == null)) {
+            update.setLongitude(incoming.getLongitude());
+            update.setLatitude(incoming.getLatitude());
+            if (nonBlank(incoming.getGeoSource())) update.setGeoSource(incoming.getGeoSource().trim());
+        }
+        if (nonBlank(incoming.getJobLabels())
+                && (!nonBlank(existing.getJobLabels()) || incoming.getJobLabels().length() > existing.getJobLabels().length())) {
+            update.setJobLabels(incoming.getJobLabels().trim());
+        }
+        if (nonBlank(incoming.getJobDescription()) && !nonBlank(existing.getJobDescription())) {
+            update.setJobDescription(incoming.getJobDescription().trim());
+        }
+        update.setUpdateTime(nowIso);
+        job51Mapper.updateById(update);
+
+        Job51Entity refreshed = job51Mapper.selectById(existing.getJobId());
+        Job51Entity effectiveAfter = refreshed != null ? refreshed : existing;
+        boolean anyChanged = false;
+        if (jobChangeLogService != null) {
+            try {
+                var beforeView = Job51PlatformJobAdapter.toCanonical(existing).toScoringView();
+                var afterView = Job51PlatformJobAdapter.toCanonical(effectiveAfter).toScoringView();
+                var changes = jobChangeLogService.detectAndRecordChanges(ScoringModels.PLATFORM_JOB51, beforeView, afterView, now);
+                if (!changes.isEmpty()) anyChanged = true;
+            } catch (Exception ex) {
+                log.debug("记录 51job 复扫异动失败: {}", ex.getMessage());
+            }
+        }
+        return new UpsertObservationResult(effectiveAfter, false, anyChanged);
+    }
+
+    public void updateDetailFields(
+            Long jobId,
+            String jobDescription,
+            String companyAddress,
+            String introduce,
+            String jobLabels
+    ) {
+        if (jobId == null || job51Mapper == null) return;
+        LocalDateTime now = LocalDateTime.now();
+        Job51Entity upd = new Job51Entity();
+        upd.setJobId(jobId);
+        if (nonBlank(jobDescription)) upd.setJobDescription(jobDescription.trim());
+        if (nonBlank(companyAddress)) upd.setCompanyAddress(companyAddress.trim());
+        if (nonBlank(introduce)) upd.setIntroduce(introduce.trim());
+        if (nonBlank(jobLabels)) upd.setJobLabels(jobLabels.trim());
+        upd.setLastDetailFetchedAt(now);
+        upd.setUpdateTime(now.toString());
+        job51Mapper.updateById(upd);
+    }
+
+    public void touchDetailAttempted(Long jobId) {
+        if (jobId == null || job51Mapper == null) return;
+        LocalDateTime now = LocalDateTime.now();
+        Job51Entity upd = new Job51Entity();
+        upd.setJobId(jobId);
+        upd.setLastDetailFetchedAt(now);
+        upd.setUpdateTime(now.toString());
+        job51Mapper.updateById(upd);
+    }
+
+    private static String mergeSearchKeywords(String existing, String keyword) {
+        if (keyword == null || keyword.isBlank()) return existing;
+        LinkedHashSet<String> set = new LinkedHashSet<>();
+        if (existing != null && !existing.isBlank()) {
+            for (String part : existing.split("[,，]")) {
+                String clean = part.trim();
+                if (!clean.isEmpty()) set.add(clean);
+            }
+        }
+        set.add(keyword.trim());
+        return String.join(",", set);
+    }
+
+    private static boolean nonBlank(String s) {
+        return s != null && !s.trim().isEmpty();
+    }
+
+    /** 批量插入（兼容旧调用），默认 delivered=0 */
+    public void batchInsertIfNotExists(List<Job51Entity> entities) {
+        if (entities == null || entities.isEmpty()) return;
+        for (Job51Entity e : entities) {
+            if (e != null && e.getJobId() != null) {
+                upsertObservedJob(e, null, false);
+            }
+        }
+    }
+
+    /** 解析 51job 搜索接口返回 JSON，并批量保存（兼容旧调用） */
+    public void parseAndPersistJob51SearchJson(String json) {
+        List<Job51Entity> entities = Job51.parseSearchApiJson(json);
+        if (!entities.isEmpty()) {
+            batchInsertIfNotExists(entities);
+        }
+    }
+
+    // ==================== 投递状态写回 ====================
+
+    /** 将指定 jobId 标记为今日已投递（写 delivered_at 并清 delivered_at_unknown） */
+    public void markDelivered(Long jobId) {
+        if (jobId == null) return;
+        try {
+            if (job51Mapper != null) {
+                Job51Entity existing = job51Mapper.selectById(jobId);
+                if (existing != null) {
+                    LocalDateTime now = LocalDateTime.now();
+                    Job51Entity update = new Job51Entity();
+                    update.setJobId(jobId);
+                    update.setDelivered(1);
+                    update.setDeliveryStatus("已投递");
+                    update.setDeliveredAt(now);
+                    update.setDeliveredAtUnknown(0);
+                    update.setCreateTime(existing.getCreateTime());
+                    update.setUpdateTime(now.toString());
+                    job51Mapper.updateById(update);
+                    return;
+                }
+            }
+            if (dataSource != null) {
+                try (Connection conn = dataSource.getConnection();
+                     PreparedStatement ps = conn.prepareStatement(
+                             "UPDATE job51_data SET delivered=1, delivery_status='已投递', delivered_at=?, delivered_at_unknown=0, update_time=? WHERE job_id=?")) {
+                    String nowIso = LocalDateTime.now().toString();
+                    ps.setString(1, nowIso);
+                    ps.setString(2, nowIso);
+                    ps.setLong(3, jobId);
+                    ps.executeUpdate();
+                }
+            }
+        } catch (Exception e) {
+            log.warn("标记 51job 已投递失败 job_id={}: {}", jobId, e.getMessage());
+        }
+    }
+
+    /**
+     * 同步官网已处于「已申请/已投递」的历史状态：不写入今天 delivered_at，并标记 delivered_at_unknown=1，
+     * 避免重启迁移误用 update_time 回填为今天新投递占用日额度。
+     */
+    public void syncAlreadyDelivered(Long jobId) {
+        if (jobId == null) return;
+        try {
+            if (job51Mapper != null) {
+                Job51Entity existing = job51Mapper.selectById(jobId);
+                if (existing != null) {
+                    Job51Entity update = new Job51Entity();
+                    update.setJobId(jobId);
+                    update.setDelivered(1);
+                    update.setDeliveryStatus("已投递");
+                    if (existing.getDeliveredAt() == null) {
+                        update.setDeliveredAtUnknown(1);
+                    }
+                    update.setCreateTime(existing.getCreateTime());
+                    job51Mapper.updateById(update);
+                }
+            }
+        } catch (Exception e) {
+            log.warn("同步 51job 历史已投递状态失败 job_id={}: {}", jobId, e.getMessage());
+        }
+    }
+
+    /** 批量标记为已投递 */
+    public void markDeliveredBatch(Collection<Long> jobIds) {
+        if (jobIds == null || jobIds.isEmpty()) return;
+        for (Long id : jobIds) {
+            markDelivered(id);
+        }
+    }
+
+    // ==================== 投递分析与列表（保留兼容旧接口） ====================
+
+    public static class SalaryInfo {
+        public Integer minK;
+        public Integer maxK;
+        public Integer months;
+        public Double medianK;
+        public Long annualTotal;
+    }
+
+    /** 统一复用 P5 多平台薪资解析器 */
+    public static SalaryInfo parseSalary(String salaryText) {
+        BossService.SalaryInfo unified = BossService.parseSalary(salaryText);
+        if (unified == null) return null;
+        SalaryInfo info = new SalaryInfo();
+        info.minK = unified.minK;
+        info.maxK = unified.maxK;
+        info.months = unified.months;
+        info.medianK = unified.medianK;
+        info.annualTotal = unified.annualTotal;
+        return info;
+    }
+
+    public static class NameValue { public String name; public long value; public NameValue() {} public NameValue(String name, long value) { this.name = name; this.value = value; } }
+    public static class BucketValue { public String bucket; public long value; public BucketValue() {} public BucketValue(String bucket, long value) { this.bucket = bucket; this.value = value; } }
+    public static class Charts {
+        public List<NameValue> byStatus;
+        public List<NameValue> byCity;
+        public List<NameValue> byIndustry;
+        public List<NameValue> byCompany;
+        public List<NameValue> byExperience;
+        public List<NameValue> byDegree;
+        public List<BucketValue> salaryBuckets;
+        public List<NameValue> dailyTrend;
+    }
+    public static class Kpi { public long total; public long delivered; public long pending; public long filtered; public long failed; public Double avgMonthlyK; }
+    public static class StatsResponse { public Kpi kpi; public Charts charts; }
+
+    public static class Job51Row {
+        public Long jobId;
+        public String companyName;
+        public String jobName;
+        public String salary;
+        public String location;
+        public String experience;
+        public String degree;
+        public String hrName;
+        public String deliveryStatus;
+        public String jobUrl;
+        public String publishTime;
+        public String createdAt;
+        public String industry;
+        public String companyScale;
+    }
+    public static class PagedResult51 {
+        public List<Job51Row> items;
+        public long total;
+        public int page;
+        public int size;
+    }
+
+    public StatsResponse getJob51Stats(
+            List<String> statuses,
+            String location,
+            String experience,
+            String degree,
+            Double minK,
+            Double maxK,
+            String keyword
+    ) {
+        StatsResponse resp = new StatsResponse();
+        resp.kpi = new Kpi();
+        Charts charts = new Charts();
+        charts.byStatus = new ArrayList<>();
+        charts.byCity = new ArrayList<>();
+        charts.byIndustry = new ArrayList<>();
+        charts.byCompany = new ArrayList<>();
+        charts.byExperience = new ArrayList<>();
+        charts.byDegree = new ArrayList<>();
+        charts.salaryBuckets = new ArrayList<>();
+        charts.dailyTrend = new ArrayList<>();
+
+        try {
+            QueryWrapper<Job51Entity> wrapper = new QueryWrapper<>();
+            if (statuses != null && !statuses.isEmpty()) {
+                List<Integer> deliveredVals = new ArrayList<>();
+                if (statuses.contains("已投递")) deliveredVals.add(1);
+                if (statuses.contains("未投递")) deliveredVals.add(0);
+                if (!deliveredVals.isEmpty()) wrapper.in("delivered", deliveredVals);
+            }
+            if (location != null && !location.trim().isEmpty()) wrapper.eq("job_area", location.trim());
+            if (experience != null && !experience.trim().isEmpty()) wrapper.eq("job_exp_req", experience.trim());
+            if (degree != null && !degree.trim().isEmpty()) wrapper.eq("job_edu_req", degree.trim());
+            if (keyword != null && !keyword.trim().isEmpty()) {
+                String kw = keyword.trim();
+                wrapper.and(w -> w.like("comp_name", kw).or().like("job_title", kw).or().like("hr_name", kw));
+            }
+            wrapper.orderByDesc("update_time");
+
+            List<Job51Entity> all = job51Mapper.selectList(wrapper);
+            List<Job51Entity> filtered = new ArrayList<>();
+            double sumMedian = 0.0; long countMedian = 0;
+            List<Double> medians = new ArrayList<>();
+            for (Job51Entity e : all) {
+                SalaryInfo info = parseSalary(e.getJobSalaryText());
+                boolean passSalary;
+                if (minK == null && maxK == null) passSalary = true;
+                else {
+                    if (info == null || info.medianK == null) passSalary = false;
+                    else {
+                        boolean ok = true;
+                        if (minK != null) ok &= (info.medianK >= minK);
+                        if (maxK != null) ok &= (info.medianK <= maxK);
+                        passSalary = ok;
+                    }
+                }
+                if (passSalary) {
+                    filtered.add(e);
+                    if (info != null && info.medianK != null) { sumMedian += info.medianK; countMedian++; medians.add(info.medianK); }
+                }
+            }
+
+            resp.kpi.total = filtered.size();
+            resp.kpi.delivered = filtered.stream().filter(e -> Integer.valueOf(1).equals(e.getDelivered()) || "已投递".equals(e.getDeliveryStatus())).count();
+            resp.kpi.pending = resp.kpi.total - resp.kpi.delivered;
+            resp.kpi.filtered = 0;
+            resp.kpi.failed = 0;
+            resp.kpi.avgMonthlyK = countMedian > 0 ? Math.round((sumMedian / countMedian) * 100.0) / 100.0 : null;
+
+            Map<String, Long> byStatus = filtered.stream()
+                    .collect(Collectors.groupingBy(e -> (Integer.valueOf(1).equals(e.getDelivered()) || "已投递".equals(e.getDeliveryStatus())) ? "已投递" : "未投递", Collectors.counting()));
+            byStatus.forEach((k, v) -> charts.byStatus.add(new NameValue(nullSafe(k), v)));
+
+            filtered.stream().collect(Collectors.groupingBy(e -> nullSafe(e.getJobArea()), Collectors.counting()))
+                    .entrySet().stream().sorted((a, b) -> Long.compare(b.getValue(), a.getValue())).limit(10)
+                    .forEach(en -> charts.byCity.add(new NameValue(en.getKey(), en.getValue())));
+
+            filtered.stream().collect(Collectors.groupingBy(e -> nullSafe(e.getCompIndustry()), Collectors.counting()))
+                    .entrySet().stream().sorted((a, b) -> Long.compare(b.getValue(), a.getValue())).limit(10)
+                    .forEach(en -> charts.byIndustry.add(new NameValue(en.getKey(), en.getValue())));
+
+            filtered.stream().collect(Collectors.groupingBy(e -> nullSafe(e.getCompName()), Collectors.counting()))
+                    .entrySet().stream().sorted((a, b) -> Long.compare(b.getValue(), a.getValue())).limit(10)
+                    .forEach(en -> charts.byCompany.add(new NameValue(en.getKey(), en.getValue())));
+
+            filtered.stream().collect(Collectors.groupingBy(e -> nullSafe(e.getJobExpReq()), Collectors.counting()))
+                    .forEach((k, v) -> charts.byExperience.add(new NameValue(k, v)));
+
+            filtered.stream().collect(Collectors.groupingBy(e -> nullSafe(e.getJobEduReq()), Collectors.counting()))
+                    .forEach((k, v) -> charts.byDegree.add(new NameValue(k, v)));
+
+            filtered.stream().collect(Collectors.groupingBy(e -> {
+                String t = e.getCreateTime();
+                if (t == null || t.length() < 10) return "未知";
+                return t.substring(0, 10);
+            }, Collectors.counting()))
+                    .entrySet().stream().sorted(Map.Entry.comparingByKey())
+                    .forEach(en -> charts.dailyTrend.add(new NameValue(en.getKey(), en.getValue())));
+
+            long b0_10 = 0, b10_15 = 0, b15_20 = 0, b20_top = 0, b_ge_top = 0;
+            double maxMedian = 0.0;
+            for (double m : medians) { if (m > maxMedian) maxMedian = m; }
+            int topEdge = (int) Math.ceil(maxMedian / 5.0) * 5;
+            if (topEdge <= 20) topEdge = 25;
+            for (double m : medians) {
+                if (m < 10) b0_10++;
+                else if (m < 15) b10_15++;
+                else if (m < 20) b15_20++;
+                else if (m < topEdge) b20_top++;
+                else b_ge_top++;
+            }
+            charts.salaryBuckets.add(new BucketValue("0-10K", b0_10));
+            charts.salaryBuckets.add(new BucketValue("10-15K", b10_15));
+            charts.salaryBuckets.add(new BucketValue("15-20K", b15_20));
+            charts.salaryBuckets.add(new BucketValue("20-" + topEdge + "K", b20_top));
+            charts.salaryBuckets.add(new BucketValue(">=" + topEdge + "K", b_ge_top));
+
+            resp.charts = charts;
+            return resp;
+        } catch (Exception e) {
+            resp.charts = charts;
+            return resp;
+        }
+    }
+
+    public PagedResult51 listJob51(
+            List<String> statuses,
+            String location,
+            String experience,
+            String degree,
+            Double minK,
+            Double maxK,
+            String keyword,
+            int page,
+            int size
+    ) {
+        if (page <= 0) page = 1;
+        if (size <= 0) size = 20;
+
+        QueryWrapper<Job51Entity> wrapper = new QueryWrapper<>();
+        if (statuses != null && !statuses.isEmpty()) {
+            List<Integer> deliveredVals = new ArrayList<>();
+            if (statuses.contains("已投递")) deliveredVals.add(1);
+            if (statuses.contains("未投递")) deliveredVals.add(0);
+            if (!deliveredVals.isEmpty()) wrapper.in("delivered", deliveredVals);
+        }
+        if (location != null && !location.trim().isEmpty()) wrapper.eq("job_area", location.trim());
+        if (experience != null && !experience.trim().isEmpty()) wrapper.eq("job_exp_req", experience.trim());
+        if (degree != null && !degree.trim().isEmpty()) wrapper.eq("job_edu_req", degree.trim());
+        if (keyword != null && !keyword.trim().isEmpty()) {
+            String kw = keyword.trim();
+            wrapper.and(w -> w.like("comp_name", kw).or().like("job_title", kw).or().like("hr_name", kw));
+        }
+        wrapper.orderByDesc("update_time");
+
+        List<Job51Entity> all = job51Mapper.selectList(wrapper);
+        List<Job51Entity> filtered = new ArrayList<>();
+        for (Job51Entity e : all) {
+            if (minK == null && maxK == null) {
+                filtered.add(e);
+            } else {
+                SalaryInfo info = parseSalary(e.getJobSalaryText());
+                if (info == null || info.medianK == null) continue;
+                boolean ok = true;
+                if (minK != null) ok &= (info.medianK >= minK);
+                if (maxK != null) ok &= (info.medianK <= maxK);
+                if (ok) filtered.add(e);
+            }
+        }
+
+        int total = filtered.size();
+        int from = Math.max(0, (page - 1) * size);
+        int to = Math.min(total, from + size);
+        List<Job51Entity> pageItems = from >= to ? Collections.emptyList() : filtered.subList(from, to);
+
+        List<Job51Row> rows = new ArrayList<>();
+        for (Job51Entity e : pageItems) {
+            Job51Row r = new Job51Row();
+            r.jobId = e.getJobId();
+            r.companyName = e.getCompName();
+            r.jobName = e.getJobTitle();
+            r.salary = e.getJobSalaryText();
+            r.location = e.getJobArea();
+            r.experience = e.getJobExpReq();
+            r.degree = e.getJobEduReq();
+            r.hrName = e.getHrName();
+            r.deliveryStatus = (Integer.valueOf(1).equals(e.getDelivered()) || "已投递".equals(e.getDeliveryStatus())) ? "已投递" : "未投递";
+            r.jobUrl = e.getJobLink();
+            r.publishTime = e.getJobPublishTime();
+            r.createdAt = e.getCreateTime();
+            r.industry = e.getCompIndustry();
+            r.companyScale = e.getCompScale();
+            rows.add(r);
+        }
+
+        PagedResult51 result = new PagedResult51();
+        result.items = rows;
+        result.total = total;
+        result.page = page;
+        result.size = size;
+        return result;
+    }
+
+    private String nullSafe(String s) { return (s == null || s.isEmpty()) ? "未知" : s; }
+
+    static LocalDateTime parseLegacyDateTime(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String t = raw.trim();
+        try {
+            return LocalDateTime.parse(t);
+        } catch (Exception ignored) {}
+        try {
+            return LocalDateTime.parse(t.replace(' ', 'T'));
+        } catch (Exception ignored) {}
+        try {
+            if (t.length() >= 10) {
+                return LocalDate.parse(t.substring(0, 10)).atStartOfDay();
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    public Map<String, Object> reloadJob51Data() {
+        Map<String, Object> resp = new HashMap<>();
+        Connection conn = null;
+        try {
+            conn = dataSource.getConnection();
+            try (Statement st = conn.createStatement()) {
+                try { st.execute("PRAGMA wal_checkpoint(TRUNCATE)"); } catch (Exception ignore) {}
+                try { st.execute("VACUUM"); } catch (Exception ignore) {}
+            }
+            long total = scalarCount(conn, "SELECT COUNT(*) FROM job51_data");
+            resp.put("success", true);
+            resp.put("message", "刷新完成");
+            resp.put("total", total);
+        } catch (Exception e) {
+            resp.put("success", false);
+            resp.put("message", "刷新失败: " + e.getMessage());
+        } finally {
+            try { if (conn != null) conn.close(); } catch (Exception ignore) {}
+        }
+        return resp;
+    }
+
+    private long scalarCount(Connection conn, String sql) {
+        try (Statement st = conn.createStatement(); var rs = st.executeQuery(sql)) {
+            if (rs.next()) return rs.getLong(1);
+        } catch (Exception ignore) {}
+        return 0L;
+    }
+}

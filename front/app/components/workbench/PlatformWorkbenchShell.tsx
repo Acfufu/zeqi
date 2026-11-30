@@ -1,0 +1,1238 @@
+'use client'
+
+import { ReactNode, useCallback, useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import {
+  BiBarChart,
+  BiBrain,
+  BiChevronDown,
+  BiCog,
+  BiHistory,
+  BiListUl,
+  BiLogOut,
+  BiPlay,
+  BiRadar,
+  BiStop,
+} from 'react-icons/bi'
+import { Loader2 } from 'lucide-react'
+import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Tooltip } from '@/components/ui/tooltip'
+import { API_BASE } from '@/lib/api'
+import { getPlatformDescriptor, type PlatformId } from '@/lib/platforms'
+import { createSSEWithBackoff } from '@/lib/sse'
+import AnalysisContent, {
+  type BossFilterState,
+  DEFAULT_BOSS_FILTER,
+  readJobFilterParams,
+} from '@/app/boss/analysis/AnalysisContent'
+import AiAdvisorPanel from '@/app/boss/analysis/AiAdvisorPanel'
+import BossMissionControlBar, { type MonitorStatus } from '@/app/boss/components/BossMissionControlBar'
+import TrackFilterBar from '@/app/components/TrackFilterBar'
+import PlatformBoundTracksCard from '@/app/components/PlatformBoundTracksCard'
+import type { JobTrack } from '@/app/preferences/components/job-track-types'
+
+export type WorkbenchView = 'charts' | 'jobs' | 'advisor' | 'config'
+
+export interface PlatformWorkbenchShellProps {
+  platform: PlatformId
+  /** 品牌图标（9x9 容器） */
+  brandIcon: ReactNode
+  /** 是否已开启自动投递 */
+  autoDeliverEnabled: boolean
+  /** 每日投递上限（展示于模式提示） */
+  dailyDeliverLimit?: number
+  /** 是否开启定时增量监控 */
+  monitorEnabled?: boolean
+  /** 定时监控间隔分钟数 */
+  monitorIntervalMinutes?: number
+  /** 每关键词快扫上限 */
+  monitorMaxScan?: number
+  /** 每轮详情上限 */
+  monitorDetailClickLimit?: number
+  /** 每日详情上限 */
+  monitorDailyDetailLimit?: number
+  /** 配置保存成功递增序号（用于即时优先使用刚保存的模式并刷新监控快照，避免旧快照竞态） */
+  configSavedSeq?: number
+  /** 点击定时监控状态或「去配置」时回调（供平台页切回监控子页签） */
+  onOpenMonitorConfig?: () => void
+  /** 嵌入「参与采集」吸顶条右侧的保存配置操作按钮（替代冗余的独立配置顶栏） */
+  renderConfigSaveAction?: (ctx: { triggerMonitorRefresh: () => void }) => ReactNode
+  /** 配置面板渲染函数 */
+  renderConfigPanel: (ctx: {
+    monitorStatus: MonitorStatus | null
+    openMonitorSectionSignal: number
+    triggerDataRefresh: () => void
+    triggerMonitorRefresh: () => void
+    boundTracks: JobTrack[]
+  }) => ReactNode
+}
+
+export default function PlatformWorkbenchShell({
+  platform,
+  brandIcon,
+  autoDeliverEnabled,
+  dailyDeliverLimit = 30,
+  monitorEnabled = false,
+  monitorIntervalMinutes = 30,
+  monitorMaxScan = 40,
+  monitorDetailClickLimit = 15,
+  monitorDailyDetailLimit = 150,
+  configSavedSeq = 0,
+  onOpenMonitorConfig,
+  renderConfigSaveAction,
+  renderConfigPanel,
+}: PlatformWorkbenchShellProps) {
+  const desc = getPlatformDescriptor(platform)
+
+  const [activeView, setActiveView] = useState<WorkbenchView>('charts')
+  const [isLoggedIn, setIsLoggedIn] = useState(false)
+  const [hasSavedSession, setHasSavedSession] = useState(false)
+  const [checkingLogin, setCheckingLogin] = useState(true)
+  const [openingLogin, setOpeningLogin] = useState(false)
+  const [isDelivering, setIsDelivering] = useState(false)
+  const [stoppingTask, setStoppingTask] = useState(false)
+  const [scanningNow, setScanningNow] = useState(false)
+  const [runMode, setRunMode] = useState<'monitor' | 'full' | 'single'>('monitor')
+  const [monitorStatus, setMonitorStatus] = useState<MonitorStatus | null>(null)
+  const [monitorRefreshSeq, setMonitorRefreshSeq] = useState(0)
+  const [dataRefreshSeq, setDataRefreshSeq] = useState(0)
+  const [historyToggleSignal, setHistoryToggleSignal] = useState(0)
+  const [openMonitorSectionSignal, setOpenMonitorSectionSignal] = useState(0)
+  const [missionMeta, setMissionMeta] = useState<{ recentRunCount: number; liveLogCount: number }>({
+    recentRunCount: 0,
+    liveLogCount: 0,
+  })
+  const [advisorFocusJobId, setAdvisorFocusJobId] = useState<number | null>(null)
+  const [jobsFocusJobId, setJobsFocusJobId] = useState<number | null>(null)
+  const [advisorPoolMeta, setAdvisorPoolMeta] = useState<{ total: number; active: number }>({
+    total: 0,
+    active: 0,
+  })
+  const [jobsGradesIntent, setJobsGradesIntent] = useState<{
+    grades: string[]
+    seq: number
+    observationFilter?: 'DEFAULT' | 'ALL'
+  } | null>(null)
+  const [sharedFilters, setSharedFilters] = useState<BossFilterState>(DEFAULT_BOSS_FILTER)
+  const [platformTracks, setPlatformTracks] = useState<JobTrack[]>([])
+  const [boundTracks, setBoundTracks] = useState<JobTrack[]>([])
+  const [selectedTrackId, setSelectedTrackId] = useState<number | null>(null)
+
+  const [notice, setNotice] = useState<{ success: boolean; text: string } | null>(null)
+  const [showLogoutDialog, setShowLogoutDialog] = useState(false)
+  const [showAccountMenu, setShowAccountMenu] = useState(false)
+  const [accountMenuPos, setAccountMenuPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 })
+  const accountMenuRef = useRef<HTMLDivElement>(null)
+  const accountDropdownRef = useRef<HTMLDivElement>(null)
+
+  const [showRunMenu, setShowRunMenu] = useState(false)
+  const [runMenuPos, setRunMenuPos] = useState<{ top: number; right: number }>({ top: 0, right: 0 })
+  const runMenuRef = useRef<HTMLDivElement>(null)
+  const runDropdownRef = useRef<HTMLDivElement>(null)
+
+  const lastLoginSignalRef = useRef(-Infinity)
+  const configSavedAtRef = useRef(-Infinity)
+  const taskStartedAtRef = useRef(-Infinity)
+  const stopRequestedAtRef = useRef(-Infinity)
+  const seenRunningRef = useRef(false)
+  const lastRunFinishedBeforeLaunchRef = useRef<string | null>(null)
+  const launchVerifyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [preferFreshSavedConfig, setPreferFreshSavedConfig] = useState(false)
+
+  const triggerMonitorRefresh = useCallback(() => setMonitorRefreshSeq((n) => n + 1), [])
+  const triggerDataRefresh = useCallback(() => setDataRefreshSeq((n) => n + 1), [])
+
+  useEffect(() => {
+    return () => {
+      if (launchVerifyTimerRef.current) {
+        clearTimeout(launchVerifyTimerRef.current)
+      }
+    }
+  }, [])
+
+  const markTaskLaunched = useCallback(() => {
+    taskStartedAtRef.current = performance.now()
+    seenRunningRef.current = false
+    stopRequestedAtRef.current = -Infinity
+    lastRunFinishedBeforeLaunchRef.current = monitorStatus?.lastRun?.finishedAt ?? null
+    setIsDelivering(true)
+    triggerMonitorRefresh()
+    if (launchVerifyTimerRef.current) {
+      clearTimeout(launchVerifyTimerRef.current)
+    }
+    // 短任务可能在首次轮询前瞬间完成，1.5s 后做一次兜底校验，杜绝顶栏永久卡在「停止任务」
+    launchVerifyTimerRef.current = setTimeout(() => {
+      triggerMonitorRefresh()
+    }, 1500)
+  }, [monitorStatus?.lastRun?.finishedAt, triggerMonitorRefresh])
+
+  // 配置保存成功后：立即优先信任刚保存的模式并触发一次新的监控快照同步，杜绝保存后秒点开扫读到旧快照
+  useEffect(() => {
+    if (configSavedSeq <= 0) return
+    configSavedAtRef.current = performance.now()
+    setPreferFreshSavedConfig(true)
+    triggerMonitorRefresh()
+  }, [configSavedSeq, triggerMonitorRefresh])
+
+  // 解析 URL 深度直达参数（与 Boss 页签对齐）
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const params = new URLSearchParams(window.location.search)
+    const tab = params.get('tab')
+    if (tab === 'charts' || tab === 'jobs' || tab === 'advisor' || tab === 'config') {
+      setActiveView(tab)
+    }
+    const trackIdParam = params.get('trackId')
+    if (trackIdParam) {
+      const parsedTid = Number(trackIdParam)
+      if (Number.isFinite(parsedTid) && parsedTid > 0) {
+        setSelectedTrackId(parsedTid)
+      }
+    }
+    const jobIdParam = params.get('jobId')
+    if (jobIdParam) {
+      const parsedId = Number(jobIdParam)
+      if (Number.isFinite(parsedId) && parsedId > 0) {
+        if (tab === 'advisor') {
+          setAdvisorFocusJobId(parsedId)
+        } else {
+          if (!tab) setActiveView('jobs')
+          setJobsFocusJobId(parsedId)
+        }
+      }
+    }
+    const grades = (params.get('grades') ?? '').split(',')
+      .map((grade) => grade.trim().toUpperCase())
+      .filter((grade) => ['S', 'A', 'B', 'C', 'D'].includes(grade))
+    const observationFilter = params.get('observationFilter') === 'ALL' ? 'ALL' : undefined
+    if (grades.length || observationFilter) {
+      setJobsGradesIntent({ grades, observationFilter, seq: Date.now() })
+    }
+    const filterParams = readJobFilterParams(params)
+    if (Object.keys(filterParams).length) {
+      setSharedFilters((prev) => ({ ...prev, ...filterParams }))
+    }
+  }, [])
+
+  // 加载挂载到本平台的求职岗位列表（供顶部岗位胶囊与配置区多轨挂载卡使用）
+  useEffect(() => {
+    let cancelled = false
+    fetch(`${API_BASE}/api/tracks/platform/${platform}`, { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data?.success) {
+          setPlatformTracks(Array.isArray(data.tracks) ? data.tracks : [])
+          setBoundTracks(Array.isArray(data.boundTracks) ? data.boundTracks : [])
+        }
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [platform, dataRefreshSeq])
+
+  // 轻量同步「AI 参谋」顶栏角标计数（按平台 + 当前岗位过滤）
+  useEffect(() => {
+    let cancelled = false
+    const qs = selectedTrackId != null ? `?trackId=${selectedTrackId}` : ''
+    fetch(`${API_BASE}/api/scoring/${platform}/advisor/pool${qs}`, { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data?.success) {
+          setAdvisorPoolMeta({
+            total: Number(data.counts?.total ?? 0),
+            active: Number(data.queueSummary?.activeTotal ?? data.counts?.active ?? 0),
+          })
+        }
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [platform, dataRefreshSeq, selectedTrackId])
+
+  // 订阅统一登录状态 SSE
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
+      setCheckingLogin(false)
+      return
+    }
+    const client = createSSEWithBackoff(`${API_BASE}/api/jobs/login-status/stream`, {
+      onError: () => setCheckingLogin(false),
+      listeners: [
+        {
+          name: 'connected',
+          handler: (event) => {
+            try {
+              const data = JSON.parse(event.data)
+              const loggedIn = Boolean(data[`${desc.sseKey}LoggedIn`])
+              const saved = Boolean(data[`${desc.sseKey}SavedSession`])
+              const checked = data[`${desc.sseKey}Checked`]
+              lastLoginSignalRef.current = performance.now()
+              setIsLoggedIn(loggedIn)
+              setHasSavedSession(saved)
+              setCheckingLogin(checked === false && !loggedIn && !saved)
+            } catch {
+              setCheckingLogin(false)
+            }
+          },
+        },
+        {
+          name: 'login-status',
+          handler: (event) => {
+            try {
+              const data = JSON.parse(event.data)
+              if (data.platform === desc.apiPrefix || data.platform === platform) {
+                lastLoginSignalRef.current = performance.now()
+                const loggedIn = Boolean(data.isLoggedIn)
+                setIsLoggedIn(loggedIn)
+                if (typeof data.savedSession === 'boolean') {
+                  setHasSavedSession(data.savedSession)
+                } else if (loggedIn) {
+                  setHasSavedSession(true)
+                }
+                setCheckingLogin(false)
+                triggerMonitorRefresh()
+              }
+            } catch {}
+          },
+        },
+        { name: 'ping', handler: () => {} },
+      ],
+    })
+    return () => client.close()
+  }, [desc.apiPrefix, desc.sseKey, platform, triggerMonitorRefresh])
+
+  // 下拉菜单位置与外部点击关闭
+  useEffect(() => {
+    if (!showAccountMenu) return
+    const updatePos = () => {
+      const rect = accountMenuRef.current?.getBoundingClientRect()
+      if (rect) setAccountMenuPos({ top: rect.bottom + 8, left: Math.max(12, rect.left) })
+    }
+    updatePos()
+    const handleOutside = (e: MouseEvent) => {
+      const target = e.target as Node
+      if (!accountMenuRef.current?.contains(target) && !accountDropdownRef.current?.contains(target)) {
+        setShowAccountMenu(false)
+      }
+    }
+    document.addEventListener('mousedown', handleOutside)
+    window.addEventListener('resize', updatePos)
+    return () => {
+      document.removeEventListener('mousedown', handleOutside)
+      window.removeEventListener('resize', updatePos)
+    }
+  }, [showAccountMenu])
+
+  useEffect(() => {
+    if (!showRunMenu) return
+    const updatePos = () => {
+      const rect = runMenuRef.current?.getBoundingClientRect()
+      if (rect) setRunMenuPos({ top: rect.bottom + 8, right: Math.max(12, window.innerWidth - rect.right) })
+    }
+    updatePos()
+    const handleOutside = (e: MouseEvent) => {
+      const target = e.target as Node
+      if (!runMenuRef.current?.contains(target) && !runDropdownRef.current?.contains(target)) {
+        setShowRunMenu(false)
+      }
+    }
+    document.addEventListener('mousedown', handleOutside)
+    window.addEventListener('resize', updatePos)
+    return () => {
+      document.removeEventListener('mousedown', handleOutside)
+      window.removeEventListener('resize', updatePos)
+    }
+  }, [showRunMenu])
+
+  const syncMonitorStatus = useCallback(
+    (status: MonitorStatus, requestStartedAt: number, snapshotChanged: boolean) => {
+      // 忽略在最近一次保存配置之前发出的过期轮询快照，避免覆盖刚保存的新模式
+      if (requestStartedAt >= configSavedAtRef.current) {
+        if (snapshotChanged || configSavedAtRef.current > 0) setMonitorStatus(status)
+        configSavedAtRef.current = 0
+        setPreferFreshSavedConfig(false)
+      }
+      if (requestStartedAt >= lastLoginSignalRef.current) {
+        const logged = Boolean(status.isLoggedIn)
+        const s = status as unknown as Record<string, unknown>
+        const saved = Boolean(s.savedSession ?? s[`${desc.sseKey}SavedSession`])
+        const checked = s.loginChecked ?? s[`${desc.sseKey}LoginChecked`]
+        setIsLoggedIn(logged)
+        setHasSavedSession(saved)
+        if (logged || saved || checked !== false) {
+          setCheckingLogin(false)
+        }
+      }
+      // 同步运行态：一旦确认服务端运行中则保持 true；若启动后出现新的完成记录或已过 1.2s 宽限仍为空闲，立即收敛为 false
+      if (requestStartedAt < Math.max(taskStartedAtRef.current, stopRequestedAtRef.current)) return
+      if (status.isRunning) {
+        seenRunningRef.current = true
+        setIsDelivering(true)
+        if (status.stopping) setStoppingTask(true)
+      } else {
+        const finishedNow = status.lastRun?.finishedAt ?? null
+        const hasNewFinishedRun = Boolean(finishedNow && finishedNow !== lastRunFinishedBeforeLaunchRef.current)
+        if (seenRunningRef.current || hasNewFinishedRun || requestStartedAt >= taskStartedAtRef.current + 1200) {
+          seenRunningRef.current = false
+          stopRequestedAtRef.current = -Infinity
+          setIsDelivering(false)
+          setStoppingTask(false)
+        }
+      }
+    },
+    [desc.sseKey]
+  )
+
+  const handleOpenLogin = async () => {
+    try {
+      setOpeningLogin(true)
+      setNotice(null)
+      const res = await fetch(`${API_BASE}/api/${desc.apiPrefix}/login`, { method: 'POST' })
+      const data = await res.json().catch(() => ({}))
+      setNotice({
+        success: Boolean(res.ok && data.success),
+        text: data.message || (res.ok ? `已打开 ${desc.displayName} 登录页，请在受控浏览器完成扫码` : '触发登录失败'),
+      })
+      if (data.alreadyLoggedIn) {
+        setIsLoggedIn(true)
+        setHasSavedSession(true)
+      }
+      triggerMonitorRefresh()
+    } catch {
+      setNotice({ success: false, text: `触发 ${desc.displayName} 登录失败，请检查后端服务状态` })
+    } finally {
+      setOpeningLogin(false)
+    }
+  }
+
+  const handleLogout = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/${desc.apiPrefix}/logout`, { method: 'POST' })
+      const data = await res.json().catch(() => ({}))
+      setIsLoggedIn(false)
+      setHasSavedSession(false)
+      setShowLogoutDialog(false)
+      setNotice({
+        success: Boolean(data.success),
+        text: data.message || `已退出 ${desc.displayName} 并清理 Cookie`,
+      })
+      triggerMonitorRefresh()
+    } catch {
+      setShowLogoutDialog(false)
+      setNotice({ success: false, text: '退出登录失败，请检查网络连接' })
+    }
+  }
+
+  // 顶栏展示与执行模式优先以最新已生效快照为准；配置刚保存瞬间优先用刚保存的新值，等待新一轮快照追上
+  const monitorRecord = monitorStatus as unknown as Record<string, unknown> | null
+  const effectiveAutoDeliver =
+    !preferFreshSavedConfig && typeof monitorRecord?.autoDeliver === 'boolean'
+      ? Boolean(monitorRecord.autoDeliver)
+      : autoDeliverEnabled
+  const effectiveDailyLimit =
+    !preferFreshSavedConfig && typeof monitorRecord?.dailyDeliverLimit === 'number'
+      ? Number(monitorRecord.dailyDeliverLimit)
+      : dailyDeliverLimit
+
+  const handleScanNow = async (explicitTrackId?: number | null) => {
+    setShowRunMenu(false)
+    const hasTrack = typeof explicitTrackId === 'number' && explicitTrackId > 0
+    if (!hasTrack && platformTracks.length > 0 && boundTracks.filter((t) => t.enabled).length === 0) {
+      setNotice({
+        success: false,
+        text: `${desc.displayName}当前未选择参与采集的求职岗位，请先在「平台配置 → 参与采集」中勾选至少 1 个岗位（或点岗位右侧 ▷ 仅扫单岗）。`,
+      })
+      return
+    }
+    try {
+      setScanningNow(true)
+      setNotice(null)
+      const res = await fetch(`${API_BASE}/api/${desc.apiPrefix}/monitor/scan-now`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          autoDeliver: effectiveAutoDeliver,
+          ...(hasTrack ? { trackId: explicitTrackId } : {}),
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success) {
+        setStoppingTask(false)
+        setNotice({ success: true, text: data.message || `已启动 ${desc.displayName} 增量快扫` })
+        markTaskLaunched()
+      } else {
+        setNotice({ success: false, text: data.message || '启动增量快扫失败' })
+      }
+    } catch {
+      setNotice({ success: false, text: '启动增量快扫失败，请检查后端连接' })
+    } finally {
+      setScanningNow(false)
+    }
+  }
+
+  const handleStartFull = async (explicitTrackId?: number | null) => {
+    setShowRunMenu(false)
+    const hasTrack = typeof explicitTrackId === 'number' && explicitTrackId > 0
+    if (!hasTrack && platformTracks.length > 0 && boundTracks.filter((t) => t.enabled).length === 0) {
+      setNotice({
+        success: false,
+        text: `${desc.displayName}当前未选择参与采集的求职岗位，请先在「平台配置 → 参与采集」中勾选至少 1 个岗位（或点岗位右侧 ▷ 仅扫单岗）。`,
+      })
+      return
+    }
+    try {
+      setNotice(null)
+      const res = await fetch(`${API_BASE}/api/${desc.apiPrefix}/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          autoDeliver: effectiveAutoDeliver,
+          ...(hasTrack ? { trackId: explicitTrackId } : {}),
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success) {
+        setStoppingTask(false)
+        setNotice({
+          success: true,
+          text: data.message || `已启动 ${desc.displayName} ${effectiveAutoDeliver ? '全量采集并投递' : '全量纯采集'}`,
+        })
+        markTaskLaunched()
+      } else {
+        setIsDelivering(false)
+        setNotice({ success: false, text: data.message || '启动全量任务失败' })
+      }
+    } catch {
+      setIsDelivering(false)
+      setNotice({ success: false, text: '启动任务失败，请检查后端连接' })
+    }
+  }
+
+  const handleStopTask = async () => {
+    if (stoppingTask) return
+    stopRequestedAtRef.current = performance.now()
+    setStoppingTask(true)
+    try {
+      const res = await fetch(`${API_BASE}/api/${desc.apiPrefix}/stop`, { method: 'POST' })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success) {
+        setNotice({
+          success: true,
+          text: data.message || '已发送停止指令，正在安全中止当前扫描…',
+        })
+        triggerMonitorRefresh()
+        window.setTimeout(triggerMonitorRefresh, 600)
+      } else {
+        stopRequestedAtRef.current = -Infinity
+        setIsDelivering(false)
+        setStoppingTask(false)
+        setNotice({
+          success: false,
+          text: data.message || '当前没有运行中的任务',
+        })
+        triggerMonitorRefresh()
+      }
+    } catch {
+      stopRequestedAtRef.current = -Infinity
+      setStoppingTask(false)
+      setNotice({ success: false, text: '停止任务请求失败' })
+      triggerMonitorRefresh()
+    }
+  }
+
+  const handleOpenScheduleConfig = () => {
+    setShowRunMenu(false)
+    setActiveView('config')
+    setOpenMonitorSectionSignal((n) => n + 1)
+    onOpenMonitorConfig?.()
+  }
+
+  const handleNavigateFromChartsToJobs = useCallback(
+    (intent: {
+      location?: string
+      keyword?: string
+      grades?: string[]
+      filters?: BossFilterState
+      observationFilter?: 'DEFAULT' | 'ALL'
+    }) => {
+      if (intent.filters) {
+        setSharedFilters(intent.filters)
+      } else if (intent.location || intent.keyword) {
+        setSharedFilters((prev) => ({
+          ...prev,
+          ...(intent.location ? { location: intent.location } : {}),
+          ...(intent.keyword ? { keyword: intent.keyword } : {}),
+        }))
+      }
+      if (intent.grades || intent.observationFilter) {
+        setJobsGradesIntent({
+          grades: intent.grades ?? [],
+          seq: Date.now(),
+          observationFilter: intent.observationFilter,
+        })
+      }
+      setActiveView('jobs')
+    },
+    []
+  )
+
+  return (
+    <div className="space-y-4">
+      {/* 一体化工作台顶栏：品牌状态 | 4 态主视图切换 | 采集/快扫控制 + 记录 + 保存 */}
+      <div className="relative flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#d7e0ec] dark:border-white/[0.11] bg-white dark:bg-[#171d29] px-4 py-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.06),0_4px_12px_rgba(15,23,42,0.03)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)]">
+        <div className="celadon-only pointer-events-none select-none absolute inset-0 overflow-hidden rounded-2xl" aria-hidden="true">
+          <img
+            src="/celadon-bamboo.png"
+            alt=""
+            className="hidden lg:block absolute right-0 -top-1 h-[96px] w-auto object-contain object-right opacity-45 [mask-image:linear-gradient(to_right,transparent_0%,black_32%,black_100%)]"
+          />
+        </div>
+        {/* 左：品牌 + 账号态 + 轻量运行摘要 */}
+        <div className="relative z-10 flex items-center gap-3 min-w-0">
+          {brandIcon}
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-[17px] font-bold tracking-tight text-slate-900 dark:text-slate-100 leading-tight">
+                {desc.displayName}
+              </h1>
+              {checkingLogin ? (
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 dark:bg-white/10 px-2 py-0.5 text-[11px] text-muted-foreground">
+                  <span className="h-1.5 w-1.5 rounded-full bg-slate-400 animate-pulse" />
+                  检查登录
+                </span>
+              ) : isLoggedIn ? (
+                <div ref={accountMenuRef} className="relative inline-flex">
+                  <Tooltip content="点击查看账号状态或退出登录">
+                    <button
+                      type="button"
+                      onClick={() => setShowAccountMenu((v) => !v)}
+                      className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer"
+                    >
+                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                      已登录
+                      <BiChevronDown className={`text-xs transition-transform ${showAccountMenu ? 'rotate-180' : ''}`} />
+                    </button>
+                  </Tooltip>
+                  {showAccountMenu && typeof document !== 'undefined' && createPortal(
+                    <div
+                      ref={accountDropdownRef}
+                      style={{ top: `${accountMenuPos.top}px`, left: `${accountMenuPos.left}px` }}
+                      className="fixed z-[9999] w-56 rounded-xl border border-[#d7e0ec] dark:border-white/[0.14] bg-white dark:bg-[#1a2130] shadow-xl p-1.5 space-y-1 animate-in fade-in zoom-in-95 duration-150"
+                    >
+                      <div className="px-2.5 py-1.5 border-b border-slate-100 dark:border-white/10">
+                        <div className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+                          <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                          {desc.shortLabel} 账号在线
+                        </div>
+                        <div className="text-[11px] text-muted-foreground mt-0.5">
+                          {effectiveAutoDeliver
+                            ? `自动投递 · 上限 ${effectiveDailyLimit}/日`
+                            : '纯采集模式（不自动投递简历）'}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowAccountMenu(false)
+                          setShowLogoutDialog(true)
+                        }}
+                        className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors"
+                      >
+                        <BiLogOut className="text-sm" />
+                        退出登录并清空 Cookie
+                      </button>
+                    </div>,
+                    document.body
+                  )}
+                </div>
+              ) : hasSavedSession ? (
+                <Tooltip content={`已检测到本地缓存的 ${desc.displayName} 登录凭证，抓岗浏览器按需休眠中；点右侧「增量快扫」会自动唤醒，或点此立即打开校验`}>
+                  <button
+                    type="button"
+                    onClick={handleOpenLogin}
+                    disabled={openingLogin}
+                    className="inline-flex items-center gap-1 rounded-full bg-blue-500/12 hover:bg-blue-500/20 text-blue-700 dark:text-blue-300 px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer"
+                  >
+                    <span className="h-1.5 w-1.5 rounded-full bg-blue-500" />
+                    {openingLogin ? '唤醒浏览器中…' : '已存凭证 · 按需唤醒'}
+                  </button>
+                </Tooltip>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleOpenLogin}
+                  disabled={openingLogin}
+                  className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 px-2 py-0.5 text-[11px] font-medium transition-colors"
+                >
+                  <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                  {openingLogin ? '打开登录中…' : '未登录 · 点击扫码'}
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5 text-[11px] text-muted-foreground">
+              <span>{effectiveAutoDeliver ? `自动投递 (${effectiveDailyLimit}/日)` : '纯采集模式'}</span>
+              {desc.supportsMonitor && (
+                <>
+                  <span className="opacity-40">·</span>
+                  <Tooltip content="点击管理定时增量监控计划">
+                    <button
+                      type="button"
+                      onClick={handleOpenScheduleConfig}
+                      className={`inline-flex items-center gap-1 transition-colors ${
+                        monitorStatus?.pausedByRisk
+                          ? 'rounded-full bg-amber-500/15 px-2 py-0.2 font-medium text-amber-800 dark:text-amber-300'
+                          : monitorStatus?.monitorEnabled || monitorEnabled
+                          ? 'rounded-full bg-blue-500/15 px-2 py-0.2 font-medium text-blue-700 dark:text-blue-300'
+                          : 'hover:text-blue-600 dark:hover:text-blue-400'
+                      }`}
+                    >
+                      {monitorStatus?.pausedByRisk ? (
+                        <>
+                          <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                          监控风控暂停
+                        </>
+                      ) : monitorStatus?.monitorEnabled || monitorEnabled ? (
+                        <>
+                          <span className="h-1.5 w-1.5 rounded-full bg-blue-500 animate-pulse" />
+                          定时每 {monitorStatus?.intervalMinutes ?? monitorIntervalMinutes} 分
+                          {monitorStatus?.nextScanAt ? ` · 下次 ${monitorStatus.nextScanAt.slice(11, 16)}` : ''}
+                        </>
+                      ) : (
+                        '定时未开'
+                      )}
+                    </button>
+                  </Tooltip>
+                </>
+              )}
+              {monitorStatus?.lastRun && (
+                <>
+                  <span className="opacity-40 hidden sm:inline">·</span>
+                  <Tooltip content="点击展开最近执行记录与实时日志">
+                    <button
+                      type="button"
+                      onClick={() => setHistoryToggleSignal((n) => n + 1)}
+                      className="hidden sm:inline hover:text-foreground transition-colors tabular-nums"
+                    >
+                      上次 {monitorStatus.lastRun.finishedAt?.slice(11, 16) || '-'}（扫 {monitorStatus.lastRun.scannedCount} / 新 {monitorStatus.lastRun.newJobCount}）
+                    </button>
+                  </Tooltip>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* 中：统一 4 态主视图切换（数据洞察 / 岗位列表 / AI 参谋 / 平台配置） */}
+        <div
+          role="tablist"
+          aria-label={`${desc.displayName}主视图切换`}
+          className="relative z-10 inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl bg-[#eef2f7] dark:bg-[#0d111a] p-1 border border-[#dfe6f0] dark:border-white/[0.08]"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeView === 'charts'}
+            onClick={() => setActiveView('charts')}
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 xl:px-3.5 py-1.5 text-[13px] xl:text-sm font-medium transition-all ${
+              activeView === 'charts'
+                ? 'bg-white dark:bg-[#21293a] text-blue-700 dark:text-blue-300 font-semibold shadow-sm'
+                : 'text-slate-600 dark:text-slate-400 hover:text-foreground'
+            }`}
+          >
+            <BiBarChart className="text-base" />
+            <span>数据洞察</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeView === 'jobs'}
+            onClick={() => setActiveView('jobs')}
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 xl:px-3.5 py-1.5 text-[13px] xl:text-sm font-medium transition-all ${
+              activeView === 'jobs'
+                ? 'bg-white dark:bg-[#21293a] text-blue-700 dark:text-blue-300 font-semibold shadow-sm'
+                : 'text-slate-600 dark:text-slate-400 hover:text-foreground'
+            }`}
+          >
+            <BiListUl className="text-base" />
+            <span>岗位列表</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeView === 'advisor'}
+            onClick={() => setActiveView('advisor')}
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 xl:px-3.5 py-1.5 text-[13px] xl:text-sm font-medium transition-all ${
+              activeView === 'advisor'
+                ? 'bg-white dark:bg-[#21293a] text-violet-700 dark:text-violet-300 font-semibold shadow-sm'
+                : 'text-slate-600 dark:text-slate-400 hover:text-foreground'
+            }`}
+          >
+            <BiBrain className="text-base" />
+            <span>AI 参谋</span>
+            {advisorPoolMeta.active > 0 ? (
+              <Tooltip content={`队列运行中 ${advisorPoolMeta.active} 项`}>
+                <span className="inline-flex h-2 w-2 rounded-full bg-violet-500 animate-pulse" />
+              </Tooltip>
+            ) : advisorPoolMeta.total > 0 ? (
+              <span className="rounded-full bg-violet-500/15 text-violet-700 dark:text-violet-300 px-1.5 py-0.2 text-[10.5px] font-bold tabular-nums">
+                {advisorPoolMeta.total}
+              </span>
+            ) : null}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeView === 'config'}
+            onClick={() => setActiveView('config')}
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 xl:px-3.5 py-1.5 text-[13px] xl:text-sm font-medium transition-all ${
+              activeView === 'config'
+                ? 'bg-white dark:bg-[#21293a] text-blue-700 dark:text-blue-300 font-semibold shadow-sm'
+                : 'text-slate-600 dark:text-slate-400 hover:text-foreground'
+            }`}
+          >
+            <BiCog className="text-base" />
+            <span>平台配置</span>
+            {(monitorEnabled || autoDeliverEnabled) && (
+              <Tooltip content="已启用定时监控或自动投递">
+                <span className="h-1.5 w-1.5 rounded-full bg-blue-500" />
+              </Tooltip>
+            )}
+          </button>
+        </div>
+
+        {/* 右：核心运行操作 + 执行记录 + 保存配置 */}
+        <div className="relative z-10 flex items-center gap-2 shrink-0">
+          {checkingLogin ? (
+            <Button size="sm" disabled className="h-9 rounded-xl px-3.5 text-xs">
+              <BiPlay className="mr-1" /> 检查登录…
+            </Button>
+          ) : !isLoggedIn && !hasSavedSession ? (
+            <Button
+              onClick={handleOpenLogin}
+              disabled={openingLogin}
+              size="sm"
+              className="h-9 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-600 hover:to-orange-600 text-white px-3.5 text-xs shadow-sm"
+            >
+              <BiPlay className="mr-1 text-sm" /> {openingLogin ? '正在打开…' : `去登录 ${desc.shortLabel}`}
+            </Button>
+          ) : isDelivering ? (
+            <Button
+              onClick={handleStopTask}
+              disabled={stoppingTask}
+              size="sm"
+              className={`h-9 rounded-xl text-white px-3.5 text-xs shadow-sm ${
+                stoppingTask
+                  ? 'bg-amber-500 hover:bg-amber-500 cursor-wait opacity-90'
+                  : 'bg-rose-500 hover:bg-rose-600'
+              }`}
+            >
+              {stoppingTask ? (
+                <>
+                  <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> 停止中…
+                </>
+              ) : (
+                <>
+                  <BiStop className="mr-1 text-sm" /> 停止任务
+                </>
+              )}
+            </Button>
+          ) : desc.supportsMonitor ? (() => {
+            const activeBoundTracks = boundTracks.filter((t) => t.enabled)
+            const activeTrackNames = activeBoundTracks.map((t) => t.name)
+            const activeSelectedTrack =
+              selectedTrackId != null ? platformTracks.find((t) => t.id === selectedTrackId) ?? null : null
+            const effectiveRunMode = runMode === 'single' && !activeSelectedTrack ? 'monitor' : runMode
+            const fullActionShort = effectiveAutoDeliver ? '全量投递' : '全量采集'
+            const primaryLabel = scanningNow
+              ? '启动中…'
+              : effectiveRunMode === 'single' && activeSelectedTrack
+              ? `单扫 · ${activeSelectedTrack.name}`
+              : effectiveRunMode === 'full'
+              ? activeTrackNames.length === 1
+                ? `${effectiveAutoDeliver ? '全投' : '全量'} · ${activeTrackNames[0]}`
+                : activeTrackNames.length > 1
+                ? `${fullActionShort} (${activeTrackNames.length}轨)`
+                : platformTracks.length > 0
+                ? '未选采集岗'
+                : fullActionShort
+              : activeTrackNames.length === 1
+              ? `快扫 · ${activeTrackNames[0]}`
+              : activeTrackNames.length > 1
+              ? `增量快扫 (${activeTrackNames.length}轨)`
+              : platformTracks.length > 0
+              ? '未选采集岗'
+              : '增量快扫'
+            const targetHint =
+              effectiveRunMode === 'single' && activeSelectedTrack
+                ? `单轨定向快扫「${activeSelectedTrack.name}」 · `
+                : activeTrackNames.length === 1
+                ? `目标岗位：${activeTrackNames[0]} · `
+                : activeTrackNames.length > 1
+                ? `轮转扫描 ${activeTrackNames.length} 轨：${activeTrackNames.join('、')} · `
+                : platformTracks.length > 0
+                ? '当前未勾选参与采集的岗位，请前往「平台配置」勾选 · '
+                : ''
+            const primaryTooltip =
+              effectiveRunMode === 'full'
+                ? `${targetHint}点击开始${effectiveAutoDeliver ? '全量采集并投递' : '全量深度采集'}`
+                : `${targetHint}点击开始增量快扫 · 每词仅扫前 ${monitorMaxScan} 岗 · 自动去重刷新 · 低风控`
+            const handlePrimaryClick = () => {
+              if (effectiveRunMode === 'full') {
+                void handleStartFull()
+              } else if (effectiveRunMode === 'single' && activeSelectedTrack) {
+                void handleScanNow(activeSelectedTrack.id)
+              } else {
+                void handleScanNow()
+              }
+            }
+            return (
+            <div ref={runMenuRef} className="relative inline-flex items-center">
+              <div
+                className={`inline-flex h-9 items-stretch rounded-xl shadow-sm overflow-hidden text-white transition-colors ${
+                  effectiveRunMode === 'full'
+                    ? 'bg-emerald-600'
+                    : effectiveRunMode === 'single'
+                    ? 'bg-teal-600'
+                    : ''
+                }`}
+                style={effectiveRunMode === 'monitor' ? { backgroundColor: desc.accentHex } : undefined}
+              >
+                <Tooltip content={primaryTooltip}>
+                  <button
+                    type="button"
+                    disabled={scanningNow}
+                    onClick={handlePrimaryClick}
+                    className="inline-flex h-full items-center gap-1.5 pl-3.5 pr-2.5 text-xs font-semibold hover:bg-black/10 transition-colors disabled:opacity-60 cursor-pointer"
+                  >
+                    {effectiveRunMode === 'full' ? (
+                      <BiPlay className="text-base shrink-0" />
+                    ) : (
+                      <BiRadar className={`text-sm shrink-0 ${scanningNow ? 'animate-spin' : ''}`} />
+                    )}
+                    <span className="max-w-[116px] truncate">{primaryLabel}</span>
+                  </button>
+                </Tooltip>
+                <span className="w-px bg-white/30 my-2" />
+                <button
+                  type="button"
+                  aria-label="切换扫描与采集模式"
+                  aria-expanded={showRunMenu}
+                  onClick={() => setShowRunMenu((v) => !v)}
+                  className="inline-flex items-center justify-center px-2 hover:bg-black/10 transition-colors cursor-pointer"
+                >
+                  <BiChevronDown className={`text-base transition-transform ${showRunMenu ? 'rotate-180' : ''}`} />
+                </button>
+              </div>
+
+              {showRunMenu && typeof document !== 'undefined' && createPortal(
+                <div
+                  ref={runDropdownRef}
+                  style={{ top: `${runMenuPos.top}px`, right: `${runMenuPos.right}px` }}
+                  className="fixed z-[9999] w-80 rounded-2xl border border-[#d7e0ec] dark:border-white/[0.14] bg-white dark:bg-[#1a2130] shadow-2xl p-2 space-y-1.5 animate-in fade-in zoom-in-95 duration-150"
+                >
+                  <div className="px-2.5 pt-0.5 pb-1 text-[11px] text-muted-foreground">
+                    选择采集模式后，点击顶部主按钮开始执行
+                  </div>
+
+                  {activeSelectedTrack && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRunMode('single')
+                        setShowRunMenu(false)
+                      }}
+                      className={`w-full text-left rounded-xl p-2.5 transition-colors border ${
+                        effectiveRunMode === 'single'
+                          ? 'border-teal-500/60 bg-teal-500/10'
+                          : 'border-teal-500/20 bg-teal-500/[0.04] hover:bg-teal-500/10'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-semibold text-foreground flex items-center gap-1.5 truncate">
+                          <BiRadar className="text-teal-600 dark:text-teal-400 shrink-0" />
+                          <span className="truncate">仅快扫「{activeSelectedTrack.name}」</span>
+                        </span>
+                        <span className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium shrink-0 ${
+                          effectiveRunMode === 'single'
+                            ? 'bg-teal-600 text-white'
+                            : 'bg-teal-500/15 text-teal-700 dark:text-teal-300'
+                        }`}>
+                          {effectiveRunMode === 'single' ? '✓ 当前模式' : '单轨定向'}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-xs text-muted-foreground leading-relaxed">
+                        仅按当前选中的求职岗位关键词执行本轮增量快扫，不轮转其他岗位。
+                      </p>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRunMode('monitor')
+                      setShowRunMenu(false)
+                    }}
+                    className={`w-full text-left rounded-xl p-2.5 transition-colors border ${
+                      effectiveRunMode === 'monitor'
+                        ? 'border-blue-500/60 bg-blue-500/10'
+                        : 'border-transparent hover:bg-blue-500/10 hover:border-blue-500/30'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-semibold text-foreground flex items-center gap-1.5">
+                        <BiRadar className="text-blue-600 dark:text-blue-400" />
+                        {activeTrackNames.length > 1 ? `轮转增量快扫（${activeTrackNames.length} 轨）` : '增量快扫'}
+                      </span>
+                      <span className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium shrink-0 ${
+                        effectiveRunMode === 'monitor'
+                          ? 'bg-blue-600 text-white'
+                          : 'bg-blue-500/15 text-blue-700 dark:text-blue-300'
+                      }`}>
+                        {effectiveRunMode === 'monitor' ? '✓ 当前模式' : '日常推荐 · 低风控'}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-muted-foreground leading-relaxed">
+                      {activeTrackNames.length > 0 ? `本轮扫描：${activeTrackNames.join('、')} · ` : ''}
+                      每词仅扫前 {monitorMaxScan} 岗，老岗自动去重刷新在招时长与薪资异动，详情补抓上限 {monitorDetailClickLimit}/轮 · {monitorDailyDetailLimit}/日。
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRunMode('full')
+                      setShowRunMenu(false)
+                    }}
+                    className={`w-full text-left rounded-xl p-2.5 transition-colors border ${
+                      effectiveRunMode === 'full'
+                        ? 'border-emerald-500/60 bg-emerald-50/90 dark:bg-emerald-950/40'
+                        : 'border-transparent hover:bg-emerald-50/80 dark:hover:bg-emerald-950/35 hover:border-emerald-500/30'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-semibold text-foreground flex items-center gap-1.5">
+                        <BiPlay className="text-emerald-600 dark:text-emerald-400" />
+                        {effectiveAutoDeliver ? '全量采集并投递' : '全量深度采集'}{activeTrackNames.length > 1 ? `（${activeTrackNames.length} 轨）` : ''}
+                      </span>
+                      <span className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium shrink-0 ${
+                        effectiveRunMode === 'full'
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      }`}>
+                        {effectiveRunMode === 'full' ? '✓ 当前模式' : '首次建库 / 补全'}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-muted-foreground leading-relaxed">
+                      {activeTrackNames.length > 0 ? `本轮采集：${activeTrackNames.join('、')} · ` : ''}
+                      完整翻页抓取已选岗位的所有在招职位并写入本地评分库（{effectiveAutoDeliver ? '已开启自动投递' : '纯采集，不自动投递'}）。
+                    </p>
+                  </button>
+
+                  <div className="flex items-center justify-between pt-1.5 px-2.5 border-t border-slate-100 dark:border-white/10 text-[11px] text-muted-foreground">
+                    <span>自动投递开关：{effectiveAutoDeliver ? '已开启' : '已关闭（纯采集）'}</span>
+                    <button
+                      type="button"
+                      onClick={handleOpenScheduleConfig}
+                      className="text-blue-600 dark:text-blue-400 hover:underline font-medium"
+                    >
+                      去配置 →
+                    </button>
+                  </div>
+                </div>,
+                document.body
+              )}
+            </div>
+            )
+          })() : (
+            <Button
+              onClick={() => void handleStartFull()}
+              size="sm"
+              className="h-9 rounded-xl text-white px-3.5 text-xs shadow-sm"
+              style={{ backgroundColor: desc.accentHex }}
+            >
+              <BiPlay className="mr-1 text-sm" /> {effectiveAutoDeliver ? '开始采集投递' : '开始纯采集'}
+            </Button>
+          )}
+
+          {desc.supportsMonitor && (
+            <Tooltip content="查看最近扫描执行记录与实时日志">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setHistoryToggleSignal((n) => n + 1)}
+                className="h-9 rounded-xl px-3 text-xs gap-1.5"
+              >
+                <BiHistory className="text-base text-slate-500 dark:text-slate-400" />
+                <span className="hidden sm:inline">记录</span>
+                {missionMeta.recentRunCount > 0 && (
+                  <span className="rounded-full bg-slate-100 dark:bg-white/10 px-1.5 py-0.2 text-[10.5px] tabular-nums text-foreground">
+                    {missionMeta.recentRunCount}
+                  </span>
+                )}
+              </Button>
+            </Tooltip>
+          )}
+        </div>
+      </div>
+
+      {/* 轻量通知条 */}
+      {notice && (
+        <div
+          className={`flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs ${
+            notice.success
+              ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+              : 'border-rose-500/35 bg-rose-500/10 text-rose-800 dark:text-rose-200'
+          }`}
+        >
+          <span>{notice.text}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="text-xs opacity-70 hover:opacity-100 shrink-0"
+          >
+            关闭
+          </button>
+        </div>
+      )}
+
+      {/* 实时任务掌控条（空闲态 0 占位） */}
+      {desc.supportsMonitor && (
+        <BossMissionControlBar
+          platform={platform}
+          refreshTrigger={monitorRefreshSeq}
+          stopping={stoppingTask}
+          fallbackTrackNames={boundTracks.filter((t) => t.enabled).map((t) => t.name)}
+          hideIdleBar
+          historyToggleSignal={historyToggleSignal}
+          onMetaSync={setMissionMeta}
+          runningHint={isDelivering}
+          onStatusSync={syncMonitorStatus}
+          onTaskCompleted={() => {
+            triggerDataRefresh()
+            triggerMonitorRefresh()
+          }}
+          onResumeScan={() => void handleScanNow()}
+          onOpenScheduleConfig={handleOpenScheduleConfig}
+        />
+      )}
+
+      {activeView !== 'config' && (
+        <TrackFilterBar
+          tracks={platformTracks}
+          selectedTrackId={selectedTrackId}
+          onSelect={setSelectedTrackId}
+          activeScanningTrackId={monitorStatus?.activeTrackId ?? null}
+          boundTrackIds={boundTracks.filter((t) => t.enabled).map((t) => t.id)}
+          onOpenCollectionConfig={() => {
+            setActiveView('config')
+            if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' })
+          }}
+        />
+      )}
+
+      {/* 4 个统一主视图 */}
+      {activeView === 'charts' && (
+        <AnalysisContent
+          platform={platform}
+          viewMode="charts"
+          selectedTrackId={selectedTrackId}
+          filters={sharedFilters}
+          onFiltersChange={setSharedFilters}
+          onNavigateToJobs={handleNavigateFromChartsToJobs}
+          externalRefreshSignal={dataRefreshSeq}
+        />
+      )}
+
+      {activeView === 'jobs' && (
+        <AnalysisContent
+          platform={platform}
+          viewMode="jobs"
+          selectedTrackId={selectedTrackId}
+          filters={sharedFilters}
+          onFiltersChange={setSharedFilters}
+          onDataMutated={triggerMonitorRefresh}
+          externalGradesIntent={jobsGradesIntent}
+          externalRefreshSignal={dataRefreshSeq}
+          focusJobId={jobsFocusJobId}
+          onFocusJobConsumed={() => setJobsFocusJobId(null)}
+        />
+      )}
+
+      {activeView === 'advisor' && (
+        <AiAdvisorPanel
+          platform={platform}
+          selectedTrackId={selectedTrackId}
+          focusJobId={advisorFocusJobId}
+          onFocusConsumed={() => setAdvisorFocusJobId(null)}
+          externalRefreshSignal={dataRefreshSeq}
+          onNavigateToJobs={() => setActiveView('jobs')}
+          onDataMutated={() => {
+            triggerMonitorRefresh()
+            triggerDataRefresh()
+          }}
+          onPoolCountSync={setAdvisorPoolMeta}
+        />
+      )}
+
+      {activeView === 'config' && (
+        <div className="space-y-4">
+          <PlatformBoundTracksCard
+            platform={platform}
+            platformLabel={desc.displayName}
+            allTracks={platformTracks}
+            boundTracks={boundTracks}
+            isRunning={isDelivering}
+            sticky={Boolean(renderConfigSaveAction)}
+            rightSlot={renderConfigSaveAction?.({ triggerMonitorRefresh })}
+            onBindingsUpdated={(nextAll, nextBound) => {
+              setPlatformTracks(nextAll)
+              setBoundTracks(nextBound)
+            }}
+            onScanSingleTrack={desc.supportsMonitor ? (tid) => void handleScanNow(tid) : undefined}
+          />
+          {renderConfigPanel({
+            monitorStatus,
+            openMonitorSectionSignal,
+            triggerDataRefresh,
+            triggerMonitorRefresh,
+            boundTracks,
+          })}
+        </div>
+      )}
+
+      {/* 退出登录确认弹框 */}
+      {showLogoutDialog && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40">
+          <Card className="bg-white dark:bg-neutral-900 rounded-2xl shadow-2xl w-[92%] max-w-sm border-0">
+            <CardHeader className="pb-2">
+              <CardTitle className="text-lg flex items-center gap-2">
+                <BiLogOut className="text-rose-500" /> 确认退出 {desc.displayName}
+              </CardTitle>
+            </CardHeader>
+            <CardContent>
+              <p className="text-sm text-muted-foreground mb-4">
+                退出后将清除 {desc.displayName} 的数据库 Cookie 并切换为未登录状态，已采集的岗位数据不会受影响。
+              </p>
+              <div className="flex justify-end gap-2">
+                <Button variant="ghost" onClick={() => setShowLogoutDialog(false)} className="rounded-full px-4">
+                  取消
+                </Button>
+                <Button
+                  onClick={handleLogout}
+                  className="rounded-full bg-gradient-to-r from-rose-500 to-red-600 text-white px-4"
+                >
+                  确认退出
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+      )}
+    </div>
+  )
+}

@@ -1,0 +1,71 @@
+spring:
+  application:
+    name: zeqi
+  profiles:
+    active: dev
+  info:
+    app:
+      name: 择栖 (ZeQi)
+      slogan: 良禽择善木而栖
+      version: 1.1.0
+      description: 择栖 ZeQi · AI 求职决策工作台
+  banner:
+    charset: UTF-8
+    location: classpath:banner.txt
+  datasource:
+    url: ${ZEQI_DB_URL:jdbc:sqlite:./db/zeqi.db?busy_timeout=5000&journal_mode=WAL}
+    driver-class-name: org.sqlite.JDBC
+    hikari:
+      maximum-pool-size: 5
+      connection-test-query: SELECT 1
+      connection-init-sql: PRAGMA busy_timeout = 5000;
+  sql:
+    init:
+      mode: never  # 数据库文件已存在，不需要自动初始化
+  servlet:
+    multipart:
+      max-file-size: 10MB
+      max-request-size: 20MB
+  output:
+    ansi:
+      enabled: always
+
+# 服务器配置
+server:
+  address: ${SERVER_ADDRESS:127.0.0.1}
+  port: ${SERVER_PORT:9527}  # 后端 API 固定端口（别用 9679：落在 Windows Hyper-V 保留段 9628-9727 里，绑不上）
+
+# 择栖统一运行时配置（一套内核同时适配本地开发 / Tauri 桌面壳 / NAS Docker）
+zeqi:
+  run-mode: ${ZEQI_RUN_MODE:dev}
+  data-dir: ${ZEQI_DATA_DIR:}
+  runtime-dir: ${ZEQI_RUNTIME_DIR:}
+  browser:
+    executable: ${ZEQI_BROWSER_EXECUTABLE:}
+    ui-app-window: ${ZEQI_UI_APP_WINDOW:true}
+    auto-open-ui: ${ZEQI_AUTO_OPEN_UI:true}
+    eager-init: ${ZEQI_BROWSER_EAGER_INIT:false}
+  static-server:
+    extra-port-enabled: ${ZEQI_EXTRA_FRONTEND_PORT:false}
+
+# 日志配置
+logging:
+  level:
+    root: INFO
+  pattern:
+    console: "%clr(%d{yyyy-MM-dd HH:mm:ss.SSS}){faint} %clr([%thread]){magenta} %clr(%-5level){highlight} %clr(%logger{36}){cyan} %clr(-){faint} %msg%n"
+  file:
+    name: ${ZEQI_LOG_FILE:./target/logs/zeqi.log}
+  logback:
+    rollingpolicy:
+      max-history: 30
+      max-file-size: 10MB
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    banner: true  # 打开 MyBatis Plus 启动 banner
+    db-config:
+      id-type: auto
+  mapper-locations: classpath*:/mapper/**/*.xml

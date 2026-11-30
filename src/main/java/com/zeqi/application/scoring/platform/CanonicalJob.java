@@ -1,0 +1,185 @@
+package com.zeqi.application.scoring.platform;
+
+import com.zeqi.application.entity.BossJobDataEntity;
+import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.service.BossService;
+import lombok.AllArgsConstructor;
+import lombok.Builder;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
+import java.time.LocalDateTime;
+
+/**
+ * 跨平台标准岗位视图（CanonicalJob）。
+ * <p>
+ * 各平台原始表（boss_data / zhilian_data / liepin_data / job51_data）通过各自
+ * {@link PlatformJobAdapter} 映射为此统一结构，供 9/10 维打分、市场洞察、AI 深度研判、
+ * 地理聚类与投后漏斗共享复用；平台确实采集不到的字段诚实留 null。
+ */
+@Data
+@Builder
+@NoArgsConstructor
+@AllArgsConstructor
+public class CanonicalJob {
+
+    private String platform;
+    private Long id;
+    private String jobKey;
+
+    // 核心岗位信息
+    private String companyName;
+    private String jobName;
+    private String salary;
+    private String location;
+    private String experience;
+    private String degree;
+    private String jobDescription;
+    private String jobLabels;
+    private String jobUrl;
+    private String recruitmentStatus;
+
+    // 公司信息
+    private String companyAddress;
+    private String industry;
+    private String introduce;
+    private String financingStage;
+    private String companyScale;
+
+    // 招聘者信息
+    private String hrName;
+    private String hrPosition;
+    private String hrActiveStatus;
+    private LocalDateTime hrStatusObservedAt;
+
+    // 投递与观测生命周期
+    private String deliveryStatus;
+    private LocalDateTime firstSeenAt;
+    private LocalDateTime lastSeenAt;
+    private Integer seenCount;
+    private String observationStatus;
+    private Integer userIgnored;
+    private Integer userArchived;
+    private Integer isBaseline;
+    private LocalDateTime lastDetailFetchedAt;
+    private LocalDateTime closedAt;
+    private String searchKeywords;
+    private String trackIdsJson;
+
+    // 地理信息
+    private Double longitude;
+    private Double latitude;
+    private String businessDistrict;
+    private String geoSource;
+
+    // 原始系统时间戳
+    private LocalDateTime createdAt;
+    private LocalDateTime updatedAt;
+
+    // Boss 专属兼容字段（其他平台为空）
+    private String encryptId;
+    private String encryptUserId;
+
+    public static CanonicalJob fromBossEntity(BossJobDataEntity e) {
+        if (e == null) return null;
+        return CanonicalJob.builder()
+                .platform(ScoringModels.PLATFORM_BOSS)
+                .id(e.getId())
+                .jobKey(BossService.buildBossJobKey(e))
+                .encryptId(e.getEncryptId())
+                .encryptUserId(e.getEncryptUserId())
+                .companyName(e.getCompanyName())
+                .jobName(e.getJobName())
+                .salary(e.getSalary())
+                .location(e.getLocation())
+                .experience(e.getExperience())
+                .degree(e.getDegree())
+                .hrName(e.getHrName())
+                .hrPosition(e.getHrPosition())
+                .hrActiveStatus(e.getHrActiveStatus())
+                .hrStatusObservedAt(e.getHrStatusObservedAt())
+                .deliveryStatus(e.getDeliveryStatus())
+                .jobDescription(e.getJobDescription())
+                .jobUrl(e.getJobUrl())
+                .recruitmentStatus(e.getRecruitmentStatus())
+                .companyAddress(e.getCompanyAddress())
+                .industry(e.getIndustry())
+                .introduce(e.getIntroduce())
+                .financingStage(e.getFinancingStage())
+                .companyScale(e.getCompanyScale())
+                .firstSeenAt(e.getFirstSeenAt())
+                .lastSeenAt(e.getLastSeenAt())
+                .seenCount(e.getSeenCount())
+                .observationStatus(e.getObservationStatus())
+                .userIgnored(e.getUserIgnored())
+                .userArchived(e.getUserArchived())
+                .jobLabels(e.getJobLabels())
+                .longitude(e.getLongitude())
+                .latitude(e.getLatitude())
+                .businessDistrict(e.getBusinessDistrict())
+                .geoSource(e.getGeoSource())
+                .lastDetailFetchedAt(e.getLastDetailFetchedAt())
+                .closedAt(e.getClosedAt())
+                .isBaseline(e.getIsBaseline())
+                .searchKeywords(e.getSearchKeywords())
+                .trackIdsJson(e.getTrackIdsJson())
+                .createdAt(e.getCreatedAt())
+                .updatedAt(e.getUpdatedAt())
+                .build();
+    }
+
+    /**
+     * 投影为兼容现有评分/洞察/AI/地理引擎的统一视图实体。
+     * 注意：非 Boss 平台将 canonical jobKey 放入 encryptId、encryptUserId 留空，
+     * 这样 {@link BossService#buildBossJobKey(BossJobDataEntity)} 会稳定返回完全一致的 canonical jobKey。
+     */
+    public BossJobDataEntity toScoringView() {
+        BossJobDataEntity v = new BossJobDataEntity();
+        v.setId(this.id);
+        if (ScoringModels.PLATFORM_BOSS.equals(this.platform)) {
+            v.setEncryptId(this.encryptId != null ? this.encryptId : this.jobKey);
+            v.setEncryptUserId(this.encryptUserId);
+        } else {
+            v.setEncryptId(this.jobKey);
+            v.setEncryptUserId(null);
+        }
+        v.setCompanyName(this.companyName);
+        v.setJobName(this.jobName);
+        v.setSalary(this.salary);
+        v.setLocation(this.location);
+        v.setExperience(this.experience);
+        v.setDegree(this.degree);
+        v.setHrName(this.hrName);
+        v.setHrPosition(this.hrPosition);
+        v.setHrActiveStatus(this.hrActiveStatus);
+        v.setHrStatusObservedAt(this.hrStatusObservedAt);
+        v.setDeliveryStatus(this.deliveryStatus != null && !this.deliveryStatus.isBlank() ? this.deliveryStatus : "未投递");
+        v.setJobDescription(this.jobDescription);
+        v.setJobUrl(this.jobUrl);
+        v.setRecruitmentStatus(this.recruitmentStatus);
+        v.setCompanyAddress(this.companyAddress);
+        v.setIndustry(this.industry);
+        v.setIntroduce(this.introduce);
+        v.setFinancingStage(this.financingStage);
+        v.setCompanyScale(this.companyScale);
+        v.setFirstSeenAt(this.firstSeenAt);
+        v.setLastSeenAt(this.lastSeenAt);
+        v.setSeenCount(this.seenCount);
+        v.setObservationStatus(this.observationStatus);
+        v.setUserIgnored(this.userIgnored);
+        v.setUserArchived(this.userArchived);
+        v.setJobLabels(this.jobLabels);
+        v.setLongitude(this.longitude);
+        v.setLatitude(this.latitude);
+        v.setBusinessDistrict(this.businessDistrict);
+        v.setGeoSource(this.geoSource);
+        v.setLastDetailFetchedAt(this.lastDetailFetchedAt);
+        v.setClosedAt(this.closedAt);
+        v.setIsBaseline(this.isBaseline);
+        v.setSearchKeywords(this.searchKeywords);
+        v.setTrackIdsJson(this.trackIdsJson);
+        v.setCreatedAt(this.createdAt);
+        v.setUpdatedAt(this.updatedAt);
+        return v;
+    }
+}

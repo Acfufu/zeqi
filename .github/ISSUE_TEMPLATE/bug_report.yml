@@ -1,0 +1,58 @@
+name: 🐛 问题反馈 (Bug Report)
+description: 反馈运行报错、平台页面适配异常、评分逻辑或桌面端问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请确认**切勿粘贴个人 Cookie、API Key、Webhook 地址或未脱敏的简历内容**（截图前可按 `Alt + P` 开启隐私小眼睛模式）。
+  - type: dropdown
+    id: launch_mode
+    attributes:
+      label: 运行方式
+      options:
+        - Windows 便携桌面版 (ZeQi.exe)
+        - 源码本地运行 (start-local.ps1 / gradlew bootRun)
+        - macOS / Linux 源码运行
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本号与系统环境
+      description: 可在左下角版本弹窗中点击「复制诊断信息」直接粘贴
+      placeholder: 例如：v1.1.0 / Windows 11 / Chrome 131
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 涉及模块 / 招聘平台
+      options:
+        - Boss 直聘
+        - 智联招聘
+        - 猎聘
+        - 前程无忧 (51job)
+        - 总览指挥台 / 求职偏好 / 评分引擎
+        - AI 深度参谋 / 联网背调 / 简历精修
+        - 桌面壳 / 启动打包 / 数据库
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      placeholder: |
+        1. 点击了...
+        2. 预期行为是...
+        3. 实际发生了...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志或截图（可选）
+      description: 可右键托盘「打开日志目录」截取报错附近的 launcher.log / zeqi.log（请先去除个人敏感信息）
+      render: text

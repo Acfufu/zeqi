@@ -1,0 +1,204 @@
+/**
+ * 择栖 (ZeQi) 全站品牌元信息与结构化版本迭代日志。
+ *
+ * 约定：
+ * - 版本号与 build.gradle.kts / front/package.json / front/server.config.js 保持同步。
+ * - 每次发布新版本时，在 CHANGELOG 数组顶部追加一条记录即可自动激活侧边栏红点提示与更新日志弹窗。
+ */
+
+export const BRAND = {
+  name: process.env.APP_NAME || '择栖',
+  englishName: process.env.APP_ENGLISH_NAME || 'ZeQi',
+  slogan: process.env.APP_SLOGAN || '良禽择善木而栖',
+  subtitle: 'AI 求职决策工作台',
+  version: process.env.APP_VERSION || '1.1.0',
+} as const
+
+export const SEEN_CHANGELOG_VERSION_KEY = 'zeqi_seen_changelog_version_v1'
+
+export type ChangelogCategory = 'feat' | 'improve' | 'ui' | 'fix'
+
+export interface ChangelogItem {
+  category: ChangelogCategory
+  text: string
+}
+
+export interface ChangelogRelease {
+  version: string
+  date: string
+  title: string
+  summary: string
+  highlight?: boolean
+  items: ChangelogItem[]
+}
+
+export const CHANGELOG_CATEGORY_META: Record<
+  ChangelogCategory,
+  { label: string; className: string }
+> = {
+  feat: {
+    label: '新功能',
+    className:
+      'bg-emerald-500/12 text-emerald-700 dark:bg-emerald-500/18 dark:text-emerald-300 border-emerald-500/20',
+  },
+  improve: {
+    label: '优化',
+    className:
+      'bg-blue-500/12 text-blue-700 dark:bg-blue-500/18 dark:text-blue-300 border-blue-500/20',
+  },
+  ui: {
+    label: '体验',
+    className:
+      'bg-violet-500/12 text-violet-700 dark:bg-violet-500/18 dark:text-violet-300 border-violet-500/20',
+  },
+  fix: {
+    label: '修复',
+    className:
+      'bg-amber-500/14 text-amber-800 dark:bg-amber-500/18 dark:text-amber-300 border-amber-500/25',
+  },
+}
+
+export const CHANGELOG: ChangelogRelease[] = [
+  {
+    version: '1.1.0',
+    date: '2026-11-28',
+    title: 'Phase 5 · 四平台统一决策工作台与跨平台指挥台',
+    summary: '完成 Boss 直聘、智联招聘、猎聘与 51job 全 4 平台统一 80/20 决策工作台升级、定时监控调度与跨平台行动指挥中心收口。',
+    highlight: true,
+    items: [
+      {
+        category: 'feat',
+        text: '上线统一多平台决策框架（CanonicalJob + PlatformJobAdapter + 共享 4-Tab 工作台），智联招聘、猎聘、51job 全面接入 10 维量化评分、市场大盘、AI 参谋与投后漏斗',
+      },
+      {
+        category: 'feat',
+        text: '全平台统一「默认纯采集、绝不自动群投」双保险机制，新增跨平台浏览器防抢占互斥调度、持久化日额度预算与单岗/批量三态精确回执核验',
+      },
+      {
+        category: 'feat',
+        text: '升级总览主页为全 4 平台行动指挥中心，支持跨平台优先队列公平排位、同公司/同岗位重复投递预警、多平台快扫/登录/停止与单岗投递确认',
+      },
+      {
+        category: 'improve',
+        text: '求职偏好中心新增「一键同步至全部 4 个平台」，保留各平台自动投递开关与风控暂停态；支持跨平台缺行业字段无歧义共享公开背调缓存，同时严格隔离个人人工背调备注与主体版本',
+      },
+      {
+        category: 'fix',
+        text: '加固多平台同自增 ID 抽屉与跟进状态隔离、AI 队列跨平台活动任务保底显示，以及 51job/猎聘/智联身份核验、二次确认与零份回执防误判',
+      },
+    ],
+  },
+  {
+    version: '1.0.0',
+    date: '2026-11-27',
+    title: '品牌焕新正式版 · 择栖 ZeQi',
+    summary: '完成从自动化投递脚本向「AI 求职情报与决策工作台」的全面蜕变，启用全新东方韵味品牌标识与版本迭代体系。',
+    items: [
+      {
+        category: 'ui',
+        text: '启用全新品牌「择栖 (ZeQi)」与 Slogan「良禽择善木而栖」，上线原创东方韵味「墨羽栖枝」SVG 徽标与双主题自适应 Favicon',
+      },
+      {
+        category: 'ui',
+        text: '上线全新默认旗舰皮肤「宋瓷天青」（与「经典冷灰 / 深邃冷炭」整合为三态切换），内置侧边栏去底水墨瑞鹤祥云、微篆印章评级、青绿 10 维雷达、青绿舆图滤镜与墨玉磨砂 Tooltip',
+      },
+      {
+        category: 'feat',
+        text: '建立前后端统一版本源（/api/health 实时返回构建版本与时间）及侧边栏可点击版本迭代日志弹窗，支持新版本提醒与前后端版本一致性检测',
+      },
+      {
+        category: 'ui',
+        text: '统一全站深色磨砂 Tooltip 并完成界面降噪收纳，提升高频决策信息密度',
+      },
+      {
+        category: 'fix',
+        text: 'HR 活跃度评分改为 7 日自然阶梯衰减，修复复扫场景下观测时间刷新问题',
+      },
+    ],
+  },
+  {
+    version: '0.4.0',
+    date: '2026-11-27',
+    title: 'Phase 4 · 投递全周期闭环与零编造简历精修',
+    summary: '打通投递后全链路漏斗追踪、零编造逐岗简历精修与联网背调引用分类。',
+    items: [
+      {
+        category: 'feat',
+        text: '新增平台无关的投递后状态追踪器（Pipeline）与总览/参谋双漏斗视图，支持岗位列表按跟进阶段筛选',
+      },
+      {
+        category: 'feat',
+        text: '新增零编造逐岗简历精修引擎与 Markdown 一键导出，针对目标 JD 重构真实经历亮点',
+      },
+      {
+        category: 'improve',
+        text: '精简原生联网搜索配置、自动分类引用来源，并支持维护公司个人背调笔记与并发状态加固',
+      },
+    ],
+  },
+  {
+    version: '0.3.0',
+    date: '2026-11-26',
+    title: 'Phase 3 · AI 深度背调与参谋作战台',
+    summary: '构建独立的 AI 深度分析流水线与 Boss AI 参谋视图，打破公司与岗位黑盒。',
+    items: [
+      {
+        category: 'feat',
+        text: '上线 Boss AI 参谋标签页：支持 10 维圆形雷达图、证据覆盖率显式标注与两阶段面试反问/备战指南',
+      },
+      {
+        category: 'feat',
+        text: '接入原生联网查证、自定义提示词模板，以及 AI 队列 SSE 实时进度与打招呼前二次确认',
+      },
+      {
+        category: 'improve',
+        text: '加固 AI 网关 Key 隔离、配额并发控制、公司背调缓存隔离与 UI 状态安全',
+      },
+    ],
+  },
+  {
+    version: '0.2.0',
+    date: '2026-11-26',
+    title: 'Phase 2 · 市场情报大盘与总览指挥中心',
+    summary: '让监控样本沉淀为直观的市场行情大盘、地理位置聚类与岗位新鲜度追踪。',
+    items: [
+      {
+        category: 'feat',
+        text: '上线平台无关「总览主页」行动指挥中心，支持多平台登录态 SSE 实时同步',
+      },
+      {
+        category: 'feat',
+        text: '升级市场情报大盘（职级分层、真实薪资分位、高频技能词对比、行业下钻）与岗位聚类地图（0-Key 兜底 + 可选高德缓存）',
+      },
+      {
+        category: 'improve',
+        text: '新增岗位新鲜度维度、复扫变化追踪、基线区分与双层低风控 Boss 复扫机制',
+      },
+    ],
+  },
+  {
+    version: '0.1.0',
+    date: '2026-11-25',
+    title: 'Phase 1 · 量化评分与精准监控底座',
+    summary: '奠定个人求职偏好主控、多维规则量化评分与低风控增量监控架构。',
+    items: [
+      {
+        category: 'feat',
+        text: '新增 4 步卡片式求职偏好问卷与 9→10 维十星量化规则评分引擎，权重调整毫秒级 0-Token 重算',
+      },
+      {
+        category: 'feat',
+        text: '上线 Boss 增量监控调度、自动打招呼开关、企业微信汇总推送与单岗精准投递',
+      },
+      {
+        category: 'improve',
+        text: '支持本地 JDK 21、可选 AI 代理、一键可见 Chrome 登录触发与 Windows 双击启动脚本',
+      },
+    ],
+  },
+]
+
+export function formatVersionTag(version?: string | null): string {
+  const clean = (version || BRAND.version).trim()
+  return clean.startsWith('v') || clean.startsWith('V') ? clean : `v${clean}`
+}

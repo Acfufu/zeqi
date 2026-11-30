@@ -1,0 +1,1679 @@
+'use client'
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import Link from 'next/link'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Button } from '@/components/ui/button'
+import { Tooltip } from '@/components/ui/tooltip'
+import { API_BASE } from '@/lib/api'
+import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from '@/lib/platforms'
+import { createSSEWithBackoff } from '@/lib/sse'
+import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
+import { usePrivacy } from '@/app/components/PrivacyProvider'
+import TrackFilterBar from '@/app/components/TrackFilterBar'
+import { getTrackColorStyle, type JobTrack } from '@/app/preferences/components/job-track-types'
+import BossGreetingConfirmModal, {
+  type GreetingDeliveryOptions,
+  type GreetingTargetJob,
+} from '@/app/boss/components/BossGreetingConfirmModal'
+import PlatformSingleDeliverModal, {
+  type SingleDeliverTargetJob,
+} from '@/app/components/workbench/PlatformSingleDeliverModal'
+import BossJobDetailDrawer, {
+  type BossJob,
+  type DrawerTab,
+  type UserPreferenceHint,
+} from '@/app/boss/analysis/BossJobDetailDrawer'
+import type { AnalysisTask } from '@/app/boss/analysis/AiDeepReportPanel'
+import { enqueueAnalysisGroups, isActiveAnalysisTask, jobTrackKey, mergeAnalysisTasks } from '@/lib/analysis-tasks'
+import {
+  AlertTriangle,
+  ArrowRight,
+  Briefcase,
+  Clock,
+  Compass,
+  ExternalLink,
+  Flame,
+  Layers,
+  MapPin,
+  Play,
+  RefreshCw,
+  Send,
+  SlidersHorizontal,
+  Sparkles,
+  Square,
+  Star,
+  TrendingUp,
+} from 'lucide-react'
+
+type PlatformSummary = {
+  code: string
+  name: string
+  href: string
+  scoringEnabled: boolean
+  isLoggedIn: boolean
+  loginChecked?: boolean
+  savedSession?: boolean
+  isRunning: boolean
+  monitorEnabled: boolean
+  autoGreet: boolean
+  pausedByRisk: boolean
+  pauseReason?: string | null
+  totalJobs: number
+  activeJobs: number
+  pendingHighGrade: number
+  todayDelivered: number
+  dailyGreetLimit: number
+  supportsQuickScan: boolean
+  supportsLoginTrigger: boolean
+  currentTaskMode?: string | null
+  currentProgressMessage?: string | null
+  currentProgressCurrent?: number | null
+  currentProgressTotal?: number | null
+  runningSeconds?: number
+}
+
+type PriorityItem = {
+  platform: string
+  platformLabel: string
+  job: BossJob
+}
+
+type OverviewAlert = {
+  level: 'error' | 'warn' | 'info'
+  platform?: string
+  text: string
+  actionLabel: string
+  actionHref: string
+}
+
+type RunHistoryItem = {
+  platform: string
+  platformLabel: string
+  mode: string
+  modeLabel: string
+  startedAt: string
+  finishedAt: string
+  durationSeconds: number
+  status: string
+  summaryMessage: string
+}
+
+type DistrictStatItem = {
+  district: string
+  jobCount: number
+  avgSalaryMedianK?: number | null
+  preferred: boolean
+}
+
+type PlatformMonitorStatus = {
+  isRunning?: boolean | null
+  lastScanAt?: string | null
+  pausedByRisk?: boolean | null
+  lastMessage?: string | null
+  currentProgressMessage?: string | null
+  currentProgressCurrent?: number | null
+  currentProgressTotal?: number | null
+}
+
+function allMonitorStatusSignature(statuses?: Record<string, PlatformMonitorStatus> | null) {
+  if (!statuses) return ''
+  const ordered = ['boss', 'liepin', '51job', 'zhilian'].map((code) => {
+    const s = statuses[code]
+    return [
+      code,
+      Boolean(s?.isRunning),
+      s?.lastScanAt ?? null,
+      Boolean(s?.pausedByRisk),
+      s?.lastMessage ?? null,
+      s?.currentProgressMessage ?? null,
+      s?.currentProgressCurrent ?? null,
+      s?.currentProgressTotal ?? null,
+    ]
+  })
+  return JSON.stringify(ordered)
+}
+
+type OverviewSummary = {
+  success: boolean
+  generatedAt: string
+  activeTrackId?: number | null
+  tracks?: JobTrack[]
+  bossMonitorStatus?: PlatformMonitorStatus
+  platformMonitorStatuses?: Record<string, PlatformMonitorStatus>
+  profileSummary: {
+    configured: boolean
+    homeCity?: string | null
+    targetRoles: string[]
+    expectedSalaryMinK?: number | null
+    expectedSalaryMaxK?: number | null
+    coreSkills: string[]
+    bonusSkills: string[]
+    preferredDistricts: string[]
+    dimensionStars: Record<string, number>
+    dimensionWeights?: Record<string, number>
+  }
+  alerts: OverviewAlert[]
+  funnelKpi: {
+    activeTotalCount: number
+    totalUniqueJobs: number
+    recent7dNewCount: number
+    pendingHighGradeCount: number
+    pendingHighGradeActiveHrCount: number
+    pendingTotalCount: number
+    todayDeliveredCount: number
+    dailyGreetLimit: number
+    totalDeliveredCount: number
+    scoringEnabledPlatformCount: number
+    totalPlatformCount: number
+    loggedInPlatformCount: number
+    geoExactCount: number
+    geoTotalCount: number
+    amapConfigured: boolean
+  }
+  priorityItems: PriorityItem[]
+  platforms: PlatformSummary[]
+  marketPulse: {
+    salaryMedianK?: number | null
+    salaryP25K?: number | null
+    salaryP75K?: number | null
+    salaryValidCount: number
+    uniqueJobCount?: number
+    crossPlatformMergedCount?: number
+    platformCount?: number
+    sampleConfidence?: {
+      level: string
+      label: string
+      lowSampleWarning: boolean
+      recommendedMinSamples: number
+      effectiveSampleCount: number
+      message: string
+    } | null
+    expectedSalaryMinK?: number | null
+    expectedSalaryMaxK?: number | null
+    topGapSkills: string[]
+    topDistricts: DistrictStatItem[]
+  }
+  applicationPipeline?: {
+    totalTracked: number
+    activeTotal: number
+    interviewTotal: number
+    repliedCount: number
+    offerCount: number
+    closedCount?: number
+    items: Array<{
+      platform?: string
+      sourceRowId?: number
+      companyName?: string
+      jobName?: string
+      salary?: string
+      stage: string
+      stageLabel?: string
+      interviewRound?: string | null
+      nextActionAt?: string | null
+      hasInterviewPrep?: boolean
+    }>
+  }
+  recentRuns: RunHistoryItem[]
+}
+
+const PLATFORM_BADGE_STYLES: Record<string, string> = {
+  boss: 'bg-[#00BEBD]/15 text-[#008f8e] dark:text-[#2dd4bf]',
+  liepin: 'bg-orange-500/12 text-orange-700 dark:text-orange-300',
+  '51job': 'bg-amber-500/12 text-amber-800 dark:text-amber-300',
+  job51: 'bg-amber-500/12 text-amber-800 dark:text-amber-300',
+  zhilian: 'bg-blue-500/12 text-blue-700 dark:text-blue-300',
+}
+
+function getGreetingByHour(): string {
+  const h = new Date().getHours()
+  if (h < 6) return '夜深了'
+  if (h < 11) return '早上好'
+  if (h < 14) return '中午好'
+  if (h < 18) return '下午好'
+  return '晚上好'
+}
+
+function formatDuration(sec?: number): string {
+  if (!sec || sec <= 0) return '0s'
+  if (sec < 60) return `${sec}s`
+  const m = Math.floor(sec / 60)
+  const s = sec % 60
+  return s > 0 ? `${m}分${s}秒` : `${m}分钟`
+}
+
+function gradeBadgeClass(grade?: string): string {
+  switch ((grade || '').toUpperCase()) {
+    case 'S':
+      return 'bg-emerald-500 text-white celadon-seal-s'
+    case 'A':
+      return 'bg-blue-500 text-white celadon-seal-a'
+    case 'B':
+      return 'bg-cyan-500 text-white celadon-seal-b'
+    case 'C':
+      return 'bg-amber-500 text-white celadon-seal-c'
+    case 'D':
+      return 'bg-rose-500 text-white celadon-seal-d'
+    default:
+      return 'bg-slate-400 text-white'
+  }
+}
+
+export default function HomeOverviewPage() {
+  const { privacyMode } = usePrivacy()
+  const [data, setData] = useState<OverviewSummary | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [actionNotice, setActionNotice] = useState<{ success: boolean; text: string; privacyText?: string } | null>(null)
+
+  const [platformFilter, setPlatformFilter] = useState<string>('ALL')
+  const [selectedTrackId, setSelectedTrackId] = useState<number | null>(null)
+  const [busyPlatform, setBusyPlatform] = useState<string | null>(null)
+  const [deliveringKey, setDeliveringKey] = useState<string | null>(null)
+  const [updatingObsKey, setUpdatingObsKey] = useState<string | null>(null)
+  const [blacklistingCompany, setBlacklistingCompany] = useState<string | null>(null)
+  // 实时 SSE 同步各平台登录状态（解决启动时 Playwright 滞后检测、以及扫码登录后首页状态不同步问题）
+  const [liveLoginState, setLiveLoginState] = useState<
+    Record<string, { isLoggedIn: boolean; checked: boolean; savedSession?: boolean }>
+  >({})
+
+  // 原地复用右侧滑出 JD 核对抽屉（按 platform + jobId 联合定位，杜绝跨平台自增 ID 碰撞）
+  const [drawerTarget, setDrawerTarget] = useState<{ platform: PlatformId; jobId: number } | null>(null)
+  const [drawerTab, setDrawerTab] = useState<DrawerTab>('jd')
+  const [aiTasks, setAiTasks] = useState<AnalysisTask[]>([])
+  const [aiReportRefreshKey, setAiReportRefreshKey] = useState(0)
+
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const params = new URLSearchParams(window.location.search)
+    const tid = Number(params.get('trackId'))
+    if (Number.isFinite(tid) && tid > 0) {
+      setSelectedTrackId(tid)
+    }
+  }, [])
+
+  const overviewRequest = useRef(0)
+  const lastMonitorStatus = useRef<string | undefined>(undefined)
+  const fetchOverview = useCallback(async (silent = false, observedStatus?: string) => {
+    const request = ++overviewRequest.current
+    try {
+      if (!silent) setRefreshing(true)
+      const qs = selectedTrackId != null ? `?trackId=${selectedTrackId}` : ''
+      const res = await fetch(`${API_BASE}/api/overview/summary${qs}`, { cache: 'no-store' })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const payload: OverviewSummary = await res.json()
+      if (request !== overviewRequest.current) return false
+      lastMonitorStatus.current = payload.platformMonitorStatuses
+        ? allMonitorStatusSignature(payload.platformMonitorStatuses)
+        : observedStatus ?? lastMonitorStatus.current
+      setData(payload)
+      setError(null)
+      return true
+    } catch (e) {
+      if (!silent && request === overviewRequest.current) {
+        setError(e instanceof Error ? "无法获取总览数据（" + e.message + "），请确认后端服务已启动" : "无法连接后端服务")
+      }
+      return false
+    } finally {
+      if (request === overviewRequest.current) {
+        setLoading(false)
+        setRefreshing(false)
+      }
+    }
+  }, [selectedTrackId])
+
+  useEffect(() => {
+    fetchOverview(false)
+  }, [fetchOverview])
+
+  // 订阅后端登录状态 SSE 流：应用启动后浏览器完成 Cookie 校验、或用户扫码登录后实时刷新首页状态
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof EventSource === 'undefined') return
+    const client = createSSEWithBackoff(`${API_BASE}/api/jobs/login-status/stream`, {
+      listeners: [
+        {
+          name: 'connected',
+          handler: (event) => {
+            try {
+              const payload = JSON.parse(event.data)
+              setLiveLoginState({
+                boss: {
+                  isLoggedIn: Boolean(payload.bossLoggedIn),
+                  checked: Boolean(payload.bossChecked ?? payload.bossLoggedIn),
+                  savedSession: Boolean(payload.bossSavedSession),
+                },
+                liepin: {
+                  isLoggedIn: Boolean(payload.liepinLoggedIn),
+                  checked: Boolean(payload.liepinChecked ?? payload.liepinLoggedIn),
+                  savedSession: Boolean(payload.liepinSavedSession),
+                },
+                '51job': {
+                  isLoggedIn: Boolean(payload.job51LoggedIn),
+                  checked: Boolean(payload.job51Checked ?? payload.job51LoggedIn),
+                  savedSession: Boolean(payload.job51SavedSession),
+                },
+                zhilian: {
+                  isLoggedIn: Boolean(payload.zhilianLoggedIn),
+                  checked: Boolean(payload.zhilianChecked ?? payload.zhilianLoggedIn),
+                  savedSession: Boolean(payload.zhilianSavedSession),
+                },
+              })
+            } catch {}
+          },
+        },
+        {
+          name: 'login-status',
+          handler: (event) => {
+            try {
+              const payload = JSON.parse(event.data)
+              if (payload?.platform) {
+                const logged = Boolean(payload.isLoggedIn)
+                setLiveLoginState((prev) => ({
+                  ...prev,
+                  [String(payload.platform)]: {
+                    isLoggedIn: logged,
+                    checked: true,
+                    savedSession: logged ? false : Boolean(payload.savedSession),
+                  },
+                }))
+              }
+            } catch {}
+          },
+        },
+        { name: 'ping', handler: () => {} },
+      ],
+    })
+    return () => {
+      client.close()
+    }
+  }, [])
+
+  const runningPlatforms = useMemo(
+    () => (data?.platforms || []).filter((p) => p.isRunning),
+    [data?.platforms]
+  )
+  const anyRunning = runningPlatforms.length > 0
+
+  useEffect(() => {
+    let disposed = false
+    let pending = false
+    const readStatus = async () => {
+      if (document.hidden || pending) return
+      pending = true
+      try {
+        const res = await fetch(`${API_BASE}/api/overview/monitor-status`, { cache: 'no-store' })
+        if (!res.ok || disposed) return
+        const body: { platforms?: Record<string, PlatformMonitorStatus> } = await res.json()
+        if (disposed || !body.platforms) return
+        const signature = allMonitorStatusSignature(body.platforms)
+        if (lastMonitorStatus.current === undefined) {
+          lastMonitorStatus.current = signature
+        } else if (signature !== lastMonitorStatus.current) {
+          await fetchOverview(true, signature)
+        }
+      } catch {
+        // A later poll reconciles the current task state.
+      } finally {
+        pending = false
+      }
+    }
+    void readStatus()
+    const timer = setInterval(readStatus, anyRunning ? 2500 : 6000)
+    document.addEventListener("visibilitychange", readStatus)
+    return () => {
+      disposed = true
+      clearInterval(timer)
+      document.removeEventListener("visibilitychange", readStatus)
+    }
+  }, [anyRunning, fetchOverview])
+
+  const allPriorityItems = useMemo(() => data?.priorityItems ?? [], [data?.priorityItems])
+
+  // 跨平台来源列表（有 >= 2 个平台产出优先岗时才显示筛选胶囊，不冗余）
+  const availablePriorityPlatforms = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const item of allPriorityItems) {
+      if (!map.has(item.platform)) map.set(item.platform, item.platformLabel)
+    }
+    return Array.from(map.entries())
+  }, [allPriorityItems])
+
+  const visiblePriorityItems = useMemo(() => {
+    if (platformFilter === 'ALL') return allPriorityItems
+    return allPriorityItems.filter((it) => it.platform === platformFilter)
+  }, [allPriorityItems, platformFilter])
+
+  const drawerIndex = useMemo(
+    () =>
+      drawerTarget == null
+        ? -1
+        : visiblePriorityItems.findIndex(
+            (it) => normalizePlatformId(it.platform) === drawerTarget.platform && it.job.id === drawerTarget.jobId
+          ),
+    [drawerTarget, visiblePriorityItems]
+  )
+  const drawerItem = drawerIndex >= 0 ? visiblePriorityItems[drawerIndex] : null
+  const drawerJob = drawerItem?.job ?? null
+  const drawerPlatform: PlatformId = drawerItem ? normalizePlatformId(drawerItem.platform) : 'boss'
+
+  const prefHint: UserPreferenceHint = useMemo(() => {
+    const p = data?.profileSummary
+    return {
+      homeCity: p?.homeCity ?? null,
+      expectedSalaryMinK: p?.expectedSalaryMinK ?? null,
+      expectedSalaryMaxK: p?.expectedSalaryMaxK ?? null,
+      coreSkills: p?.coreSkills ?? [],
+      bonusSkills: p?.bonusSkills ?? [],
+      preferredDistricts: p?.preferredDistricts ?? [],
+      dimensionWeights: p?.dimensionStars ?? p?.dimensionWeights ?? {},
+    }
+  }, [data?.profileSummary])
+
+  const handlePlatformAction = async (platform: PlatformSummary, action: 'login' | 'scan' | 'stop') => {
+    const desc = getPlatformDescriptor(platform.code)
+    try {
+      setBusyPlatform(platform.code)
+      setActionNotice(null)
+      const endpoint =
+        action === 'login'
+          ? `${API_BASE}/api/${desc.apiPrefix}/login`
+          : action === 'scan'
+          ? `${API_BASE}/api/${desc.apiPrefix}/monitor/scan-now`
+          : `${API_BASE}/api/${desc.apiPrefix}/stop`
+      const sendAutoDeliverBody = action === 'scan' && desc.platform !== 'boss'
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: sendAutoDeliverBody ? { 'Content-Type': 'application/json' } : undefined,
+        body: sendAutoDeliverBody ? JSON.stringify({ autoDeliver: Boolean(platform.autoGreet) }) : undefined,
+      })
+      const body = await res.json().catch(() => ({}))
+      setActionNotice({
+        success: Boolean(body.success ?? res.ok),
+        text:
+          body.message ||
+          (action === 'login'
+            ? `已打开 ${desc.displayName} 登录窗口，请扫码登录后刷新`
+            : action === 'scan'
+            ? `已启动 ${desc.displayName} 增量快扫，完成后将自动更新清单`
+            : `已向 ${desc.displayName} 发送停止信号`),
+      })
+      await fetchOverview(true)
+    } catch {
+      setActionNotice({ success: false, text: `${desc.displayName} 操作失败，请检查后端服务状态` })
+    } finally {
+      setBusyPlatform(null)
+    }
+  }
+
+  // 订阅 Phase 3 AI 分析队列实时状态（在首页抽屉里发起深度分析后自动更新报告与列表徽章）
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof EventSource === 'undefined') return
+    const client = createSSEWithBackoff(`${API_BASE}/api/scoring/analysis/tasks/stream`, {
+      listeners: [
+        {
+          name: 'snapshot',
+          handler: (event) => {
+            try {
+              const payload = JSON.parse(event.data)
+              if (Array.isArray(payload.tasks)) setAiTasks(mergeAnalysisTasks([], payload.tasks, 0))
+            } catch {}
+          },
+        },
+        {
+          name: 'task-update',
+          handler: (event) => {
+            try {
+              const payload = JSON.parse(event.data)
+              const updated: AnalysisTask | undefined = payload.task
+              if (updated) {
+                setAiTasks((prev) => mergeAnalysisTasks(prev, [updated], 0))
+                if (updated.status === 'DONE') {
+                  setAiReportRefreshKey((k) => k + 1)
+                  void fetchOverview(true)
+                }
+              }
+            } catch {}
+          },
+        },
+        { name: 'ping', handler: () => {} },
+      ],
+    })
+    return () => client.close()
+  }, [fetchOverview])
+
+  const activeAiTaskByKey = useMemo(() => {
+    const map = new Map<string, AnalysisTask>()
+    for (const t of aiTasks) {
+      if (
+        t.sourceRowId != null &&
+        isActiveAnalysisTask(t)
+      ) {
+        const key = `${normalizePlatformId(t.platform)}:${jobTrackKey(t.sourceRowId, t.trackId)}`
+        if (!map.has(key)) {
+          map.set(key, t)
+        }
+      }
+    }
+    return map
+  }, [aiTasks])
+
+  const [greetingModalJob, setGreetingModalJob] = useState<GreetingTargetJob | null>(null)
+  const [greetingModalTrackId, setGreetingModalTrackId] = useState<number | null>(null)
+  const [greetingModalDraft, setGreetingModalDraft] = useState('')
+  const [singleDeliverTarget, setSingleDeliverTarget] = useState<{
+    platform: PlatformId
+    job: SingleDeliverTargetJob
+  } | null>(null)
+  const [singleDeliverError, setSingleDeliverError] = useState<string | null>(null)
+
+  const executeDeliverSingle = async (
+    job: GreetingTargetJob,
+    options?: Partial<GreetingDeliveryOptions>
+  ) => {
+    if (deliveringKey != null) return '已有发送请求正在处理'
+    try {
+      setDeliveringKey(`boss:${job.id}`)
+      setActionNotice(null)
+      const payload: Record<string, unknown> = {}
+      const trimmedGreeting = options?.customGreeting?.trim()
+      if (trimmedGreeting) payload.customGreeting = trimmedGreeting
+      if (typeof options?.sendImgResume === 'boolean') payload.sendImgResume = options.sendImgResume
+      if (typeof options?.allowRepeatChat === 'boolean') payload.allowRepeatChat = options.allowRepeatChat
+      if (options?.resumeId != null) payload.resumeId = options.resumeId
+      if (options?.trackId != null) payload.trackId = options.trackId
+      if (options?.expectedResume) payload.expectedResume = options.expectedResume
+      const hasBody = Object.keys(payload).length > 0
+      const res = await fetch(`${API_BASE}/api/boss/jobs/${job.id}/deliver`, {
+        method: 'POST',
+        headers: hasBody ? { 'Content-Type': 'application/json' } : undefined,
+        body: hasBody ? JSON.stringify(payload) : undefined,
+      })
+      const body = await res.json().catch(() => ({}))
+      const success = res.ok && Boolean(body.success)
+      const text = body.message || (success ? `已向「${job.jobName}」打招呼` : '打招呼失败')
+      setActionNotice({ success, text })
+      if (success) {
+        setGreetingModalJob(null)
+      }
+      await fetchOverview(true)
+      return success ? null : text
+    } catch {
+      const text = '请求打招呼接口失败'
+      setActionNotice({ success: false, text })
+      return text
+    } finally {
+      setDeliveringKey(null)
+    }
+  }
+
+  const executeNonBossDeliverSingle = async (platform: PlatformId, job: SingleDeliverTargetJob) => {
+    if (deliveringKey != null) return
+    const desc = getPlatformDescriptor(platform)
+    try {
+      setDeliveringKey(`${platform}:${job.id}`)
+      setSingleDeliverError(null)
+      setActionNotice(null)
+      const res = await fetch(`${API_BASE}/api/${desc.apiPrefix}/jobs/${job.id}/deliver`, {
+        method: 'POST',
+      })
+      const body = await res.json().catch(() => ({}))
+      const success = res.ok && Boolean(body.success)
+      const text = body.message || (success ? `已完成「${job.jobName}」${desc.deliverActionLabel}` : `${desc.deliverActionLabel}失败`)
+      setActionNotice({ success, text })
+      if (success) {
+        setSingleDeliverTarget(null)
+        setSingleDeliverError(null)
+      } else {
+        setSingleDeliverError(text)
+      }
+      await fetchOverview(true)
+    } catch {
+      const text = `请求 ${desc.displayName} ${desc.deliverActionLabel}接口失败`
+      setSingleDeliverError(text)
+      setActionNotice({ success: false, text })
+    } finally {
+      setDeliveringKey(null)
+    }
+  }
+
+  const handleDeliverSingle = async (job: BossJob, platform: PlatformId, customGreeting?: string, explicitTrackId?: number | null) => {
+    if (deliveringKey != null) return
+    const norm = normalizePlatformId(platform)
+    if (norm === 'boss') {
+      setGreetingModalTrackId(explicitTrackId ?? selectedTrackId ?? job.bestTrackId ?? null)
+      setGreetingModalDraft(customGreeting?.trim() || '')
+      setGreetingModalJob(job)
+    } else {
+      setSingleDeliverError(null)
+      setSingleDeliverTarget({ platform: norm, job })
+    }
+  }
+
+  const handleToggleIgnoreJob = async (job: BossJob, platform: PlatformId) => {
+    if (updatingObsKey != null) return
+    const norm = normalizePlatformId(platform)
+    const nextStatus = job.userIgnored || job.observationStatus === 'IGNORED' ? 'ACTIVE' : 'IGNORED'
+    try {
+      setUpdatingObsKey(`${norm}:${job.id}`)
+      const res = await fetch(`${API_BASE}/api/scoring/${norm}/jobs/${job.id}/observation-status`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: nextStatus }),
+      })
+      const body = await res.json().catch(() => ({}))
+      if (body.success) {
+        setActionNotice({
+          success: true,
+          text: nextStatus === 'IGNORED' ? `已忽略「${job.jobName}」` : `已恢复「${job.jobName}」`,
+        })
+        if (nextStatus === 'IGNORED' && drawerTarget?.platform === norm && drawerTarget?.jobId === job.id) {
+          setDrawerTarget(null)
+        }
+        await fetchOverview(true)
+      }
+    } catch {
+      setActionNotice({ success: false, text: '更新岗位状态失败' })
+    } finally {
+      setUpdatingObsKey(null)
+    }
+  }
+
+  const handleMarkJobClosed = async (job: BossJob, platform: PlatformId) => {
+    if (updatingObsKey != null) return
+    const norm = normalizePlatformId(platform)
+    if (job.platformClosed || job.observationStatus === 'CLOSED_CONFIRMED') return
+    try {
+      setUpdatingObsKey(`${norm}:${job.id}`)
+      const res = await fetch(`${API_BASE}/api/scoring/${norm}/jobs/${job.id}/observation-status`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'CLOSED_CONFIRMED' }),
+      })
+      const body = await res.json().catch(() => ({}))
+      if (body.success) {
+        setActionNotice({
+          success: true,
+          text: `已将「${job.jobName}」标记为已停招并归档`,
+        })
+        if (drawerTarget?.platform === norm && drawerTarget?.jobId === job.id) {
+          setDrawerTarget(null)
+        }
+        await fetchOverview(true)
+      }
+    } catch {
+      setActionNotice({ success: false, text: '更新停招状态失败' })
+    } finally {
+      setUpdatingObsKey(null)
+    }
+  }
+
+  const handleQuickBlacklistCompany = async (companyName?: string) => {
+    const name = (companyName || '').trim()
+    if (!name || blacklistingCompany) return
+    try {
+      setBlacklistingCompany(name)
+      const res = await fetch(`${API_BASE}/api/boss/config/blacklist`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'company', value: name }),
+      })
+      if (res.ok) {
+        setActionNotice({ success: true, text: `已将「${name}」加入公司黑名单`, privacyText: '已加入公司黑名单' })
+        setDrawerTarget(null)
+        await fetchOverview(true)
+      }
+    } catch {
+      setActionNotice({ success: false, text: '拉黑公司失败' })
+    } finally {
+      setBlacklistingCompany(null)
+    }
+  }
+
+  const handleQueueAiDeep = async (jobs: BossJob[], forceRefreshCompany = false, platform: PlatformId = 'boss', explicitTrackId?: number | null) => {
+    if (jobs.length === 0) return
+    const norm = normalizePlatformId(platform)
+    try {
+      const body = await enqueueAnalysisGroups(norm, jobs, explicitTrackId ?? selectedTrackId, forceRefreshCompany)
+      setActionNotice({
+        success: Boolean(body.success),
+        text: body.message || (body.success ? `已将「${jobs[0]?.jobName || '该岗位'}」加入 AI 深度分析队列` : '提交 AI 分析失败'),
+      })
+    } catch {
+      setActionNotice({ success: false, text: '提交 AI 深度分析失败，请确认后端服务已启动' })
+    }
+  }
+
+  const profile = data?.profileSummary
+  const kpi = data?.funnelKpi
+  const pulse = data?.marketPulse
+  const platforms = useMemo(() => {
+    const raw = data?.platforms ?? []
+    return raw.map((pf) => {
+      const live = liveLoginState[pf.code]
+      if (!live || (!live.checked && pf.loginChecked)) return pf
+      return {
+        ...pf,
+        isLoggedIn: live.isLoggedIn,
+        loginChecked: live.checked || Boolean(pf.loginChecked),
+        savedSession: live.isLoggedIn ? false : Boolean(live.savedSession ?? pf.savedSession),
+      }
+    })
+  }, [data?.platforms, liveLoginState])
+  const liveLoggedInCount = useMemo(
+    () => platforms.filter((p) => p.isLoggedIn).length,
+    [platforms]
+  )
+  const anyPrimaryLoginChecking = useMemo(
+    () => platforms.some((p) => p.scoringEnabled && !p.isLoggedIn && p.loginChecked === false),
+    [platforms]
+  )
+  const alerts = data?.alerts ?? []
+  const recentRuns = data?.recentRuns ?? []
+
+  const greetLimit = Math.max(1, kpi?.dailyGreetLimit ?? 30)
+  const todayGreet = kpi?.todayDeliveredCount ?? 0
+  const greetPct = Math.min(100, Math.round((todayGreet / greetLimit) * 100))
+
+  const salaryStatus = useMemo(() => {
+    const med = pulse?.salaryMedianK
+    const minK = pulse?.expectedSalaryMinK
+    const maxK = pulse?.expectedSalaryMaxK
+    if (med == null || minK == null || maxK == null) return null
+    if (med > maxK) return { label: '高于期望', cls: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300' }
+    if (med >= minK) {
+      return {
+        label: privacyMode ? '落入期望 (**–**K)' : `落入期望 (${minK}-${maxK}K)`,
+        cls: 'bg-blue-500/12 text-blue-700 dark:text-blue-300',
+      }
+    }
+    return {
+      label: privacyMode ? '低于期望 (**K)' : `低于期望 (${minK}K)`,
+      cls: 'bg-amber-500/15 text-amber-800 dark:text-amber-300',
+    }
+  }, [pulse, privacyMode])
+
+  const primaryHref = useMemo(() => {
+    if (platforms.length === 0) return '/boss'
+    const sorted = [...platforms].sort(
+      (a, b) => (b.activeJobs - a.activeJobs) || (b.totalJobs - a.totalJobs)
+    )
+    if ((sorted[0]?.activeJobs ?? 0) > 0 || (sorted[0]?.totalJobs ?? 0) > 0) {
+      return sorted[0].href
+    }
+    return platforms.find((p) => p.scoringEnabled)?.href || '/boss'
+  }, [platforms])
+
+  return (
+    <div className="space-y-4">
+      {/* 1. 极简顶部欢迎条（宋瓷天青下点缀淡墨青绿远山飞燕水墨画，留白处自然晕染） */}
+      <div className="relative rounded-2xl border border-[#d7e0ec] dark:border-white/[0.11] bg-white dark:bg-[#171d29] px-5 py-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.06),0_4px_12px_rgba(15,23,42,0.03)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)]">
+        <div className="celadon-only pointer-events-none select-none absolute inset-0 overflow-hidden rounded-2xl" aria-hidden="true">
+          <img
+            src="/celadon-banner.png"
+            alt=""
+            className="hidden md:block absolute right-40 bottom-0 h-full w-auto max-w-[280px] object-contain object-bottom opacity-90 [mask-image:linear-gradient(to_right,transparent_0%,black_14%,black_90%,transparent_100%)]"
+          />
+        </div>
+        <div className="relative z-10 flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0 flex flex-wrap items-center gap-x-3 gap-y-1.5">
+            <h1 className="celadon-serif text-lg font-bold tracking-wide text-foreground">
+              {getGreetingByHour()}，择栖总览
+            </h1>
+            {profile?.configured && (
+              <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                {profile.homeCity && (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 dark:bg-white/10 px-2 py-0.5 text-foreground font-medium">
+                    <MapPin className="h-3 w-3 text-blue-500" />
+                    {profile.homeCity}
+                  </span>
+                )}
+                {profile.targetRoles.length > 0 && (
+                  <span className="rounded-md bg-slate-100 dark:bg-white/10 px-2 py-0.5 text-foreground font-medium">
+                    {profile.targetRoles.slice(0, 3).join(' / ')}
+                  </span>
+                )}
+                {(profile.expectedSalaryMinK != null || profile.expectedSalaryMaxK != null) && (
+                  <span className="rounded-md bg-emerald-500/10 px-2 py-0.5 text-emerald-700 dark:text-emerald-300 font-medium tabular-nums">
+                    {privacyMode ? '期望 **–**K' : `期望 ${profile.expectedSalaryMinK ?? '?'}–${profile.expectedSalaryMaxK ?? '?'}K`}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <Link href={selectedTrackId != null ? `/preferences?trackId=${selectedTrackId}` : '/preferences'}>
+              <Button type="button" size="sm" variant="outline" className="h-8 rounded-full px-3.5 text-xs">
+                <SlidersHorizontal className="mr-1.5 h-3.5 w-3.5" /> 求职岗位
+              </Button>
+            </Link>
+            <Tooltip content="刷新总览">
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={refreshing}
+                onClick={() => fetchOverview(false)}
+                aria-label="刷新总览"
+                className="h-8 w-8 rounded-full p-0"
+              >
+                <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
+              </Button>
+            </Tooltip>
+          </div>
+        </div>
+
+        {/* 仅当有运行中任务时浮现实时进度 */}
+        {runningPlatforms.map((rp) => (
+          <div
+            key={rp.code}
+            className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-teal-500/30 bg-teal-500/10 px-3 py-1.5 text-xs text-teal-900 dark:text-teal-200"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="h-2 w-2 rounded-full bg-teal-500 animate-ping shrink-0" />
+              <span className="font-semibold shrink-0">{rp.name} 运行中</span>
+              <span className="truncate opacity-85">
+                {rp.currentProgressMessage || '正在同步最新在招岗位...'}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0 tabular-nums">
+              {rp.currentProgressCurrent != null && rp.currentProgressTotal != null && (
+                <span>{rp.currentProgressCurrent}/{rp.currentProgressTotal}</span>
+              )}
+              <span>{formatDuration(rp.runningSeconds)}</span>
+            </div>
+          </div>
+        ))}
+
+        {/* 仅当真正缺失核心配置或触发风控时显示精简 1 行提示，平时零占位 */}
+        {alerts.length > 0 && (
+          <div className="mt-2.5 space-y-1.5">
+            {alerts.map((al, idx) => (
+              <div
+                key={idx}
+                className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-xs ${
+                  al.level === 'error'
+                    ? 'border-rose-500/35 bg-rose-500/10 text-rose-800 dark:text-rose-200'
+                    : al.level === 'warn'
+                    ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                    : 'border-blue-500/25 bg-blue-500/8 text-blue-800 dark:text-blue-200'
+                }`}
+              >
+                <span className="inline-flex items-center gap-1.5 min-w-0">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">{al.text}</span>
+                </span>
+                <Link href={al.actionHref} className="font-semibold hover:underline shrink-0">
+                  {al.actionLabel} →
+                </Link>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {actionNotice && (
+          <div
+            className={`mt-2.5 flex items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-xs ${
+              actionNotice.success
+                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
+                : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+            }`}
+          >
+            <span>{privacyMode ? actionNotice.privacyText ?? actionNotice.text : actionNotice.text}</span>
+            <button type="button" onClick={() => setActionNotice(null)} className="opacity-70 hover:opacity-100">
+              ×
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* 1.5 多方向求职岗位筛选胶囊（单岗位时精简，多岗位时支持一键切换单轨 / 全部视角） */}
+      <TrackFilterBar
+        tracks={data?.tracks ?? []}
+        selectedTrackId={selectedTrackId}
+        onSelect={setSelectedTrackId}
+      />
+
+      {error && (
+        <Card className="border-rose-500/30 bg-rose-500/5">
+          <CardContent className="py-3.5 flex items-center justify-between gap-3 text-xs text-rose-700 dark:text-rose-300">
+            <span>{error}</span>
+            <Button size="sm" variant="outline" onClick={() => fetchOverview(false)}>
+              重试
+            </Button>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* 2. 4 张极简跨平台汇总 KPI 卡（1 核心大数 + 1 句副标，干净通透） */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <Link href={`${primaryHref}?tab=charts`} className="group block">
+          <Card className="h-full transition-all group-hover:border-blue-400/60 group-hover:shadow-sm">
+            <CardContent className="p-4 space-y-1.5">
+              <div className="text-xs font-medium text-muted-foreground">全平台有效在招</div>
+              <div className="text-3xl font-bold tabular-nums text-blue-600 dark:text-blue-400">
+                {loading && !data ? '—' : kpi?.activeTotalCount ?? 0}
+              </div>
+              <div className="text-[11.5px] text-muted-foreground">
+                近 7 天新发现 {kpi?.recent7dNewCount ?? 0} 岗
+              </div>
+            </CardContent>
+          </Card>
+        </Link>
+
+        <Link href={`${primaryHref}?tab=jobs&grades=S,A&status=未投递`} className="group block">
+          <Card className="h-full transition-all group-hover:border-emerald-400/60 group-hover:shadow-sm">
+            <CardContent className="p-4 space-y-1.5">
+              <div className="text-xs font-medium text-muted-foreground">待处理 S/A 优质岗</div>
+              <div className="text-3xl font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+                {loading && !data ? '—' : kpi?.pendingHighGradeCount ?? 0}
+              </div>
+              <div className="text-[11.5px] text-muted-foreground">
+                其中活跃 HR {kpi?.pendingHighGradeActiveHrCount ?? 0} 岗
+              </div>
+            </CardContent>
+          </Card>
+        </Link>
+
+        <Link href={`${primaryHref}?tab=jobs&status=已投递`} className="group block">
+          <Card className="h-full transition-all group-hover:border-indigo-400/60 group-hover:shadow-sm">
+            <CardContent className="p-4 space-y-1.5">
+              <div className="text-xs font-medium text-muted-foreground">今日投递 / 沟通</div>
+              <div className="flex items-baseline gap-1.5">
+                <span className="text-3xl font-bold tabular-nums text-indigo-600 dark:text-indigo-400">
+                  {loading && !data ? '—' : todayGreet}
+                </span>
+                <span className="text-xs text-muted-foreground tabular-nums">/ {greetLimit}</span>
+              </div>
+              <div className="space-y-1">
+                <div className="h-1 w-full rounded-full bg-slate-100 dark:bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-indigo-500 transition-all"
+                    style={{ width: `${greetPct}%` }}
+                  />
+                </div>
+                <div className="text-[11px] text-muted-foreground">
+                  累计已投 {kpi?.totalDeliveredCount ?? 0} 岗
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+        </Link>
+
+        <Card className="h-full">
+          <CardContent className="p-4 space-y-1.5">
+            <div className="text-xs font-medium text-muted-foreground">平台接入概览</div>
+            <div className="flex items-baseline gap-1.5">
+              <span className="text-3xl font-bold tabular-nums text-foreground">
+                {loading && !data ? '—' : kpi?.scoringEnabledPlatformCount ?? 1}
+              </span>
+              <span className="text-xs text-muted-foreground">/ {kpi?.totalPlatformCount ?? 4} 已接智能评分</span>
+            </div>
+            <div className="text-[11.5px] text-muted-foreground">
+              {liveLoggedInCount === 0 && anyPrimaryLoginChecking
+                ? '正在同步平台登录状态...'
+                : `当前已登录 ${liveLoggedInCount} 个平台`}
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* 2.5 投递后求职漏斗速览（仅存在跟进记录时出现，平时零占位） */}
+      {data?.applicationPipeline && data.applicationPipeline.totalTracked > 0 && (
+        <Card className="celadon-corners border-violet-500/20 bg-gradient-to-r from-violet-500/[0.03] via-white to-sky-500/[0.03] dark:from-violet-500/[0.07] dark:via-[#171d29] dark:to-sky-500/[0.06]">
+          <CardContent className="p-3.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="celadon-serif font-bold text-foreground">投后求职漏斗</span>
+                <span className="rounded-full bg-slate-100 dark:bg-white/10 px-2 py-0.5 text-[11px] font-medium tabular-nums text-foreground">
+                  跟进中 {data.applicationPipeline.activeTotal}
+                </span>
+                <span className="rounded-full bg-sky-500/12 px-2 py-0.5 text-[11px] font-medium tabular-nums text-sky-700 dark:text-sky-300">
+                  已沟通 {data.applicationPipeline.repliedCount}
+                </span>
+                <span className="rounded-full bg-violet-500/15 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-violet-700 dark:text-violet-300">
+                  约面/面试中 {data.applicationPipeline.interviewTotal}
+                </span>
+                {data.applicationPipeline.offerCount > 0 && (
+                  <span className="celadon-seal-s rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-emerald-700 dark:text-emerald-300">
+                    Offer {data.applicationPipeline.offerCount}
+                  </span>
+                )}
+              </div>
+              <Link href={`${primaryHref}?tab=advisor`} className="text-[11.5px] font-medium text-violet-700 dark:text-violet-300 hover:underline">
+                打开 AI 参谋跟进 →
+              </Link>
+            </div>
+
+            {data.applicationPipeline.items.length > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                {data.applicationPipeline.items.slice(0, 6).map((item, idx) => {
+                  const itemPlatformDesc = getPlatformDescriptor(item.platform)
+                  const itemBaseHref = item.platform ? itemPlatformDesc.routePath : primaryHref
+                  return (
+                  <Link
+                    key={`${item.platform ?? 'boss'}-${item.sourceRowId ?? idx}`}
+                    href={item.sourceRowId ? `${itemBaseHref}?tab=advisor&jobId=${item.sourceRowId}` : `${itemBaseHref}?tab=advisor`}
+                    className="group rounded-xl border border-slate-200/80 dark:border-white/10 bg-white/90 dark:bg-white/[0.03] px-3 py-2 flex items-center justify-between gap-2 hover:border-violet-400/60 transition-colors"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-xs font-semibold text-foreground truncate group-hover:text-violet-700 dark:group-hover:text-violet-300 flex items-center gap-1.5">
+                        {item.platform && item.platform !== 'boss' && (
+                          <span className={`rounded px-1 py-0.2 text-[10px] font-medium border shrink-0 ${itemPlatformDesc.badgeClassName}`}>
+                            {itemPlatformDesc.shortLabel}
+                          </span>
+                        )}
+                        <span className="truncate">{item.jobName || '未命名岗位'}</span>
+                      </div>
+                      <div className="text-[11px] text-muted-foreground truncate">
+                        {item.companyName || '未知公司'}
+                        {item.salary ? ` · ${item.salary}` : ''}
+                        {item.nextActionAt ? ` · ${item.nextActionAt}` : ''}
+                      </div>
+                    </div>
+                    <div className="flex flex-col items-end gap-1 shrink-0">
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10.5px] font-semibold ${
+                          item.stage === 'OFFER'
+                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            : item.stage === 'INTERVIEW_SCHEDULED' || item.stage === 'INTERVIEWING'
+                            ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                            : item.stage === 'REPLIED'
+                            ? 'bg-sky-500/12 text-sky-700 dark:text-sky-300'
+                            : 'bg-teal-500/12 text-teal-700 dark:text-teal-300'
+                        }`}
+                      >
+                        {item.stageLabel || item.stage}
+                        {item.interviewRound ? `·${item.interviewRound}` : ''}
+                      </span>
+                      {item.hasInterviewPrep && (
+                        <span className="text-[10px] text-violet-600 dark:text-violet-400">已备腹稿</span>
+                      )}
+                    </div>
+                  </Link>
+                  )
+                })}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
+      {/* 3. 主体区：左 7/12 跨平台优先岗位 + 右 5/12 多平台通道 & 市场风向速览 */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+        {/* 左侧：今日优先处理（跨平台 TOP 6，点行弹抽屉，行尾仅留 1 个主动作） */}
+        <Card className="xl:col-span-7 flex flex-col">
+          <CardHeader className="pb-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <CardTitle className="text-base flex items-center gap-2">
+                  <Sparkles className="h-4 w-4 text-emerald-500" />
+                  今日优先处理
+                </CardTitle>
+                {availablePriorityPlatforms.length > 1 && (
+                  <div className="inline-flex items-center rounded-lg bg-slate-100 dark:bg-white/10 p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setPlatformFilter('ALL')}
+                      className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
+                        platformFilter === 'ALL' ? 'bg-white dark:bg-slate-800 text-foreground shadow-sm' : 'text-muted-foreground'
+                      }`}
+                    >
+                      全部
+                    </button>
+                    {availablePriorityPlatforms.map(([code, label]) => (
+                      <button
+                        key={code}
+                        type="button"
+                        onClick={() => setPlatformFilter(code)}
+                        className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
+                          platformFilter === code ? 'bg-white dark:bg-slate-800 text-foreground shadow-sm' : 'text-muted-foreground'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <Link
+                href={`${primaryHref}?tab=jobs&status=未投递`}
+                className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
+              >
+                查看全部 <ArrowRight className="h-3.5 w-3.5" />
+              </Link>
+            </div>
+          </CardHeader>
+
+          <CardContent className="pt-0 flex-1">
+            {loading && !data ? (
+              <div className="py-14 text-center text-xs text-muted-foreground">正在汇总高优岗位...</div>
+            ) : visiblePriorityItems.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-slate-200 dark:border-white/15 py-10 px-6 text-center space-y-2">
+                <Briefcase className="celadon-hide mx-auto h-7 w-7 text-slate-300 dark:text-slate-600" />
+                <div className="celadon-only pointer-events-none select-none" aria-hidden="true">
+                  <img
+                    src="/celadon-empty-boat.png"
+                    alt=""
+                    className="mx-auto h-32 w-auto object-contain opacity-95"
+                  />
+                </div>
+                <p className="celadon-serif text-sm font-semibold text-foreground">风平水阔，静候良木</p>
+                <p className="text-xs text-muted-foreground">从右侧任一平台执行快扫或增量巡航后，高分未投递岗位会自动汇集到这里。</p>
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-white/10 rounded-xl border border-slate-200/80 dark:border-white/10 overflow-hidden">
+                {visiblePriorityItems.map((item) => {
+                  const { job, platform, platformLabel } = item
+                  const itemPlatform = normalizePlatformId(platform)
+                  const itemDesc = getPlatformDescriptor(itemPlatform)
+                  const itemKey = `${itemPlatform}:${job.id}`
+                  const pre = job.preScreen
+                  const grade = pre?.grade || '-'
+                  const hotHr = job.responseHeat === 'HOT' || job.responseHeat === 'WARM'
+                  const reasons = (pre?.recommendReasons || [])
+                    .filter((r) => !r.startsWith('同城') && !r.startsWith('商圈'))
+                    .slice(0, 2)
+                  const isActiveRow =
+                    drawerTarget?.platform === itemPlatform && drawerTarget?.jobId === job.id
+                  const isDelivered = job.deliveryStatus === '已投递'
+                  const isDelivering = deliveringKey === itemKey
+                  const sameRolePeer = (job.crossPlatformMatches || []).find((m) => m.sameRole)
+                  const peerDeliveredSameRole = Boolean(
+                    (job.crossPlatformMatches || []).some((m) => m.sameRole && m.deliveryStatus === '已投递')
+                  )
+
+                  return (
+                    <div
+                      key={`${platform}-${job.id}`}
+                      onClick={() => {
+                        setDrawerTarget({ platform: itemPlatform, jobId: job.id })
+                        setDrawerTab('jd')
+                      }}
+                      className={`group cursor-pointer px-3.5 py-2.5 transition-colors flex items-center justify-between gap-3 ${
+                        isActiveRow
+                          ? 'bg-blue-50/70 dark:bg-blue-950/30'
+                          : 'bg-white dark:bg-blacksection hover:bg-slate-50/90 dark:hover:bg-white/[0.04]'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`rounded px-1.5 py-0.2 text-[10px] font-semibold shrink-0 ${
+                              PLATFORM_BADGE_STYLES[platform] || 'bg-slate-100 text-slate-600'
+                            }`}
+                          >
+                            {platformLabel}
+                          </span>
+                          {selectedTrackId == null && job.bestTrackName && (() => {
+                            const tc = getTrackColorStyle(job.bestTrackColor)
+                            return (
+                              <span className="inline-flex items-center gap-1 rounded border border-slate-200/80 dark:border-white/15 bg-slate-50 dark:bg-white/5 px-1.5 py-0.2 text-[10px] font-medium text-foreground/85 shrink-0">
+                                <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${tc.dot}`} />
+                                <span className="max-w-[85px] truncate">{job.bestTrackName}</span>
+                              </span>
+                            )
+                          })()}
+                          <Tooltip
+                            content={
+                              <div className="space-y-0.5">
+                                <div className="font-semibold text-white">
+                                  {grade} 级 · {pre?.totalScore != null ? `${pre.totalScore.toFixed(1)} 分` : '-'}
+                                  {pre?.quadrantLabel ? ` · ${pre.quadrantLabel}` : ''}
+                                </div>
+                                <div className="text-[11px] text-slate-300">点击整行核对完整 JD 与 10 维评分详情</div>
+                              </div>
+                            }
+                          >
+                            <span className="inline-flex items-center gap-1.5 shrink-0">
+                              <span
+                                className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[11px] font-bold ${gradeBadgeClass(grade)}`}
+                              >
+                                {grade}
+                              </span>
+                              <span className="text-sm font-bold tabular-nums text-foreground shrink-0">
+                                {pre?.totalScore != null ? pre.totalScore.toFixed(1) : '-'}
+                              </span>
+                            </span>
+                          </Tooltip>
+                          {job.aiDeep?.totalScore != null && (
+                            <Tooltip content="点击直接查看 AI 深度评估报告与定制开场白">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  setDrawerTarget({ platform: itemPlatform, jobId: job.id })
+                                  setDrawerTab('ai')
+                                }}
+                                className="rounded bg-violet-500/15 hover:bg-violet-500/25 px-1.5 py-0.2 text-[10.5px] font-semibold text-violet-700 dark:text-violet-300 shrink-0 transition-colors"
+                              >
+                                AI {job.aiDeep.totalScore.toFixed(0)}
+                              </button>
+                            </Tooltip>
+                          )}
+                          <span className="text-sm font-semibold text-foreground truncate group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors">
+                            {job.jobName || '未命名岗位'}
+                          </span>
+                          <span className="text-sm font-bold tabular-nums text-emerald-600 dark:text-emerald-400 shrink-0">
+                            {job.salary || '面议'}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-muted-foreground">
+                          <span className="text-foreground/85 truncate max-w-[170px]">{job.companyName || '-'}</span>
+                          {job.district && job.district !== '未标注区域' && <span>{job.district}</span>}
+                          {job.hrActiveStatus && (
+                            <span
+                              className={`inline-flex items-center gap-0.5 ${
+                                hotHr ? 'text-emerald-600 dark:text-emerald-400 font-medium' : ''
+                              }`}
+                            >
+                              {hotHr && <Flame className="h-3 w-3 text-orange-500" />}
+                              {job.hrActiveStatus}
+                            </span>
+                          )}
+                          {sameRolePeer && (
+                            <span
+                              className={`rounded px-1.5 py-0.2 text-[10.5px] font-medium whitespace-nowrap ${
+                                peerDeliveredSameRole
+                                  ? 'bg-amber-500/20 text-amber-800 dark:text-amber-200'
+                                  : 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300'
+                              }`}
+                            >
+                              {peerDeliveredSameRole
+                                ? `${sameRolePeer.platformLabel}已投同岗`
+                                : `同岗·${sameRolePeer.platformLabel}`}
+                            </span>
+                          )}
+                          {reasons.map((r, i) => (
+                            <span
+                              key={i}
+                              className="rounded bg-blue-500/8 text-blue-700 dark:text-blue-300 px-1.5 py-0.2 text-[10.5px] whitespace-nowrap"
+                            >
+                              {r}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={deliveringKey != null || isDelivered}
+                          onClick={() => handleDeliverSingle(job, itemPlatform)}
+                          className={`h-7 px-3 text-xs rounded-full ${
+                            isDelivered
+                              ? 'bg-slate-100 dark:bg-white/10 text-muted-foreground'
+                              : 'text-white hover:opacity-90'
+                          }`}
+                          style={isDelivered ? undefined : { backgroundColor: itemDesc.accentHex }}
+                        >
+                          <Send className="mr-1 h-3 w-3" />
+                          {isDelivering
+                            ? '发送中'
+                            : isDelivered
+                            ? itemDesc.deliverDoneLabel
+                            : itemDesc.deliverActionLabel}
+                        </Button>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+
+        {/* 右侧 5/12：多平台统一通道 + 极简市场风向速览 */}
+        <div className="xl:col-span-5 space-y-4">
+          {/* 招聘平台通道（全部 4 个平台标准席位，按是否接通评分自动分级） */}
+          <Card>
+            <CardHeader className="pb-2.5">
+              <CardTitle className="text-base flex items-center gap-2">
+                <Layers className="h-4 w-4 text-blue-500" />
+                招聘平台通道
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="pt-0 space-y-2">
+              {platforms.map((pf) => {
+                const isBusy = busyPlatform === pf.code
+                if (pf.scoringEnabled) {
+                  return (
+                    <div
+                      key={pf.code}
+                      className="rounded-xl border border-slate-200/90 dark:border-white/15 bg-slate-50/75 dark:bg-white/[0.04] px-3 py-2.5 flex items-center justify-between gap-2"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <PlatformBrandLogo platform={pf.code} className="h-8 w-8 shrink-0" />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 text-sm font-semibold text-foreground">
+                            <span>{pf.name}</span>
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.2 text-[10px] font-medium ${
+                                pf.pausedByRisk
+                                  ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                  : pf.isLoggedIn
+                                  ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                                  : pf.loginChecked === false
+                                  ? 'bg-sky-500/12 text-sky-700 dark:text-sky-300'
+                                  : pf.savedSession
+                                  ? 'bg-teal-500/12 text-teal-700 dark:text-teal-300'
+                                  : 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                              }`}
+                            >
+                              <span
+                                className={`h-1.5 w-1.5 rounded-full ${
+                                  pf.pausedByRisk
+                                    ? 'bg-rose-500'
+                                    : pf.isLoggedIn
+                                    ? 'bg-emerald-500'
+                                    : pf.loginChecked === false
+                                    ? 'bg-sky-500 animate-pulse'
+                                    : pf.savedSession
+                                    ? 'bg-teal-500'
+                                    : 'bg-amber-500'
+                                }`}
+                              />
+                              {pf.pausedByRisk
+                                ? '待验证'
+                                : pf.isLoggedIn
+                                ? '已登录'
+                                : pf.loginChecked === false
+                                ? '检测中...'
+                                : pf.savedSession
+                                ? '已存凭证'
+                                : '未登录'}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-muted-foreground tabular-nums mt-0.5">
+                            在招 {pf.activeJobs} 岗 · 优质待投 {pf.pendingHighGrade} 岗
+                            {pf.todayDelivered > 0 ? ` · 今日 ${pf.todayDelivered}/${pf.dailyGreetLimit || 30}` : ''}
+                            {pf.monitorEnabled ? ' · 监控已开' : ''}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {pf.isRunning ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="destructive"
+                            disabled={isBusy}
+                            onClick={() => handlePlatformAction(pf, 'stop')}
+                            className="h-7 px-2.5 text-xs"
+                          >
+                            <Square className="mr-1 h-3 w-3 fill-current" /> 停止
+                          </Button>
+                        ) : (pf.isLoggedIn || pf.savedSession) && pf.supportsQuickScan ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={isBusy}
+                            onClick={() => handlePlatformAction(pf, 'scan')}
+                            className="h-7 px-2.5 text-xs text-white hover:opacity-90"
+                            style={{ backgroundColor: getPlatformDescriptor(pf.code).accentHex }}
+                          >
+                            <Play className="mr-1 h-3 w-3 fill-current" /> 快扫
+                          </Button>
+                        ) : pf.supportsLoginTrigger ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={isBusy}
+                            onClick={() => handlePlatformAction(pf, 'login')}
+                            className="h-7 px-2.5 text-xs bg-amber-500 hover:bg-amber-600 text-white"
+                          >
+                            <ExternalLink className="mr-1 h-3 w-3" /> 登录
+                          </Button>
+                        ) : null}
+
+                        <Link href={pf.href}>
+                          <Button type="button" size="sm" variant="outline" className="h-7 px-2.5 text-xs">
+                            进入
+                          </Button>
+                        </Link>
+                      </div>
+                    </div>
+                  )
+                }
+
+                // 其余平台：极简紧凑占位行（待接通评分后自动升级为上方完整行动卡）
+                return (
+                  <Link
+                    key={pf.code}
+                    href={pf.href}
+                    className="group flex items-center justify-between gap-2 rounded-lg border border-slate-200/70 dark:border-white/10 bg-white dark:bg-blacksection px-3 py-2 text-xs hover:border-slate-300 dark:hover:border-white/20 transition-colors"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <PlatformBrandLogo platform={pf.code} className="h-5 w-5 shrink-0" />
+                      <span className="font-medium text-foreground">{pf.name}</span>
+                      <span className="rounded bg-slate-100 dark:bg-white/10 px-1.5 py-0.2 text-[10px] text-muted-foreground">
+                        待接评分
+                      </span>
+                      {pf.isLoggedIn && (
+                        <span className="rounded-full bg-emerald-500/12 px-1.5 py-0.2 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                          已登录
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0 text-muted-foreground tabular-nums">
+                      <span>{pf.totalJobs} 岗</span>
+                      <ArrowRight className="h-3.5 w-3.5 opacity-50 group-hover:opacity-100 group-hover:translate-x-0.5 transition-all" />
+                    </div>
+                  </Link>
+                )
+              })}
+            </CardContent>
+          </Card>
+
+          {/* 极简市场风向速览 */}
+          <Card>
+            <CardHeader className="pb-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <CardTitle className="text-base flex items-center gap-2 min-w-0">
+                  <TrendingUp className="h-4 w-4 text-indigo-500 shrink-0" />
+                  <span className="truncate">市场风向速览</span>
+                  {pulse?.platformCount && pulse.platformCount > 1 ? (
+                    <span className="rounded-full bg-teal-500/12 px-1.5 py-0.5 text-[10px] font-medium text-teal-700 dark:text-teal-300 shrink-0">
+                      跨{pulse.platformCount}平台去重
+                    </span>
+                  ) : null}
+                </CardTitle>
+                <Link
+                  href={selectedTrackId != null ? `/market?trackId=${selectedTrackId}` : '/market'}
+                  className="text-[11.5px] text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-0.5 shrink-0"
+                >
+                  跨平台行情大盘 <ArrowRight className="h-3 w-3" />
+                </Link>
+              </div>
+            </CardHeader>
+            <CardContent className="pt-0 space-y-3 text-xs">
+              {/* 薪资中位 */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2 rounded-lg bg-slate-50/80 dark:bg-white/[0.03] px-3 py-2">
+                  <div className="flex items-baseline gap-2">
+                    <span className="text-muted-foreground">挂牌中位</span>
+                    <span className="text-base font-bold tabular-nums text-foreground">
+                      {pulse?.salaryMedianK != null ? `${pulse.salaryMedianK}K` : '—'}
+                    </span>
+                    {pulse?.salaryP25K != null && pulse?.salaryP75K != null && (
+                      <span className="text-[11px] text-muted-foreground tabular-nums hidden sm:inline">
+                        ({pulse.salaryP25K}–{pulse.salaryP75K}K)
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {pulse?.sampleConfidence?.lowSampleWarning && (
+                      <Tooltip content={pulse.sampleConfidence.message} maxWidth={300}>
+                        <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300 tabular-nums">
+                          {pulse.sampleConfidence.label} (n={pulse.salaryValidCount})
+                        </span>
+                      </Tooltip>
+                    )}
+                    {salaryStatus && (
+                      <span className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium shrink-0 ${salaryStatus.cls}`}>
+                        {salaryStatus.label}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* 待补技能 Top 3 */}
+              {pulse?.topGapSkills && pulse.topGapSkills.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-muted-foreground mr-0.5">待补技能</span>
+                  {pulse.topGapSkills.map((sk) => (
+                    <Link
+                      key={sk}
+                      href={`${primaryHref}?tab=jobs&keyword=${encodeURIComponent(sk)}`}
+                      className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-500/20 transition-colors"
+                    >
+                      {sk}
+                    </Link>
+                  ))}
+                </div>
+              )}
+
+              {/* 热门区域 Top 3 */}
+              {pulse?.topDistricts && pulse.topDistricts.length > 0 && (
+                <div className="grid grid-cols-3 gap-1.5">
+                  {pulse.topDistricts.map((d) => (
+                    <Link
+                      key={d.district}
+                      href={`${primaryHref}?tab=charts&location=${encodeURIComponent(d.district)}`}
+                      className="rounded-lg border border-slate-200/80 dark:border-white/10 bg-white dark:bg-blacksection px-2.5 py-1.5 hover:border-emerald-400/60 transition-colors"
+                    >
+                      <div className="flex items-center gap-1 text-[11.5px] font-semibold text-foreground truncate">
+                        {d.preferred ? (
+                          <Star className="h-2.5 w-2.5 fill-emerald-500 text-emerald-500 shrink-0" />
+                        ) : (
+                          <Compass className="h-2.5 w-2.5 text-slate-400 shrink-0" />
+                        )}
+                        <span className="truncate">{d.district}</span>
+                      </div>
+                      <div className="text-[10.5px] text-muted-foreground tabular-nums mt-0.5">
+                        {d.jobCount}岗 · {d.avgSalaryMedianK != null ? `均${d.avgSalaryMedianK}K` : '面议'}
+                      </div>
+                    </Link>
+                  ))}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        </div>
+      </div>
+
+      {/* 4. 最近执行动态：仅存在真实执行记录时按需出现，平时彻底隐藏不留空卡片 */}
+      {recentRuns.length > 0 && (
+        <Card>
+          <CardHeader className="py-2.5">
+            <CardTitle className="text-xs font-semibold text-muted-foreground flex items-center gap-1.5">
+              <Clock className="h-3.5 w-3.5" /> 最近执行动态
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="pt-0 pb-3">
+            <div className="divide-y divide-slate-100 dark:divide-white/10 rounded-lg border border-slate-200/80 dark:border-white/10 overflow-hidden">
+              {recentRuns.slice(0, 5).map((run, idx) => (
+                <div
+                  key={`${run.platform}-${run.startedAt}-${idx}`}
+                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-xs bg-white/80 dark:bg-blacksection/60"
+                >
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <span
+                      className={`rounded px-1.5 py-0.2 text-[10px] font-semibold shrink-0 ${
+                        PLATFORM_BADGE_STYLES[run.platform] || 'bg-slate-100 text-slate-600'
+                      }`}
+                    >
+                      {run.platformLabel}
+                    </span>
+                    <span className="text-muted-foreground tabular-nums shrink-0">{run.finishedAt || run.startedAt}</span>
+                    <span className="text-foreground truncate">{run.summaryMessage}</span>
+                  </div>
+                  <span className="text-[11px] text-muted-foreground tabular-nums shrink-0">
+                    耗时 {formatDuration(run.durationSeconds)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* 原地复用右侧滑出 JD 核对抽屉（支持全 4 平台上下文隔离） */}
+      <BossJobDetailDrawer
+        platform={drawerPlatform}
+        job={drawerJob}
+        selectedTrackId={selectedTrackId}
+        activeTab={drawerTab}
+        onTabChange={setDrawerTab}
+        currentIndex={drawerIndex}
+        totalOnPage={visiblePriorityItems.length}
+        onPrev={() => {
+          if (drawerIndex > 0) {
+            const prev = visiblePriorityItems[drawerIndex - 1]
+            setDrawerTarget({ platform: normalizePlatformId(prev.platform), jobId: prev.job.id })
+          }
+        }}
+        onNext={() => {
+          if (drawerIndex >= 0 && drawerIndex < visiblePriorityItems.length - 1) {
+            const next = visiblePriorityItems[drawerIndex + 1]
+            setDrawerTarget({ platform: normalizePlatformId(next.platform), jobId: next.job.id })
+          }
+        }}
+        onClose={() => setDrawerTarget(null)}
+        prefHint={prefHint}
+        deliveringId={
+          drawerJob && deliveringKey === `${drawerPlatform}:${drawerJob.id}` ? drawerJob.id : null
+        }
+        updatingObsId={
+          drawerJob && updatingObsKey === `${drawerPlatform}:${drawerJob.id}` ? drawerJob.id : null
+        }
+        blacklistingCompany={blacklistingCompany}
+        onDeliver={(targetJob, greeting, trackId) => handleDeliverSingle(targetJob, drawerPlatform, greeting, trackId)}
+        onToggleIgnore={(targetJob) => handleToggleIgnoreJob(targetJob, drawerPlatform)}
+        onMarkClosed={(targetJob) => handleMarkJobClosed(targetJob, drawerPlatform)}
+        onBlacklistCompany={handleQuickBlacklistCompany}
+        onQueueAiDeep={(jobs, forceRefresh, trackId) => handleQueueAiDeep(jobs, forceRefresh, drawerPlatform, trackId)}
+        aiTaskForTrack={(trackId) => drawerJob ? activeAiTaskByKey.get(`${drawerPlatform}:${jobTrackKey(drawerJob.id, trackId)}`) ?? null : null}
+        aiReportRefreshKey={aiReportRefreshKey}
+        onReportNotice={setActionNotice}
+      />
+
+      {/* Boss 平台打招呼确认框 */}
+      <BossGreetingConfirmModal
+        job={greetingModalJob}
+        trackId={greetingModalTrackId}
+        initialGreeting={greetingModalDraft}
+        sending={greetingModalJob != null && deliveringKey === `boss:${greetingModalJob.id}`}
+        onClose={() => setGreetingModalJob(null)}
+        onConfirm={(target, options) => executeDeliverSingle(target, options)}
+      />
+
+      {/* 智联 / 猎聘 / 51job 统一单岗投递 / 聊一聊确认框 */}
+      <PlatformSingleDeliverModal
+        platform={singleDeliverTarget?.platform ?? 'zhilian'}
+        job={singleDeliverTarget?.job ?? null}
+        submitting={
+          singleDeliverTarget != null &&
+          deliveringKey === `${singleDeliverTarget.platform}:${singleDeliverTarget.job.id}`
+        }
+        errorText={singleDeliverError}
+        onClose={() => {
+          setSingleDeliverTarget(null)
+          setSingleDeliverError(null)
+        }}
+        onConfirm={(targetJob) => {
+          if (singleDeliverTarget) {
+            void executeNonBossDeliverSingle(singleDeliverTarget.platform, targetJob)
+          }
+        }}
+      />
+    </div>
+  )
+}

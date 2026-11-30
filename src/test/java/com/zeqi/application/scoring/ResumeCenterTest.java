@@ -1,0 +1,1277 @@
+package com.zeqi.application.scoring;
+
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
+import com.zeqi.application.config.ZeQiRuntimeProperties;
+import com.zeqi.application.entity.AiEntity;
+import com.zeqi.application.entity.BossConfigEntity;
+import com.zeqi.application.entity.BossJobDataEntity;
+import com.zeqi.application.scoring.controller.ResumeController;
+import com.zeqi.application.scoring.dto.Phase3Models.ResumeKeywordAlignmentDto;
+import com.zeqi.application.scoring.dto.Phase3Models.ResumeRewriteItemDto;
+import com.zeqi.application.scoring.dto.Phase3Models.ResumeTailorPackDto;
+import com.zeqi.application.scoring.dto.ResumeModels;
+import com.zeqi.application.scoring.dto.ResumeModels.ParsedResumeDraftDto;
+import com.zeqi.application.scoring.dto.ResumeModels.ParsedResumeProjectDto;
+import com.zeqi.application.scoring.dto.ScoringModels.PreferenceProfileDto;
+import com.zeqi.application.scoring.entity.JobEvaluationEntity;
+import com.zeqi.application.scoring.entity.UserResumeEntity;
+import com.zeqi.application.scoring.mapper.JobEvaluationMapper;
+import com.zeqi.application.scoring.mapper.UserPreferenceProfileMapper;
+import com.zeqi.application.scoring.mapper.UserResumeMapper;
+import com.zeqi.application.scoring.service.AiDeepAnalysisService;
+import com.zeqi.application.scoring.service.PreferenceProfileService;
+import com.zeqi.application.scoring.service.ResumeDocumentExtractor;
+import com.zeqi.application.scoring.service.ResumeParserService;
+import com.zeqi.application.scoring.service.ResumeResolutionService;
+import com.zeqi.application.scoring.service.ResumeSanitizer;
+import com.zeqi.application.scoring.service.ResumeTailorService;
+import com.zeqi.application.scoring.service.ScoringSchemaInitializer;
+import com.zeqi.application.scoring.service.UserResumeService;
+import com.zeqi.application.service.AiService;
+import com.zeqi.application.service.BossResumeImageService;
+import com.zeqi.application.service.BossService;
+import com.zeqi.application.service.ConfigService;
+import com.zeqi.worker.boss.Boss;
+import com.microsoft.playwright.Page;
+import org.apache.ibatis.mapping.Environment;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDPage;
+import org.apache.pdfbox.pdmodel.PDPageContentStream;
+import org.apache.pdfbox.pdmodel.encryption.AccessPermission;
+import org.apache.pdfbox.pdmodel.encryption.StandardProtectionPolicy;
+import org.apache.pdfbox.pdmodel.font.PDType1Font;
+import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.mybatis.spring.SqlSessionTemplate;
+import org.mybatis.spring.transaction.SpringManagedTransactionFactory;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.sqlite.SQLiteDataSource;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+/**
+ * 简历档案中心 R1 全场景自动化测试：
+ * - PDFBox 提取（文字型 / 扫描件判定 / 加密拒绝）
+ * - JDK 原生 DOCX XML 提取（段落 / 表格 / 文本框 / mc:Fallback 去重）
+ * - 魔数校验、.doc 拒绝、路径穿越 ZIP 防护、XXE DOCTYPE 防护、UTF-8 BOM 与 GB18030 解码
+ * - ResumeSanitizer 增强脱敏（不误伤项目日期与技术词）
+ * - ResumeParserService 双轨解析（AI JSON + 修复重试 + 枚举强校验 + 二次脱敏 + 0-Key 本地跨行业兜底）
+ * - UserResumeService 端到端落盘、SHA-256 重复复用、不污染 profile_input_hash、安全删除保留 resume_text
+ */
+class ResumeCenterTest {
+
+    @TempDir
+    Path tempDir;
+
+    private final ResumeDocumentExtractor extractor = new ResumeDocumentExtractor();
+
+    @Test
+    void pdfExtractionDetectsTextPagesScannedImageAndEncryptedPdf() throws Exception {
+        // 1. 合法 2 页文字 PDF
+        Path textPdf = tempDir.resolve("text_resume.pdf");
+        try (PDDocument doc = new PDDocument()) {
+            PDType1Font font = new PDType1Font(Standard14Fonts.FontName.HELVETICA);
+            for (int p = 1; p <= 2; p++) {
+                PDPage page = new PDPage();
+                doc.addPage(page);
+                try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                    cs.beginText();
+                    cs.setFont(font, 11);
+                    cs.newLineAtOffset(50, 720);
+                    cs.showText("Page " + p + " Senior Software Engineer - Java Spring Boot Python RAG Docker");
+                    cs.newLineAtOffset(0, -18);
+                    cs.showText("Project Experience 2022.06 - 2025.03 High-throughput microservice gateway");
+                    cs.endText();
+                }
+            }
+            doc.save(textPdf.toFile());
+        }
+
+        ResumeDocumentExtractor.ExtractionResult ok = extractor.validateAndExtract(textPdf, "sample.pdf");
+        assertEquals(ResumeModels.EXT_PDF, ok.fileExt());
+        assertEquals(2, ok.pageCount());
+        assertEquals(ResumeModels.EXTRACT_OK, ok.extractionStatus());
+        assertTrue(ok.effectiveCharCount() >= 50);
+        assertTrue(ok.rawText().contains("Spring Boot"));
+        assertTrue(ok.rawText().contains("Page 2"));
+
+        // 2. 纯图形 / 无文字扫描件 PDF
+        Path scannedPdf = tempDir.resolve("scanned.pdf");
+        try (PDDocument doc = new PDDocument()) {
+            PDPage page = new PDPage();
+            doc.addPage(page);
+            try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                cs.moveTo(40, 40);
+                cs.lineTo(240, 240);
+                cs.stroke();
+            }
+            doc.save(scannedPdf.toFile());
+        }
+
+        ResumeDocumentExtractor.ExtractionResult scanned = extractor.validateAndExtract(scannedPdf, "scanned.pdf");
+        assertEquals(1, scanned.pageCount());
+        assertEquals(ResumeModels.EXTRACT_SCANNED_IMAGE_ONLY, scanned.extractionStatus());
+        assertTrue(scanned.effectiveCharCount() < 50);
+        assertFalse(scanned.warnings().isEmpty());
+
+        Path shortPdf = tempDir.resolve("short.pdf");
+        try (PDDocument doc = new PDDocument()) {
+            PDPage page = new PDPage();
+            doc.addPage(page);
+            try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                cs.beginText();
+                cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 11);
+                cs.newLineAtOffset(50, 720);
+                cs.showText("Qualified welder and technician");
+                cs.endText();
+            }
+            doc.save(shortPdf.toFile());
+        }
+        var shortText = extractor.validateAndExtract(shortPdf, "short.pdf");
+        assertEquals(ResumeModels.EXTRACT_OK, shortText.extractionStatus());
+        assertTrue(shortText.rawText().contains("welder"));
+        assertTrue(shortText.warnings().getFirst().contains("文字较少"));
+
+        // 3. 加密受保护 PDF
+        Path encryptedPdf = tempDir.resolve("encrypted.pdf");
+        try (PDDocument doc = new PDDocument()) {
+            doc.addPage(new PDPage());
+            StandardProtectionPolicy policy = new StandardProtectionPolicy("owner123", "user123", new AccessPermission());
+            policy.setEncryptionKeyLength(128);
+            doc.protect(policy);
+            doc.save(encryptedPdf.toFile());
+        }
+
+        IllegalArgumentException encEx = assertThrows(
+                IllegalArgumentException.class,
+                () -> extractor.validateAndExtract(encryptedPdf, "encrypted.pdf")
+        );
+        assertTrue(encEx.getMessage().contains("加密"), "加密 PDF 应给出清晰提示: " + encEx.getMessage());
+    }
+
+    @Test
+    void docxExtractionPreservesOrderAcrossParagraphTableTextboxAndDeduplicatesMcFallback() throws Exception {
+        String documentXml = """
+                <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                            xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+                            xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+                            xmlns:v="urn:schemas-microsoft-com:vml">
+                  <w:body>
+                    <w:p><w:r><w:t>求职意向：AI应用开发</w:t></w:r></w:p>
+                    <w:tbl>
+                      <w:tr>
+                        <w:tc><w:p><w:r><w:t>2022.06 - 2025.03</w:t></w:r></w:p></w:tc>
+                        <w:tc><w:p><w:r><w:t>择栖科技</w:t></w:r></w:p></w:tc>
+                        <w:tc><w:p><w:r><w:t>高级后端工程师</w:t></w:r></w:p></w:tc>
+                      </w:tr>
+                    </w:tbl>
+                    <w:p>
+                      <w:r>
+                        <mc:AlternateContent>
+                          <mc:Choice Requires="wps">
+                            <w:drawing>
+                              <wps:txbx>
+                                <w:txbxContent>
+                                  <w:p><w:r><w:t>核心技能：Java Spring Boot RAG</w:t></w:r></w:p>
+                                </w:txbxContent>
+                              </wps:txbx>
+                            </w:drawing>
+                          </mc:Choice>
+                          <mc:Fallback>
+                            <w:pict>
+                              <v:shape>
+                                <v:textbox>
+                                  <w:txbxContent>
+                                    <w:p><w:r><w:t>核心技能：Java Spring Boot RAG</w:t></w:r></w:p>
+                                  </w:txbxContent>
+                                </v:textbox>
+                              </v:shape>
+                            </w:pict>
+                          </mc:Fallback>
+                        </mc:AlternateContent>
+                      </w:r>
+                    </w:p>
+                    <w:p><w:r><w:t>教育背景：本科 计算机科学</w:t></w:r></w:p>
+                  </w:body>
+                </w:document>
+                """;
+
+        Path docx = tempDir.resolve("sample.docx");
+        Files.write(docx, buildZipBytes("word/document.xml", documentXml.getBytes(StandardCharsets.UTF_8)));
+
+        ResumeDocumentExtractor.ExtractionResult res = extractor.validateAndExtract(docx, "sample.docx");
+        assertEquals(ResumeModels.EXT_DOCX, res.fileExt());
+        assertEquals(ResumeModels.EXTRACT_OK, res.extractionStatus());
+        String text = res.rawText();
+        assertTrue(text.contains("求职意向：AI应用开发"));
+        assertTrue(text.contains("2022.06 - 2025.03 | 择栖科技 | 高级后端工程师"));
+        assertTrue(text.contains("教育背景：本科 计算机科学"));
+
+        String textboxMarker = "核心技能：Java Spring Boot RAG";
+        int first = text.indexOf(textboxMarker);
+        int last = text.lastIndexOf(textboxMarker);
+        assertTrue(first >= 0, "文本框内容不能丢失");
+        assertEquals(first, last, "mc:Fallback 重复块必须被跳过，不能重复提取");
+        assertTrue(text.indexOf("求职意向") < text.indexOf("择栖科技"));
+        assertTrue(text.indexOf("择栖科技") < first);
+        assertTrue(first < text.indexOf("教育背景"));
+    }
+
+    @Test
+    void securityRejectsForgedMagicBytesLegacyDocPathTraversalXxeAndSupportsUtf8AndGb18030() throws Exception {
+        // 1. 伪造 .pdf 后缀的 PE 可执行文件头
+        Path fakePdf = tempDir.resolve("fake.pdf");
+        Files.write(fakePdf, new byte[]{'M', 'Z', 0x50, 0x00, 0x01, 0x02});
+        assertThrows(IllegalArgumentException.class, () -> extractor.validateAndExtract(fakePdf, "fake.pdf"));
+
+        // 2. 老版 .doc 后缀 & OLE2 魔数
+        Path oldDoc = tempDir.resolve("legacy.doc");
+        Files.write(oldDoc, new byte[]{(byte) 0xD0, (byte) 0xCF, 0x11, (byte) 0xE0, (byte) 0xA1, (byte) 0xB1, 0x1A, (byte) 0xE1});
+        IllegalArgumentException docEx = assertThrows(
+                IllegalArgumentException.class,
+                () -> extractor.validateAndExtract(oldDoc, "legacy.doc")
+        );
+        assertTrue(docEx.getMessage().contains(".docx"));
+
+        // 3. 路径穿越 ZIP
+        Path traversalDocx = tempDir.resolve("traversal.docx");
+        Files.write(traversalDocx, buildZipBytes("../evil.xml", "<a/>".getBytes(StandardCharsets.UTF_8)));
+        assertThrows(IllegalArgumentException.class, () -> extractor.validateAndExtract(traversalDocx, "traversal.docx"));
+
+        // 4. XXE DOCTYPE 攻击载荷
+        String xxeXml = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:body><w:p><w:r><w:t>&xxe;</w:t></w:r></w:p></w:body>
+                </w:document>
+                """;
+        Path xxeDocx = tempDir.resolve("xxe.docx");
+        Files.write(xxeDocx, buildZipBytes("word/document.xml", xxeXml.getBytes(StandardCharsets.UTF_8)));
+        assertThrows(IllegalArgumentException.class, () -> extractor.validateAndExtract(xxeDocx, "xxe.docx"));
+
+        // 5. 含 NUL 字节的伪造 .txt
+        Path binaryTxt = tempDir.resolve("bin.txt");
+        Files.write(binaryTxt, new byte[]{'h', 'i', 0x00, 'x'});
+        assertThrows(IllegalArgumentException.class, () -> extractor.validateAndExtract(binaryTxt, "bin.txt"));
+
+        // 6. UTF-8 BOM Markdown 与 GB18030 纯文本正常提取
+        Path bomMd = tempDir.resolve("bom.md");
+        byte[] bomContent = ("\uFEFF# 个人简历\n5年数据分析与产品经理经验").getBytes(StandardCharsets.UTF_8);
+        Files.write(bomMd, bomContent);
+        ResumeDocumentExtractor.ExtractionResult mdRes = extractor.validateAndExtract(bomMd, "bom.md");
+        assertEquals(ResumeModels.EXTRACT_OK, mdRes.extractionStatus());
+        assertTrue(mdRes.rawText().startsWith("# 个人简历"));
+
+        Path gbkTxt = tempDir.resolve("gbk.txt");
+        Files.write(gbkTxt, "本科学历，熟悉财务分析、Excel 与 ERP 核算".getBytes(Charset.forName("GB18030")));
+        ResumeDocumentExtractor.ExtractionResult txtRes = extractor.validateAndExtract(gbkTxt, "gbk.txt");
+        assertEquals(ResumeModels.EXTRACT_OK, txtRes.extractionStatus());
+        assertTrue(txtRes.rawText().contains("财务分析"));
+    }
+
+    @Test
+    void enhancedSanitizerMasksResumePiiWithoutTouchingProjectDatesOrSectionTitles() {
+        String raw = """
+                林清远
+                姓名：林清远  出生年月：1997.08  籍贯：广西南宁  政治面貌：中共党员
+                手机：138-0013-8000 | 邮箱：linqy@example.com | 微信：linqy_dev99
+                身份证：45010319970812345X | 现居地址：南宁市青秀区民族大道128号
+                工作经历：
+                2022.06 - 2025.03 择栖科技 Java 后端工程师
+                负责 Spring Boot / Redis / RAG 高并发服务设计与落地，QPS 提升 300%。
+                """;
+
+        ResumeSanitizer.SanitizeReport report = ResumeSanitizer.sanitizeResumeWithReport(raw);
+        String out = report.sanitizedText();
+        assertFalse(out.contains("林清远"));
+        assertFalse(out.contains("1997.08"));
+        assertFalse(out.contains("广西南宁"));
+        assertFalse(out.contains("中共党员"));
+        assertFalse(out.contains("138-0013-8000"));
+        assertFalse(out.contains("linqy@example.com"));
+        assertFalse(out.contains("linqy_dev99"));
+        assertFalse(out.contains("45010319970812345X"));
+        assertFalse(out.contains("民族大道128号"));
+
+        // 项目时间段与技术名词必须完好保留
+        assertTrue(out.contains("2022.06 - 2025.03"), "项目时间段不能被误脱敏: " + out);
+        assertTrue(out.contains("Spring Boot"));
+        assertTrue(out.contains("RAG"));
+        assertTrue(out.contains("300%"));
+
+        assertTrue(report.summary().getTotalMasked() >= 8);
+        assertEquals(1, report.summary().getPhoneCount());
+        assertEquals(1, report.summary().getEmailCount());
+        assertEquals(1, report.summary().getIdCardCount());
+        assertEquals(1, report.summary().getMessagingCount());
+        assertTrue(report.summary().getAddressCount() >= 1);
+        assertTrue(report.summary().getPersonalInfoCount() >= 4);
+
+        // 顶部常规标题（如“个人简历”）不应被误当作姓名脱敏
+        ResumeSanitizer.SanitizeReport titleReport = ResumeSanitizer.sanitizeResumeWithReport("个人简历\n本科 3年产品经理经验");
+        assertTrue(titleReport.sanitizedText().contains("个人简历"));
+        assertEquals(0, titleReport.summary().getPersonalInfoCount());
+
+        for (String header : List.of("# 林清远", "**林清远**", "| 姓名 | 林清远 |", "**姓名**：林清远", "姓名\t林清远")) {
+            String sanitized = ResumeSanitizer.sanitizeForExternalAi(header + "\n## 工作经历\n焊接工艺");
+            assertFalse(sanitized.contains("林清远"), header);
+            assertTrue(sanitized.contains("[已脱敏姓名]"));
+            assertTrue(sanitized.contains("焊接工艺"));
+            assertEquals(sanitized, ResumeSanitizer.sanitizeForExternalAi(sanitized));
+        }
+        for (String skill : List.of("雅思", "托福", "焊接", "支教")) {
+            assertEquals(skill, ResumeSanitizer.sanitizeField(skill));
+        }
+    }
+
+    @Test
+    void dualTrackParserEnforcesStrictEnumsRepairRetryResanitizationAndLocalFallback() {
+        ConfigService configService = mock(ConfigService.class);
+        when(configService.getConfigValue("BASE_URL")).thenReturn("https://api.example.com/v1");
+        when(configService.getConfigValue("API_KEY")).thenReturn("sk-test");
+        when(configService.getConfigValue("MODEL")).thenReturn("gpt-test");
+
+        ResumeParserService parser = new ResumeParserService(null, configService);
+
+        // 1. 首次返回损坏 JSON，重试 1 次后返回带代码块 + 非法枚举 + 重复技能 + 漏网手机号的 JSON
+        AtomicInteger callCount = new AtomicInteger(0);
+        parser.setLlmCallerForTesting((sys, user, expectJson, timeout) -> {
+            if (callCount.incrementAndGet() == 1) {
+                return new AiService.AiChatResult("抱歉，解析如下（非合法JSON）", "gpt-test", "/chat/completions", 10, 10, 20, 50);
+            }
+            String fencedJson = """
+                    ```json
+                    {
+                      "userDegree": "超级博士后",
+                      "yearsOfExperience": 4,
+                      "suggestedTargetLevels": ["INVALID_LEVEL", "MID", "mid"],
+                      "suggestedTargetRoles": ["AI应用开发", "Java后端"],
+                      "coreSkills": ["Java", "java", "Spring Boot", "RAG"],
+                      "bonusSkills": ["spring boot", "Docker", "Kubernetes"],
+                      "homeCity": "南宁市",
+                      "expectedSalaryMinK": 25,
+                      "expectedSalaryMaxK": 18,
+                      "summaryText": "4年研发经验，联系13912345678",
+                      "structuredMarkdown": "## 核心经历\\n负责 RAG 系统，邮箱 leak@test.com",
+                      "projects": [
+                        {
+                          "name": "择栖智能匹配平台",
+                          "period": "2024.01 - 2025.03",
+                          "role": "核心开发",
+                          "techStack": ["Java", "RAG"],
+                          "highlights": ["支撑 5000+ 岗位预筛"]
+                        }
+                      ]
+                    }
+                    ```
+                    """;
+            return new AiService.AiChatResult(fencedJson, "gpt-test", "/chat/completions", 100, 100, 200, 120);
+        });
+
+        ResumeParserService.ParseResult aiResult = parser.parse("已脱敏简历正文", true);
+        assertEquals(2, callCount.get(), "损坏 JSON 应自动触发 1 次修复重试");
+        assertEquals(ResumeModels.PARSE_AI_STRUCTURED, aiResult.parseMode());
+        ParsedResumeDraftDto draft = aiResult.draft();
+        assertEquals("博士", draft.getUserDegree(), "含博士字样归一化为合法白名单值");
+        assertEquals(List.of("MID"), draft.getSuggestedTargetLevels(), "非法枚举值必须过滤且去重");
+        assertEquals(List.of("Java", "Spring Boot", "RAG"), draft.getCoreSkills(), "核心技能忽略大小写去重");
+        assertEquals(List.of("Docker", "Kubernetes"), draft.getBonusSkills(), "加分技能自动剔除核心技能重复项");
+        assertEquals("南宁", draft.getHomeCity());
+        assertEquals(18, draft.getExpectedSalaryMinK());
+        assertEquals(25, draft.getExpectedSalaryMaxK());
+        assertFalse(draft.getSummaryText().contains("13912345678"), "summaryText 必须二次脱敏");
+        assertFalse(draft.getStructuredMarkdown().contains("leak@test.com"), "structuredMarkdown 必须二次脱敏");
+        assertEquals(1, draft.getProjects().size());
+
+        // 2. AI 抛异常时自动无感降级为 LOCAL_RULE，且覆盖跨行业词典（非仅程序员）
+        parser.setLlmCallerForTesting((sys, user, expectJson, timeout) -> {
+            throw new RuntimeException("simulated upstream timeout");
+        });
+        String crossIndustryResume = """
+                求职意向：产品经理 / 商业分析
+                期望城市：杭州
+                学历：硕士研究生
+                4年互联网产品与数据分析经验，熟练使用 Figma、Axure、SQL、Tableau，曾研究 Google 增长策略。
+                """;
+        ResumeParserService.ParseResult fallback = parser.parse(crossIndustryResume, true);
+        assertEquals(ResumeModels.PARSE_LOCAL_RULE, fallback.parseMode());
+        assertTrue(fallback.aiFailed());
+        assertFalse(parser.parse(crossIndustryResume, false).aiFailed());
+        assertEquals("硕士", fallback.draft().getUserDegree());
+        assertEquals(4, fallback.draft().getYearsOfExperience());
+        assertEquals(List.of("MID"), fallback.draft().getSuggestedTargetLevels());
+        assertEquals("杭州", fallback.draft().getHomeCity());
+        assertTrue(fallback.draft().getSuggestedTargetRoles().contains("产品经理"));
+        assertTrue(fallback.draft().getCoreSkills().contains("Figma"));
+        assertTrue(fallback.draft().getCoreSkills().contains("数据分析"));
+        assertFalse(fallback.draft().getCoreSkills().contains("Go"), "Google 不应按子串误命中 Go 语言");
+        assertFalse(fallback.warnings().isEmpty());
+        var timeline = parser.parse("""
+                工作经历
+                2017.01–2018.01 焊接
+                2020.01–2023.01 现场技术
+                2021.01–2024.01 兼职培训
+                教育经历
+                2013.01–2017.01 本科
+                """, false);
+        assertEquals(5, timeline.draft().getYearsOfExperience());
+        assertNull(parser.parse("工作经历\n教育经历\n2013–2017 本科", false).draft().getYearsOfExperience());
+    }
+
+    @Test
+    void uploadDoesNotMutateProfileHashSupportsDuplicateReuseAndSafeDeletePreservesResumeText() throws Exception {
+        Path dbFile = tempDir.resolve("resume_vault.db");
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + dbFile);
+
+        ScoringSchemaInitializer initializer = new ScoringSchemaInitializer(ds);
+        initializer.ensureSchema();
+        initializer.ensureSchema(); // 幂等
+
+        MybatisConfiguration cfg = new MybatisConfiguration();
+        cfg.setMapUnderscoreToCamelCase(true);
+        cfg.addMapper(UserPreferenceProfileMapper.class);
+        cfg.addMapper(UserResumeMapper.class);
+        cfg.setEnvironment(new Environment("test", new SpringManagedTransactionFactory(), ds));
+        var sessionFactory = new MybatisSqlSessionFactoryBuilder().build(cfg);
+        SqlSessionTemplate sqlSessionTemplate = new SqlSessionTemplate(sessionFactory);
+
+        UserPreferenceProfileMapper profileMapper = sqlSessionTemplate.getMapper(UserPreferenceProfileMapper.class);
+        UserResumeMapper resumeMapper = sqlSessionTemplate.getMapper(UserResumeMapper.class);
+
+        PreferenceProfileService profileService = new PreferenceProfileService(profileMapper, null, null);
+        ReflectionTestUtils.setField(profileService, "userResumeMapper", resumeMapper);
+
+        ZeQiRuntimeProperties runtimeProps = new ZeQiRuntimeProperties();
+        runtimeProps.setDataDir(tempDir.resolve("zeqi-data").toString());
+
+        ResumeParserService parserService = new ResumeParserService(null, null); // 0-Key 本地模式
+        UserResumeService resumeService = new UserResumeService(
+                resumeMapper, profileMapper, extractor, parserService, runtimeProps
+        );
+        ReflectionTestUtils.setField(resumeService, "transactionManager", new DataSourceTransactionManager(ds));
+
+        // 1. 先保存初始手填偏好档案
+        PreferenceProfileDto initial = PreferenceProfileDto.builder()
+                .targetRoles(List.of("Java后端"))
+                .targetLevels(List.of("MID"))
+                .coreSkills(List.of("Java", "Spring Boot"))
+                .resumeText("已有手填个人背景，绝不能被上传或删除破坏")
+                .expectedSalaryMinK(18)
+                .expectedSalaryMaxK(28)
+                .hardFloorSalaryK(15)
+                .homeCity("南宁")
+                .build();
+        PreferenceProfileDto savedInitial = profileService.saveProfile(initial).profile();
+        String originalHash = savedInitial.getProfileInputHash();
+        assertNotNull(originalHash);
+
+        // 2. 上传一份合法 .docx 简历
+        String xml = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:body>
+                    <w:p><w:r><w:t>林清远</w:t></w:r></w:p>
+                    <w:p><w:r><w:t>手机：13800138000 | 期望城市：深圳 | 本科 5年研发经验</w:t></w:r></w:p>
+                    <w:p><w:r><w:t>熟悉 Java、Spring Boot、Python、RAG、Docker</w:t></w:r></w:p>
+                  </w:body>
+                </w:document>
+                """;
+        byte[] docxBytes = buildZipBytes("word/document.xml", xml.getBytes(StandardCharsets.UTF_8));
+        MockMultipartFile multipart = new MockMultipartFile(
+                "file",
+                "张三_后端简历_2026.docx",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                docxBytes
+        );
+
+        UserResumeService.UploadResumeResult upload = resumeService.uploadResume(multipart, null, true, false);
+        assertFalse(upload.reusedExisting());
+        assertEquals(ResumeModels.EXTRACT_OK, upload.extractionStatus());
+        assertEquals(ResumeModels.PARSE_LOCAL_RULE, upload.parseMode());
+        assertTrue(upload.sanitizeSummary().getTotalMasked() >= 2);
+        assertFalse(upload.sanitizedText().contains("13800138000"));
+
+        Long resumeId = upload.resume().getId();
+        Path storedFile = runtimeProps.resolveResumeDir().resolve(resumeId + "/source.docx");
+        assertTrue(Files.isRegularFile(storedFile), "原件应按 {resumeId}/source.{ext} 安全落盘");
+
+        // 红线断言：上传行为绝不能修改偏好档案或 profile_input_hash
+        PreferenceProfileDto afterUpload = profileService.getOrCreateActiveProfile();
+        assertEquals(originalHash, afterUpload.getProfileInputHash());
+        assertEquals("已有手填个人背景，绝不能被上传或删除破坏", afterUpload.getResumeText());
+        assertNull(afterUpload.getActiveResumeId());
+
+        // 3. 重复上传同内容文件，应自动命中 SHA-256 去重复用
+        UserResumeService.UploadResumeResult dupUpload = resumeService.uploadResume(multipart, null, true, false);
+        assertTrue(dupUpload.reusedExisting());
+        assertNotNull(dupUpload.duplicateOf());
+        assertEquals(resumeId, dupUpload.duplicateOf().getId());
+        assertEquals(1L, resumeService.countResumes());
+
+        // 4. 仅关联 activeResumeId 保存偏好档案时，profile_input_hash 保持不变，且 user_resume.is_active=1
+        afterUpload.setActiveResumeId(resumeId);
+        PreferenceProfileService.SaveProfileOutcome linkOutcome = profileService.saveProfile(afterUpload);
+        assertEquals(originalHash, linkOutcome.profile().getProfileInputHash(), "active_resume_id 绝不能计入 profile_input_hash");
+        assertEquals(resumeId, linkOutcome.profile().getActiveResumeId());
+        UserResumeEntity activeRow = resumeMapper.selectById(resumeId);
+        assertEquals(1, activeRow.getIsActive());
+
+        // 5. 删除简历后：清理磁盘目录、清空 active_resume_id，但绝不清空用户已保存的 resume_text
+        UserResumeService.DeleteResumeResult del = resumeService.deleteResume(resumeId);
+        assertEquals(resumeId, del.deletedId());
+        assertNull(del.activeResumeId());
+        assertFalse(Files.exists(runtimeProps.resolveResumeDir().resolve(String.valueOf(resumeId))), "磁盘简历目录必须彻底清理");
+
+        PreferenceProfileDto afterDelete = profileService.getOrCreateActiveProfile();
+        assertNull(afterDelete.getActiveResumeId(), "删除关联简历后 active_resume_id 应置空");
+        assertEquals("已有手填个人背景，绝不能被上传或删除破坏", afterDelete.getResumeText(), "删除简历绝不能清空用户已保存正文");
+    }
+
+    @Test
+    void r2MultiVersionRenameActivateDualGranularityAndPdfToBossImageWorkEndToEnd() throws Exception {
+        Path dbFile = tempDir.resolve("resume_r2.db");
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + dbFile);
+
+        ScoringSchemaInitializer initializer = new ScoringSchemaInitializer(ds);
+        initializer.ensureSchema();
+
+        MybatisConfiguration cfg = new MybatisConfiguration();
+        cfg.setMapUnderscoreToCamelCase(true);
+        cfg.addMapper(UserPreferenceProfileMapper.class);
+        cfg.addMapper(UserResumeMapper.class);
+        cfg.setEnvironment(new Environment("test", new SpringManagedTransactionFactory(), ds));
+        var sessionFactory = new MybatisSqlSessionFactoryBuilder().build(cfg);
+        SqlSessionTemplate sqlSessionTemplate = new SqlSessionTemplate(sessionFactory);
+
+        UserPreferenceProfileMapper profileMapper = sqlSessionTemplate.getMapper(UserPreferenceProfileMapper.class);
+        UserResumeMapper resumeMapper = sqlSessionTemplate.getMapper(UserResumeMapper.class);
+
+        // Mock AiService 追踪 ai.introduce 双向边界
+        AiEntity aiEntity = new AiEntity();
+        aiEntity.setIntroduce("");
+        AiService mockAi = mock(AiService.class);
+        when(mockAi.getAiConfig()).thenAnswer(inv -> aiEntity);
+        when(mockAi.saveOrUpdateAiConfig(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+                .thenAnswer(inv -> {
+                    String intro = inv.getArgument(0);
+                    if (intro != null) aiEntity.setIntroduce(intro);
+                    return aiEntity;
+                });
+
+        PreferenceProfileService profileService = new PreferenceProfileService(profileMapper, mockAi, null);
+        ReflectionTestUtils.setField(profileService, "userResumeMapper", resumeMapper);
+
+        ZeQiRuntimeProperties runtimeProps = new ZeQiRuntimeProperties();
+        runtimeProps.setDataDir(tempDir.resolve("zeqi-r2-data").toString());
+        BossResumeImageService bossImageService = new BossResumeImageService(runtimeProps);
+
+        ResumeParserService parserService = new ResumeParserService(null, null);
+        UserResumeService resumeService = new UserResumeService(
+                resumeMapper, profileMapper, extractor, parserService, runtimeProps
+        );
+        ReflectionTestUtils.setField(resumeService, "transactionManager", new DataSourceTransactionManager(ds));
+        ReflectionTestUtils.setField(resumeService, "bossResumeImageService", bossImageService);
+
+        // 1. 保存完整履历 + 独立打招呼精炼简介（双粒度）
+        String fullResume = "## 完整履历\n5年全栈研发与 AI Agent 架构落地，主导多平台智能调度与高并发网关改造。";
+        String shortGreeting = "5年研发经验，擅长 Java/Spring Boot 与 AI Agent 落地，看到贵司岗位非常契合，期待交流！";
+        PreferenceProfileDto saved = profileService.saveProfile(PreferenceProfileDto.builder()
+                .targetRoles(List.of("AI应用开发"))
+                .targetLevels(List.of("MID"))
+                .coreSkills(List.of("Java", "Spring Boot", "Agent"))
+                .resumeText(fullResume)
+                .greetingIntroduce(shortGreeting)
+                .expectedSalaryMinK(20)
+                .expectedSalaryMaxK(32)
+                .hardFloorSalaryK(18)
+                .homeCity("南宁")
+                .build()).profile();
+        String savedHash = saved.getProfileInputHash();
+        assertEquals(shortGreeting, aiEntity.getIntroduce(), "有精炼打招呼简介时，ai.introduce 应同步精炼版");
+
+        // 红线断言：在 AI 配置页修改 ai.introduce，绝不能反向覆盖完整履历 resume_text！
+        boolean hashChanged = profileService.syncResumeFromAiIntroduce("用户在设置页临时改短的打招呼文案");
+        assertFalse(hashChanged, "仅更新打招呼简介不应改变 profile_input_hash");
+        PreferenceProfileDto afterAiEdit = profileService.getOrCreateActiveProfile();
+        assertEquals("用户在设置页临时改短的打招呼文案", afterAiEdit.getGreetingIntroduce());
+        assertEquals(fullResume, afterAiEdit.getResumeText(), "修改 ai.introduce 绝不能覆盖完整履历 resume_text");
+        assertEquals(savedHash, afterAiEdit.getProfileInputHash());
+
+        // 清空 greetingIntroduce 后，ai.introduce 自动回退读取完整履历 resume_text
+        afterAiEdit.setGreetingIntroduce("");
+        profileService.saveProfile(afterAiEdit);
+        assertEquals(fullResume, aiEntity.getIntroduce(), "greetingIntroduce 留空时应自动回退同步完整履历");
+
+        // 2. 多版本上传、重命名与切换激活
+        MockMultipartFile mdResume = new MockMultipartFile(
+                "file", "后端版.md", "text/markdown",
+                "本科 5年Java Spring Boot Redis 微服务经验".getBytes(StandardCharsets.UTF_8)
+        );
+        Long id1 = resumeService.uploadResume(mdResume, null, false, false).resume().getId();
+
+        // 生成 5 页真实 PDF 测试超过 4 页裁剪拼接 + 渲染同步 Boss 图片简历
+        ByteArrayOutputStream pdfOut = new ByteArrayOutputStream();
+        try (PDDocument doc = new PDDocument()) {
+            PDType1Font font = new PDType1Font(Standard14Fonts.FontName.HELVETICA);
+            for (int p = 1; p <= 5; p++) {
+                PDPage page = new PDPage();
+                doc.addPage(page);
+                try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                    cs.beginText();
+                    cs.setFont(font, 12);
+                    cs.newLineAtOffset(50, 720);
+                    cs.showText("Resume Page " + p + " - AI Application Engineer Java Python RAG Kubernetes");
+                    cs.endText();
+                }
+            }
+            doc.save(pdfOut);
+        }
+        MockMultipartFile pdfResume = new MockMultipartFile(
+                "file", "AI方向_5页.pdf", "application/pdf", pdfOut.toByteArray()
+        );
+        Long id2 = resumeService.uploadResume(pdfResume, null, false, false).resume().getId();
+        assertEquals(2L, resumeService.countResumes());
+
+        ResumeModels.ResumeSummaryDto renamed = resumeService.renameResume(id2, "AI应用开发主投版");
+        assertEquals("AI应用开发主投版", renamed.getTitle());
+
+        UserResumeService.ResumeDetailResult activated = resumeService.activateResume(id2);
+        assertTrue(activated.resume().isActive());
+        assertEquals(id2, profileService.getOrCreateActiveProfile().getActiveResumeId());
+        assertEquals(fullResume, profileService.getOrCreateActiveProfile().getResumeText(), "切换活跃版本绝不静默覆盖 resume_text");
+        assertEquals(0, resumeMapper.selectById(id1).getIsActive());
+        assertEquals(1, resumeMapper.selectById(id2).getIsActive());
+
+        // 3. PDF 一键渲染高清长图并同步 Boss 图片简历（5 页裁剪至前 4 页，且 <= 10MB）
+        UserResumeService.SyncBossImageResult imgRes = resumeService.syncPdfToBossImage(id2, 4);
+        assertEquals(4, imgRes.renderedPages());
+        assertEquals(5, imgRes.totalPages());
+        assertTrue(imgRes.sizeBytes() > 0 && imgRes.sizeBytes() <= BossResumeImageService.MAX_FILE_SIZE);
+        assertTrue(imgRes.width() > 0 && imgRes.width() <= 1400);
+        assertTrue(imgRes.height() > 0);
+        assertFalse(imgRes.warnings().isEmpty(), "超过 4 页时应提示已选取前 4 页拼接");
+        assertEquals(Boolean.TRUE, bossImageService.getMetadata().get("exists"));
+        assertTrue(bossImageService.getCurrentImagePath().isPresent());
+
+        // 非 PDF（如 Markdown）应明确拒绝转换
+        assertThrows(IllegalArgumentException.class, () -> resumeService.syncPdfToBossImage(id1, 4));
+    }
+
+    @Test
+    void r3TailoredResumeMarkdownAnchorsStructuredProjectsAndNeverFabricatesGapSkills() {
+        BossJobDataEntity job = new BossJobDataEntity();
+        job.setCompanyName("星澜智能");
+        job.setJobName("AI 应用开发工程师");
+
+        PreferenceProfileDto profile = PreferenceProfileDto.builder()
+                .userDegree("本科")
+                .homeCity("南宁")
+                .coreSkills(List.of("MySQL", "Java", "RAG"))
+                .bonusSkills(List.of("Docker", "React"))
+                .build();
+
+        List<ParsedResumeProjectDto> structuredProjects = List.of(
+                ParsedResumeProjectDto.builder()
+                        .name("传统后台管理系统")
+                        .period("2021.05 - 2022.08")
+                        .role("后端开发")
+                        .techStack(List.of("Java", "MySQL"))
+                        .highlights(List.of("负责内部权限与报表模块维护"))
+                        .build(),
+                ParsedResumeProjectDto.builder()
+                        .name("择栖智能岗位研判引擎")
+                        .period("2024.01 - 2025.03")
+                        .role("核心架构与开发")
+                        .techStack(List.of("Java", "RAG", "Docker"))
+                        .highlights(List.of("构建本地优先的 10 维匹配与证据溯源流水线"))
+                        .build()
+        );
+
+        ResumeTailorPackDto pack = ResumeTailorPackDto.builder()
+                .targetPositioning("AI 应用与 RAG 工程化开发工程师")
+                .tailoredSummary("具备扎实 Java 工程化与 RAG 落地经验，擅长构建低延迟、可溯源的 AI 应用闭环。")
+                .keywordAlignments(List.of(
+                        ResumeKeywordAlignmentDto.builder().keyword("RAG").status("MATCHED").actionHint("已命中").build(),
+                        ResumeKeywordAlignmentDto.builder().keyword("Docker").status("EMPHASIZE").actionHint("建议前置").build(),
+                        ResumeKeywordAlignmentDto.builder().keyword("C++内核开发").status("GAP").actionHint("真实缺口严禁虚构").build()
+                ))
+                .rewriteSuggestions(List.of(
+                        ResumeRewriteItemDto.builder()
+                                .section("项目经历")
+                                .projectName("择栖智能岗位研判引擎")
+                                .originalFocus("构建本地匹配流水线")
+                                .suggestedRewrite("主导择栖 AI 研判与 RAG 证据溯源引擎落地，覆盖 10 维打分与防幻觉校验（[待补充真实数据，如：日均处理岗位数]）。")
+                                .rationale("直接命中 JD 的 RAG 工程化诉求")
+                                .build()
+                ))
+                .build();
+
+        String tailoredMd = AiDeepAnalysisService.buildTailoredResumeMarkdown(
+                job,
+                profile,
+                "教育背景：本科 计算机科学（2017 - 2021）",
+                pack,
+                structuredProjects
+        );
+
+        assertTrue(tailoredMd.contains("# 个人简历 · AI 应用与 RAG 工程化开发工程师"));
+        assertTrue(tailoredMd.contains("## 核心项目经历"));
+        assertTrue(tailoredMd.contains("定制优化表述"));
+        assertTrue(tailoredMd.contains("教育背景：本科 计算机科学（2017 - 2021）"));
+        // 命中锚定改写的项目必须排在无关项目之前
+        assertTrue(
+                tailoredMd.indexOf("择栖智能岗位研判引擎") < tailoredMd.indexOf("传统后台管理系统"),
+                "被 Stage 3 锚定改写的真实项目应自动前置展示"
+        );
+        // 真实技能按 JD 命中前置，绝不把 GAP 缺口词编造进核心技能
+        int skillsIdx = tailoredMd.indexOf("## 核心技能");
+        int projectsIdx = tailoredMd.indexOf("## 核心项目经历");
+        String skillsSection = tailoredMd.substring(skillsIdx, projectsIdx);
+        assertTrue(skillsSection.indexOf("RAG") < skillsSection.indexOf("MySQL"));
+        assertFalse(skillsSection.contains("C++内核开发"), "严禁将 GAP 真实缺口编造进定制简历技能栏");
+    }
+
+    @Test
+    void unifiedResumePackAndResolutionServiceIsolatesPerResumeImageAndGreetingAcrossPriorities() throws Exception {
+        Path dbFile = tempDir.resolve("resume_resolution.db");
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + dbFile);
+
+        ScoringSchemaInitializer initializer = new ScoringSchemaInitializer(ds);
+        initializer.ensureSchema();
+
+        MybatisConfiguration cfg = new MybatisConfiguration();
+        cfg.setMapUnderscoreToCamelCase(true);
+        cfg.addMapper(UserPreferenceProfileMapper.class);
+        cfg.addMapper(UserResumeMapper.class);
+        cfg.setEnvironment(new Environment("test", new SpringManagedTransactionFactory(), ds));
+        var sessionFactory = new MybatisSqlSessionFactoryBuilder().build(cfg);
+        SqlSessionTemplate sqlSessionTemplate = new SqlSessionTemplate(sessionFactory);
+
+        UserPreferenceProfileMapper profileMapper = sqlSessionTemplate.getMapper(UserPreferenceProfileMapper.class);
+        UserResumeMapper resumeMapper = sqlSessionTemplate.getMapper(UserResumeMapper.class);
+
+        PreferenceProfileService profileService = new PreferenceProfileService(profileMapper, null, null);
+        ReflectionTestUtils.setField(profileService, "userResumeMapper", resumeMapper);
+        profileService.saveProfile(PreferenceProfileDto.builder()
+                .targetRoles(List.of("AI应用开发"))
+                .targetLevels(List.of("SENIOR"))
+                .coreSkills(List.of("Java", "Python"))
+                .resumeText("历史兜底手填履历文本")
+                .expectedSalaryMinK(20)
+                .expectedSalaryMaxK(30)
+                .hardFloorSalaryK(18)
+                .homeCity("南宁")
+                .build());
+
+        ZeQiRuntimeProperties runtimeProps = new ZeQiRuntimeProperties();
+        runtimeProps.setDataDir(tempDir.resolve("zeqi-unified-data").toString());
+        BossResumeImageService bossImageService = new BossResumeImageService(runtimeProps);
+
+        ResumeParserService parserService = new ResumeParserService(null, null);
+        UserResumeService resumeService = new UserResumeService(
+                resumeMapper, profileMapper, extractor, parserService, runtimeProps
+        );
+        ReflectionTestUtils.setField(resumeService, "transactionManager", new DataSourceTransactionManager(ds));
+        ReflectionTestUtils.setField(resumeService, "bossResumeImageService", bossImageService);
+
+        BossConfigEntity bossCfgEntity = new BossConfigEntity();
+        BossService mockBossService = mock(BossService.class);
+        when(mockBossService.getFirstConfig()).thenAnswer(inv -> bossCfgEntity);
+
+        ResumeResolutionService resolutionService = new ResumeResolutionService(
+                resumeMapper, resumeService, profileService
+        );
+        ReflectionTestUtils.setField(resolutionService, "bossService", mockBossService);
+        ReflectionTestUtils.setField(resolutionService, "bossResumeImageService", bossImageService);
+
+        // 0. 无简历档案时，走 LEGACY_FALLBACK
+        var legacySnap = resolutionService.resolve(ResumeResolutionService.ResumeContext.forPlatform("boss", null, null));
+        assertEquals(ResumeResolutionService.SOURCE_LEGACY_FALLBACK, legacySnap.source());
+        assertTrue(legacySnap.sanitizedResumeText().contains("历史兜底手填履历文本"));
+
+        // 1. 上传版本 #1（PDF）并渲染专属图片简历
+        ByteArrayOutputStream pdfOut = new ByteArrayOutputStream();
+        try (PDDocument doc = new PDDocument()) {
+            PDPage page = new PDPage();
+            doc.addPage(page);
+            try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                cs.beginText();
+                cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 12);
+                cs.newLineAtOffset(50, 720);
+                cs.showText("AI Engineer Resume - Python LLM RAG Agent LangChain FastAPI Docker");
+                cs.endText();
+            }
+            doc.save(pdfOut);
+        }
+        Long id1 = resumeService.uploadResume(
+                new MockMultipartFile("file", "AI方向版.pdf", "application/pdf", pdfOut.toByteArray()),
+                null, false, false
+        ).resume().getId();
+        var pdfSync = resumeService.syncPdfToBossImage(id1, 4);
+        assertTrue(pdfSync.resume().isHasImageResume());
+        assertEquals("/api/resumes/" + id1 + "/image", pdfSync.resume().getImageUrl());
+
+        // 2. 上传版本 #2（MD），更新专属打招呼简介、方向标签并上传独立 PNG 图片简历
+        Long id2 = resumeService.uploadResume(
+                new MockMultipartFile("file", "Java后端版.md", "text/markdown",
+                        "8年 Java Spring Cloud 微服务与高并发架构经验".getBytes(StandardCharsets.UTF_8)),
+                null, false, false
+        ).resume().getId();
+        var before = resumeMapper.selectById(id2);
+        var originalFile = resumeService.resolveReadableFile(id2).path();
+        byte[] originalBytes = Files.readAllBytes(originalFile);
+        resumeService.updateResumeContent(id2, ResumeModels.UpdateResumeContentRequest.builder()
+                .structuredMarkdown("## 编辑后的正文\n维护机器人微服务")
+                .draft(ParsedResumeDraftDto.builder()
+                        .projects(List.of(ParsedResumeProjectDto.builder().name("支教").role("教师").build()))
+                        .build())
+                .build());
+        assertArrayEquals(originalBytes, Files.readAllBytes(originalFile));
+        assertEquals(before.getRawText(), resumeMapper.selectById(id2).getRawText());
+        assertEquals(before.getFileSha256(), resumeMapper.selectById(id2).getFileSha256());
+        assertEquals("支教", resumeService.reparseResume(id2, false).draft().getProjects().getFirst().getName());
+        parserService.setLlmCallerForTesting((sys, prompt, json, timeout) -> {
+            resumeService.updateResumeMetadata(id2, "另一个窗口刚保存的版本", null, null);
+            return new AiService.AiChatResult("{\"structuredMarkdown\":\"迟到的识别结果\"}", "test", "stop", 0, 0, 0, 1L);
+        });
+        var reparseConflict = assertThrows(IllegalArgumentException.class, () -> resumeService.reparseResume(id2, true));
+        assertTrue(reparseConflict.getMessage().contains("识别期间简历已更新"));
+        assertEquals("另一个窗口刚保存的版本", resumeService.getResumeDetail(id2).resume().getTitle());
+        var meta2 = resumeService.updateResumeMetadata(
+                id2, "Java架构专版", "8年Java微服务与高并发实战，联系13800138000", List.of("Java后端", "架构师")
+        );
+        assertEquals("Java架构专版", meta2.getTitle());
+        assertFalse(meta2.getSummaryText().contains("13800138000"), "专属打招呼简介必须自动脱敏");
+        assertEquals(List.of("Java后端", "架构师"), meta2.getRoleTags());
+
+        byte[] samplePng = createTinyPngBytes();
+        var withImg2 = resumeService.uploadResumeImage(
+                id2, new MockMultipartFile("file", "java_resume.png", "image/png", samplePng)
+        );
+        assertTrue(withImg2.isHasImageResume());
+
+        // 3. 上传版本 #3（纯图片简历直接入库）
+        var pureImgUpload = resumeService.uploadResume(
+                new MockMultipartFile("file", "设计师作品集简历.png", "image/png", samplePng),
+                null, false, false
+        );
+        assertEquals(ResumeModels.EXTRACT_IMAGE_ONLY, pureImgUpload.extractionStatus());
+        assertTrue(pureImgUpload.resume().isHasImageResume());
+        Long id3 = pureImgUpload.resume().getId();
+        var imageSource = resumeService.resolveReadableFile(id3).path();
+        var originalAttachment = resumeService.resolveReadableImage(id3).path();
+        assertEquals("source.png", imageSource.getFileName().toString());
+        assertEquals("image.png", originalAttachment.getFileName().toString());
+        byte[] replacement = createTinyImageBytes("png", 0xff9933);
+        var legacyRow = resumeMapper.selectById(id3);
+        legacyRow.setRelativePath(legacyRow.getImageRelativePath());
+        resumeMapper.updateById(legacyRow);
+        resumeService.uploadResumeImage(id3, new MockMultipartFile("file", "updated.png", "image/png", replacement));
+        assertArrayEquals(samplePng, Files.readAllBytes(resumeService.resolveReadableFile(id3).path()));
+        assertArrayEquals(replacement, Files.readAllBytes(resumeService.resolveReadableImage(id3).path()));
+        resumeService.uploadResumeImage(id3, new MockMultipartFile("file", "updated.jpg", "image/jpeg", createTinyImageBytes("jpg", 0xff9933)));
+        assertArrayEquals(samplePng, Files.readAllBytes(resumeService.resolveReadableFile(id3).path()));
+
+        // 4. 验证解析优先级与严格版本隔离
+        // 4a. 平台默认绑定 id1
+        bossCfgEntity.setDefaultResumeId(id1);
+        var platformSnap = resolutionService.resolve(ResumeResolutionService.ResumeContext.forPlatform("boss", null, null));
+        assertEquals(ResumeResolutionService.SOURCE_PLATFORM_DEFAULT, platformSnap.source());
+        assertEquals(id1, platformSnap.resumeId());
+        assertNotNull(platformSnap.imagePath());
+        assertTrue(platformSnap.imagePath().toString().contains(id1 + java.io.File.separator + "image."));
+
+        // 4b. 单次显式指定 id2，应拿到 id2 专属话术与 id2 专属图片，绝不串用 id1
+        var explicitSnap = resolutionService.resolve(ResumeResolutionService.ResumeContext.ofExplicit(id2, "boss"));
+        assertEquals(ResumeResolutionService.SOURCE_EXPLICIT, explicitSnap.source());
+        assertEquals(id2, explicitSnap.resumeId());
+        assertNull(explicitSnap.directGreetingText());
+        assertTrue(explicitSnap.aiBackgroundIntroduce().contains("8年Java微服务"));
+        var selection = explicitSnap.preview().selection();
+        assertArrayEquals(Files.readAllBytes(explicitSnap.imagePath()), explicitSnap.confirmPreview(selection, true));
+        assertThrows(IllegalArgumentException.class, () -> platformSnap.confirmPreview(selection, true));
+        assertNotNull(explicitSnap.imagePath());
+        assertTrue(explicitSnap.imagePath().toString().contains(id2 + java.io.File.separator + "image."));
+        assertNotEquals(platformSnap.imagePath(), explicitSnap.imagePath(), "两份简历必须使用各自独立图片路径");
+
+        resumeService.uploadResumeImage(id2, new MockMultipartFile("file", "new.png", "image/png",
+                createTinyImageBytes("png", 0x00c3a8)));
+        var replaced = resolutionService.resolve(ResumeResolutionService.ResumeContext.ofExplicit(id2, "boss"));
+        assertThrows(IllegalArgumentException.class, () -> replaced.confirmPreview(selection, true));
+
+        // 4c. 移除 id2 的图片后，显式指定 id2 必须返回无图（严禁偷偷回退发 id1 或旧全局单图！）
+        resumeService.deleteResumeImage(id2);
+        var noImgSnap = resolutionService.resolve(ResumeResolutionService.ResumeContext.ofExplicit(id2, "boss"));
+        assertFalse(noImgSnap.hasImage(), "显式指定无图版本时严禁串发其他版本或旧单图");
+
+        // 4d. 清除平台默认绑定后，自动回退到全局活跃默认简历 id3
+        bossCfgEntity.setDefaultResumeId(null);
+        resumeService.activateResume(id3);
+        var activeSnap = resolutionService.resolve(ResumeResolutionService.ResumeContext.forPlatform("boss", null, null));
+        assertEquals(ResumeResolutionService.SOURCE_ACTIVE_RESUME, activeSnap.source());
+        assertEquals(id3, activeSnap.resumeId());
+        assertTrue(activeSnap.hasImage());
+        assertEquals(activeSnap.preview(), resolutionService.previewPlatformDefault("boss", null).preview());
+        assertThrows(ResumeResolutionService.SelectedResumeMissingException.class,
+                () -> resolutionService.resolve(ResumeResolutionService.ResumeContext.ofExplicit(9_999L, "boss")));
+        assertThrows(ResumeResolutionService.SelectedResumeMissingException.class,
+                () -> resolutionService.resolve(ResumeResolutionService.ResumeContext.ofExplicit(0L, "boss")));
+        Boss worker = new Boss(mockBossService, null, null);
+        Page page = mock(Page.class);
+        worker.setPage(page);
+        ReflectionTestUtils.setField(worker, "resumeResolutionService", resolutionService);
+        BossJobDataEntity target = new BossJobDataEntity();
+        target.setId(50L);
+        target.setJobUrl("https://example.invalid/fixture");
+        assertThrows(ResumeResolutionService.SelectedResumeMissingException.class,
+                () -> worker.deliverSingleJob(target, "测试开场白", true, false, 9_999L));
+        verifyNoInteractions(page);
+    }
+
+    @Test
+    void fullFreedomBlankDuplicateEditMarkdownImageAndTailorClosedLoopWorkEndToEnd() throws Exception {
+        // 0. 验证增强脱敏不再误伤“店长 / 合伙人 / 电商运营”等行业头衔
+        var roleHeaderCheck = ResumeSanitizer.sanitizeResumeWithReport("旗舰店长\n电商运营主管\n负责天猫与抖音投放");
+        assertTrue(roleHeaderCheck.sanitizedText().contains("旗舰店长"), "行业岗位称谓不应被误脱敏为姓名");
+        assertTrue(roleHeaderCheck.sanitizedText().contains("电商运营主管"));
+
+        Path dbFile = tempDir.resolve("resume_closed_loop.db");
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + dbFile);
+
+        ScoringSchemaInitializer initializer = new ScoringSchemaInitializer(ds);
+        initializer.ensureSchema();
+
+        MybatisConfiguration cfg = new MybatisConfiguration();
+        cfg.setMapUnderscoreToCamelCase(true);
+        cfg.addMapper(UserPreferenceProfileMapper.class);
+        cfg.addMapper(UserResumeMapper.class);
+        cfg.setEnvironment(new Environment("test", new SpringManagedTransactionFactory(), ds));
+        var sessionFactory = new MybatisSqlSessionFactoryBuilder().build(cfg);
+        SqlSessionTemplate sqlSessionTemplate = new SqlSessionTemplate(sessionFactory);
+
+        UserPreferenceProfileMapper profileMapper = sqlSessionTemplate.getMapper(UserPreferenceProfileMapper.class);
+        UserResumeMapper resumeMapper = sqlSessionTemplate.getMapper(UserResumeMapper.class);
+
+        PreferenceProfileService profileService = new PreferenceProfileService(profileMapper, null, null);
+        ReflectionTestUtils.setField(profileService, "userResumeMapper", resumeMapper);
+        profileService.saveProfile(PreferenceProfileDto.builder()
+                .targetRoles(List.of("电商运营主管"))
+                .targetLevels(List.of("SENIOR"))
+                .coreSkills(List.of("天猫运营", "抖音投流"))
+                .resumeText("基础履历")
+                .expectedSalaryMinK(15)
+                .expectedSalaryMaxK(25)
+                .hardFloorSalaryK(12)
+                .homeCity("杭州")
+                .build());
+
+        ZeQiRuntimeProperties runtimeProps = new ZeQiRuntimeProperties();
+        runtimeProps.setDataDir(tempDir.resolve("zeqi-loop-data").toString());
+        ResumeParserService parserService = new ResumeParserService(null, null);
+        UserResumeService resumeService = new UserResumeService(
+                resumeMapper, profileMapper, extractor, parserService, runtimeProps
+        );
+        ReflectionTestUtils.setField(resumeService, "transactionManager", new DataSourceTransactionManager(ds));
+
+        // 1. 在线新建空白简历模板
+        var blank = resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()
+                .title("2026 电商运营母版")
+                .roleTags(List.of("电商运营", "天猫店长"))
+                .build());
+        Long masterId = blank.resume().getId();
+        assertEquals(ResumeModels.KIND_MASTER, blank.resume().getResumeKind());
+        assertEquals("md", blank.resume().getFileExt());
+        assertTrue(blank.resume().isHasSourceFile());
+        assertEquals(1L, resumeService.countMasterResumes());
+
+        // 2. 自由编辑结构化画像、项目块与重排 Markdown（验证自动脱敏）
+        var edited = resumeService.updateResumeContent(masterId, ResumeModels.UpdateResumeContentRequest.builder()
+                .title("2026 全渠道电商运营主版")
+                .summaryText("6年全渠道电商运营实战，联系 13900139000，单店半年 GMV 破千万。")
+                .draft(ParsedResumeDraftDto.builder()
+                        .userDegree("本科")
+                        .yearsOfExperience(6)
+                        .suggestedTargetLevels(List.of("SENIOR", "MANAGER"))
+                        .homeCity("杭州")
+                        .expectedSalaryMinK(18)
+                        .expectedSalaryMaxK(28)
+                        .coreSkills(List.of("天猫运营", "抖音千川", "选品定价"))
+                        .bonusSkills(List.of("AI 视觉提效"))
+                        .projects(List.of(ParsedResumeProjectDto.builder()
+                                .name("神达康牧旗舰店")
+                                .role("运营主管")
+                                .period("2024.02 - 至今")
+                                .techStack(List.of("选品定价", "直通车", "供应链"))
+                                .highlights(List.of("从 0 孵化工厂品牌，半年 GMV 达 100 万，投产比稳定在 3.5+"))
+                                .build()))
+                        .build())
+                .rebuildMarkdownFromDraft(true)
+                .build());
+        assertEquals("2026 全渠道电商运营主版", edited.resume().getTitle());
+        assertFalse(edited.summaryText().contains("13900139000"), "编辑后的简介必须自动脱敏");
+        assertEquals("杭州", edited.draft().getHomeCity());
+        assertEquals(1, edited.draft().getProjects().size());
+        assertEquals("运营主管", edited.draft().getProjects().get(0).getRole());
+        assertTrue(edited.draft().getStructuredMarkdown().contains("神达康牧旗舰店"));
+
+        // 3. 正文直接渲染为 Boss 图片简历
+        var mdImg = resumeService.renderMarkdownToBossImage(masterId);
+        assertTrue(mdImg.resume().isHasImageResume());
+        assertTrue(mdImg.sizeBytes() > 0 && mdImg.width() == 1120 && mdImg.height() >= 760);
+        assertTrue(resumeService.resolveReadableImage(masterId).size() > 0);
+
+        // 4. 一键复制派生新版本（连带拷贝配套图片与项目块）
+        var cloned = resumeService.duplicateResume(masterId, "抖音直播运营专版");
+        assertEquals("抖音直播运营专版", cloned.resume().getTitle());
+        assertEquals(masterId, cloned.resume().getParentResumeId());
+        assertTrue(cloned.resume().isHasImageResume(), "复制版本应连带复制独立图片简历");
+        assertEquals(2L, resumeService.countMasterResumes());
+
+        // 5. AI 岗位定制工作台闭环（Mock LLM + 绑定 Boss 岗位 #999）
+        BossJobDataEntity mockJob = new BossJobDataEntity();
+        mockJob.setId(999L);
+        mockJob.setCompanyName("云帆电商");
+        mockJob.setJobName("高级抖音电商运营主管");
+        mockJob.setSalary("20-30K");
+        mockJob.setLocation("杭州");
+        mockJob.setJobDescription("负责抖音旗舰店与千川投流，要求具备从0到1孵化品牌经验、熟悉选品定价与ROI优化。");
+
+        BossService mockBossService = mock(BossService.class);
+        when(mockBossService.getBossJobById(999L)).thenReturn(mockJob);
+        when(mockBossService.listAllBossJobs()).thenReturn(List.of(mockJob));
+        when(mockBossService.getFirstConfig()).thenReturn(new BossConfigEntity());
+
+        ResumeTailorService tailorService = new ResumeTailorService(resumeService, null, null);
+        ReflectionTestUtils.setField(tailorService, "bossService", mockBossService);
+        ReflectionTestUtils.setField(resumeService, "bossService", mockBossService);
+        tailorService.setLlmCaller((sys, user, expectJson, timeout) -> new AiService.AiChatResult(
+                """
+                {
+                  "targetPositioning": "高级抖音电商运营主管 · 千川投流与品牌0-1操盘",
+                  "tailoredSummary": "6年电商运营主管经验，擅长从0到1孵化品牌与投流ROI优化，曾带领旗舰店半年实现百万GMV与3.5+投产比。",
+                  "tailoredGreeting": "您好，看到贵司招聘高级抖音电商运营主管。我有6年品牌从0到1孵化与付费投流实战经验，曾实现投产比稳定3.5+，希望能进一步沟通！",
+                  "priorityOrder": ["前置展示神达康牧旗舰店从0到1孵化与高ROI实战"],
+                  "rewriteSuggestions": [
+                    {
+                      "section": "项目经历",
+                      "projectName": "神达康牧旗舰店",
+                      "originalFocus": "从0孵化工厂品牌，半年GMV达100万",
+                      "suggestedRewrite": "主导神达康牧品牌从0到1全链路冷启动与选品定价，通过直通车/千川协同放量实现投产比3.5+、半年GMV破百万（[待补充真实数据，如：月均投放消耗]）。",
+                      "rationale": "直接命中JD对从0到1孵化与ROI优化的核心要求"
+                    }
+                  ],
+                  "keywordAlignments": [
+                    {"keyword": "从0到1孵化", "status": "MATCHED", "actionHint": "已前置突出"},
+                    {"keyword": "千川投流", "status": "EMPHASIZE", "actionHint": "建议补充月耗数据"},
+                    {"keyword": "跨境独立站", "status": "GAP", "actionHint": "如实说明未涉及"}
+                  ],
+                  "trimSuggestions": ["弱化非电商类早期辅助经历"],
+                  "tailoredMarkdown": "# 高级抖音电商运营主管 · 定制简历\\n\\n## 个人优势\\n6年电商运营主管经验，擅长品牌从0到1孵化与投流ROI优化。\\n\\n## 核心项目经历\\n### 神达康牧旗舰店（运营主管 · 2024.02 - 至今）\\n- 主导品牌冷启动与选品定价，半年GMV破百万，投产比稳定3.5+（[待补充真实数据，如：月均消耗]）。"
+                }
+                """,
+                "mock-tailor-model",
+                "stop",
+                120,
+                260,
+                380,
+                50L
+        ));
+
+        var tailorOut = tailorService.tailorResume(masterId, ResumeModels.TailorResumeRequest.builder()
+                .platform("boss")
+                .jobId(999L)
+                .userFocusNote("重点突出品牌从0到1孵化与ROI")
+                .build());
+        assertEquals("云帆电商", tailorOut.getTargetCompanyName());
+        assertEquals("高级抖音电商运营主管", tailorOut.getTargetJobTitle());
+        assertTrue(tailorOut.getTailoredMarkdown().contains("神达康牧旗舰店"));
+        assertTrue(tailorOut.getTailoredGreeting().contains("3.5+"));
+        assertEquals(1, tailorOut.getRewriteSuggestions().size());
+        assertEquals(3, tailorOut.getKeywordAlignments().size());
+
+        // 6. 生成即自动落盘：无需二次点击保存，刷新/读取详情可直接恢复完整结构化优化建议看板
+        Long tailoredId = tailorOut.getSavedResumeId();
+        assertNotNull(tailoredId, "生成岗位优化建议后必须自动落盘并返回 savedResumeId");
+        var persistedDetail = resumeService.getResumeDetail(tailoredId);
+        assertEquals(ResumeModels.KIND_TAILORED, persistedDetail.resume().getResumeKind());
+        assertEquals(999L, persistedDetail.resume().getTargetJobId());
+        assertTrue(persistedDetail.resume().isHasTailorReport());
+        assertEquals(1, persistedDetail.resume().getRewriteCount());
+        assertNotNull(persistedDetail.tailorReport(), "详情接口必须完整恢复已持久化的结构化优化建议报告");
+        assertEquals(3, persistedDetail.tailorReport().getKeywordAlignments().size());
+        assertFalse(persistedDetail.resume().isTailorStale());
+        String currentJd = mockJob.getJobDescription();
+        mockJob.setJobDescription(currentJd + " 日常直播需要英文沟通。");
+        assertTrue(resumeService.getResumeDetail(tailoredId).resume().isTailorStale());
+        assertEquals(3, resumeService.getResumeDetail(tailoredId).tailorReport().getKeywordAlignments().size());
+        mockJob.setJobDescription(currentJd);
+        assertEquals(2L, resumeService.countMasterResumes(), "优化建议档案不应混入原版母版计数");
+        assertEquals(1L, resumeService.countTailoredResumes());
+
+        // 7. 候选岗位列表自动标记该岗位已存在优化建议
+        var jobCandidates = tailorService.listTailorJobCandidates("boss", "云帆", 20);
+        assertEquals(1, jobCandidates.size());
+        assertEquals(tailoredId, jobCandidates.get(0).getExistingTailoredResumeId());
+        BossJobDataEntity pinned = new BossJobDataEntity();
+        pinned.setId(100L);
+        pinned.setJobName("深链接岗位");
+        when(mockBossService.getBossJobById(100L)).thenReturn(pinned);
+        assertEquals(100L, tailorService.listTailorJobCandidates("boss", "云帆", 80, "boss", 100L).getFirst().getJobId());
+
+        // 8. 闭环验证：ResumeResolutionService 对岗位 #999 自动命中 JOB_TAILORED，并平滑继承来源原版母版的图片简历
+        resumeService.activateResume(masterId);
+        ResumeResolutionService resolutionService = new ResumeResolutionService(resumeMapper, resumeService, profileService);
+        ReflectionTestUtils.setField(resolutionService, "bossService", mockBossService);
+
+        var job999Snap = resolutionService.resolve(
+                ResumeResolutionService.ResumeContext.forJob("boss", 999L, "抖音运营", "高级抖音电商运营主管")
+        );
+        assertEquals(ResumeResolutionService.SOURCE_JOB_TAILORED, job999Snap.source());
+        assertEquals(tailoredId, job999Snap.resumeId());
+        assertTrue(job999Snap.directGreetingText().contains("高级抖音电商运营主管"));
+        assertTrue(job999Snap.hasImage(), "未单独上传岗位专属定稿图时，应平滑继承来源原版母版的配套图片简历");
+
+        var job888Snap = resolutionService.resolve(
+                ResumeResolutionService.ResumeContext.forJob("boss", 888L, "电商运营", "其他电商岗位")
+        );
+        assertEquals(ResumeResolutionService.SOURCE_ACTIVE_RESUME, job888Snap.source());
+        assertEquals(masterId, job888Snap.resumeId());
+
+        // 9. 实时岗位状态注入（待投递 / 已停招）与批量清理验证
+        ReflectionTestUtils.setField(resumeService, "bossService", mockBossService);
+        var listActive = resumeService.listResumes();
+        var tailoredItem = listActive.stream().filter(r -> tailoredId.equals(r.getId())).findFirst().orElseThrow();
+        assertEquals("PENDING", tailoredItem.getTargetJobStatusBucket());
+        assertEquals("待投递", tailoredItem.getTargetJobStatusLabel());
+        assertFalse(tailoredItem.isTargetJobClosed());
+
+        mockJob.setObservationStatus("CLOSED_CONFIRMED");
+        var listClosed = resumeService.listResumes();
+        var closedItem = listClosed.stream().filter(r -> tailoredId.equals(r.getId())).findFirst().orElseThrow();
+        assertEquals("CLOSED", closedItem.getTargetJobStatusBucket());
+        assertTrue(closedItem.isTargetJobClosed());
+
+        var batchDeleted = resumeService.deleteResumesBatch(List.of(tailoredId));
+        assertEquals(List.of(tailoredId), batchDeleted);
+        assertEquals(0L, resumeService.countTailoredResumes());
+        var historicalReq = ResumeModels.SaveTailoredResumeRequest.builder().targetPlatform("boss").targetJobId(999L)
+                .tailoredMarkdown("# 历史建议\n这是一条测试建议").build();
+        assertFalse(resumeService.importJobSuggestion(masterId, historicalReq));
+        historicalReq.setTargetJobId(100L);
+        var first = CompletableFuture.supplyAsync(() -> importSuggestion(resumeService, masterId, historicalReq));
+        var second = CompletableFuture.supplyAsync(() -> importSuggestion(resumeService, masterId, historicalReq));
+        assertNotEquals(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS));
+        assertEquals(1L, resumeService.countTailoredResumes());
+
+        // 历史诊断 Markdown 和已标记过期的完整报告均不得补录。
+        var evalMapper = mock(JobEvaluationMapper.class);
+        var diagnostic = new JobEvaluationEntity();
+        diagnostic.setPlatform("boss");
+        diagnostic.setSourceRowId(101L);
+        diagnostic.setResumeTailorJson("{\"markdownExport\":\"# 旧诊断\"}");
+        var stale = new JobEvaluationEntity();
+        stale.setPlatform("boss");
+        stale.setSourceRowId(102L);
+        stale.setStaleFlag(1);
+        stale.setResumeTailorJson("{\"tailoredResumeMarkdown\":\"# 完整稿\",\"keywordAlignments\":[{\"keyword\":\"直播\"}]}");
+        when(mockBossService.getBossJobById(101L)).thenReturn(pinned);
+        when(mockBossService.getBossJobById(102L)).thenReturn(pinned);
+        when(evalMapper.selectList(any())).thenReturn(List.of(diagnostic, stale));
+        ReflectionTestUtils.setField(tailorService, "evaluationMapper", evalMapper);
+        assertEquals(0, tailorService.syncMissingAdvisorTailors());
+    }
+
+    @Test
+    void failedSuggestionSaveReturnsGeneratedResultAndRetryDoesNotCallModelAgain() throws Exception {
+        UserResumeService resumes = mock(UserResumeService.class);
+        var mother = ResumeModels.ResumeSummaryDto.builder().id(3L).title("私人标签").build();
+        var detail = new UserResumeService.ResumeDetailResult(mother, ParsedResumeDraftDto.builder()
+                .structuredMarkdown("# 私人标签\n## 履历\n整理现场焊接流程").build(), "", "",
+                ResumeModels.SanitizeSummaryDto.empty(), List.of(), null);
+        when(resumes.getResumeDetail(3L)).thenReturn(detail);
+        var saved = new UserResumeService.ResumeDetailResult(ResumeModels.ResumeSummaryDto.builder().id(5L).build(),
+                detail.draft(), "", "", detail.sanitizeSummary(), List.of(), null);
+        when(resumes.getResumeDetail(5L)).thenReturn(saved);
+        doThrow(new IOException("synthetic write failure")).doReturn(saved).when(resumes).saveJobSuggestion(eq(3L), any());
+
+        ResumeTailorService service = new ResumeTailorService(resumes, null, null);
+        AtomicInteger calls = new AtomicInteger();
+        service.setLlmCaller((system, prompt, json, timeout) -> {
+            calls.incrementAndGet();
+            assertFalse(prompt.contains("私人标签"));
+            return new AiService.AiChatResult("{\"tailoredSummary\":\"整理现场焊接流程\",\"keywordAlignments\":[{\"keyword\":\"焊接\",\"status\":\"MATCHED\"}]}",
+                    "test", "stop", 0, 0, 0, 1L);
+        });
+        ResumeController controller = new ResumeController(resumes);
+        ReflectionTestUtils.setField(controller, "resumeTailorService", service);
+        var failed = controller.tailorResume(3L, ResumeModels.TailorResumeRequest.builder()
+                .customJdText("整理现场制造工艺流程并提供安全生产培训").build());
+        assertEquals(500, failed.getStatusCode().value());
+        assertEquals("SUGGESTION_SAVE_FAILED", failed.getBody().get("code"));
+        var result = assertInstanceOf(ResumeModels.ResumeTailorWorkbenchDto.class, failed.getBody().get("tailor"));
+        assertTrue(result.getTailoredMarkdown().contains("焊接"));
+        var retried = controller.retryTailorSave(3L, result);
+        assertEquals(200, retried.getStatusCode().value());
+        assertEquals(5L, retried.getBody().get("savedResumeId"));
+        assertEquals(1, calls.get());
+    }
+
+    private static boolean importSuggestion(UserResumeService service, Long parent, ResumeModels.SaveTailoredResumeRequest req) {
+        try {
+            return service.importJobSuggestion(parent, req);
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    }
+
+    private static byte[] createTinyPngBytes() throws IOException {
+        return createTinyImageBytes("png", 0);
+    }
+
+    private static byte[] createTinyImageBytes(String format, int rgb) throws IOException {
+        java.awt.image.BufferedImage img = new java.awt.image.BufferedImage(16, 16, java.awt.image.BufferedImage.TYPE_INT_RGB);
+        img.setRGB(0, 0, rgb);
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        javax.imageio.ImageIO.write(img, format, baos);
+        return baos.toByteArray();
+    }
+
+    private static byte[] buildZipBytes(String entryName, byte[] content) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (ZipOutputStream zos = new ZipOutputStream(baos)) {
+            zos.putNextEntry(new ZipEntry(entryName));
+            zos.write(content);
+            zos.closeEntry();
+        }
+        return baos.toByteArray();
+    }
+}

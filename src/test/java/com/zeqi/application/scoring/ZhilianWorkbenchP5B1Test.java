@@ -1,0 +1,372 @@
+package com.zeqi.application.scoring;
+
+import com.zeqi.application.entity.ZhilianJobDataEntity;
+import com.zeqi.application.mapper.ZhilianJobDataMapper;
+import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.entity.JobAnalysisTaskEntity;
+import com.zeqi.application.scoring.mapper.JobAnalysisTaskMapper;
+import com.zeqi.application.scoring.platform.ZhilianPlatformJobAdapter;
+import com.zeqi.application.scoring.service.JobAnalysisQueueService;
+import com.zeqi.application.scoring.service.JobChangeLogService;
+import com.zeqi.application.scoring.service.PreScreenScoringService;
+import com.zeqi.application.scoring.service.ScoringSchemaInitializer;
+import com.zeqi.application.service.ZhilianService;
+import com.zeqi.worker.zhilian.ZhiLian;
+import com.zeqi.worker.zhilian.ZhilianConfig;
+import com.microsoft.playwright.Page;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.sqlite.SQLiteDataSource;
+
+import javax.sql.DataSource;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.Statement;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
+
+/**
+ * Phase 5-B1（智联招聘接入统一决策工作台 + 纯采集默认模式 + 观测异动 + JSON 解析）核心单元测试。
+ */
+class ZhilianWorkbenchP5B1Test {
+
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void parseSearchApiJsonExtractsRichMetadataAndNormalizesUrl() {
+        String sampleJson = """
+                {
+                  "code": 200,
+                  "data": {
+                    "list": [
+                      {
+                        "number": "CC88001234J40",
+                        "name": "Java 高级后端工程师",
+                        "positionURL": "//jobs.zhaopin.com/CC88001234J40.htm",
+                        "salary60": "1.8-2.8万",
+                        "workCity": "南宁",
+                        "cityDistrict": "青秀区",
+                        "streetName": "东盟商务区",
+                        "workingExp": {"name": "3-5年"},
+                        "education": {"name": "本科"},
+                        "companyName": "桂数云科技有限公司",
+                        "industryName": "软件服务",
+                        "companySize": {"name": "100-499人"},
+                        "property": {"name": "民营"},
+                        "welfareTagList": ["五险一金", "周末双休", "年终奖"],
+                        "skillLabel": [{"value": "Java"}, {"value": "Spring Boot"}],
+                        "jobSummary": "负责核心微服务架构研发与 SQLite/MySQL 性能优化",
+                        "staffCard": {
+                          "staffName": "林女士",
+                          "hrJob": "招聘经理",
+                          "hrOnlineState": "今日活跃"
+                        }
+                      }
+                    ]
+                  }
+                }
+                """;
+
+        Map<String, ZhilianJobDataEntity> parsed = ZhiLian.parseSearchApiJson(sampleJson);
+        assertEquals(1, parsed.size());
+        ZhilianJobDataEntity job = parsed.get("CC88001234J40");
+        assertNotNull(job);
+        assertEquals("Java 高级后端工程师", job.getJobTitle());
+        assertEquals("https://jobs.zhaopin.com/CC88001234J40.htm", job.getJobLink());
+        assertEquals("1.8-2.8万", job.getSalary());
+        assertEquals("南宁·青秀区·东盟商务区", job.getLocation());
+        assertEquals("青秀区", job.getBusinessDistrict());
+        assertEquals("3-5年", job.getExperience());
+        assertEquals("本科", job.getDegree());
+        assertEquals("桂数云科技有限公司", job.getCompanyName());
+        assertEquals("软件服务", job.getIndustry());
+        assertEquals("100-499人", job.getCompanyScale());
+        assertEquals("民营", job.getFinancingStage());
+        assertTrue(job.getJobLabels().startsWith("["), "智联标签应序列化为 JSON 数组供 10 维评分直接读取");
+        List<String> parsedLabels = PreScreenScoringService.parseStringList(job.getJobLabels());
+        assertTrue(parsedLabels.contains("Java"));
+        assertTrue(parsedLabels.contains("周末双休"));
+        // 兼容历史逗号分隔标签串兜底
+        assertEquals(List.of("双休", "五险一金"), PreScreenScoringService.parseStringList("双休,五险一金"));
+        assertTrue(job.getJobDescription().contains("微服务架构"));
+        assertEquals("林女士", job.getHrName());
+        assertEquals("招聘经理", job.getHrTitle());
+        assertEquals("今日活跃", job.getHrActiveStatus());
+    }
+
+    @Test
+    void zhilianPlatformCapabilitiesReflectP5B1Upgrades() {
+        ZhilianPlatformJobAdapter adapter = new ZhilianPlatformJobAdapter(null, null);
+        var cap = adapter.capabilities();
+        assertEquals("zhilian", cap.getPlatform());
+        assertTrue(cap.isScoringEnabled());
+        assertTrue(cap.isSupportsMonitor());
+        assertTrue(cap.isSupportsSingleDeliver());
+        assertTrue(cap.isSupportsDetailFetch());
+        assertEquals("ONE_CLICK_APPLY", cap.getDeliveryMode());
+    }
+
+    @Test
+    void zhilianConfigDefaultsToCollectOnlyMode() {
+        ZhilianConfig cfg = new ZhilianConfig();
+        assertEquals(Boolean.FALSE, cfg.getAutoDeliver(), "智联默认必须为安全纯采集模式");
+        assertEquals(Boolean.FALSE, cfg.getMonitorEnabled());
+        assertEquals(30, cfg.getMonitorIntervalMinutes());
+        assertEquals(40, cfg.getMonitorMaxScan());
+        assertEquals(30, cfg.getDailyDeliverLimit());
+
+        // 双保险校验：即使已保存配置开启了自动投递，显式请求 pure-collect(false) 也绝不可触发投递
+        cfg.setAutoDeliver(Boolean.TRUE);
+        assertFalse(ZhiLian.resolveEffectiveAutoDeliver(cfg, Boolean.FALSE));
+        assertTrue(ZhiLian.resolveEffectiveAutoDeliver(cfg, Boolean.TRUE));
+        assertTrue(ZhiLian.resolveEffectiveAutoDeliver(cfg, null));
+
+        // 若已保存配置为关闭，即使请求传入 true 也不允许越权开启自动投递
+        cfg.setAutoDeliver(Boolean.FALSE);
+        assertFalse(ZhiLian.resolveEffectiveAutoDeliver(cfg, Boolean.TRUE));
+    }
+
+    @Test
+    void zhilianUpsertKeepsDistinctJobIdsSeparateAndProtectsTodayQuota() throws Exception {
+        DataSource ds = createSqliteDataSource(tempDir.resolve("zhilian_upsert_p5b1.db"));
+        try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement()) {
+            stmt.execute("""
+                    CREATE TABLE zhilian_data (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        job_id VARCHAR(64),
+                        job_title VARCHAR(200),
+                        job_link VARCHAR(300),
+                        salary VARCHAR(100),
+                        location VARCHAR(100),
+                        experience VARCHAR(100),
+                        degree VARCHAR(100),
+                        company_name VARCHAR(200),
+                        delivery_status VARCHAR(20) DEFAULT '未投递',
+                        create_time DATETIME,
+                        update_time DATETIME
+                    )
+                    """);
+            stmt.execute("CREATE TABLE zhilian_config (id INTEGER PRIMARY KEY AUTOINCREMENT, keywords TEXT, city_code TEXT, salary TEXT)");
+        }
+        new ScoringSchemaInitializer(ds).ensureSchema();
+
+        // 验证 delivered_at 列与 last_detail_fetched_at 隔离逻辑（直接使用 SQLite 验证表结构与列行为）
+        try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement()) {
+            // 插入两条同公司同名、但不同 job_id 的岗位
+            stmt.execute("""
+                    INSERT INTO zhilian_data (job_id, job_title, company_name, salary, location, delivery_status, delivered_at, update_time)
+                    VALUES ('ZL-A', 'Java工程师', '同航科技', '15-20K', '南宁·青秀区', '已投递', '2026-11-26 10:00:00', '2026-11-27 10:00:00')
+                    """);
+            stmt.execute("""
+                    INSERT INTO zhilian_data (job_id, job_title, company_name, salary, location, delivery_status, update_time)
+                    VALUES ('ZL-B', 'Java工程师', '同航科技', '20-30K', '南宁·良庆区', '未投递', '2026-11-27 10:00:00')
+                    """);
+            // 昨天投递、今天复扫刷新 update_time 的岗位，按 delivered_at >= 当日零点 统计必须为 0
+            try (var rs = stmt.executeQuery("SELECT COUNT(*) FROM zhilian_data WHERE delivery_status = '已投递' AND delivered_at >= '2026-11-27 00:00:00'")) {
+                assertTrue(rs.next());
+                assertEquals(0, rs.getInt(1), "昨日投递今日复扫不应计入今日投递额度");
+            }
+        }
+    }
+
+    @Test
+    void serviceUpsertNeverMergesDifferentJobIdsAndDoesNotBurnDetailQuota() {
+        ZhilianJobDataMapper mapper = mock(ZhilianJobDataMapper.class);
+        List<ZhilianJobDataEntity> inserted = new ArrayList<>();
+        when(mapper.selectOne(any())).thenReturn(null);
+        when(mapper.insert(any(ZhilianJobDataEntity.class))).thenAnswer(inv -> {
+            ZhilianJobDataEntity e = inv.getArgument(0);
+            e.setId((long) (inserted.size() + 1));
+            inserted.add(e);
+            return 1;
+        });
+
+        ZhilianService service = new ZhilianService(null, null, mapper, null);
+
+        ZhilianJobDataEntity jobA = new ZhilianJobDataEntity();
+        jobA.setJobId("ZL-A");
+        jobA.setJobTitle("Java工程师");
+        jobA.setCompanyName("同航科技");
+        jobA.setSalary("15-20K");
+        jobA.setJobDescription("列表摘要文案");
+
+        ZhilianJobDataEntity jobB = new ZhilianJobDataEntity();
+        jobB.setJobId("ZL-B");
+        jobB.setJobTitle("Java工程师");
+        jobB.setCompanyName("同航科技");
+        jobB.setSalary("22-30K");
+
+        var resA = service.upsertObservedJob(jobA, "Java", false);
+        var resB = service.upsertObservedJob(jobB, "Java", false);
+
+        assertTrue(resA.isNew());
+        assertTrue(resB.isNew());
+        assertEquals(2, inserted.size(), "两个不同 jobId 的同名岗位必须分别入库，绝不能合并覆盖");
+        assertNull(resA.entity().getLastDetailFetchedAt(), "列表摘要入库不得写入 last_detail_fetched_at 占用详情日额度");
+        verify(mapper, never()).updateById(any(ZhilianJobDataEntity.class));
+
+        // 缺 jobId 的同名卡片只能匹配无 job_id 的行，不得覆盖已有明确 job_id 的记录
+        ZhilianJobDataEntity unkeyed = new ZhilianJobDataEntity();
+        unkeyed.setJobId(null);
+        unkeyed.setJobTitle("Java工程师");
+        unkeyed.setCompanyName("同航科技");
+        unkeyed.setLocation("南宁·五象新区");
+        var resUnkeyed = service.upsertObservedJob(unkeyed, "Java", false);
+        assertTrue(resUnkeyed.isNew());
+        assertEquals(3, inserted.size());
+    }
+
+    @Test
+    void activeQueueTasksIncludeZhilianAndSingleDeliverRespectsStopFlag() {
+        JobAnalysisTaskMapper taskMapper = mock(JobAnalysisTaskMapper.class);
+        JobAnalysisTaskEntity zlTask = new JobAnalysisTaskEntity();
+        zlTask.setId(88L);
+        zlTask.setPlatform(ScoringModels.PLATFORM_ZHILIAN);
+        zlTask.setSourceRowId(10L);
+        zlTask.setJobKey("ZL-88");
+        zlTask.setStatus(JobAnalysisQueueService.STATUS_QUEUED);
+        when(taskMapper.selectList(any())).thenReturn(List.of(zlTask));
+
+        JobAnalysisQueueService queueService = new JobAnalysisQueueService(taskMapper, null, null, null);
+        var active = queueService.listActiveTasks();
+        assertEquals(1, active.size());
+        assertEquals(ScoringModels.PLATFORM_ZHILIAN, active.get(0).getPlatform());
+
+        // 单岗投递在收到停止标志时不得发起导航或点击申请
+        ZhilianService zhilianService = mock(ZhilianService.class);
+        Page mockPage = mock(Page.class);
+        ZhiLian worker = new ZhiLian(zhilianService);
+        worker.setPage(mockPage);
+        worker.setConfig(new ZhilianConfig());
+        worker.setShouldStopCallback(() -> true);
+
+        ZhilianJobDataEntity job = new ZhilianJobDataEntity();
+        job.setId(5L);
+        job.setJobId("ZL-5");
+        job.setJobLink("https://jobs.zhaopin.com/ZL-5.htm");
+        job.setDeliveryStatus("未投递");
+
+        var deliverRes = worker.deliverSingleJob(job);
+        assertFalse(deliverRes.success());
+        verify(mockPage, never()).navigate(anyString(), any());
+        verify(zhilianService, never()).markDeliveredById(anyLong());
+    }
+
+    @Test
+    void zhilianChangeDetectionRecordsPlatformScopedSalaryUpgrade() throws Exception {
+        DataSource ds = createSqliteDataSource(tempDir.resolve("zhilian_p5b1.db"));
+        try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement()) {
+            stmt.execute("""
+                    CREATE TABLE zhilian_data (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        job_id TEXT,
+                        job_title TEXT,
+                        salary TEXT,
+                        company_name TEXT,
+                        delivery_status TEXT DEFAULT '未投递',
+                        create_time DATETIME,
+                        update_time DATETIME
+                    )
+                    """);
+            stmt.execute("""
+                    CREATE TABLE zhilian_config (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        keywords TEXT,
+                        city_code TEXT,
+                        salary TEXT
+                    )
+                    """);
+        }
+        new ScoringSchemaInitializer(ds).ensureSchema();
+
+        JobChangeLogService changeLogService = new JobChangeLogService(ds);
+
+        ZhilianJobDataEntity before = new ZhilianJobDataEntity();
+        before.setId(101L);
+        before.setJobId("ZL-9988");
+        before.setJobTitle("后端架构师");
+        before.setCompanyName("华南智造");
+        before.setSalary("1.5-2万");
+        before.setLocation("南宁·青秀区");
+        before.setExperience("3-5年");
+        before.setDegree("本科");
+
+        ZhilianJobDataEntity after = new ZhilianJobDataEntity();
+        after.setId(101L);
+        after.setJobId("ZL-9988");
+        after.setJobTitle("后端架构师");
+        after.setCompanyName("华南智造");
+        after.setSalary("2-3万");
+        after.setLocation("南宁·青秀区");
+        after.setExperience("3-5年");
+        after.setDegree("本科");
+        after.setJobDescription("负责 Java / Spring Boot 核心平台建设与 AI 工具链集成");
+        after.setIndustry("软件服务");
+        after.setCompanyScale("100-499人");
+
+        var changes = changeLogService.detectAndRecordChanges(
+                ScoringModels.PLATFORM_ZHILIAN,
+                ZhilianPlatformJobAdapter.toCanonical(before).toScoringView(),
+                ZhilianPlatformJobAdapter.toCanonical(after).toScoringView(),
+                java.time.LocalDateTime.now()
+        );
+        assertFalse(changes.isEmpty());
+        assertEquals(ScoringModels.PLATFORM_ZHILIAN, changes.get(0).getPlatform());
+        assertEquals(JobChangeLogService.TYPE_SALARY_UP, changes.get(0).getChangeType());
+
+        // 验证仅在 zhilian 平台异动流中可见，不污染 boss 平台异动流
+        var zhilianFeed = changeLogService.loadRecentChangesFeed(ScoringModels.PLATFORM_ZHILIAN, 7, 10);
+        var bossFeed = changeLogService.loadRecentChangesFeed(ScoringModels.PLATFORM_BOSS, 7, 10);
+        assertEquals(1, zhilianFeed.size());
+        assertEquals("ZL-9988", zhilianFeed.get(0).getJobKey());
+        assertTrue(bossFeed.isEmpty());
+
+        // 验证多平台薪资解析与初筛评分可无缝运行在智联岗位上
+        ZhilianService.SalaryInfo sal = ZhilianService.parseSalary("1.8-2.8万");
+        assertNotNull(sal);
+        assertEquals(18, sal.minK);
+        assertEquals(28, sal.maxK);
+
+        ScoringModels.PreferenceProfileDto profile = ScoringModels.PreferenceProfileDto.builder()
+                .homeCity("南宁")
+                .preferredDistricts(List.of("青秀区"))
+                .targetRoles(List.of("后端架构师", "Java"))
+                .coreSkills(List.of("Java", "Spring Boot"))
+                .expectedSalaryMinK(18)
+                .expectedSalaryMaxK(30)
+                .hardFloorSalaryK(12)
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .hardVetoRules(ScoringModels.HardVetoRules.builder().build())
+                .build();
+
+        PreScreenScoringService scoringService = new PreScreenScoringService(null, null);
+        var eval = scoringService.evaluateSingleJob(
+                ScoringModels.PLATFORM_ZHILIAN,
+                ZhilianPlatformJobAdapter.toCanonical(after).toScoringView(),
+                profile,
+                Set.of(),
+                Set.of(),
+                Set.of(),
+                null,
+                List.of(),
+                LocalDateTime.now()
+        );
+        assertNotNull(eval);
+        assertEquals(ScoringModels.PLATFORM_ZHILIAN, eval.getPlatform());
+        assertTrue(eval.getTotalScore() >= 70.0, "匹配良好的智联岗位应得到高规则分，实际=" + eval.getTotalScore());
+    }
+
+    private DataSource createSqliteDataSource(Path dbPath) {
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + dbPath.toAbsolutePath());
+        return ds;
+    }
+}

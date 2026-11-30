@@ -1,0 +1,874 @@
+package com.zeqi.application.service;
+
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
+import com.zeqi.application.entity.ZhilianConfigEntity;
+import com.zeqi.application.entity.ZhilianJobDataEntity;
+import com.zeqi.application.entity.ZhilianOptionEntity;
+import com.zeqi.application.mapper.ZhilianConfigMapper;
+import com.zeqi.application.mapper.ZhilianJobDataMapper;
+import com.zeqi.application.mapper.ZhilianOptionMapper;
+import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.service.JobChangeLogService;
+import com.zeqi.worker.zhilian.ZhilianConfig;
+import jakarta.annotation.PostConstruct;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+
+import javax.sql.DataSource;
+import java.sql.Connection;
+import java.sql.Statement;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.*;
+import java.util.stream.Collectors;
+
+@Service
+@Slf4j
+@RequiredArgsConstructor
+public class ZhilianService {
+    private final ZhilianConfigMapper zhilianConfigMapper;
+    private final ZhilianOptionMapper zhilianOptionMapper;
+    private final ZhilianJobDataMapper zhilianJobDataMapper;
+    private final DataSource dataSource;
+
+    @Autowired(required = false)
+    private JobChangeLogService jobChangeLogService;
+
+    public record UpsertObservationResult(
+            ZhilianJobDataEntity entity,
+            boolean isNew,
+            boolean salaryChanged,
+            String previousSalary
+    ) {}
+
+    /** 获取第一条配置（通常只有一条） */
+    public ZhilianConfigEntity getFirstConfig() {
+        QueryWrapper<ZhilianConfigEntity> wrapper = new QueryWrapper<>();
+        wrapper.last("LIMIT 1");
+        return zhilianConfigMapper.selectOne(wrapper);
+    }
+
+    /** 从专表构建 ZhilianConfig */
+    public ZhilianConfig loadZhilianConfig() {
+        ZhilianConfigEntity entity = getFirstConfig();
+        ZhilianConfig config = new ZhilianConfig();
+        if (entity == null) {
+            log.warn("zhilian_config 表为空，使用默认安全纯采集配置");
+            config.setKeywords(new ArrayList<>());
+            config.setCityCode("0");
+            config.setSalary("0");
+            config.setAutoDeliver(Boolean.FALSE);
+            config.setMonitorEnabled(Boolean.FALSE);
+            return config;
+        }
+
+        // 关键词解析：支持逗号或括号列表
+        config.setKeywords(parseListString(entity.getKeywords()));
+
+        // 城市：中文名映射到代码；缺省或“不限”映射为 0
+        String city = safeTrim(entity.getCityCode());
+        if (city == null || city.isEmpty() || "不限".equals(city)) {
+            config.setCityCode("0");
+        } else if (city.chars().allMatch(Character::isDigit)) {
+            config.setCityCode(city);
+        } else {
+            String code = getCodeByTypeAndName("city", city);
+            if (code == null) {
+                log.warn("智联配置中的城市 {} 未在 zhilian_option 表中找到，回退为 0", city);
+                config.setCityCode("0");
+            } else {
+                config.setCityCode(code);
+            }
+        }
+
+        // 薪资：缺省或“不限”映射为 0，其它保持原值
+        String salary = safeTrim(entity.getSalary());
+        if (salary == null || salary.isEmpty() || "不限".equals(salary)) {
+            config.setSalary("0");
+        } else {
+            config.setSalary(salary);
+        }
+
+        // Phase 5：默认纯采集模式（auto_deliver == 1 才允许自动投递）
+        config.setAutoDeliver(Integer.valueOf(1).equals(entity.getAutoDeliver()));
+        config.setMonitorEnabled(Integer.valueOf(1).equals(entity.getMonitorEnabled()));
+        config.setMonitorIntervalMinutes(positiveOr(entity.getMonitorIntervalMinutes(), ZhilianConfig.DEFAULT_MONITOR_INTERVAL_MINUTES, 10));
+        config.setMonitorActiveHours(nonBlankOr(entity.getMonitorActiveHours(), ZhilianConfig.DEFAULT_MONITOR_ACTIVE_HOURS));
+        config.setMonitorMaxScan(positiveOr(entity.getMonitorMaxScan(), ZhilianConfig.DEFAULT_MONITOR_MAX_SCAN, 5));
+        config.setMonitorDetailClickLimit(nonNegativeOr(entity.getMonitorDetailClickLimit(), ZhilianConfig.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT));
+        config.setMonitorDailyDetailLimit(nonNegativeOr(entity.getMonitorDailyDetailLimit(), ZhilianConfig.DEFAULT_MONITOR_DAILY_DETAIL_LIMIT));
+        config.setMonitorDetailCooldownHours(positiveOr(entity.getMonitorDetailCooldownHours(), ZhilianConfig.DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS, 1));
+        config.setMonitorRescanGrades(parseRescanGrades(entity.getMonitorRescanGrades()));
+        config.setDailyDeliverLimit(positiveOr(entity.getDailyDeliverLimit(), ZhilianConfig.DEFAULT_DAILY_DELIVER_LIMIT, 1));
+        return config;
+    }
+
+    public List<String> parseListString(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return new ArrayList<>();
+        String s = raw.trim().replace('，', ',');
+        if (s.startsWith("[") && s.endsWith("]")) s = s.substring(1, s.length() - 1);
+        if (s.trim().isEmpty()) return new ArrayList<>();
+        return Arrays.stream(s.split(","))
+                .map(String::trim)
+                .map(this::stripWrapperQuotes)
+                .filter(str -> !str.isEmpty())
+                .collect(Collectors.toList());
+    }
+
+    private static List<String> parseRescanGrades(String raw) {
+        if (raw == null) return List.of("S", "A");
+        String s = raw.trim();
+        if (s.isEmpty() || "NONE".equalsIgnoreCase(s)) return Collections.emptyList();
+        if (s.startsWith("[") && s.endsWith("]")) s = s.substring(1, s.length() - 1);
+        List<String> valid = List.of("S", "A", "B", "C", "D");
+        Set<String> parsed = Arrays.stream(s.split("[,，、;；\\s]+"))
+                .map(t -> t.replace("\"", "").replace("'", "").trim().toUpperCase(Locale.ROOT))
+                .filter(valid::contains)
+                .collect(Collectors.toSet());
+        if (parsed.isEmpty()) return List.of("S", "A");
+        return valid.stream().filter(parsed::contains).toList();
+    }
+
+    private static int positiveOr(Integer v, int fallback, int min) {
+        if (v == null || v < min) return fallback;
+        return v;
+    }
+
+    private static int nonNegativeOr(Integer v, int fallback) {
+        if (v == null || v < 0) return fallback;
+        return v;
+    }
+
+    private static String nonBlankOr(String v, String fallback) {
+        return (v == null || v.trim().isEmpty()) ? fallback : v.trim();
+    }
+
+    private String safeTrim(String s) {
+        return s == null ? null : s.trim();
+    }
+
+    private String stripWrapperQuotes(String value) {
+        if (value == null || value.length() < 2) return value;
+        char first = value.charAt(0);
+        char last = value.charAt(value.length() - 1);
+        if ((first == '"' && last == '"') || (first == '\'' && last == '\'')) {
+            return value.substring(1, value.length() - 1).trim();
+        }
+        return value;
+    }
+
+    /**
+     * 选择性更新：若传入 ID 则按 ID 更新；否则更新第一条记录（不存在则插入）
+     */
+    public ZhilianConfigEntity updateConfig(ZhilianConfigEntity config) {
+        if (config == null) return null;
+        if (config.getId() != null) {
+            config.setUpdatedAt(LocalDateTime.now());
+            zhilianConfigMapper.updateById(config);
+            return zhilianConfigMapper.selectById(config.getId());
+        }
+        return saveOrUpdateFirstSelective(config);
+    }
+
+    /**
+     * 保存或选择性更新第一条记录（仅覆盖非空字段，新建时默认安全纯采集配置）
+     */
+    public ZhilianConfigEntity saveOrUpdateFirstSelective(ZhilianConfigEntity incoming) {
+        ZhilianConfigEntity first = getFirstConfig();
+        LocalDateTime now = LocalDateTime.now();
+        if (first == null) {
+            ZhilianConfigEntity toInsert = new ZhilianConfigEntity();
+            toInsert.setKeywords(incoming.getKeywords());
+            toInsert.setCityCode(incoming.getCityCode());
+            toInsert.setSalary(incoming.getSalary());
+            toInsert.setAutoDeliver(incoming.getAutoDeliver() != null ? incoming.getAutoDeliver() : 0);
+            toInsert.setMonitorEnabled(incoming.getMonitorEnabled() != null ? incoming.getMonitorEnabled() : 0);
+            toInsert.setMonitorIntervalMinutes(incoming.getMonitorIntervalMinutes() != null ? incoming.getMonitorIntervalMinutes() : ZhilianConfig.DEFAULT_MONITOR_INTERVAL_MINUTES);
+            toInsert.setMonitorActiveHours(nonBlankOr(incoming.getMonitorActiveHours(), ZhilianConfig.DEFAULT_MONITOR_ACTIVE_HOURS));
+            toInsert.setMonitorMaxScan(incoming.getMonitorMaxScan() != null ? incoming.getMonitorMaxScan() : ZhilianConfig.DEFAULT_MONITOR_MAX_SCAN);
+            toInsert.setMonitorDetailClickLimit(incoming.getMonitorDetailClickLimit() != null ? incoming.getMonitorDetailClickLimit() : ZhilianConfig.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT);
+            toInsert.setMonitorDailyDetailLimit(incoming.getMonitorDailyDetailLimit() != null ? incoming.getMonitorDailyDetailLimit() : ZhilianConfig.DEFAULT_MONITOR_DAILY_DETAIL_LIMIT);
+            toInsert.setMonitorDetailCooldownHours(incoming.getMonitorDetailCooldownHours() != null ? incoming.getMonitorDetailCooldownHours() : ZhilianConfig.DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS);
+            toInsert.setMonitorRescanGrades(nonBlankOr(incoming.getMonitorRescanGrades(), "S,A"));
+            toInsert.setDailyDeliverLimit(incoming.getDailyDeliverLimit() != null ? incoming.getDailyDeliverLimit() : ZhilianConfig.DEFAULT_DAILY_DELIVER_LIMIT);
+            toInsert.setCreatedAt(now);
+            toInsert.setUpdatedAt(now);
+            zhilianConfigMapper.insert(toInsert);
+            return getFirstConfig();
+        } else {
+            ZhilianConfigEntity toUpdate = new ZhilianConfigEntity();
+            toUpdate.setId(first.getId());
+            if (incoming.getKeywords() != null) toUpdate.setKeywords(incoming.getKeywords());
+            if (incoming.getCityCode() != null) toUpdate.setCityCode(incoming.getCityCode());
+            if (incoming.getSalary() != null) toUpdate.setSalary(incoming.getSalary());
+            if (incoming.getAutoDeliver() != null) toUpdate.setAutoDeliver(incoming.getAutoDeliver());
+            if (incoming.getMonitorEnabled() != null) toUpdate.setMonitorEnabled(incoming.getMonitorEnabled());
+            if (incoming.getMonitorIntervalMinutes() != null) toUpdate.setMonitorIntervalMinutes(incoming.getMonitorIntervalMinutes());
+            if (incoming.getMonitorActiveHours() != null) toUpdate.setMonitorActiveHours(incoming.getMonitorActiveHours());
+            if (incoming.getMonitorMaxScan() != null) toUpdate.setMonitorMaxScan(incoming.getMonitorMaxScan());
+            if (incoming.getMonitorDetailClickLimit() != null) toUpdate.setMonitorDetailClickLimit(incoming.getMonitorDetailClickLimit());
+            if (incoming.getMonitorDailyDetailLimit() != null) toUpdate.setMonitorDailyDetailLimit(incoming.getMonitorDailyDetailLimit());
+            if (incoming.getMonitorDetailCooldownHours() != null) toUpdate.setMonitorDetailCooldownHours(incoming.getMonitorDetailCooldownHours());
+            if (incoming.getMonitorRescanGrades() != null) toUpdate.setMonitorRescanGrades(incoming.getMonitorRescanGrades());
+            if (incoming.getDailyDeliverLimit() != null) toUpdate.setDailyDeliverLimit(incoming.getDailyDeliverLimit());
+            toUpdate.setCreatedAt(first.getCreatedAt());
+            toUpdate.setUpdatedAt(now);
+            zhilianConfigMapper.updateById(toUpdate);
+            return zhilianConfigMapper.selectById(first.getId());
+        }
+    }
+
+    // ========== Option 辅助 ==========
+
+    public List<ZhilianOptionEntity> getOptionsByType(String type) {
+        return zhilianOptionMapper.selectList(
+                new QueryWrapper<ZhilianOptionEntity>()
+                        .eq("type", type)
+                        .orderByAsc("sort_order")
+        );
+    }
+
+    public ZhilianOptionEntity getOptionByTypeAndCode(String type, String code) {
+        return zhilianOptionMapper.selectOne(
+                new QueryWrapper<ZhilianOptionEntity>()
+                        .eq("type", type)
+                        .eq("code", code)
+                        .last("LIMIT 1")
+        );
+    }
+
+    public String getCodeByTypeAndName(String type, String name) {
+        if (name == null || name.isBlank()) return null;
+        String clean = name.trim();
+        ZhilianOptionEntity e = zhilianOptionMapper.selectOne(
+                new QueryWrapper<ZhilianOptionEntity>()
+                        .eq("type", type)
+                        .eq("name", clean)
+                        .last("LIMIT 1")
+        );
+        if (e == null && clean.endsWith("市") && clean.length() > 1) {
+            e = zhilianOptionMapper.selectOne(
+                    new QueryWrapper<ZhilianOptionEntity>()
+                            .eq("type", type)
+                            .eq("name", clean.substring(0, clean.length() - 1))
+                            .last("LIMIT 1")
+            );
+        }
+        return e == null ? null : e.getCode();
+    }
+
+    public String getNameByTypeAndCode(String type, String code) {
+        ZhilianOptionEntity e = getOptionByTypeAndCode(type, code);
+        return e == null ? null : e.getName();
+    }
+
+    // ==================== 数据表初始化与数据操作 ====================
+
+    @PostConstruct
+    public void ensureZhilianDataTableExists() {
+        String createSql = "CREATE TABLE IF NOT EXISTS zhilian_data (" +
+                " id INTEGER PRIMARY KEY AUTOINCREMENT," +
+                " job_id VARCHAR(64)," +
+                " job_title VARCHAR(200)," +
+                " job_link VARCHAR(300)," +
+                " salary VARCHAR(100)," +
+                " location VARCHAR(100)," +
+                " experience VARCHAR(100)," +
+                " degree VARCHAR(100)," +
+                " company_name VARCHAR(200)," +
+                " delivery_status VARCHAR(20) DEFAULT '未投递'," +
+                " create_time DATETIME," +
+                " update_time DATETIME" +
+                ")";
+        try (Connection conn = dataSource.getConnection(); Statement stmt = conn.createStatement()) {
+            stmt.execute(createSql);
+            log.info("确保 zhilian_data 表已存在");
+        } catch (Exception e) {
+            log.warn("创建 zhilian_data 表失败: {}", e.getMessage());
+        }
+    }
+
+    public ZhilianJobDataEntity getZhilianJobById(Long id) {
+        if (id == null) return null;
+        return zhilianJobDataMapper.selectById(id);
+    }
+
+    public ZhilianJobDataEntity findByJobId(String jobId) {
+        if (jobId == null || jobId.trim().isEmpty()) return null;
+        return zhilianJobDataMapper.selectOne(
+                new QueryWrapper<ZhilianJobDataEntity>()
+                        .eq("job_id", jobId.trim())
+                        .last("LIMIT 1")
+        );
+    }
+
+    public ZhilianJobDataEntity findByTitleAndCompany(String jobTitle, String companyName) {
+        if (jobTitle == null || jobTitle.isBlank() || companyName == null || companyName.isBlank()) return null;
+        return zhilianJobDataMapper.selectOne(
+                new QueryWrapper<ZhilianJobDataEntity>()
+                        .eq("job_title", jobTitle.trim())
+                        .eq("company_name", companyName.trim())
+                        .last("LIMIT 1")
+        );
+    }
+
+    /**
+     * 仅匹配同样缺失 job_id 的历史兜底记录（可选附带 location），绝不匹配或覆盖已拥有明确 job_id 的正式岗位。
+     */
+    public ZhilianJobDataEntity findUnkeyedByTitleCompanyAndLocation(String jobTitle, String companyName, String location) {
+        if (jobTitle == null || jobTitle.isBlank() || companyName == null || companyName.isBlank()) return null;
+        QueryWrapper<ZhilianJobDataEntity> qw = new QueryWrapper<ZhilianJobDataEntity>()
+                .eq("job_title", jobTitle.trim())
+                .eq("company_name", companyName.trim())
+                .and(w -> w.isNull("job_id").or().eq("job_id", ""));
+        if (location != null && !location.isBlank()) {
+            qw.eq("location", location.trim());
+        }
+        qw.last("LIMIT 1");
+        return zhilianJobDataMapper.selectOne(qw);
+    }
+
+    public boolean existsByJobId(String jobId) {
+        return findByJobId(jobId) != null;
+    }
+
+    public boolean existsByTitleAndCompany(String jobTitle, String companyName) {
+        return findByTitleAndCompany(jobTitle, companyName) != null;
+    }
+
+    public long countAllJobs() {
+        Long c = zhilianJobDataMapper.selectCount(null);
+        return c != null ? c : 0L;
+    }
+
+    public long countTodayDeliveredJobs() {
+        return countDeliveredOn(LocalDate.now());
+    }
+
+    private long countDeliveredOn(LocalDate day) {
+        if (zhilianJobDataMapper == null) return 0L;
+        Long c = zhilianJobDataMapper.selectCount(
+                new QueryWrapper<ZhilianJobDataEntity>()
+                        .eq("delivery_status", "已投递")
+                        .isNotNull("delivered_at")
+                        .apply(
+                                "date(CASE WHEN typeof(delivered_at) IN ('integer', 'real') " +
+                                "THEN datetime(CASE WHEN ABS(delivered_at) >= 100000000000 THEN delivered_at / 1000.0 ELSE delivered_at END, 'unixepoch', 'localtime') " +
+                                "ELSE delivered_at END) = {0}",
+                                day.toString()
+                        )
+        );
+        return c != null ? c : 0L;
+    }
+
+    public void recordDeliverAttempt() {
+        reserveDeliverAttempt(Long.MAX_VALUE);
+    }
+
+    public long countTodayDeliverAttempts() {
+        LocalDate today = LocalDate.now();
+        return PlatformAttemptBudget.count(dataSource, ScoringModels.PLATFORM_ZHILIAN,
+                PlatformAttemptBudget.Kind.DELIVERY, today, () -> countDeliveredOn(today));
+    }
+
+    public boolean reserveDeliverAttempt(long limit) {
+        LocalDate today = LocalDate.now();
+        return PlatformAttemptBudget.reserve(dataSource, ScoringModels.PLATFORM_ZHILIAN,
+                PlatformAttemptBudget.Kind.DELIVERY, today, limit, () -> countDeliveredOn(today));
+    }
+
+    public long countTodayDetailFetches() {
+        LocalDate today = LocalDate.now();
+        return PlatformAttemptBudget.count(dataSource, ScoringModels.PLATFORM_ZHILIAN,
+                PlatformAttemptBudget.Kind.DETAIL, today, () -> countDetailRowsOn(today));
+    }
+
+    public boolean reserveDetailAttempt(int limit) {
+        LocalDate today = LocalDate.now();
+        return PlatformAttemptBudget.reserve(dataSource, ScoringModels.PLATFORM_ZHILIAN,
+                PlatformAttemptBudget.Kind.DETAIL, today, limit, () -> countDetailRowsOn(today));
+    }
+
+    private long countDetailRowsOn(LocalDate day) {
+        if (zhilianJobDataMapper == null) return 0L;
+        Long c = zhilianJobDataMapper.selectCount(
+                new QueryWrapper<ZhilianJobDataEntity>()
+                        .apply("date(last_detail_fetched_at) = {0}", day.toString())
+        );
+        return c != null ? c : 0L;
+    }
+
+    public void insertJob(ZhilianJobDataEntity entity) {
+        if (entity == null) return;
+        LocalDateTime now = LocalDateTime.now();
+        if (entity.getCreateTime() == null) entity.setCreateTime(now);
+        entity.setUpdateTime(now);
+        if (entity.getFirstSeenAt() == null) entity.setFirstSeenAt(now);
+        if (entity.getLastSeenAt() == null) entity.setLastSeenAt(now);
+        if (entity.getSeenCount() == null || entity.getSeenCount() < 1) entity.setSeenCount(1);
+        if (entity.getObservationStatus() == null || entity.getObservationStatus().isBlank()) {
+            entity.setObservationStatus("ACTIVE");
+        }
+        if (entity.getDeliveryStatus() == null || entity.getDeliveryStatus().isBlank()) {
+            entity.setDeliveryStatus("未投递");
+        }
+        zhilianJobDataMapper.insert(entity);
+    }
+
+    /**
+     * 观测生命周期 Upsert：新岗入库并记录 first_seen_at/seen_count=1；老岗零重复刷新 last_seen_at/seen_count+1、补全缺失字段并记录薪资异动。
+     */
+    public UpsertObservationResult upsertObservedJob(ZhilianJobDataEntity incoming, String sourceKeyword, boolean markBaseline) {
+        if (incoming == null) return null;
+        String jid = safeTrim(incoming.getJobId());
+        String title = safeTrim(incoming.getJobTitle());
+        String company = safeTrim(incoming.getCompanyName());
+        if ((jid == null || jid.isEmpty()) && (title == null || title.isEmpty())) {
+            return null;
+        }
+        LocalDateTime now = LocalDateTime.now();
+
+        ZhilianJobDataEntity existing = null;
+        if (jid != null && !jid.isEmpty()) {
+            // 有明确 jobId 时仅按 job_id 精确匹配，严禁回退到 (title, company) 导致同公司同名不同岗被误合并
+            existing = findByJobId(jid);
+        } else if (title != null && !title.isEmpty() && company != null && !company.isEmpty()) {
+            // 缺 jobId 卡片只允许匹配同样缺 job_id（且地点一致）的记录，绝不污染已有明确 job_id 的正式岗位
+            existing = findUnkeyedByTitleCompanyAndLocation(title, company, safeTrim(incoming.getLocation()));
+        }
+
+        if (existing == null) {
+            incoming.setJobId(jid);
+            incoming.setJobTitle(title);
+            incoming.setCompanyName(company);
+            incoming.setFirstSeenAt(now);
+            incoming.setLastSeenAt(now);
+            incoming.setSeenCount(1);
+            incoming.setObservationStatus("ACTIVE");
+            incoming.setUserIgnored(0);
+            incoming.setUserArchived(0);
+            incoming.setIsBaseline(markBaseline ? 1 : 0);
+            if (sourceKeyword != null && !sourceKeyword.isBlank()) {
+                incoming.setSearchKeywords(mergeSearchKeywords(null, sourceKeyword));
+            }
+            // 注意：列表摘要入库不写入 last_detail_fetched_at，避免列表 JSON 摘要误占「每日详情页点击额度」
+            if (incoming.getDeliveryStatus() == null || incoming.getDeliveryStatus().isBlank()) {
+                incoming.setDeliveryStatus("未投递");
+            }
+            incoming.setCreateTime(now);
+            incoming.setUpdateTime(now);
+            zhilianJobDataMapper.insert(incoming);
+            return new UpsertObservationResult(incoming, true, false, null);
+        }
+
+        String oldSalary = safeTrim(existing.getSalary());
+        String newSalary = safeTrim(incoming.getSalary());
+        boolean salaryChanged = newSalary != null && !newSalary.isEmpty()
+                && oldSalary != null && !oldSalary.isEmpty()
+                && !oldSalary.equalsIgnoreCase(newSalary);
+
+        ZhilianJobDataEntity update = new ZhilianJobDataEntity();
+        update.setId(existing.getId());
+        update.setLastSeenAt(now);
+        update.setSeenCount((existing.getSeenCount() != null ? existing.getSeenCount() : 1) + 1);
+        if (existing.getFirstSeenAt() == null) {
+            update.setFirstSeenAt(existing.getCreateTime() != null ? existing.getCreateTime() : now);
+        }
+        if (sourceKeyword != null && !sourceKeyword.isBlank()) {
+            update.setSearchKeywords(mergeSearchKeywords(existing.getSearchKeywords(), sourceKeyword));
+        }
+        if (nonBlank(incoming.getTrackIdsJson())) {
+            update.setTrackIdsJson(com.zeqi.application.scoring.service.JobTrackService.mergeTrackIdsJsonList(
+                    existing.getTrackIdsJson(), incoming.getTrackIdsJson()));
+        }
+
+        // 仅在未被用户忽略或人工归档且非已确认停招时自动恢复为 ACTIVE
+        String curObs = safeTrim(existing.getObservationStatus());
+        if (!Integer.valueOf(1).equals(existing.getUserIgnored())
+                && !Integer.valueOf(1).equals(existing.getUserArchived())
+                && !"CLOSED_CONFIRMED".equalsIgnoreCase(curObs)) {
+            update.setObservationStatus("ACTIVE");
+        }
+
+        // 刷新变动字段并尽量用新采集到的丰富信息补齐空字段
+        if (nonBlank(newSalary)) update.setSalary(newSalary);
+        if (nonBlank(incoming.getJobLink()) && !nonBlank(existing.getJobLink())) update.setJobLink(incoming.getJobLink().trim());
+        if (nonBlank(incoming.getLocation())) update.setLocation(incoming.getLocation().trim());
+        if (nonBlank(incoming.getExperience())) update.setExperience(incoming.getExperience().trim());
+        if (nonBlank(incoming.getDegree())) update.setDegree(incoming.getDegree().trim());
+        if (nonBlank(incoming.getIndustry()) && !nonBlank(existing.getIndustry())) update.setIndustry(incoming.getIndustry().trim());
+        if (nonBlank(incoming.getCompanyScale()) && !nonBlank(existing.getCompanyScale())) update.setCompanyScale(incoming.getCompanyScale().trim());
+        if (nonBlank(incoming.getFinancingStage()) && !nonBlank(existing.getFinancingStage())) update.setFinancingStage(incoming.getFinancingStage().trim());
+        if (nonBlank(incoming.getCompanyAddress()) && !nonBlank(existing.getCompanyAddress())) update.setCompanyAddress(incoming.getCompanyAddress().trim());
+        if (nonBlank(incoming.getIntroduce()) && !nonBlank(existing.getIntroduce())) update.setIntroduce(incoming.getIntroduce().trim());
+        if (nonBlank(incoming.getHrName()) && !nonBlank(existing.getHrName())) update.setHrName(incoming.getHrName().trim());
+        if (nonBlank(incoming.getHrTitle()) && !nonBlank(existing.getHrTitle())) update.setHrTitle(incoming.getHrTitle().trim());
+        if (nonBlank(incoming.getHrActiveStatus())) {
+            update.setHrActiveStatus(incoming.getHrActiveStatus().trim());
+            update.setHrStatusObservedAt(now);
+        }
+        if (nonBlank(incoming.getJobLabels()) && (!nonBlank(existing.getJobLabels()) || incoming.getJobLabels().length() > existing.getJobLabels().length())) {
+            update.setJobLabels(incoming.getJobLabels().trim());
+        }
+        if (nonBlank(incoming.getJobDescription()) && (!nonBlank(existing.getJobDescription()) || incoming.getJobDescription().length() > existing.getJobDescription().length())) {
+            update.setJobDescription(incoming.getJobDescription().trim());
+        }
+        if (nonBlank(incoming.getBusinessDistrict()) && !nonBlank(existing.getBusinessDistrict())) {
+            update.setBusinessDistrict(incoming.getBusinessDistrict().trim());
+        }
+        update.setUpdateTime(now);
+        zhilianJobDataMapper.updateById(update);
+
+        ZhilianJobDataEntity refreshed = zhilianJobDataMapper.selectById(existing.getId());
+        ZhilianJobDataEntity effectiveAfter = refreshed != null ? refreshed : existing;
+        boolean anyChanged = salaryChanged;
+        if (jobChangeLogService != null) {
+            try {
+                var beforeView = com.zeqi.application.scoring.platform.ZhilianPlatformJobAdapter.toCanonical(existing).toScoringView();
+                var afterView = com.zeqi.application.scoring.platform.ZhilianPlatformJobAdapter.toCanonical(effectiveAfter).toScoringView();
+                var changes = jobChangeLogService.detectAndRecordChanges(ScoringModels.PLATFORM_ZHILIAN, beforeView, afterView, now);
+                if (!changes.isEmpty()) anyChanged = true;
+            } catch (Exception ex) {
+                log.debug("记录智联复扫异动失败: {}", ex.getMessage());
+            }
+        }
+
+        return new UpsertObservationResult(effectiveAfter, false, anyChanged, oldSalary);
+    }
+
+    public void updateDetailFields(Long id, String jobDescription, String companyAddress, String introduce, String hrName, String hrTitle, String jobLabels) {
+        if (id == null) return;
+        LocalDateTime now = LocalDateTime.now();
+        ZhilianJobDataEntity upd = new ZhilianJobDataEntity();
+        upd.setId(id);
+        if (nonBlank(jobDescription)) upd.setJobDescription(jobDescription.trim());
+        if (nonBlank(companyAddress)) upd.setCompanyAddress(companyAddress.trim());
+        if (nonBlank(introduce)) upd.setIntroduce(introduce.trim());
+        if (nonBlank(hrName)) upd.setHrName(hrName.trim());
+        if (nonBlank(hrTitle)) upd.setHrTitle(hrTitle.trim());
+        if (nonBlank(jobLabels)) upd.setJobLabels(jobLabels.trim());
+        upd.setLastDetailFetchedAt(now);
+        upd.setUpdateTime(now);
+        zhilianJobDataMapper.updateById(upd);
+    }
+
+    public void touchDetailAttempted(Long id) {
+        if (id == null) return;
+        LocalDateTime now = LocalDateTime.now();
+        ZhilianJobDataEntity upd = new ZhilianJobDataEntity();
+        upd.setId(id);
+        upd.setLastDetailFetchedAt(now);
+        upd.setUpdateTime(now);
+        zhilianJobDataMapper.updateById(upd);
+    }
+
+    public void markDeliveredById(Long id) {
+        if (id == null) return;
+        LocalDateTime now = LocalDateTime.now();
+        ZhilianJobDataEntity upd = new ZhilianJobDataEntity();
+        upd.setId(id);
+        upd.setDeliveryStatus("已投递");
+        upd.setDeliveredAt(now);
+        upd.setDeliveredAtUnknown(0);
+        upd.setUpdateTime(now);
+        zhilianJobDataMapper.updateById(upd);
+    }
+
+    /** 同步官网已处于「已申请」的历史状态，不写入今天 delivered_at 以免占用今日新投递额度 */
+    public void syncAlreadyDeliveredById(Long id) {
+        if (id == null) return;
+        zhilianJobDataMapper.update(null, new UpdateWrapper<ZhilianJobDataEntity>()
+                .eq("id", id)
+                .set("delivery_status", "已投递")
+                .set("update_time", LocalDateTime.now())
+                .setSql("delivered_at_unknown = CASE WHEN delivered_at IS NULL THEN 1 ELSE 0 END"));
+    }
+
+    public void markDeliveredByJobId(String jobId) {
+        if (jobId == null || jobId.trim().isEmpty()) return;
+        LocalDateTime now = LocalDateTime.now();
+        ZhilianJobDataEntity upd = new ZhilianJobDataEntity();
+        upd.setDeliveryStatus("已投递");
+        upd.setDeliveredAt(now);
+        upd.setDeliveredAtUnknown(0);
+        upd.setUpdateTime(now);
+        UpdateWrapper<ZhilianJobDataEntity> uw = new UpdateWrapper<>();
+        uw.eq("job_id", jobId);
+        zhilianJobDataMapper.update(upd, uw);
+    }
+
+    public void markDeliveredByTitleAndCompany(String jobTitle, String companyName) {
+        if (jobTitle == null || companyName == null) return;
+        LocalDateTime now = LocalDateTime.now();
+        ZhilianJobDataEntity upd = new ZhilianJobDataEntity();
+        upd.setDeliveryStatus("已投递");
+        upd.setDeliveredAt(now);
+        upd.setDeliveredAtUnknown(0);
+        upd.setUpdateTime(now);
+        UpdateWrapper<ZhilianJobDataEntity> uw = new UpdateWrapper<>();
+        uw.eq("job_title", jobTitle).eq("company_name", companyName);
+        zhilianJobDataMapper.update(upd, uw);
+    }
+
+    private static String mergeSearchKeywords(String existing, String keyword) {
+        if (keyword == null || keyword.isBlank()) return existing;
+        LinkedHashSet<String> set = new LinkedHashSet<>();
+        if (existing != null && !existing.isBlank()) {
+            for (String part : existing.split("[,，]")) {
+                String clean = part.trim();
+                if (!clean.isEmpty()) set.add(clean);
+            }
+        }
+        set.add(keyword.trim());
+        return String.join(",", set);
+    }
+
+    private static boolean nonBlank(String s) {
+        return s != null && !s.trim().isEmpty();
+    }
+
+    // ==================== 投递分析（Dashboard）与列表（兼容保留） ====================
+
+    /** 薪资解析结果 */
+    public static class SalaryInfo {
+        public Integer minK;      // 最小K（单位：K/月）
+        public Integer maxK;      // 最大K（单位：K/月）
+        public Integer months;    // 月数（默认12）
+        public Double medianK;    // 中位数K
+        public Long annualTotal;  // 年包（单位：元）
+    }
+
+    /** 统一复用 P5 多平台薪资解析器（支持 K / 万 / 千 / 元/月 / 万/年） */
+    public static SalaryInfo parseSalary(String salary) {
+        BossService.SalaryInfo unified = BossService.parseSalary(salary);
+        if (unified == null) return null;
+        SalaryInfo info = new SalaryInfo();
+        info.minK = unified.minK;
+        info.maxK = unified.maxK;
+        info.months = unified.months;
+        info.medianK = unified.medianK;
+        info.annualTotal = unified.annualTotal;
+        return info;
+    }
+
+    /** KPI 指标 */
+    public static class Kpi {
+        public long total;
+        public long delivered;
+        public long pending;
+        public long filtered;
+        public long failed;
+        public Double avgMonthlyK;
+    }
+
+    public static class NameValue { public String name; public long value; public NameValue(){} public NameValue(String n,long v){name=n;value=v;} }
+    public static class BucketValue { public String bucket; public long value; public BucketValue(){} public BucketValue(String b,long v){bucket=b;value=v;} }
+
+    public static class Charts {
+        public List<NameValue> byStatus;
+        public List<NameValue> byCity;
+        public List<NameValue> byCompany;
+        public List<NameValue> byExperience;
+        public List<NameValue> byDegree;
+        public List<BucketValue> salaryBuckets;
+        public List<NameValue> dailyTrend;
+    }
+
+    public static class StatsResponse { public Kpi kpi; public Charts charts; }
+
+    public StatsResponse getZhilianStats(
+            List<String> statuses,
+            String location,
+            String experience,
+            String degree,
+            Double minK,
+            Double maxK,
+            String keyword
+    ) {
+        QueryWrapper<ZhilianJobDataEntity> wrapper = new QueryWrapper<>();
+        if (statuses != null && !statuses.isEmpty()) {
+            wrapper.in("delivery_status", statuses.stream().filter(Objects::nonNull).map(String::trim).collect(Collectors.toSet()));
+        }
+        if (location != null && !location.trim().isEmpty()) wrapper.eq("location", location.trim());
+        if (experience != null && !experience.trim().isEmpty()) wrapper.eq("experience", experience.trim());
+        if (degree != null && !degree.trim().isEmpty()) wrapper.eq("degree", degree.trim());
+        if (keyword != null && !keyword.trim().isEmpty()) {
+            String kw = keyword.trim();
+            wrapper.and(w -> w.like("company_name", kw)
+                    .or().like("job_title", kw));
+        }
+
+        wrapper.orderByDesc("create_time");
+        List<ZhilianJobDataEntity> all = zhilianJobDataMapper.selectList(wrapper);
+
+        List<ZhilianJobDataEntity> filtered = new ArrayList<>();
+        for (ZhilianJobDataEntity e : all) {
+            if (minK == null && maxK == null) {
+                filtered.add(e);
+            } else {
+                SalaryInfo info = parseSalary(e.getSalary());
+                if (info == null || info.medianK == null) continue;
+                boolean ok = true;
+                if (minK != null) ok = ok && (info.medianK >= minK);
+                if (maxK != null) ok = ok && (info.medianK <= maxK);
+                if (ok) filtered.add(e);
+            }
+        }
+
+        Kpi kpi = new Kpi();
+        kpi.total = filtered.size();
+        kpi.delivered = filtered.stream().filter(e -> "已投递".equals(nullSafe(e.getDeliveryStatus()))).count();
+        kpi.pending = filtered.stream().filter(e -> "未投递".equals(nullSafe(e.getDeliveryStatus()))).count();
+        kpi.filtered = filtered.stream().filter(e -> "已过滤".equals(nullSafe(e.getDeliveryStatus()))).count();
+        kpi.failed = filtered.stream().filter(e -> "投递失败".equals(nullSafe(e.getDeliveryStatus()))).count();
+        {
+            List<Double> medians = new ArrayList<>();
+            for (ZhilianJobDataEntity e : filtered) {
+                SalaryInfo info = parseSalary(e.getSalary());
+                if (info == null || info.medianK == null) continue;
+                medians.add(info.medianK);
+            }
+            kpi.avgMonthlyK = medians.isEmpty() ? null : medians.stream().mapToDouble(d -> d).average().orElse(0.0);
+        }
+
+        Charts charts = new Charts();
+        charts.byStatus = new ArrayList<>();
+        charts.byCity = new ArrayList<>();
+        charts.byCompany = new ArrayList<>();
+        charts.byExperience = new ArrayList<>();
+        charts.byDegree = new ArrayList<>();
+        charts.salaryBuckets = new ArrayList<>();
+        charts.dailyTrend = new ArrayList<>();
+
+        Map<String, Long> byStatus = filtered.stream()
+                .collect(Collectors.groupingBy(e -> nullSafe(e.getDeliveryStatus()), Collectors.counting()));
+        byStatus.forEach((k, v) -> charts.byStatus.add(new NameValue(k, v)));
+
+        Map<String, Long> byCity = filtered.stream()
+                .filter(e -> e.getLocation() != null && !e.getLocation().trim().isEmpty())
+                .collect(Collectors.groupingBy(e -> nullSafe(e.getLocation()), Collectors.counting()));
+        byCity.forEach((k, v) -> charts.byCity.add(new NameValue(k, v)));
+
+        Map<String, Long> byCompany = filtered.stream()
+                .filter(e -> e.getCompanyName() != null && !e.getCompanyName().trim().isEmpty())
+                .collect(Collectors.groupingBy(e -> nullSafe(e.getCompanyName()), Collectors.counting()));
+        byCompany.forEach((k, v) -> charts.byCompany.add(new NameValue(k, v)));
+
+        Map<String, Long> byExp = filtered.stream()
+                .filter(e -> e.getExperience() != null && !e.getExperience().trim().isEmpty())
+                .collect(Collectors.groupingBy(e -> nullSafe(e.getExperience()), Collectors.counting()));
+        byExp.forEach((k, v) -> charts.byExperience.add(new NameValue(k, v)));
+
+        Map<String, Long> byDegree = filtered.stream()
+                .filter(e -> e.getDegree() != null && !e.getDegree().trim().isEmpty())
+                .collect(Collectors.groupingBy(e -> nullSafe(e.getDegree()), Collectors.counting()));
+        byDegree.forEach((k, v) -> charts.byDegree.add(new NameValue(k, v)));
+
+        Map<String, Long> byDay = filtered.stream()
+                .filter(e -> e.getCreateTime() != null)
+                .collect(Collectors.groupingBy(e -> e.getCreateTime().toLocalDate().toString(), Collectors.counting()));
+        byDay.entrySet().stream().sorted(Map.Entry.comparingByKey())
+                .forEach(en -> charts.dailyTrend.add(new NameValue(en.getKey(), en.getValue())));
+
+        long b0_10 = 0, b10_15 = 0, b15_20 = 0, b20_top = 0, b_ge_top = 0;
+        double maxMedian = 0.0;
+        List<Double> medians = new ArrayList<>();
+        for (ZhilianJobDataEntity e : filtered) {
+            SalaryInfo info = parseSalary(e.getSalary());
+            if (info == null || info.medianK == null) continue;
+            double m = info.medianK;
+            medians.add(m);
+            if (m > maxMedian) maxMedian = m;
+        }
+        int topEdge = (int) Math.ceil(maxMedian / 5.0) * 5;
+        if (topEdge <= 20) topEdge = 25;
+        for (double m : medians) {
+            if (m < 10) b0_10++;
+            else if (m < 15) b10_15++;
+            else if (m < 20) b15_20++;
+            else if (m < topEdge) b20_top++;
+            else b_ge_top++;
+        }
+        charts.salaryBuckets.add(new BucketValue("0-10K", b0_10));
+        charts.salaryBuckets.add(new BucketValue("10-15K", b10_15));
+        charts.salaryBuckets.add(new BucketValue("15-20K", b15_20));
+        charts.salaryBuckets.add(new BucketValue("20-" + topEdge + "K", b20_top));
+        charts.salaryBuckets.add(new BucketValue(">=" + topEdge + "K", b_ge_top));
+
+        StatsResponse resp = new StatsResponse();
+        resp.kpi = kpi;
+        resp.charts = charts;
+        return resp;
+    }
+
+    public PagedResult listZhilianJobs(
+            List<String> statuses,
+            String location,
+            String experience,
+            String degree,
+            Double minK,
+            Double maxK,
+            String keyword,
+            int page,
+            int size
+    ) {
+        if (page <= 0) page = 1;
+        if (size <= 0) size = 20;
+
+        QueryWrapper<ZhilianJobDataEntity> wrapper = new QueryWrapper<>();
+        if (statuses != null && !statuses.isEmpty()) {
+            wrapper.in("delivery_status", statuses.stream().filter(Objects::nonNull).map(String::trim).collect(Collectors.toSet()));
+        }
+        if (location != null && !location.trim().isEmpty()) wrapper.eq("location", location.trim());
+        if (experience != null && !experience.trim().isEmpty()) wrapper.eq("experience", experience.trim());
+        if (degree != null && !degree.trim().isEmpty()) wrapper.eq("degree", degree.trim());
+
+        if (keyword != null && !keyword.trim().isEmpty()) {
+            String kw = keyword.trim();
+            wrapper.and(w -> w.like("company_name", kw)
+                    .or().like("job_title", kw));
+        }
+
+        wrapper.orderByDesc("create_time");
+        List<ZhilianJobDataEntity> all = zhilianJobDataMapper.selectList(wrapper);
+
+        List<ZhilianJobDataEntity> filtered = new ArrayList<>();
+        for (ZhilianJobDataEntity e : all) {
+            if (minK == null && maxK == null) {
+                filtered.add(e);
+            } else {
+                SalaryInfo info = parseSalary(e.getSalary());
+                if (info == null || info.medianK == null) continue;
+                boolean ok = true;
+                if (minK != null) ok = ok && (info.medianK >= minK);
+                if (maxK != null) ok = ok && (info.medianK <= maxK);
+                if (ok) filtered.add(e);
+            }
+        }
+
+        int total = filtered.size();
+        int from = Math.max(0, (page - 1) * size);
+        int to = Math.min(total, from + size);
+
+        PagedResult pr = new PagedResult();
+        pr.items = filtered.subList(from, to);
+        pr.total = total;
+        pr.page = page;
+        pr.size = size;
+        return pr;
+    }
+
+    public static class PagedResult {
+        public List<ZhilianJobDataEntity> items;
+        public long total;
+        public int page;
+        public int size;
+    }
+
+    private static String nullSafe(String s) {
+        return s == null ? "" : s.trim();
+    }
+}

@@ -1,0 +1,151 @@
+/**
+ * Phase 5：多平台统一工作台元数据与能力清单（Capabilities）。
+ *
+ * 所有平台（Boss / 智联 / 猎聘 / 51job）共用同一套决策工作台组件，
+ * 通过本清单声明品牌色、投递交互模式与字段能力，缺失能力自动优雅降级，
+ * 严禁在 UI 组件中硬编码 if (platform === ...)。
+ */
+
+export type PlatformId = 'boss' | 'zhilian' | 'liepin' | 'job51'
+
+export type PlatformDeliveryMode =
+  | 'CHAT_GREETING'
+  | 'QUICK_CHAT'
+  | 'ONE_CLICK_APPLY'
+  | 'EXTERNAL_LINK_ONLY'
+
+export interface PlatformCapabilities {
+  platform: PlatformId
+  displayName: string
+  shortLabel: string
+  deliveryMode: PlatformDeliveryMode
+  hasHrActiveStatus: boolean
+  hasNativeGeoCoords: boolean
+  supportsDetailFetch: boolean
+  supportsImageResume: boolean
+  supportsAutoDeliver: boolean
+  supportsSingleDeliver: boolean
+  supportsMonitor: boolean
+  scoringEnabled: boolean
+}
+
+export interface PlatformDescriptor extends PlatformCapabilities {
+  routePath: string
+  /** 平台原生任务/配置 API 前缀（如 /api/{apiPrefix}/...，51job 兼容保留为 "51job"） */
+  apiPrefix: string
+  /** 登录态 SSE connected 事件键前缀（如 zhilianLoggedIn / job51LoggedIn） */
+  sseKey: string
+  accentHex: string
+  badgeClassName: string
+  deliverActionLabel: string
+  deliverDoneLabel: string
+  externalLinkFallbackLabel: string
+}
+
+export const PLATFORM_DESCRIPTORS: Record<PlatformId, PlatformDescriptor> = {
+  boss: {
+    platform: 'boss',
+    displayName: 'Boss直聘',
+    shortLabel: 'Boss',
+    routePath: '/boss',
+    apiPrefix: 'boss',
+    sseKey: 'boss',
+    accentHex: '#00BEBD',
+    badgeClassName: 'bg-[#00BEBD]/12 text-[#008e8d] dark:text-[#2dd4bf] border-[#00BEBD]/25',
+    deliveryMode: 'CHAT_GREETING',
+    deliverActionLabel: '打招呼',
+    deliverDoneLabel: '已投递',
+    externalLinkFallbackLabel: '前往 Boss 原页',
+    hasHrActiveStatus: true,
+    hasNativeGeoCoords: true,
+    supportsDetailFetch: true,
+    supportsImageResume: true,
+    supportsAutoDeliver: true,
+    supportsSingleDeliver: true,
+    supportsMonitor: true,
+    scoringEnabled: true,
+  },
+  zhilian: {
+    platform: 'zhilian',
+    displayName: '智联招聘',
+    shortLabel: '智联',
+    routePath: '/zhilian',
+    apiPrefix: 'zhilian',
+    sseKey: 'zhilian',
+    accentHex: '#2563EB',
+    badgeClassName: 'bg-blue-500/12 text-blue-700 dark:text-blue-300 border-blue-500/25',
+    deliveryMode: 'ONE_CLICK_APPLY',
+    deliverActionLabel: '投递简历',
+    deliverDoneLabel: '已投递',
+    externalLinkFallbackLabel: '前往智联投递',
+    hasHrActiveStatus: false,
+    hasNativeGeoCoords: false,
+    supportsDetailFetch: true,
+    supportsImageResume: false,
+    supportsAutoDeliver: true,
+    supportsSingleDeliver: true,
+    supportsMonitor: true,
+    scoringEnabled: true,
+  },
+  liepin: {
+    platform: 'liepin',
+    displayName: '猎聘',
+    shortLabel: '猎聘',
+    routePath: '/liepin',
+    apiPrefix: 'liepin',
+    sseKey: 'liepin',
+    accentHex: '#F97316',
+    badgeClassName: 'bg-orange-500/12 text-orange-700 dark:text-orange-300 border-orange-500/25',
+    deliveryMode: 'QUICK_CHAT',
+    deliverActionLabel: '聊一聊',
+    deliverDoneLabel: '已沟通',
+    externalLinkFallbackLabel: '前往猎聘沟通',
+    hasHrActiveStatus: false,
+    hasNativeGeoCoords: false,
+    supportsDetailFetch: true,
+    supportsImageResume: false,
+    supportsAutoDeliver: true,
+    supportsSingleDeliver: true,
+    supportsMonitor: true,
+    scoringEnabled: true,
+  },
+  job51: {
+    platform: 'job51',
+    displayName: '51job',
+    shortLabel: '51job',
+    routePath: '/51job',
+    apiPrefix: '51job',
+    sseKey: 'job51',
+    accentHex: '#EA580C',
+    badgeClassName: 'bg-amber-500/12 text-amber-800 dark:text-amber-300 border-amber-500/25',
+    deliveryMode: 'ONE_CLICK_APPLY',
+    deliverActionLabel: '申请职位',
+    deliverDoneLabel: '已投递',
+    externalLinkFallbackLabel: '前往 51job 投递',
+    hasHrActiveStatus: false,
+    hasNativeGeoCoords: false,
+    supportsDetailFetch: true,
+    supportsImageResume: false,
+    supportsAutoDeliver: true,
+    supportsSingleDeliver: true,
+    supportsMonitor: true,
+    scoringEnabled: true,
+  },
+}
+
+export function normalizePlatformId(platform?: string | null): PlatformId {
+  const raw = (platform || 'boss').trim().toLowerCase()
+  if (raw === '51job' || raw === 'job51') return 'job51'
+  if (raw === 'zhilian') return 'zhilian'
+  if (raw === 'liepin') return 'liepin'
+  return 'boss'
+}
+
+export function getPlatformDescriptor(platform?: string | null): PlatformDescriptor {
+  return PLATFORM_DESCRIPTORS[normalizePlatformId(platform)]
+}
+
+export function scoringPlatformPath(platform: PlatformId, subPath: string): string {
+  const cleanSub = subPath.startsWith('/') ? subPath : `/${subPath}`
+  return `/api/scoring/${platform}${cleanSub}`
+}

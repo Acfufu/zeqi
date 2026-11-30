@@ -1,0 +1,284 @@
+package com.zeqi.application.scoring;
+
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
+import com.zeqi.application.entity.Job51Entity;
+import com.zeqi.application.mapper.Job51Mapper;
+import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.platform.Job51PlatformJobAdapter;
+import com.zeqi.application.scoring.service.JobChangeLogService;
+import com.zeqi.application.scoring.service.PreScreenScoringService;
+import com.zeqi.application.scoring.service.ScoringSchemaInitializer;
+import com.zeqi.application.service.Job51Service;
+import com.zeqi.worker.job51.Job51;
+import com.zeqi.worker.job51.Job51Config;
+import org.apache.ibatis.mapping.Environment;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.mybatis.spring.SqlSessionTemplate;
+import org.mybatis.spring.transaction.SpringManagedTransactionFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.sqlite.SQLiteDataSource;
+
+import java.nio.file.Path;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.List;
+import java.util.Set;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * Phase 5-B3（51job 统一工作台、富字段 JSON 解析、持久化跨重启预算、历史同步隔离、异动与 10 维初筛）端到端单元测试。
+ */
+class Job51WorkbenchP5B3Test {
+
+    @TempDir
+    Path tempDir;
+
+    private SQLiteDataSource dataSource;
+    private JdbcTemplate jdbc;
+    private SqlSessionTemplate sql;
+
+    @BeforeEach
+    void initDb() {
+        dataSource = new SQLiteDataSource();
+        dataSource.setUrl("jdbc:sqlite:" + tempDir.resolve("job51_p5b3.db").toAbsolutePath());
+        MybatisConfiguration configuration = new MybatisConfiguration(
+                new Environment("test", new SpringManagedTransactionFactory(), dataSource));
+        configuration.addMapper(Job51Mapper.class);
+        sql = new SqlSessionTemplate(new MybatisSqlSessionFactoryBuilder().build(configuration));
+        jdbc = new JdbcTemplate(dataSource);
+        service().ensureJob51DataTable();
+        migrate();
+    }
+
+    @Test
+    void parseSearchApiJsonExtractsRichMetadataLabelsGeoAndNormalizesLink() {
+        String sampleJson = """
+                {
+                  "status": "1",
+                  "resultbody": {
+                    "job": {
+                      "items": [
+                        {
+                          "jobId": "159876543",
+                          "jobName": "高级 Java 后端开发工程师",
+                          "jobHref": "//jobs.51job.com/shanghai-pdxq/159876543.html",
+                          "provideSalaryString": "2-3万/月",
+                          "jobAreaString": "上海-浦东新区",
+                          "jobAreaLevelDetail": {
+                            "districtString": "浦东新区",
+                            "landMarkString": "张江高科"
+                          },
+                          "degreeString": "本科",
+                          "workYearString": "3-5年",
+                          "issueDateString": "2026-11-27 09:00:00",
+                          "ctmId": "889911",
+                          "fullCompanyName": "云帆数科有限公司",
+                          "industryType1Str": "计算机软件",
+                          "companySizeString": "150-500人",
+                          "companyTypeString": "民营公司",
+                          "hrUid": "HR7766",
+                          "hrName": "周女士",
+                          "hrPosition": "资深招聘专员",
+                          "jobTags": ["五险一金", "周末双休", "Java", "Spring Boot"],
+                          "lon": "121.5921",
+                          "lat": "31.2045"
+                        }
+                      ]
+                    }
+                  }
+                }
+                """;
+
+        List<Job51Entity> parsed = Job51.parseSearchApiJson(sampleJson);
+        assertEquals(1, parsed.size());
+        Job51Entity job = parsed.get(0);
+        assertEquals(159876543L, job.getJobId());
+        assertEquals("高级 Java 后端开发工程师", job.getJobTitle());
+        assertEquals("https://jobs.51job.com/shanghai-pdxq/159876543.html", job.getJobLink());
+        assertEquals("2-3万/月", job.getJobSalaryText());
+        assertEquals("上海-浦东新区", job.getJobArea());
+        assertEquals("浦东新区", job.getBusinessDistrict());
+        assertEquals("本科", job.getJobEduReq());
+        assertEquals("3-5年", job.getJobExpReq());
+        assertEquals("云帆数科有限公司", job.getCompName());
+        assertEquals("计算机软件", job.getCompIndustry());
+        assertEquals("150-500人", job.getCompScale());
+        assertEquals("民营公司", job.getFinancingStage());
+        assertEquals("周女士", job.getHrName());
+        assertEquals("资深招聘专员", job.getHrTitle());
+        assertEquals(121.5921, job.getLongitude(), 0.0001);
+        assertEquals(31.2045, job.getLatitude(), 0.0001);
+        assertEquals("PLATFORM_API", job.getGeoSource());
+        assertNotNull(job.getJobLabels());
+        assertTrue(job.getJobLabels().startsWith("["));
+        List<String> labels = PreScreenScoringService.parseStringList(job.getJobLabels());
+        assertTrue(labels.contains("Java"));
+        assertTrue(labels.contains("周末双休"));
+    }
+
+    @Test
+    void capabilitiesAndConfigDefaultsEnforceCollectOnlyDualGuard() {
+        Job51PlatformJobAdapter adapter = new Job51PlatformJobAdapter(null, null);
+        var cap = adapter.capabilities();
+        assertEquals(ScoringModels.PLATFORM_JOB51, cap.getPlatform());
+        assertEquals("ONE_CLICK_APPLY", cap.getDeliveryMode());
+        assertTrue(cap.isScoringEnabled());
+        assertTrue(cap.isSupportsMonitor());
+        assertTrue(cap.isSupportsSingleDeliver());
+        assertTrue(cap.isSupportsDetailFetch());
+        assertFalse(cap.isSupportsImageResume());
+
+        Job51Config cfg = new Job51Config();
+        assertEquals(Boolean.FALSE, cfg.getAutoDeliver(), "51job 默认必须为纯采集模式");
+        assertEquals(Boolean.FALSE, cfg.getMonitorEnabled());
+        assertEquals(30, cfg.getDailyDeliverLimit());
+
+        cfg.setAutoDeliver(Boolean.TRUE);
+        assertFalse(Job51.resolveEffectiveAutoDeliver(cfg, Boolean.FALSE));
+        assertTrue(Job51.resolveEffectiveAutoDeliver(cfg, Boolean.TRUE));
+        assertTrue(Job51.resolveEffectiveAutoDeliver(cfg, null));
+
+        cfg.setAutoDeliver(Boolean.FALSE);
+        assertFalse(Job51.resolveEffectiveAutoDeliver(cfg, Boolean.TRUE));
+    }
+
+    @Test
+    void persistentAttemptBudgetAndHistorySyncSurviveRestartsAndMigrations() {
+        String ts = LocalDate.now().atTime(8, 30).toString();
+        for (int id = 1; id < 30; id++) {
+            jdbc.update("INSERT INTO job51_data (job_id, delivered, update_time) VALUES (?, 1, ?)", id, ts);
+        }
+        migrate();
+
+        // 已有 29 次历史当日已投递，跨实例预占第 30 次后拒绝第 31 次（即使回执待核对未标已投）
+        assertEquals(29, service().countTodayDeliverAttempts());
+        assertTrue(service().reserveDeliverAttempt(30));
+        assertFalse(service().reserveDeliverAttempt(30));
+        assertEquals(30, service().countTodayDeliverAttempts());
+        assertEquals(29, service().countTodayDeliveredJobs());
+
+        // 同一岗位详情补抓跨重启连续尝试 3 次，准确计 3 次
+        jdbc.update("INSERT INTO job51_data (job_id, last_detail_fetched_at) VALUES (9001, ?)", ts);
+        assertTrue(service().reserveDetailAttempt(3));
+        service().touchDetailAttempted(9001L);
+        assertTrue(service().reserveDetailAttempt(3));
+        assertFalse(service().reserveDetailAttempt(3));
+        assertEquals(3, service().countTodayDetailFetches());
+
+        // 同步官网历史「已申请」：标记 delivered_at_unknown=1，重启反复迁移不伪造今天 delivered_at
+        jdbc.update("INSERT INTO job51_data (job_id, job_title) VALUES (9002, '测试岗')");
+        service().syncAlreadyDelivered(9002L);
+        migrate();
+        migrate();
+        Job51Entity synced = service().getJob51ById(9002L);
+        assertEquals(1, synced.getDelivered());
+        assertEquals("已投递", synced.getDeliveryStatus());
+        assertEquals(1, synced.getDeliveredAtUnknown());
+        assertNull(synced.getDeliveredAt());
+        assertEquals(29, service().countTodayDeliveredJobs());
+    }
+
+    @Test
+    void upsertChangeDetectionAndPreScreenScoringWorkEndToEnd() {
+        JobChangeLogService changeLogService = new JobChangeLogService(dataSource);
+
+        Job51Entity v1 = new Job51Entity();
+        v1.setJobId(88001L);
+        v1.setJobTitle("Java 架构师");
+        v1.setCompName("云帆数科");
+        v1.setJobSalaryText("1.8-2.5万/月");
+        v1.setJobArea("上海-浦东新区");
+        v1.setBusinessDistrict("浦东新区");
+        v1.setJobExpReq("3-5年");
+        v1.setJobEduReq("本科");
+
+        Job51Entity v2 = new Job51Entity();
+        v2.setJobId(88001L);
+        v2.setJobTitle("Java 架构师");
+        v2.setCompName("云帆数科");
+        v2.setJobSalaryText("2.5-3.5万/月");
+        v2.setJobArea("上海-浦东新区");
+        v2.setBusinessDistrict("浦东新区");
+        v2.setJobExpReq("3-5年");
+        v2.setJobEduReq("本科");
+        v2.setCompIndustry("计算机软件");
+        v2.setCompScale("150-500人");
+        v2.setFinancingStage("民营公司");
+        v2.setJobDescription("负责 Java / Spring Boot 核心高并发平台研发");
+        v2.setJobLabels("[\"Java\",\"Spring Boot\",\"周末双休\"]");
+
+        Job51Service svc = service();
+        var r1 = svc.upsertObservedJob(v1, "Java", false);
+        assertTrue(r1.isNew());
+        assertNull(r1.entity().getLastDetailFetchedAt(), "列表摘要入库不得占用详情预算");
+
+        var changes = changeLogService.detectAndRecordChanges(
+                ScoringModels.PLATFORM_JOB51,
+                Job51PlatformJobAdapter.toCanonical(v1).toScoringView(),
+                Job51PlatformJobAdapter.toCanonical(v2).toScoringView(),
+                LocalDateTime.now()
+        );
+        assertFalse(changes.isEmpty());
+        assertEquals(ScoringModels.PLATFORM_JOB51, changes.get(0).getPlatform());
+        assertEquals(JobChangeLogService.TYPE_SALARY_UP, changes.get(0).getChangeType());
+        assertTrue(changeLogService.loadRecentChangesFeed(ScoringModels.PLATFORM_LIEPIN, 7, 10).isEmpty());
+
+        Job51Service.SalaryInfo sal = Job51Service.parseSalary("2.5-3.5万/月");
+        assertNotNull(sal);
+        assertEquals(25, sal.minK);
+        assertEquals(35, sal.maxK);
+
+        ScoringModels.PreferenceProfileDto profile = ScoringModels.PreferenceProfileDto.builder()
+                .homeCity("上海")
+                .preferredDistricts(List.of("浦东新区"))
+                .targetRoles(List.of("Java", "架构师"))
+                .coreSkills(List.of("Java", "Spring Boot"))
+                .expectedSalaryMinK(25)
+                .expectedSalaryMaxK(35)
+                .hardFloorSalaryK(18)
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .hardVetoRules(ScoringModels.HardVetoRules.builder().build())
+                .build();
+
+        PreScreenScoringService scoringService = new PreScreenScoringService(null, null);
+        var eval = scoringService.evaluateSingleJob(
+                ScoringModels.PLATFORM_JOB51,
+                Job51PlatformJobAdapter.toCanonical(v2).toScoringView(),
+                profile,
+                Set.of(), Set.of(), Set.of(), null, List.of(), LocalDateTime.now()
+        );
+        assertNotNull(eval);
+        assertEquals(ScoringModels.PLATFORM_JOB51, eval.getPlatform());
+        assertTrue(eval.getTotalScore() >= 70.0, "匹配良好的 51job 岗位应得到高规则分，实际=" + eval.getTotalScore());
+    }
+
+    @Test
+    void rescanLegacyJobPreservesOriginalCreateTimeAsFirstSeenAt() {
+        String thirtyDaysAgo = LocalDateTime.now().minusDays(30).withNano(0).toString();
+        jdbc.update("INSERT INTO job51_data (job_id, job_title, comp_name, create_time, first_seen_at) VALUES (?, ?, ?, ?, NULL)",
+                77001L, "遗留老岗", "老公司", thirtyDaysAgo);
+
+        Job51Entity rescanned = new Job51Entity();
+        rescanned.setJobId(77001L);
+        rescanned.setJobTitle("遗留老岗");
+        rescanned.setCompName("老公司");
+        service().upsertObservedJob(rescanned, "Java", false);
+
+        Job51Entity updated = service().getJob51ById(77001L);
+        assertNotNull(updated.getFirstSeenAt());
+        assertTrue(updated.getFirstSeenAt().isBefore(LocalDateTime.now().minusDays(25)),
+                "复扫旧岗补齐 first_seen_at 时必须沿用原 create_time，不得重置为今天: " + updated.getFirstSeenAt());
+    }
+
+    private void migrate() {
+        new ScoringSchemaInitializer(dataSource).ensureSchema();
+    }
+
+    private Job51Service service() {
+        return new Job51Service(null, null, sql.getMapper(Job51Mapper.class), dataSource);
+    }
+}

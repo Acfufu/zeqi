@@ -1,0 +1,978 @@
+package com.zeqi.application.notification.service;
+
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.zeqi.application.entity.BossJobDataEntity;
+import com.zeqi.application.notification.channel.EmailSmtpChannelSender;
+import com.zeqi.application.notification.dto.NotificationModels;
+import com.zeqi.application.notification.dto.NotificationModels.*;
+import com.zeqi.application.scoring.dto.JobTrackModels;
+import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.dto.ScoringModels.JobChangeItemDto;
+import com.zeqi.application.scoring.entity.JobEvaluationEntity;
+import com.zeqi.application.scoring.entity.JobTrackEntity;
+import com.zeqi.application.scoring.mapper.JobEvaluationMapper;
+import com.zeqi.application.scoring.platform.CanonicalJob;
+import com.zeqi.application.scoring.platform.PlatformJobAdapter;
+import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
+import com.zeqi.application.scoring.service.BossRecommendationService;
+import com.zeqi.application.scoring.service.JobChangeLogService;
+import com.zeqi.application.scoring.service.JobTrackService;
+import com.zeqi.application.service.BossService;
+import com.zeqi.worker.scheduler.BossMonitorScheduler;
+import com.zeqi.worker.scheduler.Job51MonitorScheduler;
+import com.zeqi.worker.scheduler.LiepinMonitorScheduler;
+import com.zeqi.worker.scheduler.ZhilianMonitorScheduler;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Service;
+
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Predicate;
+import java.util.stream.Stream;
+
+/**
+ * M2-B 双节奏推送与心态守护引擎：
+ * 1. 高分即时推送（覆盖 Boss / 智联 / 猎聘 / 51job 全部 4 平台 + 可选 AI 深度研判升档补推，强制去重、防轰炸、排除红线、遵守免打扰）；
+ * 2. 平台异常告警（4 平台登录态过期 / 触发滑块验证统一推送，带持久化冷却防刷屏）；
+ * 3. 每日定时简报（1~2 个时间点跨 4 平台汇总：今日新增优质岗 Top N + 涨薪/放宽门槛异动 + 平台健康巡检，支持无内容静默跳过与在岗隐身脱敏）。
+ */
+@Slf4j
+@Service
+public class NotificationRhythmService {
+
+    private static final DateTimeFormatter TS_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+    private static final DateTimeFormatter FULL_TS_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private static final Set<String> DIGEST_HIGH_VALUE_CHANGES = Set.of(
+            JobChangeLogService.TYPE_SALARY_UP,
+            JobChangeLogService.TYPE_REQ_RELAXED,
+            JobChangeLogService.TYPE_REOPENED
+    );
+    private static final List<String> INSTANT_EVENT_TYPES = List.of(
+            NotificationModels.EVENT_HIGH_SCORE_JOB, NotificationModels.EVENT_AI_UPGRADE_JOB
+    );
+
+    private final NotificationDispatchService dispatchService;
+    private final PlatformJobAdapterRegistry adapterRegistry;
+    private final JobEvaluationMapper evaluationMapper;
+    private final JobChangeLogService jobChangeLogService;
+    private final JobTrackService jobTrackService;
+    private final AtomicBoolean digestInFlight = new AtomicBoolean();
+    private final Set<String> alertsInFlight = ConcurrentHashMap.newKeySet();
+
+    @Autowired(required = false)
+    private ObjectProvider<BossMonitorScheduler> bossSchedulerProvider;
+    @Autowired(required = false)
+    private ObjectProvider<ZhilianMonitorScheduler> zhilianSchedulerProvider;
+    @Autowired(required = false)
+    private ObjectProvider<LiepinMonitorScheduler> liepinSchedulerProvider;
+    @Autowired(required = false)
+    private ObjectProvider<Job51MonitorScheduler> job51SchedulerProvider;
+
+    @Autowired
+    public NotificationRhythmService(
+            NotificationDispatchService dispatchService,
+            @Autowired(required = false) PlatformJobAdapterRegistry adapterRegistry,
+            @Autowired(required = false) JobEvaluationMapper evaluationMapper,
+            @Autowired(required = false) JobChangeLogService jobChangeLogService,
+            @Autowired(required = false) JobTrackService jobTrackService
+    ) {
+        this.dispatchService = dispatchService;
+        this.adapterRegistry = adapterRegistry;
+        this.evaluationMapper = evaluationMapper;
+        this.jobChangeLogService = jobChangeLogService;
+        this.jobTrackService = jobTrackService;
+    }
+
+    // ==================== 节奏 1：高分新岗即时推送（全 4 平台） ====================
+
+    public void onPlatformScanCompletedAsync(String platform, Map<Long, List<Long>> newJobIdsByTrack, List<Long> fallbackNewJobIds) {
+        if ((newJobIdsByTrack == null || newJobIdsByTrack.isEmpty())
+                && (fallbackNewJobIds == null || fallbackNewJobIds.isEmpty())) {
+            return;
+        }
+        Map<Long, List<Long>> safeByTrack = newJobIdsByTrack != null ? new LinkedHashMap<>(newJobIdsByTrack) : Map.of();
+        List<Long> safeFallback = fallbackNewJobIds != null ? new ArrayList<>(fallbackNewJobIds) : List.of();
+        CompletableFuture.runAsync(() -> {
+            try {
+                evaluateAndPushNewJobs(platform, safeByTrack, safeFallback, LocalDateTime.now());
+            } catch (Exception e) {
+                log.warn("扫描后评估高分即时推送异常 (platform={}): {}", platform, e.getMessage());
+            }
+        });
+    }
+
+    public synchronized DispatchSummary evaluateAndPushNewJobs(
+            String platform,
+            Map<Long, List<Long>> newJobIdsByTrack,
+            List<Long> fallbackNewJobIds,
+            LocalDateTime now
+    ) {
+        NotificationPolicyDto policy = dispatchService.getPolicy();
+        if (!policy.isEnabled() || !policy.isInstantEnabled()) {
+            return DispatchSummary.builder().skipped(true).message("高分即时推送未开启").outcomes(List.of()).build();
+        }
+        if (!dispatchService.hasEnabledChannelForScope(NotificationModels.SCOPE_INSTANT_HIGH_SCORE)) {
+            return DispatchSummary.builder().skipped(true).message("未配置订阅即时推送的通道").outcomes(List.of()).build();
+        }
+        if (isWithinQuietHours(policy, now.toLocalTime())) {
+            log.debug("当前处于免打扰时段（{}-{}），高分新岗将自动沉淀进下次每日简报", policy.getQuietHoursStart(), policy.getQuietHoursEnd());
+            return DispatchSummary.builder().skipped(true).message("免打扰时段，已转入每日简报").outcomes(List.of()).build();
+        }
+        int todayBatches = dispatchService.countSentBatchesToday(INSTANT_EVENT_TYPES, now.toLocalDate());
+        if (todayBatches >= policy.getInstantDailyMaxBatches()) {
+            return DispatchSummary.builder().skipped(true).message("已达今日即时推送上限，后续好岗转入简报").outcomes(List.of()).build();
+        }
+
+        String normPlatform = ScoringModels.normalizePlatform(platform);
+        Predicate<BossJobDataEntity> blacklisted = loadBlacklist(normPlatform);
+        Map<Long, List<Long>> scoped = new LinkedHashMap<>();
+        if (newJobIdsByTrack != null && !newJobIdsByTrack.isEmpty()) {
+            scoped.putAll(newJobIdsByTrack);
+        } else if (fallbackNewJobIds != null && !fallbackNewJobIds.isEmpty()) {
+            long defaultTrack = resolveDefaultTrackId();
+            scoped.put(defaultTrack, fallbackNewJobIds);
+        }
+        if (scoped.isEmpty()) {
+            return DispatchSummary.builder().skipped(true).message("本轮无新增岗位").outcomes(List.of()).build();
+        }
+
+        Map<Long, String> trackNames = loadTrackNameMap();
+        Map<String, QualifiedPushCandidate> candidates = new LinkedHashMap<>();
+
+        for (var entry : scoped.entrySet()) {
+            long trackId = entry.getKey() != null && entry.getKey() > 0 ? entry.getKey() : resolveDefaultTrackId();
+            List<Long> ids = entry.getValue();
+            if (ids == null || ids.isEmpty()) continue;
+
+            for (Long jobId : new LinkedHashSet<>(ids)) {
+                BossJobDataEntity job = loadJobView(normPlatform, jobId);
+                if (!isEligibleActiveJob(job) || blacklisted.test(job)) continue;
+                String jobKey = BossService.buildBossJobKey(job);
+                if (jobKey.isBlank()) continue;
+
+                JobEvaluationEntity eval = findBestEvaluation(normPlatform, jobKey, trackId, policy.isInstantExcludeVeto());
+                if (!meetsInstantThreshold(eval, policy)) continue;
+
+                if (dispatchService.hasSentInstantJob(normPlatform, jobKey)) continue;
+                var candidate = new QualifiedPushCandidate(trackNames.getOrDefault(trackId, "默认方向"), job, eval);
+                candidates.merge(jobKey, candidate,
+                        (a, b) -> compareEvaluations(b.eval(), a.eval()) > 0 ? b : a);
+            }
+        }
+
+        if (candidates.isEmpty()) {
+            return DispatchSummary.builder().skipped(true).message("本轮新岗未命中即时推送阈值").outcomes(List.of()).build();
+        }
+
+        List<QualifiedPushCandidate> hits = new ArrayList<>(candidates.values());
+        hits.sort((a, b) -> compareEvaluations(b.eval(), a.eval()));
+
+        int totalMatched = hits.size();
+        List<QualifiedPushCandidate> topHits = hits.size() > policy.getInstantMaxPerScan()
+                ? hits.subList(0, policy.getInstantMaxPerScan())
+                : hits;
+
+        NotificationMessage msg = buildInstantBatchMessage(normPlatform, topHits, totalMatched, now);
+        DispatchSummary summary = dispatchService.dispatch(msg);
+        if (summary.getSentChannels() > 0) {
+            for (QualifiedPushCandidate c : topHits) {
+                dispatchService.recordJobDedupMarker(NotificationDispatchService.instantJobDedupKey(
+                        normPlatform, BossService.buildBossJobKey(c.job())));
+            }
+        }
+        return summary;
+    }
+
+    // ==================== 节奏 1B：AI 深度研判升档补推 ====================
+
+    public void onAiDeepEvaluationCompletedAsync(String platform, BossJobDataEntity job, JobEvaluationEntity eval, long trackId) {
+        if (job == null || eval == null) return;
+        CompletableFuture.runAsync(() -> {
+            try {
+                evaluateAndPushAiUpgrade(platform, job, eval, trackId, LocalDateTime.now());
+            } catch (Exception e) {
+                log.warn("AI 研判后高分即时推送异常: {}", e.getMessage());
+            }
+        });
+    }
+
+    public synchronized DispatchSummary evaluateAndPushAiUpgrade(
+            String platform,
+            BossJobDataEntity job,
+            JobEvaluationEntity eval,
+            long trackId,
+            LocalDateTime now
+    ) {
+        NotificationPolicyDto policy = dispatchService.getPolicy();
+        if (!policy.isEnabled() || !policy.isInstantEnabled() || !policy.isInstantIncludeAiUpgrade()) {
+            return DispatchSummary.builder().skipped(true).message("AI 研判升档推送未开启").outcomes(List.of()).build();
+        }
+        if (!dispatchService.hasEnabledChannelForScope(NotificationModels.SCOPE_INSTANT_HIGH_SCORE)) {
+            return DispatchSummary.builder().skipped(true).message("未配置订阅即时推送的通道").outcomes(List.of()).build();
+        }
+        if (isWithinQuietHours(policy, now.toLocalTime())) {
+            return DispatchSummary.builder().skipped(true).message("免打扰时段").outcomes(List.of()).build();
+        }
+        if (!isEligibleActiveJob(job) || !meetsInstantThreshold(eval, policy)) {
+            return DispatchSummary.builder().skipped(true).message("未达到高分即时阈值").outcomes(List.of()).build();
+        }
+        int todayBatches = dispatchService.countSentBatchesToday(INSTANT_EVENT_TYPES, now.toLocalDate());
+        if (todayBatches >= policy.getInstantDailyMaxBatches()) {
+            return DispatchSummary.builder().skipped(true).message("已达今日即时推送上限").outcomes(List.of()).build();
+        }
+
+        String normPlatform = ScoringModels.normalizePlatform(platform);
+        if (loadBlacklist(normPlatform).test(job)) {
+            return DispatchSummary.builder().skipped(true).message("岗位命中当前黑名单").outcomes(List.of()).build();
+        }
+        String jobKey = BossService.buildBossJobKey(job);
+        long effTrack = trackId > 0 ? trackId : resolveDefaultTrackId();
+        JobEvaluationEntity preScreen = loadTrackEvaluations(normPlatform, jobKey, effTrack).stream()
+                .filter(row -> ScoringModels.STAGE_PRE_SCREEN.equals(row.getEvalStage()))
+                .findFirst().orElse(null);
+        if (preScreen == null) {
+            return DispatchSummary.builder().skipped(true).message("当前方向尚无初筛结果").outcomes(List.of()).build();
+        }
+        if (policy.isInstantExcludeVeto() && isVetoed(preScreen)) {
+            return DispatchSummary.builder().skipped(true).message("岗位命中当前评分红线").outcomes(List.of()).build();
+        }
+        if (meetsInstantThreshold(preScreen, policy)) {
+            return DispatchSummary.builder().skipped(true).message("当前方向初筛已达推送阈值").outcomes(List.of()).build();
+        }
+        if (dispatchService.hasSentInstantJob(normPlatform, jobKey)) {
+            return DispatchSummary.builder().skipped(true).message("该岗位已推送过即时提醒").outcomes(List.of()).build();
+        }
+
+        String trackName = loadTrackNameMap().getOrDefault(effTrack, "默认方向");
+        String pLabel = ScoringModels.platformLabel(normPlatform);
+        String scoreText = eval.getTotalScore() != null ? String.format("%.1f分", eval.getTotalScore()) : "-";
+        String grade = safe(eval.getGrade());
+
+        String title = String.format("AI 深度研判命中 %s 级：%s（%s）", grade, safe(job.getJobName()), safe(job.getSalary()));
+        StringBuilder md = new StringBuilder();
+        md.append("## ✨ AI 深度研判推荐 · ").append(grade).append("级 (").append(scoreText).append(")\n");
+        md.append("> 平台：").append(pLabel).append(" · 方向：").append(trackName)
+                .append(" · 时间：").append(now.format(TS_FMT)).append("\n\n");
+        String jobLink = formatJobLink(job);
+        md.append("**").append(jobLink).append("** `").append(safe(job.getSalary())).append("`\n");
+        md.append("> ").append(safe(job.getCompanyName()));
+        if (notBlank(job.getLocation())) md.append(" · ").append(job.getLocation().trim());
+        if (notBlank(job.getHrActiveStatus())) md.append(" | HR: ").append(job.getHrActiveStatus().trim());
+        md.append("\n");
+        if (notBlank(eval.getQuadrantLabel())) {
+            md.append("\n**综合象限**：").append(eval.getQuadrantLabel().trim()).append("\n");
+        }
+        String firstReason = extractFirstReason(eval.getRecommendReasonsJson());
+        if (notBlank(firstReason)) {
+            md.append("\n**核心亮点**：").append(truncate(firstReason, 220));
+        }
+
+        String stealthTitle = "ZeQi · 深度分析发现 1 条高匹配线索";
+        String stealthMd = "## ZeQi 深度研判提醒\n"
+                + "> 时间：" + now.format(TS_FMT) + " · 评级：" + grade + "级 (" + scoreText + ")\n\n"
+                + "方向「" + trackName + "」下有 1 条新完成深度背调的高分机会（" + maskIndustryLabel(job.getIndustry()) + "），已满足你的设定标准，请打开本机择栖查看详情。";
+
+        NotificationMessage msg = NotificationMessage.builder()
+                .eventType(NotificationModels.EVENT_AI_UPGRADE_JOB)
+                .eventScope(NotificationModels.SCOPE_INSTANT_HIGH_SCORE)
+                .dedupKey(NotificationDispatchService.instantJobDedupKey(normPlatform, jobKey))
+                .title(title)
+                .stealthTitle(stealthTitle)
+                .markdown(md.toString())
+                .stealthMarkdown(stealthMd)
+                .html(EmailSmtpChannelSender.renderSimpleEmailHtml(title, md.toString()))
+                .stealthHtml(EmailSmtpChannelSender.renderSimpleEmailHtml(stealthTitle, stealthMd))
+                .linkUrl(job.getJobUrl())
+                .groupTag("择栖AI高分")
+                .build();
+
+        return dispatchService.dispatch(msg);
+    }
+
+    // ==================== 异常告警（全 4 平台统一冷却） ====================
+
+    public void onPlatformAlertAsync(String platform, String eventType, String detail) {
+        CompletableFuture.runAsync(() -> {
+            try {
+                sendPlatformAlert(platform, eventType, detail, LocalDateTime.now());
+            } catch (Exception e) {
+                log.warn("发送平台异常告警失败 (platform={}, event={}): {}", platform, eventType, e.getMessage());
+            }
+        });
+    }
+
+    public DispatchSummary sendPlatformAlert(String platform, String eventType, String detail, LocalDateTime now) {
+        NotificationPolicyDto policy = dispatchService.getPolicy();
+        if (!policy.isEnabled() || !policy.isAlertEnabled()) {
+            return DispatchSummary.builder().skipped(true).message("平台异常告警未开启").outcomes(List.of()).build();
+        }
+        if (!dispatchService.hasEnabledChannelForScope(NotificationModels.SCOPE_SYSTEM_ALERT)) {
+            return DispatchSummary.builder().skipped(true).message("未配置订阅告警的通道").outcomes(List.of()).build();
+        }
+        if (isWithinQuietHours(policy, now.toLocalTime())) {
+            return DispatchSummary.builder().skipped(true).message("免打扰时段，将在下次简报汇总提示").outcomes(List.of()).build();
+        }
+
+        String normPlatform = ScoringModels.normalizePlatform(platform);
+        String normEvent = NotificationModels.EVENT_SECURITY_VERIFY.equals(eventType)
+                ? NotificationModels.EVENT_SECURITY_VERIFY
+                : NotificationModels.EVENT_LOGIN_EXPIRED;
+        String dedupKey = "ALERT:" + normEvent + ":" + normPlatform;
+        if (!alertsInFlight.add(dedupKey)) {
+            return DispatchSummary.builder().skipped(true).message("相同告警正在发送").outcomes(List.of()).build();
+        }
+        try {
+            if (dispatchService.hasSentRecentDedupKey(dedupKey, policy.getAlertCooldownMinutes())) {
+                return DispatchSummary.builder().skipped(true).message("告警冷却中，跳过重复提醒").outcomes(List.of()).build();
+            }
+            return dispatchService.dispatch(buildPlatformAlert(normPlatform, normEvent, dedupKey, detail, now));
+        } finally {
+            alertsInFlight.remove(dedupKey);
+        }
+    }
+
+    private static NotificationMessage buildPlatformAlert(
+            String normPlatform, String normEvent, String dedupKey, String detail, LocalDateTime now
+    ) {
+        String pLabel = ScoringModels.platformLabel(normPlatform);
+        boolean isRisk = NotificationModels.EVENT_SECURITY_VERIFY.equals(normEvent);
+        boolean isBoss = ScoringModels.PLATFORM_BOSS.equals(normPlatform);
+        String title = isRisk
+                ? ("⚠️ " + pLabel + (isBoss ? " 触发安全验证" : " 触发安全验证或登录过期，定时监控已暂停"))
+                : ("⚠️ " + pLabel + " 登录状态已失效");
+        String bodyDetail = notBlank(detail) ? detail.trim()
+                : (isRisk ? "请在本机受控浏览器中完成安全验证后，在择栖点击「立即恢复快扫」。"
+                : "定时监控暂时无法继续采集，请打开本机择栖重新扫码登录。");
+        String md = "## " + title + "\n"
+                + "> 时间：" + now.format(FULL_TS_FMT) + "\n"
+                + "> 说明：" + bodyDetail;
+
+        String stealthTitle = "ZeQi · 数据源状态提醒";
+        String stealthMd = "## ZeQi 数据源连接提醒\n"
+                + "> 时间：" + now.format(FULL_TS_FMT) + "\n"
+                + "> 说明：有 1 个监控任务需要人工确认状态，请稍后回到本机查看。";
+
+        return NotificationMessage.builder()
+                .eventType(normEvent)
+                .eventScope(NotificationModels.SCOPE_SYSTEM_ALERT)
+                .dedupKey(dedupKey)
+                .title(title)
+                .stealthTitle(stealthTitle)
+                .markdown(md)
+                .stealthMarkdown(stealthMd)
+                .html(EmailSmtpChannelSender.renderSimpleEmailHtml(title, md))
+                .stealthHtml(EmailSmtpChannelSender.renderSimpleEmailHtml(stealthTitle, stealthMd))
+                .groupTag("择栖告警")
+                .build();
+
+    }
+
+    // ==================== 节奏 2：每日定时简报 ====================
+
+    @Scheduled(fixedDelay = 30_000, initialDelay = 45_000)
+    public void tickDailyDigest() {
+        NotificationPolicyDto policy = dispatchService.getPolicy();
+        if (!policy.isEnabled() || !policy.isDigestEnabled()
+                || dueDigestSlots(LocalDateTime.now(), policy).isEmpty()
+                || !digestInFlight.compareAndSet(false, true)) return;
+
+        Thread.startVirtualThread(() -> {
+            try {
+                processScheduledDigestTick(LocalDateTime.now());
+            } catch (Exception e) {
+                log.warn("每日简报定时发送失败: {}", e.getClass().getSimpleName());
+            } finally {
+                digestInFlight.set(false);
+            }
+        });
+    }
+
+    public DispatchSummary processScheduledDigestTick(LocalDateTime now) {
+        NotificationPolicyDto policy = dispatchService.getPolicy();
+        if (!policy.isEnabled() || !policy.isDigestEnabled()) {
+            return null;
+        }
+        if (!dispatchService.hasEnabledChannelForScope(NotificationModels.SCOPE_DAILY_DIGEST)) {
+            return null;
+        }
+        for (LocalDateTime slot : dueDigestSlots(now, policy)) {
+            String slotDedupKey = digestSlotKey(slot);
+            if (dispatchService.hasProcessedDedupKey(slotDedupKey)) {
+                continue;
+            }
+            DigestPreviewDto preview = buildDailyDigest(now, slot, policy);
+            if (!preview.isHasContent() && policy.isDigestSkipWhenEmpty()) {
+                dispatchService.recordSkippedLog(
+                        NotificationModels.EVENT_DAILY_DIGEST,
+                        slotDedupKey,
+                        preview.getTitle(),
+                        "本时段无新增岗位、条件异动或平台异常，按策略静默跳过");
+                return DispatchSummary.builder().skipped(true).message("无新增内容，静默跳过本轮简报").outcomes(List.of()).build();
+            }
+            return dispatchDigestMessage(preview, slotDedupKey, false);
+        }
+        return null;
+    }
+
+    public DigestPreviewDto previewDailyDigest() {
+        LocalDateTime now = LocalDateTime.now();
+        NotificationPolicyDto policy = dispatchService.readStoredPolicy();
+        return buildDailyDigest(now, policy);
+    }
+
+    public DispatchSummary sendDailyDigestNow() {
+        LocalDateTime now = LocalDateTime.now();
+        NotificationPolicyDto policy = dispatchService.readStoredPolicy();
+        DigestPreviewDto preview = buildDailyDigest(now, policy);
+        String manualKey = "DIGEST_MANUAL:" + now.format(DateTimeFormatter.ofPattern("yyyyMMddHHmmss"));
+        return dispatchDigestMessage(preview, manualKey, true);
+    }
+
+    private DispatchSummary dispatchDigestMessage(DigestPreviewDto preview, String dedupKey, boolean ignoreGlobalEnabled) {
+        NotificationMessage msg = NotificationMessage.builder()
+                .eventType(NotificationModels.EVENT_DAILY_DIGEST)
+                .eventScope(NotificationModels.SCOPE_DAILY_DIGEST)
+                .dedupKey(dedupKey)
+                .title(preview.getTitle())
+                .stealthTitle(preview.getStealthTitle())
+                .markdown(preview.getMarkdown())
+                .stealthMarkdown(preview.getStealthMarkdown())
+                .html(preview.getHtml())
+                .stealthHtml(EmailSmtpChannelSender.renderSimpleEmailHtml(preview.getStealthTitle(), preview.getStealthMarkdown()))
+                .groupTag("择栖简报")
+                .build();
+        return dispatchService.dispatch(msg, ignoreGlobalEnabled);
+    }
+
+    private static List<LocalDateTime> dueDigestSlots(LocalDateTime now, NotificationPolicyDto policy) {
+        return digestTimes(policy).stream()
+                .flatMap(time -> Stream.of(now.toLocalDate().minusDays(1).atTime(time), now.toLocalDate().atTime(time)))
+                .filter(slot -> !now.isBefore(slot) && !now.isAfter(slot.plusMinutes(15)))
+                .toList();
+    }
+
+    private static List<LocalTime> digestTimes(NotificationPolicyDto policy) {
+        if (policy.getDigestTimes() == null) return List.of();
+        return policy.getDigestTimes().stream().map(NotificationRhythmService::parseTimeOrNull)
+                .filter(Objects::nonNull).distinct().sorted().toList();
+    }
+
+    private static String digestSlotKey(LocalDateTime slot) {
+        return "DIGEST:" + slot.toLocalDate() + ":" + slot.toLocalTime();
+    }
+
+    private LocalDateTime digestWindowStart(LocalDateTime windowEnd, NotificationPolicyDto policy) {
+        LocalDateTime start = windowEnd.minusHours(24);
+        for (LocalTime time : digestTimes(policy)) {
+            LocalDateTime previous = windowEnd.toLocalDate().atTime(time);
+            if (!previous.isBefore(windowEnd)) previous = previous.minusDays(1);
+            if (previous.isAfter(start) && dispatchService.hasProcessedDedupKey(digestSlotKey(previous))) {
+                start = previous;
+            }
+        }
+        return start;
+    }
+
+    public DigestPreviewDto buildDailyDigest(LocalDateTime now, NotificationPolicyDto policy) {
+        return buildDailyDigest(now, now, policy);
+    }
+
+    private DigestPreviewDto buildDailyDigest(LocalDateTime now, LocalDateTime windowEnd, NotificationPolicyDto policy) {
+        LocalDateTime windowStart = digestWindowStart(windowEnd, policy);
+        String windowLabel = windowStart.format(TS_FMT) + " 至 " + windowEnd.format(TS_FMT);
+        Map<Long, String> trackNames = loadTrackNameMap();
+        List<DigestJobRow> newJobs = new ArrayList<>();
+        Map<String, Predicate<BossJobDataEntity>> blacklists = new HashMap<>();
+
+        List<PlatformJobAdapter> adapters = adapterRegistry != null ? adapterRegistry.listAllAdapters() : List.of();
+        for (PlatformJobAdapter adapter : adapters) {
+            String platform = adapter.platform();
+            List<CanonicalJob> jobs;
+            try {
+                jobs = adapter.listAllJobs();
+            } catch (Exception e) {
+                log.debug("简报读取平台 {} 岗位失败: {}", platform, e.getMessage());
+                continue;
+            }
+            if (jobs == null || jobs.isEmpty()) continue;
+
+            // 一次查出该平台全部评分避免 N+1
+            Map<String, JobEvaluationEntity> bestEvalByJobKey =
+                    loadBestEvaluationsByPlatform(platform, policy.isInstantExcludeVeto());
+            Predicate<BossJobDataEntity> blacklisted = blacklists.computeIfAbsent(platform, this::loadBlacklist);
+
+            for (CanonicalJob cj : jobs) {
+                if (cj == null) continue;
+                BossJobDataEntity view = cj.toScoringView();
+                if (!isEligibleActiveJob(view) || blacklisted.test(view)) continue;
+                LocalDateTime discoveredAt = cj.getFirstSeenAt() != null ? cj.getFirstSeenAt() : cj.getCreatedAt();
+                if (!inDigestWindow(discoveredAt, windowStart, windowEnd)) continue;
+
+                String jobKey = cj.getJobKey() != null && !cj.getJobKey().isBlank()
+                        ? cj.getJobKey()
+                        : BossService.buildBossJobKey(view);
+                JobEvaluationEntity eval = bestEvalByJobKey.get(jobKey);
+                if (policy.isInstantExcludeVeto() && isVetoed(eval)) {
+                    continue;
+                }
+                double score = eval != null && eval.getTotalScore() != null ? eval.getTotalScore() : 0.0;
+                String grade = eval != null && notBlank(eval.getGrade()) ? eval.getGrade() : "-";
+                String trackName = (eval != null && eval.getTrackId() != null)
+                        ? trackNames.getOrDefault(eval.getTrackId(), "")
+                        : "";
+                newJobs.add(new DigestJobRow(platform, trackName, view, grade, score,
+                        eval != null && ScoringModels.STAGE_AI_DEEP.equals(eval.getEvalStage())));
+            }
+        }
+
+        newJobs.sort(Comparator.comparingDouble(DigestJobRow::score).reversed());
+        int totalNewJobs = newJobs.size();
+        List<DigestJobRow> highScoreJobs = newJobs.stream()
+                .filter(r -> "S".equalsIgnoreCase(r.grade()) || "A".equalsIgnoreCase(r.grade()))
+                .toList();
+        int highScoreCount = highScoreJobs.size();
+        List<DigestJobRow> topJobs = (highScoreJobs.isEmpty() ? newJobs : highScoreJobs).stream()
+                .limit(policy.getDigestTopN()).toList();
+
+        // 2. 跨 4 平台高价值异动（涨薪 / 放宽门槛 / 停招重启）
+        List<JobChangeItemDto> highlights = new ArrayList<>();
+        if (jobChangeLogService != null) {
+            for (String p : ScoringModels.ALL_PLATFORMS) {
+                Predicate<BossJobDataEntity> blacklisted = blacklists.computeIfAbsent(p, this::loadBlacklist);
+                for (JobChangeItemDto ch : jobChangeLogService.loadRecentChangesFeed(p, 2, 25)) {
+                    if (inDigestWindow(ch.getDetectedAt(), windowStart, windowEnd)
+                            && DIGEST_HIGH_VALUE_CHANGES.contains(ch.getChangeType())
+                            && !blacklisted.test(changeJobView(p, ch))) {
+                        highlights.add(ch);
+                    }
+                }
+            }
+            highlights.sort(Comparator.comparing(JobChangeItemDto::getDetectedAt,
+                    Comparator.nullsLast(Comparator.reverseOrder())));
+            if (highlights.size() > 8) {
+                highlights = highlights.subList(0, 8);
+            }
+        }
+
+        // 3. 平台监控健康巡检
+        List<String> unhealthyPlatforms = inspectUnhealthyPlatforms();
+
+        boolean hasContent = totalNewJobs > 0 || !highlights.isEmpty() || !unhealthyPlatforms.isEmpty();
+        String dateTag = now.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"));
+        String title = String.format("择栖求职简报（%s）· 新增 %d 岗%s",
+                dateTag,
+                totalNewJobs,
+                highScoreCount > 0 ? (" · S/A " + highScoreCount + " 岗") : "");
+
+        StringBuilder md = new StringBuilder();
+        md.append("## 🍀 择栖每日求职简报\n");
+        md.append("> 统计窗口：").append(windowLabel)
+                .append(" · 新增在招 ").append(totalNewJobs).append(" 岗")
+                .append(" · S/A 优质 ").append(highScoreCount).append(" 岗")
+                .append(" · 涨薪/放宽异动 ").append(highlights.size()).append(" 条\n\n");
+
+        if (!topJobs.isEmpty()) {
+            md.append(highScoreCount > 0 ? "### 新增优质岗位 TOP " + topJobs.size() : "### 本时段新增岗位（按匹配分排序）")
+                    .append("\n");
+            for (int i = 0; i < topJobs.size(); i++) {
+                DigestJobRow r = topJobs.get(i);
+                String pLabel = ScoringModels.platformLabel(r.platform());
+                String gradeTag = !"-".equals(r.grade())
+                        ? (r.grade() + "级 " + String.format("%.0f分", r.score()) + (r.aiDeep() ? "·AI" : ""))
+                        : "待评分";
+                md.append(i + 1).append(". **").append(formatJobLink(r.job())).append("** `")
+                        .append(safe(r.job().getSalary())).append("` `").append(gradeTag).append("`\n");
+                md.append("   > ").append(pLabel);
+                if (notBlank(r.trackName())) md.append(" · ").append(r.trackName());
+                md.append(" · ").append(safe(r.job().getCompanyName()));
+                if (notBlank(r.job().getLocation())) md.append(" · ").append(r.job().getLocation().trim());
+                if (notBlank(r.job().getHrActiveStatus())) md.append(" | HR: ").append(r.job().getHrActiveStatus().trim());
+                md.append("\n");
+            }
+            md.append("\n");
+        } else {
+            md.append("> 本统计窗口暂未发现新增岗位，持续保持低风控节奏巡检中。\n\n");
+        }
+
+        if (!highlights.isEmpty()) {
+            md.append("### 📈 招聘条件异动提醒（涨薪 / 放宽门槛 / 重启）\n");
+            for (JobChangeItemDto ch : highlights) {
+                md.append("- **[").append(ScoringModels.platformLabel(ch.getPlatform())).append(" · ")
+                        .append(safe(ch.getChangeLabel())).append("]** ")
+                        .append(safe(ch.getJobName())).append("（").append(safe(ch.getCompanyName())).append("）：")
+                        .append(safe(ch.getSummary())).append("\n");
+            }
+            md.append("\n");
+        }
+
+        if (!unhealthyPlatforms.isEmpty()) {
+            md.append("### ⚠️ 平台状态巡检提醒\n");
+            for (String alert : unhealthyPlatforms) {
+                md.append("- ").append(alert).append("\n");
+            }
+        }
+
+        // 在岗隐身版简报（隐藏公司名、薪资数字、岗位直链，锁屏/工位安全）
+        String stealthTitle = String.format("ZeQi 每日信息汇总（%s）", dateTag);
+        StringBuilder stealthMd = new StringBuilder();
+        stealthMd.append("## ZeQi 周期信息汇总\n");
+        stealthMd.append("> 统计窗口：").append(windowLabel).append("\n\n");
+        stealthMd.append("- 新采集记录：**").append(totalNewJobs).append("** 条（高匹配 S/A 级 **").append(highScoreCount).append("** 条）\n");
+        stealthMd.append("- 条件异动信号：**").append(highlights.size()).append("** 条\n");
+        if (!unhealthyPlatforms.isEmpty()) {
+            stealthMd.append("- 数据源需关注：**").append(unhealthyPlatforms.size()).append("** 个平台连接待确认\n");
+        }
+        stealthMd.append("\n> 为保护在岗隐私，已自动隐藏具体企业名称与金额数字；请方便时打开本机择栖查看完整列表。");
+
+        String mdStr = md.toString().trim();
+        String stealthMdStr = stealthMd.toString().trim();
+        return DigestPreviewDto.builder()
+                .generatedAt(now.format(FULL_TS_FMT))
+                .windowLabel(windowLabel)
+                .hasContent(hasContent)
+                .newJobCount(totalNewJobs)
+                .highScoreCount(highScoreCount)
+                .changeCount(highlights.size())
+                .unhealthyPlatformCount(unhealthyPlatforms.size())
+                .title(title)
+                .markdown(mdStr)
+                .html(EmailSmtpChannelSender.renderSimpleEmailHtml(title, mdStr))
+                .stealthTitle(stealthTitle)
+                .stealthMarkdown(stealthMdStr)
+                .build();
+    }
+
+    // ==================== 纯规则判断（静态公开便于单元测试） ====================
+
+    public static boolean meetsInstantThreshold(JobEvaluationEntity eval, NotificationPolicyDto policy) {
+        if (eval == null || policy == null) return false;
+        if (policy.isInstantExcludeVeto() && Integer.valueOf(1).equals(eval.getVetoTriggered())) {
+            return false;
+        }
+        String mode = policy.getInstantMinGrade() == null ? "S" : policy.getInstantMinGrade().trim().toUpperCase(Locale.ROOT);
+        String grade = eval.getGrade() == null ? "" : eval.getGrade().trim().toUpperCase(Locale.ROOT);
+        return switch (mode) {
+            case "S" -> "S".equals(grade);
+            case "A" -> "S".equals(grade) || "A".equals(grade);
+            case "CUSTOM" -> eval.getTotalScore() != null && eval.getTotalScore() >= policy.getInstantMinScore();
+            default -> "S".equals(grade);
+        };
+    }
+
+    public static boolean isWithinQuietHours(NotificationPolicyDto policy, LocalTime now) {
+        if (policy == null || !policy.isQuietHoursEnabled() || now == null) {
+            return false;
+        }
+        LocalTime start = parseTimeOrNull(policy.getQuietHoursStart());
+        LocalTime end = parseTimeOrNull(policy.getQuietHoursEnd());
+        if (start == null || end == null || start.equals(end)) {
+            return false;
+        }
+        if (start.isBefore(end)) {
+            return !now.isBefore(start) && now.isBefore(end);
+        }
+        // 跨午夜（例如 22:30 - 08:30）
+        return !now.isBefore(start) || now.isBefore(end);
+    }
+
+    // ==================== 内部辅助方法 ====================
+
+    private record QualifiedPushCandidate(
+            String trackName,
+            BossJobDataEntity job,
+            JobEvaluationEntity eval
+    ) {}
+
+    private record DigestJobRow(
+            String platform,
+            String trackName,
+            BossJobDataEntity job,
+            String grade,
+            double score,
+            boolean aiDeep
+    ) {}
+
+    private NotificationMessage buildInstantBatchMessage(
+            String platform,
+            List<QualifiedPushCandidate> hits,
+            int totalMatched,
+            LocalDateTime now
+    ) {
+        String pLabel = ScoringModels.platformLabel(platform);
+        String title = hits.size() == 1
+                ? String.format("命中 %s 级好岗：%s（%s · %s）",
+                        safe(hits.get(0).eval().getGrade()),
+                        safe(hits.get(0).job().getJobName()),
+                        safe(hits.get(0).job().getSalary()),
+                        pLabel)
+                : String.format("%s 发现 %d 个高匹配新岗", pLabel, totalMatched);
+
+        StringBuilder md = new StringBuilder();
+        md.append("## 🍀 ").append(pLabel).append("命中 ").append(totalMatched).append(" 个高匹配新岗\n");
+        md.append("> 时间：").append(now.format(TS_FMT))
+                .append(" · 已按你的评分红线自动过滤（0-Key 实时筛选）\n\n");
+
+        for (int i = 0; i < hits.size(); i++) {
+            QualifiedPushCandidate c = hits.get(i);
+            String scoreStr = c.eval().getTotalScore() != null ? String.format("%.0f分", c.eval().getTotalScore()) : "-";
+            md.append(i + 1).append(". **").append(formatJobLink(c.job())).append("** `")
+                    .append(safe(c.job().getSalary())).append("` `")
+                    .append(safe(c.eval().getGrade())).append("级 ").append(scoreStr).append("`\n");
+            md.append("   > ").append(safe(c.job().getCompanyName()));
+            if (notBlank(c.trackName())) md.append(" · 方向: ").append(c.trackName());
+            if (notBlank(c.job().getLocation())) md.append(" · ").append(c.job().getLocation().trim());
+            if (notBlank(c.job().getHrActiveStatus())) md.append(" | HR: ").append(c.job().getHrActiveStatus().trim());
+            md.append("\n");
+        }
+        if (totalMatched > hits.size()) {
+            md.append("\n> 其余 ").append(totalMatched - hits.size()).append(" 个高分新岗已自动收录，请在择栖工作台查看。");
+        }
+
+        String stealthTitle = String.format("ZeQi · 新增 %d 条高匹配线索", totalMatched);
+        StringBuilder stealthMd = new StringBuilder();
+        stealthMd.append("## ZeQi 实时线索提醒\n");
+        stealthMd.append("> 时间：").append(now.format(TS_FMT)).append("\n\n");
+        for (int i = 0; i < hits.size(); i++) {
+            QualifiedPushCandidate c = hits.get(i);
+            String scoreStr = c.eval().getTotalScore() != null ? String.format("%.0f分", c.eval().getTotalScore()) : "-";
+            stealthMd.append(i + 1).append(". 方向「").append(c.trackName()).append("」· ")
+                    .append(maskIndustryLabel(c.job().getIndustry())).append(" · ")
+                    .append(safe(c.eval().getGrade())).append("级 (").append(scoreStr).append(")\n");
+        }
+        stealthMd.append("\n> 已启用在岗隐身脱敏，请方便时打开本机择栖查看完整岗位。");
+
+        String mdStr = md.toString().trim();
+        String stealthMdStr = stealthMd.toString().trim();
+        String batchKey = "HIGH_SCORE_BATCH:" + UUID.randomUUID();
+        String firstLink = hits.size() == 1 ? hits.get(0).job().getJobUrl() : null;
+
+        return NotificationMessage.builder()
+                .eventType(NotificationModels.EVENT_HIGH_SCORE_JOB)
+                .eventScope(NotificationModels.SCOPE_INSTANT_HIGH_SCORE)
+                .dedupKey(batchKey)
+                .title(title)
+                .stealthTitle(stealthTitle)
+                .markdown(mdStr)
+                .stealthMarkdown(stealthMdStr)
+                .html(EmailSmtpChannelSender.renderSimpleEmailHtml(title, mdStr))
+                .stealthHtml(EmailSmtpChannelSender.renderSimpleEmailHtml(stealthTitle, stealthMdStr))
+                .linkUrl(firstLink)
+                .groupTag("择栖高分岗")
+                .build();
+    }
+
+    private List<String> inspectUnhealthyPlatforms() {
+        List<String> alerts = new ArrayList<>();
+        checkSchedulerStatus(alerts, "Boss直聘", bossSchedulerProvider != null ? bossSchedulerProvider.getIfAvailable() : null);
+        checkSchedulerStatus(alerts, "智联招聘", zhilianSchedulerProvider != null ? zhilianSchedulerProvider.getIfAvailable() : null);
+        checkSchedulerStatus(alerts, "猎聘", liepinSchedulerProvider != null ? liepinSchedulerProvider.getIfAvailable() : null);
+        checkSchedulerStatus(alerts, "51job", job51SchedulerProvider != null ? job51SchedulerProvider.getIfAvailable() : null);
+        return alerts;
+    }
+
+    private void checkSchedulerStatus(List<String> alerts, String label, Object scheduler) {
+        if (scheduler == null) return;
+        try {
+            Map<String, Object> snap;
+            if (scheduler instanceof BossMonitorScheduler s) snap = s.getStatusSnapshot();
+            else if (scheduler instanceof ZhilianMonitorScheduler s) snap = s.getStatusSnapshot();
+            else if (scheduler instanceof LiepinMonitorScheduler s) snap = s.getStatusSnapshot();
+            else if (scheduler instanceof Job51MonitorScheduler s) snap = s.getStatusSnapshot();
+            else return;
+
+            boolean pausedByRisk = Boolean.TRUE.equals(snap.get("pausedByRisk"));
+            boolean monitorEnabled = Boolean.TRUE.equals(snap.get("monitorEnabled"));
+            boolean isLoggedIn = Boolean.TRUE.equals(snap.get("isLoggedIn"));
+            boolean loginChecked = Boolean.TRUE.equals(snap.get("loginChecked"))
+                    || Boolean.TRUE.equals(snap.get("bossLoginChecked"));
+            if (pausedByRisk) {
+                String reason = snap.get("pauseReason") != null ? String.valueOf(snap.get("pauseReason")) : "触发安全验证暂停监控";
+                alerts.add("**" + label + "**：" + reason);
+            } else if (monitorEnabled && loginChecked && !isLoggedIn) {
+                alerts.add("**" + label + "**：定时监控已开启但登录态已失效，请重新扫码登录");
+            }
+        } catch (Exception ignore) {}
+    }
+
+    private BossJobDataEntity loadJobView(String normPlatform, Long id) {
+        if (adapterRegistry == null || id == null) return null;
+        try {
+            return adapterRegistry.getScoringViewById(normPlatform, id);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private Predicate<BossJobDataEntity> loadBlacklist(String platform) {
+        PlatformJobAdapter adapter = adapterRegistry != null ? adapterRegistry.find(platform).orElse(null) : null;
+        if (adapter == null) return job -> false;
+        Set<String> companies = adapter.getBlackCompanies();
+        Set<String> jobs = adapter.getBlackJobs();
+        Set<String> recruiters = adapter.getBlackRecruiters();
+        return job -> !BossRecommendationService.liveBlacklistHits(job, companies, jobs, recruiters).isEmpty();
+    }
+
+    private BossJobDataEntity changeJobView(String platform, JobChangeItemDto change) {
+        BossJobDataEntity job = loadJobView(platform, change.getSourceRowId());
+        if (job != null) return job;
+        job = new BossJobDataEntity();
+        job.setCompanyName(change.getCompanyName());
+        job.setJobName(change.getJobName());
+        return job;
+    }
+
+    private static boolean inDigestWindow(LocalDateTime time, LocalDateTime start, LocalDateTime end) {
+        return time != null && time.isAfter(start) && !time.isAfter(end);
+    }
+
+    private JobEvaluationEntity findBestEvaluation(String normPlatform, String jobKey, long trackId, boolean excludeVeto) {
+        return bestTrackEvaluation(loadTrackEvaluations(normPlatform, jobKey, trackId), excludeVeto);
+    }
+
+    private List<JobEvaluationEntity> loadTrackEvaluations(String normPlatform, String jobKey, long trackId) {
+        if (evaluationMapper == null || jobKey.isBlank()) return List.of();
+        List<JobEvaluationEntity> rows = evaluationMapper.selectList(
+                new QueryWrapper<JobEvaluationEntity>()
+                        .eq("platform", normPlatform)
+                        .eq("job_key", jobKey)
+                        .eq("track_id", trackId));
+        return rows.stream().filter(e -> jobKey.equals(e.getJobKey()) && (e.getTrackId() == null || e.getTrackId() == trackId))
+                .toList();
+    }
+
+    private static JobEvaluationEntity bestTrackEvaluation(List<JobEvaluationEntity> rows, boolean excludeVeto) {
+        JobEvaluationEntity aiDeep = null;
+        JobEvaluationEntity pre = null;
+        for (JobEvaluationEntity e : rows) {
+            if (ScoringModels.STAGE_AI_DEEP.equals(e.getEvalStage()) && !Integer.valueOf(1).equals(e.getStaleFlag())) {
+                aiDeep = e;
+            } else if (ScoringModels.STAGE_PRE_SCREEN.equals(e.getEvalStage())) {
+                pre = e;
+            }
+        }
+        if (excludeVeto && isVetoed(pre)) return pre;
+        return aiDeep != null ? aiDeep : pre;
+    }
+
+    private record JobTrackKey(String jobKey, Long trackId) {}
+
+    private Map<String, JobEvaluationEntity> loadBestEvaluationsByPlatform(String normPlatform, boolean excludeVeto) {
+        Map<String, JobEvaluationEntity> best = new HashMap<>();
+        if (evaluationMapper == null) return best;
+        List<JobEvaluationEntity> rows = evaluationMapper.selectList(
+                new QueryWrapper<JobEvaluationEntity>().eq("platform", normPlatform));
+        Map<JobTrackKey, List<JobEvaluationEntity>> byTrack = new HashMap<>();
+        for (JobEvaluationEntity e : rows) {
+            if (e.getJobKey() == null) continue;
+            var key = new JobTrackKey(e.getJobKey(), e.getTrackId());
+            byTrack.computeIfAbsent(key, ignored -> new ArrayList<>()).add(e);
+        }
+        for (var track : byTrack.entrySet()) {
+            JobEvaluationEntity evaluation = bestTrackEvaluation(track.getValue(), excludeVeto);
+            if (evaluation == null) continue;
+            best.merge(track.getKey().jobKey(), evaluation, (a, b) -> {
+                if (excludeVeto && isVetoed(a) != isVetoed(b)) return isVetoed(a) ? b : a;
+                return compareEvaluations(b, a) > 0 ? b : a;
+            });
+        }
+        return best;
+    }
+
+    private static boolean isVetoed(JobEvaluationEntity evaluation) {
+        return evaluation != null && Integer.valueOf(1).equals(evaluation.getVetoTriggered());
+    }
+
+    private static int compareEvaluations(JobEvaluationEntity a, JobEvaluationEntity b) {
+        int byQuality = Boolean.compare(isHighGrade(a.getGrade()), isHighGrade(b.getGrade()));
+        if (byQuality != 0) return byQuality;
+        int byScore = Comparator.nullsFirst(Double::compareTo).compare(a.getTotalScore(), b.getTotalScore());
+        return byScore != 0 ? byScore : Boolean.compare(ScoringModels.STAGE_AI_DEEP.equals(a.getEvalStage()),
+                ScoringModels.STAGE_AI_DEEP.equals(b.getEvalStage()));
+    }
+
+    private static boolean isHighGrade(String grade) {
+        return "S".equalsIgnoreCase(grade) || "A".equalsIgnoreCase(grade);
+    }
+
+    private Map<Long, String> loadTrackNameMap() {
+        Map<Long, String> map = new HashMap<>();
+        if (jobTrackService == null) return map;
+        try {
+            for (JobTrackEntity t : jobTrackService.listTrackEntities()) {
+                if (t.getId() != null) map.put(t.getId(), t.getName());
+            }
+        } catch (Exception ignore) {}
+        return map;
+    }
+
+    private long resolveDefaultTrackId() {
+        return jobTrackService != null
+                ? jobTrackService.resolveTrackIdOrDefault(null)
+                : JobTrackModels.DEFAULT_TRACK_ID;
+    }
+
+    private static boolean isEligibleActiveJob(BossJobDataEntity job) {
+        if (job == null) return false;
+        if (Integer.valueOf(1).equals(job.getUserIgnored())) return false;
+        if (BossService.OBS_CLOSED_CONFIRMED.equals(job.getObservationStatus())) return false;
+        if (BossService.isPlatformClosed(job)) return false;
+        if ("已过滤".equals(job.getDeliveryStatus())) return false;
+        return true;
+    }
+
+    private static String formatJobLink(BossJobDataEntity job) {
+        String title = safe(job.getJobName());
+        if (notBlank(job.getJobUrl())) {
+            return "[" + title + "](" + job.getJobUrl().trim() + ")";
+        }
+        return title;
+    }
+
+    private static String extractFirstReason(String reasonsJson) {
+        if (reasonsJson == null || reasonsJson.isBlank()) return null;
+        try {
+            org.json.JSONArray arr = new org.json.JSONArray(reasonsJson.trim());
+            for (int i = 0; i < arr.length(); i++) {
+                String s = arr.optString(i, "").trim();
+                if (!s.isEmpty()) return s;
+            }
+        } catch (Exception ignore) {}
+        return null;
+    }
+
+    private static String maskIndustryLabel(String industry) {
+        if (industry == null || industry.isBlank()) return "相关行业机构";
+        String clean = industry.trim();
+        return clean.length() > 10 ? clean.substring(0, 10) + "领域" : ("某" + clean + "企业");
+    }
+
+    private static LocalTime parseTimeOrNull(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        try {
+            return LocalTime.parse(raw.trim());
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static boolean notBlank(String s) {
+        return s != null && !s.isBlank();
+    }
+
+    private static String safe(String s) {
+        return (s == null || s.isBlank()) ? "-" : s.trim();
+    }
+
+    private static String truncate(String s, int max) {
+        if (s == null || s.length() <= max) return s;
+        return s.substring(0, max) + "…";
+    }
+}

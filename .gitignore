@@ -1,0 +1,80 @@
+target/
+!.mvn/wrapper/maven-wrapper.jar
+!**/src/main/**/target/
+!**/src/test/**/target/
+config.yaml
+.git-rewrite
+### IntelliJ IDEA ###
+*.iws
+*.iml
+*.ipr
+.idea
+*.sh
+CLAUDE.md
+AGENTS.md
+.claude
+nul
+dist.zip
+db/
+# Playwright
+.playwright/
+ms-playwright/
+playwright-*
+
+### Eclipse ###
+.apt_generated
+.classpath
+.factorypath
+.project
+.settings
+.springBeans
+.sts4-cache
+### NetBeans ###
+/nbproject/private/
+/nbbuild/
+/dist/
+/nbdist/
+/.nb-gradle/
+build/
+!**/src/main/**/build/
+!**/src/test/**/build/
+### VS Code ###
+.vscode/
+data.json
+src/main/java/boss/data.json
+merge_prs.log
+### Mac OS ###
+.DS_Store
+cookie.json
+# 各平台登录 Cookie（cookies/<platform>.json，含登录态，绝对不能提交）
+cookies/
+.env
+chromedriver
+*.jpg
+# 运行时上传的个人图片简历、本地简历档案与一手情报截图，绝不能提交
+/data/boss/resume/
+/data/resumes/
+/data/intel-images/
+# 兼容旧版手动放置的图片简历，防止误提交个人文件
+/src/main/resources/resume*
+
+# Database files
+db/
+*.db
+
+# Frontend build output
+dist/
+
+# Gradle cache
+.gradle/
+# 持久化浏览器用户数据（含登录态，绝对不能提交）
+browser-data/
+# 独立应用窗口 UI profile 与本地便携运行时目录
+browser-ui-data/
+runtime/
+# Tauri 2 桌面壳构建缓存与便携分发输出目录
+desktop/src-tauri/target/
+dist-desktop/
+
+# 本地内部规划与研发设计稿（不公开）
+plans/

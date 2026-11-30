@@ -1,0 +1,360 @@
+'use client'
+
+import { useEffect, useMemo, useState } from 'react'
+import { Briefcase, Check, FileText, Loader2, Sparkles, X } from 'lucide-react'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { ResumeSummary, formatParseModeLabel } from './resume-types'
+import {
+  IndustryTrackPreset,
+  TRACK_COLOR_LIST,
+  TRACK_PLATFORM_OPTIONS,
+  TrackColorKey,
+} from './job-track-types'
+
+export type CreateJobTrackPayload = {
+  name: string
+  colorTag: TrackColorKey
+  resumeId: number | null
+  platforms: string[]
+  searchKeywords: string[]
+  industryPreset: string | null
+  inheritBaseline: boolean
+  applyResumeDraft: boolean
+  quotaWeight: number
+}
+
+type Props = {
+  open: boolean
+  submitting: boolean
+  resumes: ResumeSummary[]
+  industryPresets: IndustryTrackPreset[]
+  existingCount: number
+  onClose: () => void
+  onSubmit: (payload: CreateJobTrackPayload) => Promise<void>
+}
+
+const ALL_PLATFORM_CODES = TRACK_PLATFORM_OPTIONS.map((p) => p.code)
+
+export default function CreateJobTrackModal({
+  open,
+  submitting,
+  resumes,
+  industryPresets,
+  existingCount,
+  onClose,
+  onSubmit,
+}: Props) {
+  const masterResumes = useMemo(
+    () => resumes.filter((r) => (r.resumeKind || 'MASTER').toUpperCase() !== 'TAILORED'),
+    [resumes]
+  )
+
+  const [name, setName] = useState('')
+  const [colorTag, setColorTag] = useState<TrackColorKey>('indigo')
+  const [industryPreset, setIndustryPreset] = useState<string>('GENERAL')
+  const [resumeId, setResumeId] = useState<number | null>(null)
+  const [platforms, setPlatforms] = useState<string[]>([...ALL_PLATFORM_CODES])
+  const [keywordsInput, setKeywordsInput] = useState('')
+  const [inheritBaseline, setInheritBaseline] = useState(true)
+  const [applyResumeDraft, setApplyResumeDraft] = useState(true)
+  const [quotaWeight, setQuotaWeight] = useState(1)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const nextColor = TRACK_COLOR_LIST[existingCount % TRACK_COLOR_LIST.length]?.key ?? 'indigo'
+    setName('')
+    setColorTag(nextColor)
+    setIndustryPreset('GENERAL')
+    setResumeId(masterResumes[0]?.id ?? null)
+    setPlatforms([...ALL_PLATFORM_CODES])
+    setKeywordsInput('')
+    setInheritBaseline(true)
+    setApplyResumeDraft(true)
+    setQuotaWeight(1)
+    setError(null)
+  }, [open, existingCount, masterResumes])
+
+  if (!open) return null
+
+  const togglePlatform = (code: string) => {
+    setPlatforms((prev) =>
+      prev.includes(code) ? prev.filter((p) => p !== code) : [...prev, code]
+    )
+  }
+
+  const handleSelectPreset = (preset: IndustryTrackPreset) => {
+    setIndustryPreset(preset.code)
+    if (!keywordsInput.trim() && preset.suggestedRoles.length > 0) {
+      setKeywordsInput(preset.suggestedRoles.slice(0, 3).join('、'))
+    }
+    if (!name.trim() && preset.code === 'FRESH_GRAD') {
+      setName('应届校招方向')
+    }
+  }
+
+  const handleCreate = async () => {
+    const trimmedName = name.trim()
+    if (!trimmedName) {
+      setError('请填写求职岗位名称（例如：AI产品经理、电商运营、校招管培生）')
+      return
+    }
+    setError(null)
+    const parsedKeywords = keywordsInput
+      .replace(/[，、;；\n]+/g, ',')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    await onSubmit({
+      name: trimmedName,
+      colorTag,
+      resumeId,
+      platforms,
+      searchKeywords: parsedKeywords.length > 0 ? parsedKeywords : [trimmedName],
+      industryPreset: industryPreset || null,
+      inheritBaseline,
+      applyResumeDraft: Boolean(resumeId && applyResumeDraft),
+      quotaWeight,
+    })
+  }
+
+  return (
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/45 backdrop-blur-xs p-4">
+      <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 shadow-2xl">
+        <div className="sticky top-0 z-10 flex items-center justify-between gap-3 border-b border-slate-200/80 dark:border-neutral-800 bg-white/95 dark:bg-neutral-950/95 backdrop-blur px-5 py-3.5">
+          <div className="flex items-center gap-2">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-teal-600 text-white">
+              <Briefcase className="h-4 w-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-foreground">新建求职岗位</h2>
+              <p className="text-[11px] text-muted-foreground">
+                30 秒配置新求职方向，自动继承通用个人设置并独立绑定简历与平台
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={submitting}
+            className="rounded-full p-1.5 text-muted-foreground hover:bg-slate-100 dark:hover:bg-neutral-800"
+            aria-label="关闭弹窗"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="p-5 space-y-5">
+          {error && (
+            <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-700 dark:text-rose-300">
+              {error}
+            </div>
+          )}
+
+          {/* 1. 岗位名 + 色标 */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
+            <div className="sm:col-span-2 space-y-1.5">
+              <Label className="text-xs font-semibold">
+                求职岗位名称 <span className="text-rose-500">*</span>
+              </Label>
+              <Input
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="例如：AI产品经理 / 电商运营 / 校招管培生"
+                maxLength={36}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-xs font-semibold">胶囊标识色</Label>
+              <div className="flex items-center gap-2 h-10">
+                {TRACK_COLOR_LIST.map((c) => {
+                  const active = colorTag === c.key
+                  return (
+                    <button
+                      key={c.key}
+                      type="button"
+                      onClick={() => setColorTag(c.key)}
+                      title={c.label}
+                      className={`flex h-7 w-7 items-center justify-center rounded-full border-2 transition-transform ${
+                        active ? 'scale-110 border-foreground' : 'border-transparent hover:scale-105'
+                      }`}
+                    >
+                      <span className={`h-5 w-5 rounded-full ${c.dot} flex items-center justify-center text-white`}>
+                        {active && <Check className="h-3 w-3" />}
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          </div>
+
+          {/* 2. 行业 / 人群快捷冷启动模板 */}
+          {industryPresets.length > 0 && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <Label className="text-xs font-semibold">行业 / 人群快捷模板（自动预填常见技能与避坑排雷词）</Label>
+                <span className="text-[11px] text-muted-foreground">后续可随时自由修改</span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                {industryPresets.map((preset) => {
+                  const active = industryPreset === preset.code
+                  return (
+                    <button
+                      key={preset.code}
+                      type="button"
+                      onClick={() => handleSelectPreset(preset)}
+                      className={`rounded-xl border px-3 py-2 text-left transition-all ${
+                        active
+                          ? 'border-teal-500 bg-teal-500/10 shadow-xs'
+                          : 'border-slate-200 dark:border-neutral-800 hover:border-teal-400/60'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-xs font-semibold text-foreground truncate">{preset.name}</span>
+                        <span className="rounded bg-slate-100 dark:bg-neutral-800 px-1.5 py-0.5 text-[10px] text-muted-foreground shrink-0">
+                          {preset.crowdTag}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-muted-foreground line-clamp-2">
+                        {preset.description}
+                      </p>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* 3. 搜索关键词 */}
+          <div className="space-y-1.5">
+            <Label className="text-xs font-semibold">抓取搜索关键词（逗号或顿号分隔，留空默认使用岗位名称）</Label>
+            <Input
+              value={keywordsInput}
+              onChange={(e) => setKeywordsInput(e.target.value)}
+              placeholder="如：AI产品经理、大模型产品、AIGC产品"
+            />
+          </div>
+
+          {/* 4. 绑定简历母版 */}
+          <div className="space-y-2 rounded-xl border border-teal-500/20 bg-teal-500/[0.03] p-3.5">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+              <FileText className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+              <span>绑定专属简历母版（投递与 AI 研判自动路由此简历，绝不串发）</span>
+            </div>
+            <select
+              value={resumeId ?? ''}
+              onChange={(e) => setResumeId(e.target.value ? Number(e.target.value) : null)}
+              className="h-9 w-full rounded-xl border border-slate-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-3 text-xs font-medium text-foreground outline-none focus:border-teal-500 privacy-mask-strong"
+            >
+              <option value="">暂不指定（沿用全局默认简历）</option>
+              {masterResumes.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.title || r.fileName}（{r.fileExt.toUpperCase()} · {formatParseModeLabel(r.parseMode, r.extractionStatus)}）
+                </option>
+              ))}
+            </select>
+            {resumeId && (
+              <label className="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={applyResumeDraft}
+                  onChange={(e) => setApplyResumeDraft(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-teal-600"
+                />
+                <span>自动导入该简历的脱敏履历、识别技能与常驻城市作为初始画像</span>
+              </label>
+            )}
+          </div>
+
+          {/* 5. 投放平台与轮转权重 */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="sm:col-span-2 space-y-1.5">
+              <Label className="text-xs font-semibold">绑定招聘平台（定时监控将按选中平台串行轮转采集）</Label>
+              <div className="flex flex-wrap gap-2">
+                {TRACK_PLATFORM_OPTIONS.map((p) => {
+                  const active = platforms.includes(p.code)
+                  return (
+                    <button
+                      key={p.code}
+                      type="button"
+                      onClick={() => togglePlatform(p.code)}
+                      className={`rounded-full px-3 py-1.5 text-xs font-medium border transition-colors ${
+                        active
+                          ? 'border-teal-600 bg-teal-600 text-white'
+                          : 'border-slate-300 dark:border-neutral-700 hover:border-teal-400 text-foreground'
+                      }`}
+                    >
+                      {active ? '✓ ' : '+ '}
+                      {p.label}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-xs font-semibold">采集比重</Label>
+              <div className="flex items-center gap-1.5">
+                {[
+                  { v: 1, label: '1x 均衡' },
+                  { v: 2, label: '2x 重点' },
+                  { v: 3, label: '3x 主攻' },
+                ].map((opt) => (
+                  <button
+                    key={opt.v}
+                    type="button"
+                    onClick={() => setQuotaWeight(opt.v)}
+                    className={`flex-1 rounded-lg border py-1.5 text-xs font-medium transition-colors ${
+                      quotaWeight === opt.v
+                        ? 'border-teal-600 bg-teal-600/10 text-teal-700 dark:text-teal-300'
+                        : 'border-slate-200 dark:border-neutral-800 text-muted-foreground hover:border-teal-400'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <label className="flex items-center gap-2 rounded-xl border border-slate-200/80 dark:border-neutral-800 px-3.5 py-2.5 text-xs text-foreground/85 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={inheritBaseline}
+              onChange={(e) => setInheritBaseline(e.target.checked)}
+              className="h-3.5 w-3.5 accent-teal-600"
+            />
+            <span>自动继承通用个人设置（本人学历、常驻城市、办公偏好与通用避坑红线）</span>
+          </label>
+        </div>
+
+        <div className="sticky bottom-0 flex items-center justify-end gap-2 border-t border-slate-200/80 dark:border-neutral-800 bg-white/95 dark:bg-neutral-950/95 px-5 py-3.5">
+          <Button type="button" variant="outline" size="sm" onClick={onClose} disabled={submitting} className="rounded-full px-4">
+            取消
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            onClick={() => void handleCreate()}
+            disabled={submitting}
+            className="rounded-full bg-teal-600 hover:bg-teal-700 text-white px-5"
+          >
+            {submitting ? (
+              <>
+                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                创建并初始化评分中...
+              </>
+            ) : (
+              <>
+                <Sparkles className="mr-1.5 h-3.5 w-3.5" />
+                创建求职岗位
+              </>
+            )}
+          </Button>
+        </div>
+      </div>
+    </div>
+  )
+}

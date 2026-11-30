@@ -1,0 +1,407 @@
+package com.zeqi.application.controller;
+
+import com.zeqi.application.entity.BossConfigEntity;
+import com.zeqi.application.entity.BossOptionEntity;
+import com.zeqi.application.service.BossService;
+import com.zeqi.application.service.BossResumeImageService;
+import com.zeqi.application.service.BossResumeImageService.ResumeImageInfo;
+import com.zeqi.application.entity.BlacklistEntity;
+import com.zeqi.application.scoring.service.JobTrackService;
+import com.zeqi.application.scoring.service.PreScreenScoringService;
+import com.zeqi.application.scoring.service.PreferenceProfileService;
+import com.zeqi.application.scoring.service.ResumeResolutionService;
+import com.zeqi.application.scoring.service.UserResumeService;
+import com.zeqi.worker.scheduler.BossMonitorScheduler;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.core.io.FileSystemResource;
+import org.springframework.core.io.Resource;
+import org.springframework.http.CacheControl;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.multipart.MaxUploadSizeExceededException;
+import org.springframework.web.multipart.MultipartFile;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.bind.annotation.CrossOrigin;
+
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.concurrent.CompletableFuture;
+import java.util.stream.Collectors;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+@Slf4j
+@RestController
+@CrossOrigin(origins = "*")
+@RequestMapping("/api/boss/config")
+public class BossConfigController {
+
+    private final BossService bossService;
+    private final BossResumeImageService bossResumeImageService;
+    private final BossMonitorScheduler bossMonitorScheduler;
+
+    @Autowired(required = false)
+    private ObjectProvider<PreferenceProfileService> preferenceProfileServiceProvider;
+
+    @Autowired(required = false)
+    private ObjectProvider<PreScreenScoringService> preScreenScoringServiceProvider;
+
+    @Autowired(required = false)
+    private ObjectProvider<JobTrackService> jobTrackServiceProvider;
+
+    @Autowired(required = false)
+    private ObjectProvider<UserResumeService> userResumeServiceProvider;
+
+    @Autowired(required = false)
+    private ObjectProvider<ResumeResolutionService> resumeResolutionServiceProvider;
+
+    public BossConfigController(
+            BossService bossService,
+            BossResumeImageService bossResumeImageService,
+            BossMonitorScheduler bossMonitorScheduler) {
+        this.bossService = bossService;
+        this.bossResumeImageService = bossResumeImageService;
+        this.bossMonitorScheduler = bossMonitorScheduler;
+    }
+
+    /**
+     * 获取所有Boss配置信息（包括所有选项和黑名单）
+     */
+    @GetMapping
+    public Map<String, Object> getAllBossConfig() {
+        Map<String, Object> result = new HashMap<>();
+
+        // 获取配置
+        BossConfigEntity config = bossService.getFirstConfig();
+        if (config == null) {
+            config = new BossConfigEntity();
+        }
+
+        // 获取所有选项并按类型分组
+        if (config.getRepeatChatMessages() == null) {
+            config.setRepeatChatMessages(com.zeqi.worker.boss.BossConfig.DEFAULT_REPEAT_CHAT_MESSAGES);
+        }
+
+        Map<String, List<BossOptionEntity>> options = new HashMap<>();
+        options.put("city", bossService.getOptionsByType("city"));
+        options.put("industry", bossService.getOptionsByType("industry"));
+        options.put("experience", bossService.getOptionsByType("experience"));
+        options.put("jobType", bossService.getOptionsByType("jobType"));
+        options.put("salary", bossService.getOptionsByType("salary"));
+        options.put("degree", bossService.getOptionsByType("degree"));
+        options.put("scale", bossService.getOptionsByType("scale"));
+        options.put("stage", bossService.getOptionsByType("stage"));
+
+        // 获取黑名单列表
+        List<BlacklistEntity> blacklist = bossService.getAllBlacklist();
+
+        result.put("config", config);
+        result.put("options", options);
+        result.put("blacklist", blacklist);
+
+        Map<String, Object> legacyImgMeta = bossResumeImageService.getMetadata();
+        UserResumeService resumeSvc = userResumeServiceProvider != null ? userResumeServiceProvider.getIfAvailable() : null;
+        ResumeResolutionService resSvc = resumeResolutionServiceProvider != null ? resumeResolutionServiceProvider.getIfAvailable() : null;
+        if (resumeSvc != null) {
+            result.put("resumes", resumeSvc.listResumes());
+        }
+        if (resSvc != null) {
+            var snap = resSvc.resolve(ResumeResolutionService.ResumeContext.forPlatform("boss", null, null));
+            result.put("resolvedResume", snap.preview());
+            if (snap.hasImage() && snap.imageUrl() != null) {
+                Map<String, Object> synthesized = new HashMap<>();
+                synthesized.put("exists", true);
+                synthesized.put("fileName", snap.title() != null ? snap.title() : "resume");
+                synthesized.put("previewUrl", snap.imageUrl());
+                synthesized.put("updatedAt", System.currentTimeMillis());
+                result.put("resumeImage", synthesized);
+            } else if (snap.resumeId() != null) {
+                // 严格隔离：已解析到具体版本但该版本无图时，不回退泄露历史单图
+                Map<String, Object> emptyImg = new HashMap<>();
+                emptyImg.put("exists", false);
+                result.put("resumeImage", emptyImg);
+            } else {
+                result.put("resumeImage", legacyImgMeta);
+            }
+        } else {
+            result.put("resumeImage", legacyImgMeta);
+        }
+
+        return result;
+    }
+
+    @GetMapping("/resume-preview")
+    public ResponseEntity<?> previewResume(
+            @RequestParam(required = false) Long jobId,
+            @RequestParam(required = false) Long resumeId,
+            @RequestParam(required = false) Long trackId,
+            @RequestParam(required = false) Long defaultResumeId,
+            @RequestParam(defaultValue = "false") boolean previewDefault
+    ) {
+        ResumeResolutionService resolver = resumeResolutionServiceProvider != null
+                ? resumeResolutionServiceProvider.getIfAvailable() : null;
+        if (resolver == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of("message", "简历预览暂不可用"));
+        }
+        try {
+            String tid = trackId != null && trackId > 0 ? String.valueOf(trackId) : null;
+            var snapshot = previewDefault
+                    ? resolver.previewPlatformDefault("boss", defaultResumeId)
+                    : resolver.resolve(new ResumeResolutionService.ResumeContext(resumeId, "boss", jobId, null, null, tid));
+            return ResponseEntity.ok(snapshot.preview());
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("message", e.getMessage()));
+        }
+    }
+
+    /**
+     * 更新Boss配置
+     */
+  @PutMapping
+  public BossConfigEntity updateConfig(@RequestBody BossConfigEntity config) {
+        // 关键词标准化：将来自前端的逗号分隔或括号列表统一转换为 JSON 字符串列表
+        config.setKeywords(normalizeKeywords(config.getKeywords()));
+
+        // 将前端可能传来的『代码列表』转换并保存成『中文名称列表/值』
+        // 城市：保存中文名（单值）
+        if (config.getCityCode() != null) {
+            String cityName = bossService.normalizeCityToName(config.getCityCode());
+            config.setCityCode(cityName);
+        }
+        // 其它多选：保存为中文名称的括号列表
+        if (config.getIndustry() != null) {
+            java.util.List<String> names = bossService.toNames("industry", bossService.parseListString(config.getIndustry()));
+            config.setIndustry(bossService.toBracketListString(names));
+        }
+        if (config.getExperience() != null) {
+            java.util.List<String> names = bossService.toNames("experience", bossService.parseListString(config.getExperience()));
+            config.setExperience(bossService.toBracketListString(names));
+        }
+        if (config.getDegree() != null) {
+            java.util.List<String> names = bossService.toNames("degree", bossService.parseListString(config.getDegree()));
+            config.setDegree(bossService.toBracketListString(names));
+        }
+        if (config.getScale() != null) {
+            java.util.List<String> names = bossService.toNames("scale", bossService.parseListString(config.getScale()));
+            config.setScale(bossService.toBracketListString(names));
+        }
+        if (config.getStage() != null) {
+            java.util.List<String> names = bossService.toNames("stage", bossService.parseListString(config.getStage()));
+            config.setStage(bossService.toBracketListString(names));
+        }
+        if (config.getSalary() != null) {
+            java.util.List<String> names = bossService.toNames("salary", bossService.parseListString(config.getSalary()));
+            config.setSalary(bossService.toBracketListString(names));
+        }
+
+        // 职位类型：保存为中文名（单值）
+        if (config.getJobType() != null) {
+            java.util.List<String> list = bossService.parseListString(config.getJobType());
+            java.util.List<String> names = bossService.toNames("jobType", list);
+            String name = names != null && !names.isEmpty()
+                    ? names.get(0)
+                    : (bossService.getOptionByTypeAndCode("jobType", config.getJobType()) != null
+                        ? bossService.getOptionByTypeAndCode("jobType", config.getJobType()).getName()
+                        : config.getJobType());
+            config.setJobType(name);
+        }
+
+        // 监控低风控复扫预算与排序开关标准化（避免 updateById 路径写入非法值）
+        if (config.getMonitorDetailClickLimit() != null) {
+            config.setMonitorDetailClickLimit(Math.max(1, config.getMonitorDetailClickLimit()));
+        }
+        if (config.getMonitorDailyDetailLimit() != null) {
+            config.setMonitorDailyDetailLimit(Math.max(1, config.getMonitorDailyDetailLimit()));
+        }
+        if (config.getMonitorDetailCooldownHours() != null) {
+            config.setMonitorDetailCooldownHours(Math.max(1, config.getMonitorDetailCooldownHours()));
+        }
+        if (config.getMonitorRescanGrades() != null) {
+            config.setMonitorRescanGrades(com.zeqi.worker.boss.BossConfig.normalizeRescanGradesForStorage(config.getMonitorRescanGrades()));
+        }
+        if (config.getMonitorPreferLatestSort() != null) {
+            config.setMonitorPreferLatestSort(Integer.valueOf(1).equals(config.getMonitorPreferLatestSort()) ? 1 : 0);
+        }
+
+        // 为避免每次新增导致错乱：当ID缺失时也执行“选择性更新第一条”策略
+        // 若存在ID，按ID更新；否则更新首条记录（若不存在则插入）
+        BossConfigEntity saved = config.getId() != null
+                ? bossService.updateConfig(config)
+                : bossService.saveOrUpdateFirstSelective(config);
+        bossMonitorScheduler.onConfigUpdated();
+        return saved;
+  }
+
+    /**
+     * 将关键词字符串标准化为 JSON 字符串列表。
+     * 支持输入形式：
+     * 1) 逗号分隔："大模型, Python, Golang"
+     * 2) 中文逗号："大模型，Python，Golang"
+     * 3) 括号列表："[大模型,Python]" 或 "[\"大模型\",\"Python\"]"
+     * 4) JSON 数组："["大模型","Python"]"
+     */
+    private String normalizeKeywords(String raw) {
+        if (raw == null) return null;
+        String s = raw.trim();
+        if (s.isEmpty()) return "[]";
+
+        ObjectMapper mapper = new ObjectMapper();
+        // 优先尝试 JSON 解析
+        if (s.startsWith("[") && s.endsWith("]")) {
+            try {
+                JsonNode node = mapper.readTree(s);
+                if (node.isArray()) {
+                    java.util.List<String> list = new ArrayList<>();
+                    node.forEach(it -> list.add(it.asText().trim()));
+                    return mapper.writeValueAsString(list);
+                }
+            } catch (Exception ignore) {
+                // 非严格 JSON，继续走分隔解析
+            }
+            // 去除括号后按逗号拆分
+            s = s.substring(1, s.length() - 1);
+        }
+
+        java.util.List<String> items = Arrays.stream(s.split("[,，]"))
+                .map(String::trim)
+                .filter(v -> !v.isEmpty())
+                .map(v -> v.replaceAll("^\"|\"$", ""))
+                .collect(Collectors.toList());
+        try {
+            return mapper.writeValueAsString(items);
+        } catch (Exception e) {
+            return "[]";
+        }
+    }
+
+    /**
+     * 获取指定类型的选项列表
+     */
+    @GetMapping("/options/{type}")
+    public List<BossOptionEntity> getOptionsByType(@PathVariable String type) {
+        return bossService.getOptionsByType(type);
+    }
+
+    /**
+     * 获取黑名单列表
+     */
+    @GetMapping("/blacklist")
+    public List<BlacklistEntity> getBlacklist() {
+        return bossService.getAllBlacklist();
+    }
+
+    /**
+     * 添加黑名单
+     */
+    @PostMapping("/blacklist")
+    public BlacklistEntity addBlacklist(@RequestBody BlacklistEntity blacklist) {
+        // 添加黑名单，将keyword映射到value
+        String value = blacklist.getValue() != null ? blacklist.getValue() : "";
+        String type = blacklist.getType() != null ? blacklist.getType() : "boss";
+
+        boolean success = bossService.addBlacklist(type, value);
+        if (success) {
+            triggerBlacklistScoringRefresh();
+            blacklist.setId(null); // 重新从数据库获取
+            return blacklist;
+        } else {
+            // 已存在或添加失败
+            return blacklist;
+        }
+    }
+
+    /**
+     * 删除黑名单
+     */
+    @DeleteMapping("/blacklist/{id}")
+    public boolean deleteBlacklist(@PathVariable Long id) {
+        // 直接通过ID查找并删除
+        List<BlacklistEntity> allBlacklist = bossService.getAllBlacklist();
+        BlacklistEntity entity = allBlacklist.stream()
+                .filter(e -> e.getId().equals(id))
+                .findFirst()
+                .orElse(null);
+        if (entity != null) {
+            boolean removed = bossService.removeBlacklist(entity.getType(), entity.getValue());
+            if (removed) {
+                triggerBlacklistScoringRefresh();
+            }
+            return removed;
+        }
+        return false;
+    }
+
+    private void triggerBlacklistScoringRefresh() {
+        var scoring = preScreenScoringServiceProvider != null ? preScreenScoringServiceProvider.getIfAvailable() : null;
+        if (scoring == null) return;
+        CompletableFuture.runAsync(() -> {
+            var tracks = jobTrackServiceProvider != null ? jobTrackServiceProvider.getIfAvailable() : null;
+            if (tracks == null) {
+                var profiles = preferenceProfileServiceProvider != null ? preferenceProfileServiceProvider.getIfAvailable() : null;
+                if (profiles != null) scoring.rescoreAllPlatforms(profiles.getOrCreateActiveProfile());
+                return;
+            }
+            for (var track : tracks.listTrackEntities()) {
+                try {
+                    scoring.rescoreAllPlatforms(tracks.getProfileForTrack(track.getId()), track.getId());
+                } catch (RuntimeException e) {
+                    log.warn("刷新全局黑名单评分失败 (trackId={})", track.getId(), e);
+                }
+            }
+        });
+    }
+
+    /** 上传或替换 Boss 图片简历。 */
+    @PostMapping(value = "/resume-image", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public ResponseEntity<Map<String, Object>> uploadResumeImage(@RequestParam("file") MultipartFile file) {
+        try {
+            bossResumeImageService.save(file);
+            return ResponseEntity.ok(Map.of(
+                    "success", true,
+                    "message", "图片简历上传成功",
+                    "resumeImage", bossResumeImageService.getMetadata()
+            ));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "success", false,
+                    "message", e.getMessage()
+            ));
+        } catch (Exception e) {
+            return ResponseEntity.internalServerError().body(Map.of(
+                    "success", false,
+                    "message", "图片简历保存失败：" + e.getMessage()
+            ));
+        }
+    }
+
+    /** 返回图片内容供管理页面预览。 */
+    @GetMapping("/resume-image/content")
+    public ResponseEntity<Resource> getResumeImageContent() {
+        return bossResumeImageService.getCurrentImage()
+                .map(this::resumeImageResponse)
+                .orElseGet(() -> ResponseEntity.notFound().build());
+    }
+
+    @ExceptionHandler(MaxUploadSizeExceededException.class)
+    public ResponseEntity<Map<String, Object>> handleMaxUploadSizeExceeded() {
+        return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).body(Map.of(
+                "success", false,
+                "message", "图片大小不能超过 10MB"
+        ));
+    }
+
+    private ResponseEntity<Resource> resumeImageResponse(ResumeImageInfo info) {
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType(info.contentType()))
+                .contentLength(info.size())
+                .cacheControl(CacheControl.noStore())
+                .body(new FileSystemResource(info.path()));
+    }
+}

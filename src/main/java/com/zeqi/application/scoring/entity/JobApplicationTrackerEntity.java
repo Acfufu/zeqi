@@ -1,0 +1,68 @@
+package com.zeqi.application.scoring.entity;
+
+import com.baomidou.mybatisplus.annotation.IdType;
+import com.baomidou.mybatisplus.annotation.TableField;
+import com.baomidou.mybatisplus.annotation.TableId;
+import com.baomidou.mybatisplus.annotation.TableName;
+import lombok.Data;
+
+import java.time.LocalDateTime;
+
+/**
+ * 投递后求职漏斗追踪实体（平台无关，支持 Boss / 后续多平台统一复用）。
+ */
+@Data
+@TableName("job_application_tracker")
+public class JobApplicationTrackerEntity {
+
+    @TableId(type = IdType.AUTO)
+    private Long id;
+
+    @TableField("platform")
+    private String platform;
+
+    @TableField("job_key")
+    private String jobKey;
+
+    @TableField("source_row_id")
+    private Long sourceRowId;
+
+    @TableField("company_name")
+    private String companyName;
+
+    @TableField("job_name")
+    private String jobName;
+
+    @TableField("stage")
+    private String stage;
+
+    @TableField("interview_round")
+    private String interviewRound;
+
+    @TableField("next_action_at")
+    private String nextActionAt;
+
+    @TableField("salary_notes")
+    private String salaryNotes;
+
+    @TableField("user_notes")
+    private String userNotes;
+
+    @TableField("applied_at")
+    private LocalDateTime appliedAt;
+
+    @TableField("stage_updated_at")
+    private LocalDateTime stageUpdatedAt;
+
+    @TableField("removed_at")
+    private LocalDateTime removedAt;
+
+    @TableField("track_id")
+    private Long trackId; // 投递归属的求职岗位轨道 ID（可选）
+
+    @TableField("created_at")
+    private LocalDateTime createdAt;
+
+    @TableField("updated_at")
+    private LocalDateTime updatedAt;
+}

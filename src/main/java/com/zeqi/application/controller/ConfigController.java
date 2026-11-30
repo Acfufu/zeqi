@@ -1,0 +1,227 @@
+package com.zeqi.application.controller;
+
+import com.zeqi.application.service.AiService;
+import com.zeqi.application.service.ConfigService;
+import com.zeqi.worker.utils.Bot;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.HashMap;
+import java.util.Map;
+
+/**
+ * 配置控制器
+ * 提供配置管理的REST API接口
+ */
+@Slf4j
+@RestController
+@RequestMapping("/api/config")
+@CrossOrigin(origins = "*")
+public class ConfigController {
+
+    @Autowired
+    private ConfigService configService;
+
+    @Autowired
+    private Bot bot;
+
+    @Autowired
+    private AiService aiService;
+
+    /**
+     * 获取所有配置
+     * @return 配置Map
+     */
+    @GetMapping
+    public ResponseEntity<Map<String, Object>> getAllConfigs() {
+        Map<String, Object> response = new HashMap<>();
+
+        try {
+            Map<String, String> configs = configService.getAllConfigsAsMap();
+
+            response.put("success", true);
+            response.put("data", configs);
+            response.put("message", "获取配置成功");
+
+            return ResponseEntity.ok(response);
+
+        } catch (Exception e) {
+            log.error("获取配置失败", e);
+            response.put("success", false);
+            response.put("message", "获取配置失败: " + e.getMessage());
+            return ResponseEntity.internalServerError().body(response);
+        }
+    }
+
+    /**
+     * 根据配置键获取单个配置
+     * @param key 配置键
+     * @return 配置值
+     */
+    @GetMapping("/{key}")
+    public ResponseEntity<Map<String, Object>> getConfigByKey(@PathVariable String key) {
+        Map<String, Object> response = new HashMap<>();
+
+        try {
+            var config = configService.getConfigByKey(key);
+
+            if (config != null) {
+                response.put("success", true);
+                response.put("data", config);
+                response.put("message", "获取配置成功");
+                return ResponseEntity.ok(response);
+            } else {
+                response.put("success", false);
+                response.put("message", "配置不存在");
+                return ResponseEntity.notFound().build();
+            }
+
+        } catch (Exception e) {
+            log.error("获取配置失败: {}", key, e);
+            response.put("success", false);
+            response.put("message", "获取配置失败: " + e.getMessage());
+            return ResponseEntity.internalServerError().body(response);
+        }
+    }
+
+    /**
+     * 批量更新配置
+     * @param configMap 配置Map，key为config_key，value为config_value
+     * @return 更新结果
+     */
+    @PostMapping
+    public ResponseEntity<Map<String, Object>> batchUpdateConfigs(@RequestBody Map<String, String> configMap) {
+        Map<String, Object> response = new HashMap<>();
+
+        try {
+            if (configMap == null || configMap.isEmpty()) {
+                response.put("success", false);
+                response.put("message", "配置数据不能为空");
+                return ResponseEntity.badRequest().body(response);
+            }
+
+            int updateCount = configService.batchUpdateConfigs(configMap);
+            bot.reloadConfig();
+
+            response.put("success", true);
+            response.put("message", "配置更新成功");
+            response.put("updateCount", updateCount);
+
+            log.info("批量更新配置成功，共更新 {} 项", updateCount);
+            return ResponseEntity.ok(response);
+
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        } catch (Exception e) {
+            log.error("批量更新配置失败", e);
+            response.put("success", false);
+            response.put("message", "配置更新失败: " + e.getMessage());
+            return ResponseEntity.internalServerError().body(response);
+        }
+    }
+
+    /**
+     * 更新单个配置
+     * @param key 配置键
+     * @param requestBody 请求体包含value
+     * @return 更新结果
+     */
+    @PutMapping("/{key}")
+    public ResponseEntity<Map<String, Object>> updateConfig(
+            @PathVariable String key,
+            @RequestBody Map<String, String> requestBody) {
+
+        Map<String, Object> response = new HashMap<>();
+
+        try {
+            String value = requestBody.get("value");
+
+            if (value == null) {
+                response.put("success", false);
+                response.put("message", "配置值不能为空");
+                return ResponseEntity.badRequest().body(response);
+            }
+
+            boolean success = configService.updateConfig(key, value);
+
+            if (success) {
+                bot.reloadConfig();
+                response.put("success", true);
+                response.put("message", "配置更新成功");
+                return ResponseEntity.ok(response);
+            } else {
+                response.put("success", false);
+                response.put("message", "配置更新失败，配置键可能不存在");
+                return ResponseEntity.badRequest().body(response);
+            }
+
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        } catch (Exception e) {
+            log.error("更新配置失败: {}", key, e);
+            response.put("success", false);
+            response.put("message", "配置更新失败: " + e.getMessage());
+            return ResponseEntity.internalServerError().body(response);
+        }
+    }
+
+    /**
+     * 发送企业微信测试推送消息
+     */
+    @PostMapping("/bot/test")
+    public ResponseEntity<Map<String, Object>> testBotPush(@RequestBody(required = false) Map<String, String> body) {
+        Map<String, Object> response = new HashMap<>();
+        String hookUrl = body != null ? body.get("hookUrl") : null;
+        Bot.PushResult result = bot.sendTestMessage(hookUrl);
+        response.put("success", result.success());
+        response.put("message", result.message());
+        return result.success() ? ResponseEntity.ok(response) : ResponseEntity.badRequest().body(response);
+    }
+
+    /**
+     * 拉取 OpenAI 兼容网关可用模型列表（POST 传参，避免 API Key 暴露在 URL 查询串）
+     */
+    @PostMapping("/ai/models")
+    public ResponseEntity<Map<String, Object>> fetchAiModels(@RequestBody(required = false) Map<String, String> body) {
+        String baseUrl = body != null ? body.get("baseUrl") : null;
+        String apiKey = body != null ? body.get("apiKey") : null;
+        String aiProxy = body != null ? body.get("aiProxy") : null;
+        Map<String, Object> result = aiService.fetchAvailableModels(baseUrl, apiKey, aiProxy);
+        return Boolean.TRUE.equals(result.get("success"))
+                ? ResponseEntity.ok(result)
+                : ResponseEntity.badRequest().body(result);
+    }
+
+    /**
+     * 测试 LLM API 连通性（兼容 OpenAI / DeepSeek / OneAPI / NewAPI / Ollama，支持推理强度校验）
+     */
+    @PostMapping("/ai/test")
+    public ResponseEntity<Map<String, Object>> testAiConnection(@RequestBody(required = false) Map<String, String> body) {
+        String baseUrl = body != null ? body.get("baseUrl") : null;
+        String apiKey = body != null ? body.get("apiKey") : null;
+        String model = body != null ? body.get("model") : null;
+        String aiProxy = body != null ? body.get("aiProxy") : null;
+        String reasoningEffort = body != null ? body.get("reasoningEffort") : null;
+        Map<String, Object> result = aiService.testConnection(baseUrl, apiKey, model, aiProxy, reasoningEffort);
+        return Boolean.TRUE.equals(result.get("success"))
+                ? ResponseEntity.ok(result)
+                : ResponseEntity.badRequest().body(result);
+    }
+
+    /**
+     * 健康检查接口
+     * @return 服务状态
+     */
+    @GetMapping("/health")
+    public ResponseEntity<Map<String, Object>> healthCheck() {
+        Map<String, Object> response = new HashMap<>();
+        response.put("success", true);
+        response.put("service", "ConfigController");
+        response.put("status", "healthy");
+        response.put("timestamp", System.currentTimeMillis());
+
+        return ResponseEntity.ok(response);
+    }
+}

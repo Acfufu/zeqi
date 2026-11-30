@@ -1,0 +1,267 @@
+package com.zeqi.application.service;
+
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.zeqi.application.entity.ConfigEntity;
+import com.zeqi.application.mapper.ConfigMapper;
+import com.zeqi.application.entity.LiepinConfigEntity;
+import com.zeqi.application.service.LiepinService;
+import com.zeqi.application.service.BossService;
+import com.zeqi.application.service.ZhilianService;
+import com.zeqi.application.service.Job51Service;
+import com.zeqi.worker.boss.BossConfig;
+import com.zeqi.worker.job51.Job51Config;
+import com.zeqi.worker.liepin.LiepinConfig;
+import com.zeqi.worker.zhilian.ZhilianConfig;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.time.LocalDateTime;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * 配置服务类
+ */
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class ConfigService {
+    private final ConfigMapper configMapper;
+    private final LiepinService liepinService;
+    private final BossService bossService;
+    private final ZhilianService zhilianService;
+    private final Job51Service job51Service;
+
+    /**
+     * 获取所有配置（以Map形式返回）
+     * @return 配置Map，key为config_key，value为config_value
+     */
+    public Map<String, String> getAllConfigsAsMap() {
+        List<ConfigEntity> configs = configMapper.selectList(null);
+        Map<String, String> configMap = new HashMap<>();
+
+        for (ConfigEntity config : configs) {
+            configMap.put(config.getConfigKey(), config.getConfigValue());
+        }
+
+        return configMap;
+    }
+
+    /**
+     * 获取所有配置
+     * @return 配置列表
+     */
+    public List<ConfigEntity> getAllConfigs() {
+        return configMapper.selectList(null);
+    }
+
+    /**
+     * 根据配置键获取配置
+     * @param configKey 配置键
+     * @return 配置实体
+     */
+    public ConfigEntity getConfigByKey(String configKey) {
+        LambdaQueryWrapper<ConfigEntity> queryWrapper = new LambdaQueryWrapper<>();
+        queryWrapper.eq(ConfigEntity::getConfigKey, configKey);
+        return configMapper.selectOne(queryWrapper);
+    }
+
+    /**
+     * 根据分类获取配置列表
+     * @param category 分类
+     * @return 配置列表
+     */
+    public List<ConfigEntity> getConfigsByCategory(String category) {
+        LambdaQueryWrapper<ConfigEntity> queryWrapper = new LambdaQueryWrapper<>();
+        queryWrapper.eq(ConfigEntity::getCategory, category);
+        return configMapper.selectList(queryWrapper);
+    }
+
+    /**
+     * 根据配置键获取配置值（可能为null）
+     * @param configKey 配置键
+     * @return 配置值或null
+     */
+    public String getConfigValue(String configKey) {
+        ConfigEntity entity = getConfigByKey(configKey);
+        return entity != null ? entity.getConfigValue() : null;
+    }
+
+    /**
+     * 根据配置键获取必填配置值（缺失或空则抛异常）
+     * @param configKey 配置键
+     * @return 配置值（非空）
+     * @throws IllegalStateException 当配置缺失或空白时抛出
+     */
+    public String requireConfigValue(String configKey) {
+        String value = getConfigValue(configKey);
+        if (value == null || value.isBlank()) {
+            throw new IllegalStateException("缺少必要配置: " + configKey);
+        }
+        return value;
+    }
+
+    /**
+     * 获取AI调用所需的基础配置（BASE_URL, API_KEY, MODEL）
+     * @return 配置Map，包含 BASE_URL, API_KEY, MODEL 键
+     */
+    public Map<String, String> getAiConfigs() {
+        Map<String, String> gateway = getAiGatewaySettings();
+        for (String key : List.of("BASE_URL", "API_KEY", "MODEL")) {
+            String value = gateway.get(key);
+            if (value == null || value.isBlank()) throw new IllegalStateException("缺少必要配置: " + key);
+        }
+        return gateway;
+    }
+
+    public Map<String, String> getAiGatewaySettings() {
+        Map<String, String> values = new HashMap<>();
+        for (ConfigEntity item : configMapper.selectList(new LambdaQueryWrapper<ConfigEntity>()
+                .in(ConfigEntity::getConfigKey, "BASE_URL", "API_KEY", "MODEL"))) {
+            values.put(item.getConfigKey(), item.getConfigValue());
+        }
+        return values;
+    }
+
+    /**
+     * 批量更新配置，键不存在时自动新增
+     * @param configMap 配置Map，key为config_key，value为config_value
+     * @return 成功写入的配置数量
+     */
+    @Transactional
+    public int batchUpdateConfigs(Map<String, String> configMap) {
+        validateAiGatewayUpdate(configMap);
+        int updateCount = 0;
+
+        for (Map.Entry<String, String> entry : configMap.entrySet()) {
+            if (upsertConfig(entry.getKey(), entry.getValue())) {
+                updateCount++;
+            } else if ("BASE_URL".equals(entry.getKey()) || "API_KEY".equals(entry.getKey())) {
+                throw new IllegalStateException("无法保存完整的大模型网关配置");
+            }
+        }
+
+        return updateCount;
+    }
+
+    /**
+     * 更新单个配置，键不存在时自动新增
+     * @param configKey 配置键
+     * @param configValue 配置值
+     * @return 是否写入成功
+     */
+    @Transactional
+    public boolean updateConfig(String configKey, String configValue) {
+        if ("BASE_URL".equals(configKey)) validateAiGatewayUpdate(Map.of(configKey, configValue));
+        return upsertConfig(configKey, configValue);
+    }
+
+    private void validateAiGatewayUpdate(Map<String, String> changes) {
+        if (!changes.containsKey("BASE_URL")) return;
+        String nextUrl = changes.get("BASE_URL");
+        if (nextUrl == null) throw new IllegalArgumentException("API Base URL 必须是字符串");
+        if (!nextUrl.isBlank()) AiService.gatewayOrigin(nextUrl);
+        Map<String, String> saved = getAiGatewaySettings();
+        String savedKey = saved.get("API_KEY");
+        String nextKey = changes.get("API_KEY");
+        if (savedKey != null && !savedKey.isBlank() && !AiService.sameGatewayOrigin(nextUrl, saved.get("BASE_URL")) && nextKey == null) {
+            throw new IllegalArgumentException("网关地址已变更，请一并提交要使用的 API Key，或明确清空");
+        }
+    }
+
+    /**
+     * 写入一个配置项：存在则更新，不存在则新增。
+     * <p>
+     * 这里必须是 upsert 而不是单纯的 update。config 表里的键（BASE_URL、API_KEY、
+     * MODEL、HOOK_URL、BOT_IS_SEND）原先依赖数据库文件预先带好，一旦某个键不存在，
+     * 旧实现只打一行 warn 就返回 false，接口在前端看来是保存成功了，实际一个字都没
+     * 落库，而读取侧 requireConfigValue 会持续抛"缺少必要配置"——用户根本查不出原因。
+     * 新增配置键时同样会踩这个坑：老用户的库里没有那一行，写入就静默失败。
+     */
+    private boolean upsertConfig(String configKey, String configValue) {
+        if (configKey == null || configKey.isBlank()) {
+            log.warn("配置键为空，跳过写入");
+            return false;
+        }
+
+        ConfigEntity config = getConfigByKey(configKey);
+
+        if (config != null) {
+            config.setConfigValue(configValue);
+            config.setUpdatedAt(LocalDateTime.now());
+            if (configMapper.updateById(config) > 0) {
+                log.info("更新配置: {}", configKey);
+                return true;
+            }
+            log.warn("更新配置失败: {}", configKey);
+            return false;
+        }
+
+        ConfigEntity created = new ConfigEntity();
+        created.setConfigKey(configKey);
+        created.setConfigValue(configValue);
+        created.setConfigType("string");
+        created.setCategory("custom");
+        created.setDescription("由配置接口自动创建");
+        created.setCreatedAt(LocalDateTime.now());
+        created.setUpdatedAt(LocalDateTime.now());
+
+        if (configMapper.insert(created) > 0) {
+            log.info("配置键不存在，已自动创建: {}", configKey);
+            return true;
+        }
+        log.warn("创建配置失败: {}", configKey);
+        return false;
+    }
+
+    /**
+     * 创建新配置
+     * @param config 配置实体
+     * @return 是否创建成功
+     */
+    @Transactional
+    public boolean createConfig(ConfigEntity config) {
+        config.setCreatedAt(LocalDateTime.now());
+        config.setUpdatedAt(LocalDateTime.now());
+
+        int result = configMapper.insert(config);
+
+        if (result > 0) {
+            log.info("创建配置成功: {} = {}", config.getConfigKey(), config.getConfigValue());
+            return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * 统一入口：从专表 liepin_config 读取并构建 LiepinConfig
+     */
+    public LiepinConfig getLiepinConfig() {
+        return liepinService.loadLiepinConfig();
+    }
+
+    /**
+     * 统一入口：从专表 boss_config 读取并构建 BossConfig
+     */
+    public BossConfig getBossConfig() {
+        return bossService.loadBossConfig();
+    }
+
+    /**
+     * 统一入口：从专表 zhilian_config 读取并构建 ZhilianConfig
+     */
+    public ZhilianConfig getZhilianConfig() {
+        return zhilianService.loadZhilianConfig();
+    }
+
+    /**
+     * 统一入口：从专表 job51_config 读取并构建 Job51Config
+     */
+    public Job51Config getJob51Config() {
+        return job51Service.loadJob51Config();
+    }
+}

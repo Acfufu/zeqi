@@ -1,0 +1,175 @@
+package com.zeqi.application.config;
+
+import lombok.Data;
+import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.stereotype.Component;
+
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+
+/**
+ * 择栖（ZeQi）统一运行时路径、运行模式与浏览器行为配置。
+ * <p>
+ * 同一套后端代码同时支撑三种形态：
+ * <ul>
+ *     <li>{@link RunMode#DEV}：本地开发运行（默认兼容现有 ./db、./browser-data、./data/boss/resume、./target/logs）</li>
+ *     <li>{@link RunMode#DESKTOP}：Tauri 2 等桌面壳托管运行（所有用户数据收敛到 ZEQI_DATA_DIR，窗口由桌面壳负责）</li>
+ *     <li>{@link RunMode#SERVER}：NAS / Docker 无头常驻服务（单卷挂载 ZEQI_DATA_DIR，不弹本地浏览器窗口）</li>
+ * </ul>
+ */
+@Data
+@Component
+@ConfigurationProperties(prefix = "zeqi")
+public class ZeQiRuntimeProperties {
+
+    public enum RunMode {
+        DEV,
+        DESKTOP,
+        SERVER;
+
+        public static RunMode parse(String raw) {
+            if (raw == null || raw.isBlank()) {
+                return DEV;
+            }
+            return switch (raw.trim().toLowerCase(Locale.ROOT)) {
+                case "desktop", "tauri" -> DESKTOP;
+                case "server", "nas", "docker", "headless" -> SERVER;
+                default -> DEV;
+            };
+        }
+    }
+
+    /** 运行模式：dev | desktop | server */
+    private String runMode = "dev";
+
+    /**
+     * 统一用户数据根目录（对应环境变量 ZEQI_DATA_DIR）。
+     * 留空时保持开发态默认目录布局，避免破坏现有本地数据。
+     */
+    private String dataDir = "";
+
+    /**
+     * 便携运行时根目录（对应环境变量 ZEQI_RUNTIME_DIR），
+     * 约定子目录：jre/、node/、patchright-driver/、chrome/。
+     */
+    private String runtimeDir = "";
+
+    private BrowserProperties browser = new BrowserProperties();
+
+    private StaticServerProperties staticServer = new StaticServerProperties();
+
+    @Data
+    public static class BrowserProperties {
+        /** 显式指定的浏览器可执行文件路径（最高优先级） */
+        private String executable = "";
+
+        /** DEV 模式下主界面窗口是否优先以 Chrome/Edge --app= 独立无地址栏窗口打开 */
+        private boolean uiAppWindow = true;
+
+        /** DEV 模式下应用就绪后是否自动打开主界面（DESKTOP / SERVER 模式下强制跳过） */
+        private boolean autoOpenUi = true;
+
+        /** 是否在应用启动时即拉起抓岗自动化浏览器（默认 false，改为按需懒启动） */
+        private boolean eagerInit = false;
+    }
+
+    @Data
+    public static class StaticServerProperties {
+        /** 是否额外监听 6866 端口提供静态页（默认 false，统一走 9527 单端口） */
+        private boolean extraPortEnabled = false;
+    }
+
+    public RunMode getResolvedRunMode() {
+        return RunMode.parse(runMode);
+    }
+
+    public boolean hasExplicitDataDir() {
+        return dataDir != null && !dataDir.isBlank();
+    }
+
+    public Path resolveWorkDir() {
+        return Paths.get(System.getProperty("user.dir", ".")).toAbsolutePath().normalize();
+    }
+
+    public Path resolveDataRoot() {
+        if (hasExplicitDataDir()) {
+            return Paths.get(dataDir.trim()).toAbsolutePath().normalize();
+        }
+        return resolveWorkDir();
+    }
+
+    /** 抓岗自动化浏览器持久化 profile 目录（含各平台登录态） */
+    public Path resolveBrowserDataDir() {
+        return resolveDataRoot().resolve("browser-data").toAbsolutePath().normalize();
+    }
+
+    /** DEV 模式 --app= 主界面独立窗口的专用轻量 profile（与抓岗 browser-data 严格隔离，避免锁冲突） */
+    public Path resolveUiBrowserProfileDir() {
+        if (hasExplicitDataDir()) {
+            return resolveDataRoot().resolve("ui-profile").toAbsolutePath().normalize();
+        }
+        return resolveWorkDir().resolve("browser-ui-data").toAbsolutePath().normalize();
+    }
+
+    /** Boss 上传图片简历存储目录 */
+    public Path resolveBossResumeDir() {
+        if (hasExplicitDataDir()) {
+            return resolveDataRoot().resolve("boss").resolve("resume").toAbsolutePath().normalize();
+        }
+        return resolveWorkDir().resolve("data").resolve("boss").resolve("resume").toAbsolutePath().normalize();
+    }
+
+    /** 用户上传简历母版存储根目录（与 Boss 图片简历目录同级隔离，不进 JAR） */
+    public Path resolveResumeDir() {
+        if (hasExplicitDataDir()) {
+            return resolveDataRoot().resolve("resumes").toAbsolutePath().normalize();
+        }
+        return resolveWorkDir().resolve("data").resolve("resumes").toAbsolutePath().normalize();
+    }
+
+    /** 一手情报粘贴/上传截图本地存储目录 */
+    public Path resolveIntelImageDir() {
+        if (hasExplicitDataDir()) {
+            return resolveDataRoot().resolve("intel-images").toAbsolutePath().normalize();
+        }
+        return resolveWorkDir().resolve("data").resolve("intel-images").toAbsolutePath().normalize();
+    }
+
+    /** SQLite 数据库文件路径 */
+    public Path resolveDbFile() {
+        return resolveDataRoot().resolve("db").resolve("zeqi.db").toAbsolutePath().normalize();
+    }
+
+    /** 日志文件路径 */
+    public Path resolveLogFile() {
+        if (hasExplicitDataDir()) {
+            return resolveDataRoot().resolve("logs").resolve("zeqi.log").toAbsolutePath().normalize();
+        }
+        return resolveWorkDir().resolve("target").resolve("logs").resolve("zeqi.log").toAbsolutePath().normalize();
+    }
+
+    /**
+     * 按优先级返回便携运行时根目录候选列表：
+     * 1. 显式配置的 zeqi.runtime-dir / ZEQI_RUNTIME_DIR
+     * 2. 工作目录下的 ./runtime
+     * 3. 工作目录父目录下的 ../runtime（适配 ZeQi/app/zeqi.jar 布局）
+     */
+    public List<Path> resolveRuntimeDirCandidates() {
+        Set<Path> candidates = new LinkedHashSet<>();
+        if (runtimeDir != null && !runtimeDir.isBlank()) {
+            candidates.add(Paths.get(runtimeDir.trim()).toAbsolutePath().normalize());
+        }
+        Path workDir = resolveWorkDir();
+        candidates.add(workDir.resolve("runtime").normalize());
+        Path parent = workDir.getParent();
+        if (parent != null) {
+            candidates.add(parent.resolve("runtime").normalize());
+        }
+        return new ArrayList<>(candidates);
+    }
+}

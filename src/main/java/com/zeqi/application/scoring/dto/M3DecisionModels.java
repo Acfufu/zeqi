@@ -1,0 +1,558 @@
+package com.zeqi.application.scoring.dto;
+
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.zeqi.application.scoring.dto.Phase3Models.ApplicationTrackerDto;
+import com.zeqi.application.scoring.dto.Phase3Models.MarketSalaryBenchmarkDto;
+import com.zeqi.application.scoring.dto.Phase3Models.RedFlagDto;
+import com.zeqi.application.scoring.dto.ScoringModels.DimensionScore;
+import lombok.AllArgsConstructor;
+import lombok.Builder;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
+import java.util.*;
+
+/**
+ * M3：动态一手情报回填重评（T-10）与谈薪议价 / 多 Offer 决策台（T-11）统一 DTO 模型。
+ */
+public final class M3DecisionModels {
+
+    private M3DecisionModels() {}
+
+    // ========== 情报来源类型 ==========
+    public static final String SOURCE_HR_CHAT = "HR_CHAT";
+    public static final String SOURCE_INTERVIEW_ROUND_1 = "INTERVIEW_ROUND_1";
+    public static final String SOURCE_INTERVIEW_ROUND_2 = "INTERVIEW_ROUND_2";
+    public static final String SOURCE_INTERVIEW_HR = "INTERVIEW_HR";
+    public static final String SOURCE_OFFER_TERMS = "OFFER_TERMS";
+    public static final String SOURCE_USER_INVESTIGATION = "USER_INVESTIGATION";
+
+    public static final List<String> VALID_SOURCE_TYPES = List.of(
+            SOURCE_HR_CHAT,
+            SOURCE_INTERVIEW_ROUND_1,
+            SOURCE_INTERVIEW_ROUND_2,
+            SOURCE_INTERVIEW_HR,
+            SOURCE_OFFER_TERMS,
+            SOURCE_USER_INVESTIGATION
+    );
+
+    // ========== 作息档位 ==========
+    public static final String SCHEDULE_965 = "965";
+    public static final String SCHEDULE_FLEXIBLE = "FLEXIBLE";
+    public static final String SCHEDULE_995 = "995";
+    public static final String SCHEDULE_BIG_SMALL = "BIG_SMALL";
+    public static final String SCHEDULE_996 = "996";
+    public static final String SCHEDULE_OTHER = "OTHER";
+
+    // ========== 决策偏好模式 ==========
+    public static final String FOCUS_BALANCED = "BALANCED";
+    public static final String FOCUS_CASH_WLB = "CASH_WLB";
+    public static final String FOCUS_GROWTH_PLATFORM = "GROWTH_PLATFORM";
+
+    public static String normalizeSourceType(String raw) {
+        if (raw == null || raw.isBlank()) return SOURCE_HR_CHAT;
+        String up = raw.trim().toUpperCase(Locale.ROOT);
+        return VALID_SOURCE_TYPES.contains(up) ? up : SOURCE_USER_INVESTIGATION;
+    }
+
+    public static String sourceTypeLabel(String type) {
+        return switch (normalizeSourceType(type)) {
+            case SOURCE_HR_CHAT -> "HR 沟通";
+            case SOURCE_INTERVIEW_ROUND_1 -> "一面反馈";
+            case SOURCE_INTERVIEW_ROUND_2 -> "二面 / 总监面";
+            case SOURCE_INTERVIEW_HR -> "HR 终面";
+            case SOURCE_OFFER_TERMS -> "Offer 条款";
+            default -> "一手核实";
+        };
+    }
+
+    public static String normalizeWorkSchedule(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String up = raw.trim().toUpperCase(Locale.ROOT);
+        return switch (up) {
+            case "965", "双休", "965双休" -> SCHEDULE_965;
+            case "FLEXIBLE", "弹性", "弹性双休" -> SCHEDULE_FLEXIBLE;
+            case "995", "双休加班" -> SCHEDULE_995;
+            case "BIG_SMALL", "大小周" -> SCHEDULE_BIG_SMALL;
+            case "996", "单休" -> SCHEDULE_996;
+            default -> SCHEDULE_OTHER;
+        };
+    }
+
+    public static String workScheduleLabel(String schedule) {
+        if (schedule == null || schedule.isBlank()) return "默认按双休 965 估算";
+        return switch (normalizeWorkSchedule(schedule)) {
+            case SCHEDULE_965 -> "双休 965（约 40h/周）";
+            case SCHEDULE_FLEXIBLE -> "弹性双休（约 42h/周）";
+            case SCHEDULE_995 -> "双休加班 995（约 52.5h/周）";
+            case SCHEDULE_BIG_SMALL -> "大小周（约 52h/周）";
+            case SCHEDULE_996 -> "单休 / 996（约 63h/周）";
+            default -> "自定义工时";
+        };
+    }
+
+    public static String normalizeFocusMode(String raw) {
+        if (raw == null || raw.isBlank()) return FOCUS_BALANCED;
+        String up = raw.trim().toUpperCase(Locale.ROOT);
+        return switch (up) {
+            case FOCUS_CASH_WLB, FOCUS_GROWTH_PLATFORM -> up;
+            default -> FOCUS_BALANCED;
+        };
+    }
+
+    // ==================== T-10：一手情报与增量重评 ====================
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class IntelQaAnswerDto {
+        private String category;
+        private String question;
+        private String purpose;
+        private String answer;
+        private boolean resolved;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class StructuredIntelFactsDto {
+        /** 实聊税前月薪（单位 K，如 24.5） */
+        private Double monthlySalaryK;
+        /** 年度发放月数（如 12 / 14 / 15） */
+        private Double salaryMonths;
+        /** 额外年终奖/签字费/现金补贴（单位 K） */
+        private Double annualBonusK;
+        /** 试用期薪资比例（如 100 表示不打折，80 表示打八折） */
+        private Integer probationDiscountPct;
+        /** 试用期月数（如 3 / 6） */
+        private Integer probationMonths;
+        /** 965 | FLEXIBLE | 995 | BIG_SMALL | 996 | OTHER */
+        private String workSchedule;
+        /** 自定义周工时（小时，优先于 schedule 默认估算） */
+        private Double weeklyWorkHours;
+        /** 单程通勤时间（分钟） */
+        private Integer commuteMinutesOneWay;
+        /** 团队规模 / 汇报层级 */
+        private String teamSize;
+        private String reportTo;
+        /** 校招/实习转正率或试用期通过口碑 */
+        private String conversionRate;
+        /** 五险一金基数/比例及福利补充 */
+        private String benefitsSummary;
+        /** Offer 截止回复时间 */
+        private String offerDeadline;
+        /** 其他关键条款 */
+        private String otherTerms;
+
+        public boolean isEmpty() {
+            return monthlySalaryK == null
+                    && salaryMonths == null
+                    && annualBonusK == null
+                    && probationDiscountPct == null
+                    && probationMonths == null
+                    && (workSchedule == null || workSchedule.isBlank())
+                    && weeklyWorkHours == null
+                    && commuteMinutesOneWay == null
+                    && (teamSize == null || teamSize.isBlank())
+                    && (reportTo == null || reportTo.isBlank())
+                    && (conversionRate == null || conversionRate.isBlank())
+                    && (benefitsSummary == null || benefitsSummary.isBlank())
+                    && (offerDeadline == null || offerDeadline.isBlank())
+                    && (otherTerms == null || otherTerms.isBlank());
+        }
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class IntelImageDto {
+        private String fileName;
+        private String originalName;
+        private String mimeType;
+        private long sizeBytes;
+        private String url;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class JobIntelLogDto {
+        private Long id;
+        private String platform;
+        private String jobKey;
+        private Long sourceRowId;
+        private String sourceType;
+        private String sourceTypeLabel;
+        private String title;
+        private String content;
+        @Builder.Default
+        private List<IntelQaAnswerDto> qaAnswers = new ArrayList<>();
+        private StructuredIntelFactsDto structuredFacts;
+        @Builder.Default
+        private List<IntelImageDto> images = new ArrayList<>();
+        private String createdAt;
+        private String updatedAt;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class IntelUpsertRequest {
+        private String sourceType;
+        private String title;
+        private String content;
+        private List<IntelQaAnswerDto> qaAnswers;
+        private StructuredIntelFactsDto structuredFacts;
+        private List<IntelImageDto> images;
+        /** 可选：保存后是否立即入队触发 AI 增量重评 */
+        private Boolean triggerReeval;
+        private Long trackId;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class GuidedQuestionDto {
+        private String category;
+        private String question;
+        private String purpose;
+        private boolean fromAi;
+        private boolean answered;
+        private String latestAnswer;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class DimensionDeltaDto {
+        private String key;
+        private String label;
+        private String previousStatus;
+        private String currentStatus;
+        private Double previousScore;
+        private Double currentScore;
+        private Double delta;
+        private boolean newlyIlluminated;
+        private String currentReason;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class ScoreDiffDto {
+        private Integer previousRevision;
+        private Integer currentRevision;
+        private Double previousScore;
+        private Double currentScore;
+        private Double scoreDelta;
+        private String previousGrade;
+        private String currentGrade;
+        private Double previousCoverageRatio;
+        private Double currentCoverageRatio;
+        private Double coverageDelta;
+        private int newlyIlluminatedCount;
+        @Builder.Default
+        private List<DimensionDeltaDto> dimensionDeltas = new ArrayList<>();
+        @Builder.Default
+        private List<String> newRedFlagTitles = new ArrayList<>();
+        private int resolvedQuestionCount;
+        private String summary;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class EvaluationHistoryDto {
+        private Long id;
+        private Integer revisionNo;
+        private String triggerReason;
+        private Integer intelCount;
+        private Double totalScore;
+        private String grade;
+        private Double coverageRatio;
+        private String modelUsed;
+        private String analyzedAt;
+        private ScoreDiffDto deltaSummary;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class JobIntelBundleDto {
+        private String platform;
+        private Long jobId;
+        private String jobKey;
+        private String companyName;
+        private String jobName;
+        private Long trackId;
+        @Builder.Default
+        private List<JobIntelLogDto> logs = new ArrayList<>();
+        private StructuredIntelFactsDto mergedFacts;
+        @Builder.Default
+        private List<GuidedQuestionDto> guidedQuestions = new ArrayList<>();
+        @Builder.Default
+        private List<EvaluationHistoryDto> history = new ArrayList<>();
+        private ScoreDiffDto latestDiff;
+        private boolean hasUnappliedIntel;
+        private String lastIntelAt;
+        private String lastAnalyzedAt;
+        private boolean aiConfigured;
+    }
+
+    // ==================== T-11：谈薪参考卡 & 多 Offer 决策台 ====================
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class AiNegotiationAdviceDto {
+        private String suggestedQuoteRange;
+        private String bottomLine;
+        @Builder.Default
+        private List<String> alternativeTerms = new ArrayList<>();
+        @Builder.Default
+        private List<String> riskChecklist = new ArrayList<>();
+        private String scriptSummary;
+        private String generatedAt;
+        private String modelUsed;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class NegotiationCardDto {
+        private String platform;
+        private Long jobId;
+        private String jobKey;
+        private String companyName;
+        private String jobName;
+        private String listedSalary;
+        /** FIRST_HAND（基于一手情报）| LISTED_ESTIMATE（基于挂牌薪资与默认 965 估算） */
+        private String compensationSource;
+        private StructuredIntelFactsDto confirmedFacts;
+        private MarketSalaryBenchmarkDto marketBenchmark;
+        private String marketPositionLabel;
+
+        private Double monthlySalaryK;
+        private Double salaryMonths;
+        private Double annualBonusK;
+        private Integer probationDiscountPct;
+        private Integer probationMonths;
+
+        /** 首年保守现金总包（万元） */
+        private Double annualCashLowWan;
+        /** 预期现金年包（万元） */
+        private Double annualCashMidWan;
+        /** 含高档年终预期现金年包（万元） */
+        private Double annualCashHighWan;
+
+        private String workSchedule;
+        private String workScheduleLabel;
+        private Double weeklyWorkHours;
+        private Integer commuteMinutesOneWay;
+        /** 周均有效投入耗时（工作 + 往返通勤，小时） */
+        private Double effectiveWeeklyHours;
+        /** 折算真实有效时薪（含通勤，元/小时） */
+        private Double effectiveHourlyWageYuan;
+        /** 纯在岗时薪（不含通勤，元/小时） */
+        private Double workOnlyHourlyWageYuan;
+
+        @Builder.Default
+        private List<String> negotiationTips = new ArrayList<>();
+        private String aiNegotiationAnchor;
+        private AiNegotiationAdviceDto aiAdvice;
+        private boolean aiConfigured;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class OfferWorkspaceItemDto {
+        private String platform;
+        private String platformLabel;
+        private Long jobId;
+        private String jobKey;
+        private Long trackId;
+        private String companyName;
+        private String jobName;
+        private String location;
+        private String listedSalary;
+        private String stage;
+        private String stageLabel;
+        private String interviewRound;
+        private String nextActionAt;
+        private String salaryNotes;
+        private String userNotes;
+        private boolean tracked;
+
+        private Double totalScore;
+        private String grade;
+        private String evalStage;
+        private Double coverageRatio;
+        private int intelCount;
+        private boolean hasUnappliedIntel;
+        private int redFlagCount;
+        private ScoreDiffDto latestDiff;
+
+        private Double annualCashMidWan;
+        private Double effectiveHourlyWageYuan;
+        private String compensationSource;
+        private String workScheduleLabel;
+        private String updatedAt;
+        private ApplicationTrackerDto tracker;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class OfferWorkspaceResponse {
+        private int totalCount;
+        private int interviewingCount;
+        private int offerCount;
+        private int repliedCount;
+        private int intelEnrichedCount;
+        @Builder.Default
+        private Map<String, Integer> stageCounts = new LinkedHashMap<>();
+        @Builder.Default
+        private List<OfferWorkspaceItemDto> items = new ArrayList<>();
+        private boolean aiConfigured;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class OfferJobRef {
+        private String platform;
+        private Long jobId;
+        private Long trackId;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class OfferCompareItemDto {
+        private String compositeId;
+        private String platform;
+        private String platformLabel;
+        private Long jobId;
+        private String jobKey;
+        private Long trackId;
+        private String companyName;
+        private String jobName;
+        private String location;
+        private String stage;
+        private String stageLabel;
+        private String listedSalary;
+
+        private Double totalScore;
+        private String grade;
+        private String evalStage;
+        private Double coverageRatio;
+        private int scoredCount;
+        private int totalDimensionCount;
+        private Double riskPenalty;
+        @Builder.Default
+        private Map<String, DimensionScore> dimensions = new LinkedHashMap<>();
+
+        private Double annualCashLowWan;
+        private Double annualCashMidWan;
+        private Double effectiveHourlyWageYuan;
+        private Double workOnlyHourlyWageYuan;
+        private String compensationSource;
+        private String marketPositionLabel;
+        private String workScheduleLabel;
+        private Integer commuteMinutesOneWay;
+        private String probationSummary;
+        private String offerDeadline;
+
+        private int intelCount;
+        @Builder.Default
+        private List<String> verifiedIntelHighlights = new ArrayList<>();
+        @Builder.Default
+        private List<String> pros = new ArrayList<>();
+        @Builder.Default
+        private List<String> cons = new ArrayList<>();
+        @Builder.Default
+        private List<RedFlagDto> redFlags = new ArrayList<>();
+        private ScoreDiffDto latestDiff;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class OfferCompareRequest {
+        @Builder.Default
+        private List<OfferJobRef> items = new ArrayList<>();
+        private String focusMode;
+        private Boolean useAi;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class OfferCompareResponse {
+        @Builder.Default
+        private List<OfferCompareItemDto> items = new ArrayList<>();
+        private OfferDecisionSummaryDto decisionSummary;
+        private boolean aiConfigured;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class OfferDecisionSummaryDto {
+        private String focusMode;
+        private String focusModeLabel;
+        private String recommendedCompositeId;
+        private String recommendedLabel;
+        private String cashWinnerLabel;
+        private String hourlyWinnerLabel;
+        private String scoreWinnerLabel;
+        private String lowRiskWinnerLabel;
+        @Builder.Default
+        private List<String> tradeOffBullets = new ArrayList<>();
+        @Builder.Default
+        private List<String> blindSpotWarnings = new ArrayList<>();
+        private String aiExecutiveReport;
+        private String modelUsed;
+        private String generatedAt;
+    }
+}

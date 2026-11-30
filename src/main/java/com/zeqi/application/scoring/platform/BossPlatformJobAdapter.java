@@ -1,0 +1,108 @@
+package com.zeqi.application.scoring.platform;
+
+import com.zeqi.application.entity.BossJobDataEntity;
+import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.service.BossService;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Component;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+
+/**
+ * Boss直聘平台适配器。
+ */
+@Component
+@RequiredArgsConstructor
+public class BossPlatformJobAdapter implements PlatformJobAdapter {
+
+    private final BossService bossService;
+
+    private static final PlatformCapabilities CAPABILITIES = PlatformCapabilities.builder()
+            .platform(ScoringModels.PLATFORM_BOSS)
+            .displayName("Boss直聘")
+            .shortLabel("Boss")
+            .deliveryMode(PlatformCapabilities.DELIVERY_CHAT_GREETING)
+            .hasHrActiveStatus(true)
+            .hasNativeGeoCoords(true)
+            .supportsDetailFetch(true)
+            .supportsImageResume(true)
+            .supportsAutoDeliver(true)
+            .supportsSingleDeliver(true)
+            .supportsMonitor(true)
+            .scoringEnabled(true)
+            .build();
+
+    @Override
+    public String platform() {
+        return ScoringModels.PLATFORM_BOSS;
+    }
+
+    @Override
+    public PlatformCapabilities capabilities() {
+        return CAPABILITIES;
+    }
+
+    @Override
+    public List<CanonicalJob> listAllJobs() {
+        List<BossJobDataEntity> rows = bossService.listAllBossJobs();
+        List<CanonicalJob> result = new ArrayList<>(rows.size());
+        for (BossJobDataEntity row : rows) {
+            result.add(CanonicalJob.fromBossEntity(row));
+        }
+        return result;
+    }
+
+    @Override
+    public CanonicalJob getJobById(Long id) {
+        return CanonicalJob.fromBossEntity(bossService.getBossJobById(id));
+    }
+
+    @Override
+    public boolean updateObservationStatus(Long id, String status) {
+        return bossService.updateObservationStatus(id, status);
+    }
+
+    @Override
+    public int refreshObservationStaleness(int warnDays) {
+        return bossService.refreshObservationStaleness(warnDays);
+    }
+
+    @Override
+    public boolean updateGeoFields(Long id, Double longitude, Double latitude, String businessDistrict, String geoSource) {
+        BossJobDataEntity row = bossService.getBossJobById(id);
+        if (row == null) return false;
+        return bossService.updateBossJobGeoById(
+                id,
+                row.getCompanyAddress(),
+                longitude,
+                latitude,
+                businessDistrict,
+                geoSource
+        );
+    }
+
+    @Override
+    public boolean markDelivered(Long id) {
+        BossJobDataEntity row = bossService.getBossJobById(id);
+        if (row == null) return false;
+        bossService.updateDeliveryStatus(row.getEncryptId(), row.getEncryptUserId(), "已投递");
+        return true;
+    }
+
+    @Override
+    public Set<String> getBlackCompanies() {
+        return bossService.getBlackCompanies();
+    }
+
+    @Override
+    public Set<String> getBlackJobs() {
+        return bossService.getBlackJobs();
+    }
+
+    @Override
+    public Set<String> getBlackRecruiters() {
+        return bossService.getBlackRecruiters();
+    }
+}

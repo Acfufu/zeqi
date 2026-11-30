@@ -1,0 +1,304 @@
+package com.zeqi.application.scoring.dto;
+
+import lombok.AllArgsConstructor;
+import lombok.Builder;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * 简历档案中心（上传 / 提取 / 脱敏 / 结构化解析）统一 DTO 模型。
+ */
+public final class ResumeModels {
+
+    public static final String EXT_PDF = "pdf";
+    public static final String EXT_DOCX = "docx";
+    public static final String EXT_MD = "md";
+    public static final String EXT_TXT = "txt";
+    public static final String EXT_PNG = "png";
+    public static final String EXT_JPG = "jpg";
+    public static final String EXT_GIF = "gif";
+
+    public static final String EXTRACT_OK = "OK";
+    public static final String EXTRACT_SCANNED_IMAGE_ONLY = "SCANNED_IMAGE_ONLY";
+    public static final String EXTRACT_IMAGE_ONLY = "IMAGE_ONLY";
+    public static final String EXTRACT_MANUAL = "MANUAL";
+    public static final String EXTRACT_FAILED = "FAILED";
+
+    public static final String KIND_MASTER = "MASTER";
+    public static final String KIND_TAILORED = "TAILORED";
+
+    public static final String PARSE_AI_STRUCTURED = "AI_STRUCTURED";
+    public static final String PARSE_LOCAL_RULE = "LOCAL_RULE";
+    public static final String PARSE_RAW_ONLY = "RAW_ONLY";
+
+    // 0 表示本地不设硬性份数上限（全部保存在用户本机磁盘）
+    public static final int MAX_RESUME_COUNT = 0;
+    public static final int MAX_TAILORED_RESUME_COUNT = 0;
+    public static final int MAX_STRUCTURED_MARKDOWN_LEN = 5500;
+
+    private ResumeModels() {}
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class SanitizeSummaryDto {
+        private int totalMasked;
+        private int phoneCount;
+        private int emailCount;
+        private int idCardCount;
+        private int messagingCount;
+        private int addressCount;
+        private int personalInfoCount;
+
+        public static SanitizeSummaryDto empty() {
+            return SanitizeSummaryDto.builder().build();
+        }
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class ParsedResumeProjectDto {
+        private String name;
+        private String period;
+        private String role;
+        @Builder.Default
+        private List<String> techStack = new ArrayList<>();
+        @Builder.Default
+        private List<String> highlights = new ArrayList<>();
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class ParsedResumeDraftDto {
+        private String userDegree;
+        private Integer yearsOfExperience;
+        @Builder.Default
+        private List<String> suggestedTargetLevels = new ArrayList<>();
+        @Builder.Default
+        private List<String> suggestedTargetRoles = new ArrayList<>();
+        @Builder.Default
+        private List<String> coreSkills = new ArrayList<>();
+        @Builder.Default
+        private List<String> bonusSkills = new ArrayList<>();
+        private String homeCity;
+        private Integer expectedSalaryMinK;
+        private Integer expectedSalaryMaxK;
+        private String summaryText;
+        private String structuredMarkdown;
+        @Builder.Default
+        private List<ParsedResumeProjectDto> projects = new ArrayList<>();
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class ResumeSummaryDto {
+        private Long id;
+        private String title;
+        private String fileName;
+        private String fileExt;
+        private Long fileSize;
+        private Integer pageCount;
+        private String fileSha256;
+        private String extractionStatus;
+        private String parseMode;
+        private String modelUsed;
+        private int maskedCount;
+        private boolean active;
+        private int rawTextLength;
+        private int sanitizedTextLength;
+        private int structuredMarkdownLength;
+        private String fileUrl;
+        private boolean hasSourceFile;
+        private boolean hasImageResume;
+        private String imageUrl;
+        private Long imageSize;
+        private boolean imagePredatesSuggestion;
+        private String summaryText;
+        @Builder.Default
+        private List<String> roleTags = new ArrayList<>();
+        private int projectCount;
+        private String resumeKind;
+        private Long parentResumeId;
+        private String targetPlatform;
+        private Long targetJobId;
+        private Long targetTrackId;
+        private String targetJobTitle;
+        private String targetCompanyName;
+        private String targetJobSalary;
+        private String targetJobStatusBucket; // PENDING | DELIVERED | INTERVIEW | CLOSED | CUSTOM
+        private String targetJobStatusLabel;  // 待投递 | 已投递 | 沟通中 | 已约面 | 面试中 | Offer | 已淘汰 | 岗已停招 | 外部 JD
+        private boolean targetJobClosed;
+        private boolean hasTailorReport;
+        private boolean tailorStale;
+        private int rewriteCount;
+        private LocalDateTime createdAt;
+        private LocalDateTime updatedAt;
+    }
+
+    /**
+     * 自由编辑简历内容（画像 / 项目块 / 正文 / 简介 / 标签）的统一请求模型。
+     */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class UpdateResumeContentRequest {
+        private String title;
+        private String summaryText;
+        private List<String> roleTags;
+        private ParsedResumeDraftDto draft;
+        private String structuredMarkdown;
+        private boolean rebuildMarkdownFromDraft;
+    }
+
+    /**
+     * 新建空白 / 自定义 Markdown 简历模板请求。
+     */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class CreateBlankResumeRequest {
+        private String title;
+        private String structuredMarkdown;
+        private String summaryText;
+        private List<String> roleTags;
+        private ParsedResumeDraftDto draft;
+    }
+
+    /**
+     * AI 岗位定制工作台请求（支持从本地岗位选择，或粘贴任意外部 JD）。
+     */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class TailorResumeRequest {
+        private String platform;
+        private Long jobId;
+        private Long trackId;
+        private String customJobTitle;
+        private String customCompanyName;
+        private String customJdText;
+        private String userFocusNote;
+    }
+
+    /**
+     * AI 岗位定制工作台输出方案。
+     */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class ResumeTailorWorkbenchDto {
+        private Long savedResumeId;
+        private Long sourceResumeId;
+        private String sourceResumeTitle;
+        private LocalDateTime sourceResumeUpdatedAt;
+        private String sourceJobInputHash;
+        private String targetPlatform;
+        private Long targetJobId;
+        private Long targetTrackId;
+        private String targetJobTitle;
+        private String targetCompanyName;
+        private String targetSalary;
+        private String targetLocation;
+        private String modelUsed;
+        private LocalDateTime generatedAt;
+        private String targetPositioning;
+        private String tailoredSummary;
+        private String tailoredGreeting;
+        private String tailoredMarkdown;
+        @Builder.Default
+        private List<String> priorityOrder = new ArrayList<>();
+        @Builder.Default
+        private List<Phase3Models.ResumeRewriteItemDto> rewriteSuggestions = new ArrayList<>();
+        @Builder.Default
+        private List<Phase3Models.ResumeKeywordAlignmentDto> keywordAlignments = new ArrayList<>();
+        @Builder.Default
+        private List<String> trimSuggestions = new ArrayList<>();
+        @Builder.Default
+        private List<String> warnings = new ArrayList<>();
+    }
+
+    /**
+     * 将 AI 定制/用户微调结果落盘为独立「岗位定制版」简历档案的请求。
+     */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class SaveTailoredResumeRequest {
+        private String title;
+        private String targetPlatform;
+        private Long targetJobId;
+        private Long targetTrackId;
+        private String targetJobTitle;
+        private String targetCompanyName;
+        private String tailoredMarkdown;
+        private String summaryText;
+        private List<String> roleTags;
+        private boolean autoRenderImage;
+        private Long overwriteResumeId;
+        private ResumeTailorWorkbenchDto tailorReport;
+    }
+
+    /**
+     * 供简历中心「AI 岗位定制」下拉检索的轻量岗位候选项。
+     */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class TailorJobCandidateDto {
+        private String platform;
+        private Long jobId;
+        private Long trackId;
+        private String jobName;
+        private String companyName;
+        private String salary;
+        private String location;
+        private String grade;
+        private Double totalScore;
+        private boolean hasAiReport;
+        private boolean hasJobDescription;
+        private Long existingTailoredResumeId;
+        private String existingTailoredResumeTitle;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class DuplicateResumeHintDto {
+        private Long id;
+        private String title;
+        private String fileName;
+        private LocalDateTime createdAt;
+    }
+
+    /**
+     * 序列化到 user_resume.parsed_profile_json 的内部持久化信封，便于 R2/R3 演进与前端复核重开。
+     */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class StoredParsePayload {
+        private ParsedResumeDraftDto draft;
+        private SanitizeSummaryDto sanitizeSummary;
+        @Builder.Default
+        private List<String> warnings = new ArrayList<>();
+    }
+}

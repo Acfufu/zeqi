@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>择栖 ZeQi · 正在启动</title>
+  <style>
+    :root {
+      --bg-a: #f4f8f5;
+      --bg-b: #e6eee9;
+      --card: rgba(253, 253, 251, 0.90);
+      --border: rgba(25, 107, 103, 0.18);
+      --teal: #196b67;
+      --teal-dark: #145855;
+      --ink: #1d2926;
+      --muted: #5b6e68;
+      --rose: #c84b37;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      font-family: "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: radial-gradient(circle at 20% 20%, var(--bg-a) 0%, var(--bg-b) 100%);
+      color: var(--ink);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      user-select: none;
+    }
+    .card {
+      width: min(560px, calc(100vw - 48px));
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 24px;
+      padding: 36px 34px 30px;
+      box-shadow: 0 22px 60px rgba(15, 118, 110, 0.10), 0 2px 8px rgba(15, 23, 42, 0.04);
+      backdrop-filter: blur(14px);
+      text-align: center;
+    }
+    .logo-wrap {
+      width: 72px;
+      height: 72px;
+      margin: 0 auto 20px;
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .logo-wrap svg {
+      position: relative;
+      z-index: 2;
+      filter: drop-shadow(0 6px 14px rgba(25, 107, 103, 0.14));
+    }
+    .logo-halo,
+    .logo-halo-outer {
+      position: absolute;
+      inset: -4px;
+      border-radius: 21px;
+      border: 1.5px solid rgba(25, 107, 103, 0.28);
+      background: radial-gradient(circle, rgba(25, 107, 103, 0.08) 0%, transparent 72%);
+      pointer-events: none;
+      z-index: 1;
+      animation: celadonBreath 2.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+    }
+    .logo-halo-outer {
+      animation-delay: 1.3s;
+    }
+    .logo-wrap.is-error .logo-halo,
+    .logo-wrap.is-error .logo-halo-outer {
+      display: none;
+    }
+    @keyframes celadonBreath {
+      0% {
+        transform: scale(0.96);
+        opacity: 0.65;
+      }
+      70% {
+        transform: scale(1.24);
+        opacity: 0;
+      }
+      100% {
+        transform: scale(1.24);
+        opacity: 0;
+      }
+    }
+    .progress-track {
+      width: 188px;
+      height: 3px;
+      margin: 16px auto 0;
+      border-radius: 999px;
+      background: rgba(25, 107, 103, 0.12);
+      overflow: hidden;
+      position: relative;
+    }
+    .progress-track.hidden { display: none; }
+    .progress-bar {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 44%;
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, rgba(25, 107, 103, 0.08) 0%, #196b67 52%, rgba(25, 107, 103, 0.08) 100%);
+      animation: shimmerSlide 1.7s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+    @keyframes shimmerSlide {
+      0% { transform: translateX(-115%); }
+      100% { transform: translateX(255%); }
+    }
+    .brand {
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      margin: 0;
+    }
+    .slogan {
+      font-size: 13px;
+      color: var(--muted);
+      margin: 6px 0 22px;
+    }
+    .status {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13.5px;
+      color: var(--teal-dark);
+      background: rgba(13, 148, 136, 0.08);
+      border: 1px solid rgba(13, 148, 136, 0.16);
+      border-radius: 999px;
+      padding: 7px 16px;
+    }
+    .status.error {
+      color: var(--rose);
+      background: rgba(220, 38, 38, 0.07);
+      border-color: rgba(220, 38, 38, 0.22);
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: currentColor;
+      animation: pulse 1.3s ease-in-out infinite;
+    }
+    .status.error .dot { animation: none; }
+    @keyframes pulse {
+      0%, 100% { opacity: 0.35; transform: scale(0.88); }
+      50% { opacity: 1; transform: scale(1.1); }
+    }
+    .hint {
+      margin-top: 14px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .error-box {
+      display: none;
+      margin-top: 20px;
+      text-align: left;
+    }
+    .error-box.visible { display: block; }
+    .error-detail {
+      font-size: 13px;
+      color: #991b1b;
+      margin: 0 0 10px;
+      line-height: 1.55;
+      user-select: text;
+    }
+    .log-tail {
+      background: #0f172a;
+      color: #cbd5e1;
+      font-family: Consolas, "Cascadia Mono", monospace;
+      font-size: 11.5px;
+      line-height: 1.5;
+      border-radius: 12px;
+      padding: 12px 14px;
+      max-height: 200px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+      user-select: text;
+      margin: 0 0 16px;
+    }
+    .actions {
+      display: flex;
+      gap: 10px;
+      justify-content: flex-end;
+    }
+    button {
+      border: none;
+      border-radius: 10px;
+      padding: 8px 16px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform 0.12s ease, opacity 0.12s ease;
+    }
+    button:active { transform: scale(0.98); }
+    .btn-secondary {
+      background: rgba(15, 23, 42, 0.07);
+      color: var(--ink);
+    }
+    .btn-secondary:hover { background: rgba(15, 23, 42, 0.12); }
+    .btn-primary {
+      background: var(--teal);
+      color: #fff;
+    }
+    .btn-primary:hover { background: var(--teal-dark); }
+    .splash-ink {
+      position: fixed;
+      right: 0;
+      bottom: 0;
+      width: min(640px, 68vw);
+      height: auto;
+      opacity: 0.42;
+      pointer-events: none;
+      user-select: none;
+      z-index: 0;
+    }
+    .card {
+      position: relative;
+      z-index: 1;
+    }
+  </style>
+</head>
+<body>
+  <img src="celadon-banner.png" alt="" aria-hidden="true" class="splash-ink" />
+  <main class="card">
+    <div id="logoWrap" class="logo-wrap">
+      <div class="logo-halo" aria-hidden="true"></div>
+      <div class="logo-halo-outer" aria-hidden="true"></div>
+      <svg width="68" height="68" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#EBFBF6"/>
+            <stop offset="100%" stop-color="#DCEFFE"/>
+          </linearGradient>
+          <linearGradient id="bird" x1="0.15" y1="0.85" x2="0.85" y2="0.15">
+            <stop offset="0%" stop-color="#1D4ED8"/>
+            <stop offset="55%" stop-color="#0D9488"/>
+            <stop offset="100%" stop-color="#14B8A6"/>
+          </linearGradient>
+        </defs>
+        <rect x="1.5" y="1.5" width="61" height="61" rx="15" fill="url(#bg)" stroke="#0D9488" stroke-opacity="0.34" stroke-width="1.8"/>
+        <circle cx="48.5" cy="16.5" r="3.9" fill="#E05A47"/>
+        <path d="M10.5 48.2 Q29 44.6 52.2 35.9 Q53.5 35.4 52.9 34.4 Q52.1 33.6 50.7 34.1 Q28.8 41.8 10.8 45.0 Q9.5 45.3 9.7 46.7 Q9.8 48.0 10.5 48.2 Z" fill="#0F766E" opacity="0.95"/>
+        <path d="M44.3 36.4 C46.4 31.3 50.3 28.2 54.8 27.4 C53.7 31.8 50.3 35.3 44.3 36.4 Z" fill="#14B8A6"/>
+        <path d="M44.6 19.6 C41.6 18.6 39.3 17.2 37.2 16.2 C34.1 14.7 29.9 16.1 27.9 19.4 C24.2 25.1 20.9 31.3 13.2 40.0 C20.3 38.9 25.7 38.5 30.9 40.3 C37.5 39.5 41.8 33.5 41.3 25.7 C41.2 23.4 42.0 21.4 44.6 19.6 Z" fill="url(#bird)"/>
+        <path d="M34.3 22.7 C29.4 26.8 25.7 31.7 19.8 36.7 C26.3 34.8 31.9 31.9 35.3 26.8 C36.2 25.4 35.6 23.0 34.3 22.7 Z" fill="#FFFFFF" opacity="0.52"/>
+        <circle cx="38.3" cy="20.3" r="1.35" fill="#FFFFFF"/>
+      </svg>
+    </div>
+
+    <h1 class="brand">择栖 ZeQi</h1>
+    <p class="slogan">良禽择善木而栖 · AI 求职决策工作台</p>
+
+    <div id="statusBadge" class="status">
+      <span class="dot"></span>
+      <span id="statusText">正在唤醒本地服务引擎…</span>
+    </div>
+    <div id="progressTrack" class="progress-track" aria-hidden="true">
+      <div class="progress-bar"></div>
+    </div>
+    <p id="hintText" class="hint">首次启动需初始化本地数据库，通常只需 3～8 秒</p>
+
+    <section id="errorBox" class="error-box">
+      <p id="errorDetail" class="error-detail"></p>
+      <pre id="logTail" class="log-tail"></pre>
+      <div class="actions">
+        <button id="openLogsBtn" class="btn-secondary" type="button">打开日志目录</button>
+        <button id="retryBtn" class="btn-primary" type="button">重试启动</button>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const statusBadge = document.getElementById('statusBadge');
+    const statusText = document.getElementById('statusText');
+    const hintText = document.getElementById('hintText');
+    const logoWrap = document.getElementById('logoWrap');
+    const progressTrack = document.getElementById('progressTrack');
+    const errorBox = document.getElementById('errorBox');
+    const errorDetail = document.getElementById('errorDetail');
+    const logTail = document.getElementById('logTail');
+    const openLogsBtn = document.getElementById('openLogsBtn');
+    const retryBtn = document.getElementById('retryBtn');
+
+    function applyState(state) {
+      if (!state) return;
+      if (state.phase === 'error') {
+        logoWrap.classList.add('is-error');
+        progressTrack.classList.add('hidden');
+        statusBadge.classList.add('error');
+        statusText.textContent = '后端服务启动失败';
+        hintText.style.display = 'none';
+        errorDetail.textContent = state.message || '未能连接到本地择栖服务，请查看下方日志排查。';
+        logTail.textContent = state.logTail || '（暂无启动日志输出）';
+        errorBox.classList.add('visible');
+        return;
+      }
+      logoWrap.classList.remove('is-error');
+      progressTrack.classList.remove('hidden');
+      statusBadge.classList.remove('error');
+      hintText.style.display = '';
+      errorBox.classList.remove('visible');
+      statusText.textContent = state.message || '正在唤醒本地服务引擎…';
+    }
+
+    async function bootstrap() {
+      const tauri = window.__TAURI__;
+      if (!tauri || !tauri.core) {
+        return;
+      }
+      openLogsBtn.addEventListener('click', () => {
+        tauri.core.invoke('open_logs_dir').catch(() => {});
+      });
+      retryBtn.addEventListener('click', () => {
+        applyState({ phase: 'starting', message: '正在重新启动择栖服务…' });
+        tauri.core.invoke('retry_backend').catch(() => {});
+      });
+
+      if (tauri.event && tauri.event.listen) {
+        await tauri.event.listen('startup-state', (ev) => applyState(ev.payload));
+      }
+      try {
+        const current = await tauri.core.invoke('get_startup_state');
+        applyState(current);
+      } catch {}
+    }
+
+    bootstrap();
+  </script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 📖 查看项目 README 与配置指南
+    url: https://github.com/banbanzhige/zeqi#readme
+    about: 首次使用建议先阅读快速开始、代理直连规则与常见问题说明

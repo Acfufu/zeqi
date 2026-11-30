@@ -1,0 +1,277 @@
+'use client'
+
+import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useTheme } from 'next-themes'
+import {
+  Check,
+  Database,
+  Eye,
+  EyeOff,
+  History,
+  Palette,
+  Server,
+  ShieldCheck,
+} from 'lucide-react'
+import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Switch } from '@/components/ui/switch'
+import ChangelogModal from '@/app/components/ChangelogModal'
+import { usePrivacy } from '@/app/components/PrivacyProvider'
+import { API_BASE } from '@/lib/api'
+import { BRAND, CHANGELOG, formatVersionTag } from '@/lib/brand'
+
+const THEME_CARDS = [
+  {
+    id: 'celadon',
+    name: '宋瓷天青',
+    badge: '默认',
+    desc: '汝窑青白玉瓷底色搭配朱砂细线点睛，温润耐看，适合长时间求职研判。',
+    previewBg: 'bg-[#ebf0ec]',
+    previewCard: 'bg-[#fdfdfb] border-[#d2ddd5]',
+    previewAccent: 'bg-[#196b67]',
+    previewSubAccent: 'bg-[#c84b37]',
+  },
+  {
+    id: 'light',
+    name: '经典冷灰',
+    badge: '现代浅色',
+    desc: '经典冷灰画布与高对比纯白前景卡片，清爽克制，适合明亮办公环境。',
+    previewBg: 'bg-[#e9eef5]',
+    previewCard: 'bg-white border-[#d7e0ec]',
+    previewAccent: 'bg-[#2563eb]',
+    previewSubAccent: 'bg-[#0ea5e9]',
+  },
+  {
+    id: 'dark',
+    name: '深邃冷炭',
+    badge: '暗夜护眼',
+    desc: '低眩光冷炭深底搭配柔和高亮边框，适合夜间复盘与低光环境浏览。',
+    previewBg: 'bg-[#080b11]',
+    previewCard: 'bg-[#171d29] border-white/15',
+    previewAccent: 'bg-[#3b82f6]',
+    previewSubAccent: 'bg-[#2dd4bf]',
+  },
+] as const
+
+const emptySubscribe = () => () => {}
+
+export default function AppearancePrivacyPanel() {
+  const { theme, setTheme } = useTheme()
+  const { privacyMode, setPrivacyMode } = usePrivacy()
+  const mounted = useSyncExternalStore(emptySubscribe, () => true, () => false)
+  const [changelogOpen, setChangelogOpen] = useState(false)
+  const [health, setHealth] = useState<'up' | 'degraded' | 'down' | 'unknown'>('unknown')
+  const [backendVersion, setBackendVersion] = useState<string | null>(null)
+  const [backendBuildTime, setBackendBuildTime] = useState<string | null>(null)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 3000)
+    fetch(`${API_BASE}/api/health`, { signal: controller.signal, cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!data) return
+        const s = String(data.status || data.state || '').toUpperCase()
+        setHealth(s === 'UP' || s === 'HEALTHY' ? 'up' : s === 'DEGRADED' || s === 'WARN' ? 'degraded' : 'down')
+        if (typeof data.version === 'string' && data.version.trim()) setBackendVersion(data.version.trim())
+        if (typeof data.buildTime === 'string' && data.buildTime.trim()) setBackendBuildTime(data.buildTime.trim())
+      })
+      .catch(() => setHealth('unknown'))
+      .finally(() => clearTimeout(timer))
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [])
+
+  const currentTheme = mounted ? theme || 'celadon' : 'celadon'
+  const displayVersion = formatVersionTag(backendVersion || BRAND.version)
+  const healthBadge =
+    health === 'up'
+      ? { label: '本地服务运行正常', cls: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300', dot: 'bg-emerald-500' }
+      : health === 'degraded'
+      ? { label: '服务部分降级', cls: 'bg-amber-500/15 text-amber-800 dark:text-amber-300', dot: 'bg-amber-500' }
+      : health === 'down'
+      ? { label: '服务异常', cls: 'bg-rose-500/15 text-rose-700 dark:text-rose-300', dot: 'bg-rose-500' }
+      : { label: '状态检测中', cls: 'bg-slate-200/80 dark:bg-white/10 text-muted-foreground', dot: 'bg-slate-400' }
+
+  return (
+    <div className="space-y-5 animate-in fade-in slide-in-from-bottom-4 duration-300">
+      {/* 1. 界面皮肤 */}
+      <Card>
+        <CardHeader className="pb-3">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Palette className="h-4 w-4 text-primary" />
+            <span>界面皮肤</span>
+            <span className="text-xs font-normal text-muted-foreground">与左下角快捷切换实时同步</span>
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {THEME_CARDS.map((opt) => {
+              const active = currentTheme === opt.id
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setTheme(opt.id)}
+                  className={`text-left rounded-2xl border p-3.5 transition-all space-y-3 cursor-pointer ${
+                    active
+                      ? 'border-primary ring-2 ring-primary/20 bg-primary/[0.03]'
+                      : 'border-slate-200/80 dark:border-white/10 hover:border-primary/40 bg-white/60 dark:bg-white/[0.02]'
+                  }`}
+                >
+                  {/* 迷你界面色板预览 */}
+                  <div className={`h-20 rounded-xl p-2.5 flex gap-2 border border-black/5 ${opt.previewBg}`}>
+                    <div className={`w-1/4 rounded-lg border ${opt.previewCard} p-1.5 flex flex-col justify-between`}>
+                      <div className={`h-1.5 w-full rounded-full ${opt.previewAccent}`} />
+                      <div className={`h-1.5 w-2/3 rounded-full opacity-70 ${opt.previewSubAccent}`} />
+                    </div>
+                    <div className={`flex-1 rounded-lg border ${opt.previewCard} p-2 flex flex-col justify-between`}>
+                      <div className="flex items-center gap-1.5">
+                        <span className={`h-2 w-8 rounded-full ${opt.previewAccent}`} />
+                        <span className="h-2 w-12 rounded-full bg-slate-300/60 dark:bg-white/15" />
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <div className="h-5 rounded bg-slate-200/60 dark:bg-white/10" />
+                        <div className="h-5 rounded bg-slate-200/60 dark:bg-white/10" />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-sm font-semibold text-foreground">{opt.name}</span>
+                        <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                          {opt.badge}
+                        </span>
+                      </div>
+                      {active && (
+                        <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-primary text-primary-foreground">
+                          <Check className="h-3 w-3 stroke-[3]" />
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs leading-5 text-muted-foreground">{opt.desc}</p>
+                  </div>
+                </button>
+              )
+            })}
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* 2. 隐私演示模式与脱敏保护 */}
+      <Card>
+        <CardHeader className="pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <CardTitle className="flex items-center gap-2 text-base">
+              {privacyMode ? (
+                <EyeOff className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+              ) : (
+                <Eye className="h-4 w-4 text-primary" />
+              )}
+              <span>隐私演示与数据脱敏保护</span>
+            </CardTitle>
+            <div className="flex items-center gap-2.5">
+              <span className={`text-xs font-medium ${privacyMode ? 'text-amber-700 dark:text-amber-300' : 'text-muted-foreground'}`}>
+                {privacyMode ? '隐私打码已开启' : '隐私打码未开启'}
+              </span>
+              <Switch
+                checked={privacyMode}
+                onCheckedChange={setPrivacyMode}
+                aria-label="隐私演示模式开关"
+              />
+            </div>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-3 text-xs text-muted-foreground leading-6">
+          <div className="rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.02] p-3.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-foreground font-medium">
+              <span>工位防窥 / 录屏演示一键遮蔽</span>
+              <kbd className="rounded-md border border-slate-300 dark:border-white/20 bg-white dark:bg-white/10 px-2 py-0.5 font-mono text-[11px] text-foreground">
+                Alt + P
+              </kbd>
+            </div>
+            <p>
+              开启后，全站展示的简历文件名与正文、期望薪资、谈薪笔记、公司黑名单及所有 API 密钥会自动毛玻璃遮蔽并禁止明文展开。
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.04] p-3.5 flex items-start gap-2.5">
+              <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <div className="font-semibold text-foreground">外发大模型前自动本地脱敏</div>
+                <p className="text-[11.5px]">
+                  简历正文、HR 聊天记录与面试纪要发送至外部 LLM 前，会先经本地脱敏器剥离手机号、座机、邮箱与证件号。
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-primary/20 bg-primary/[0.04] p-3.5 flex items-start gap-2.5">
+              <Database className="h-4 w-4 text-primary shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <div className="font-semibold text-foreground">100% 本地存储 · 零云端上报</div>
+                <p className="text-[11.5px]">
+                  全部岗位记录、AI 报告、简历档案与密钥均保存在本机 SQLite（<code className="font-mono text-[11px]">db/zeqi.db</code>）与本地数据目录，仅监听 <code className="font-mono text-[11px]">127.0.0.1</code>。
+                </p>
+              </div>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* 3. 本机运行状态与版本信息 */}
+      <Card>
+        <CardHeader className="pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle className="flex items-center gap-2 text-base">
+              <Server className="h-4 w-4 text-primary" />
+              <span>本机服务与版本信息</span>
+            </CardTitle>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => setChangelogOpen(true)}
+              className="h-8 rounded-xl text-xs"
+            >
+              <History className="mr-1.5 h-3.5 w-3.5" />
+              查看版本更新日志
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent>
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium ${healthBadge.cls}`}>
+              <span className={`h-2 w-2 rounded-full ${healthBadge.dot}`} />
+              {healthBadge.label}
+            </span>
+            <span className="rounded-full border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-white/5 px-2.5 py-1 font-mono text-[11.5px] text-foreground tabular-nums">
+              {BRAND.name} {displayVersion}
+            </span>
+            {CHANGELOG[0]?.title && (
+              <span className="text-muted-foreground">最新特性：{CHANGELOG[0].title}</span>
+            )}
+            {backendBuildTime && (
+              <span className="text-muted-foreground tabular-nums ml-auto">构建时间：{backendBuildTime}</span>
+            )}
+          </div>
+        </CardContent>
+      </Card>
+
+      <ChangelogModal
+        open={changelogOpen}
+        onClose={() => setChangelogOpen(false)}
+        backendMeta={{
+          statusLabel: healthBadge.label,
+          statusKey: health,
+          version: backendVersion,
+          buildTime: backendBuildTime,
+        }}
+      />
+    </div>
+  )
+}

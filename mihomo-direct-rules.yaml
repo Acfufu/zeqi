@@ -1,0 +1,43 @@
+# Mihomo / Clash Verge 招聘网站强制直连覆写规则示例
+# 用途：保持梯子（含 TUN 模式）常开的情况下，确保国内招聘平台 100% 走本地宽带直连出口，避免触发风控/滑块。
+#
+# 使用方式（Clash Verge Rev）：
+# 1. 打开「订阅 / Profiles」-> 右键当前订阅 ->「编辑规则」或全局「覆写脚本 / 扩展覆写配置」
+# 2. 将下面的 rules 添加到规则列表最前面（prepend-rules），将 fake-ip-filter 追加到 dns.fake-ip-filter
+
+prepend-rules:
+  # BOSS直聘及静态/WS域名
+  - DOMAIN-SUFFIX,zhipin.com,DIRECT
+  - DOMAIN-SUFFIX,bosszhipin.com,DIRECT
+  - DOMAIN-SUFFIX,kanzhun.com,DIRECT
+  # 猎聘
+  - DOMAIN-SUFFIX,liepin.com,DIRECT
+  - DOMAIN-SUFFIX,lietou-static.com,DIRECT
+  - DOMAIN-SUFFIX,liepin-inc.com,DIRECT
+  # 前程无忧 (51job)
+  - DOMAIN-SUFFIX,51job.com,DIRECT
+  - DOMAIN-SUFFIX,51jobcdn.com,DIRECT
+  # 智联招聘
+  - DOMAIN-SUFFIX,zhaopin.com,DIRECT
+  - DOMAIN-SUFFIX,zhaopin.cn,DIRECT
+  - DOMAIN-SUFFIX,zhaopincdn.com,DIRECT
+  # 拉勾 / 脉脉 / 企查查 / 爱企查 / 天眼查（背调避坑站点）
+  - DOMAIN-SUFFIX,lagou.com,DIRECT
+  - DOMAIN-SUFFIX,lgstatic.com,DIRECT
+  - DOMAIN-SUFFIX,maimai.cn,DIRECT
+  - DOMAIN-SUFFIX,aiqicha.baidu.com,DIRECT
+  - DOMAIN-SUFFIX,qcc.com,DIRECT
+  - DOMAIN-SUFFIX,tianyancha.com,DIRECT
+  # 企业微信推送 Webhook
+  - DOMAIN-SUFFIX,qyapi.weixin.qq.com,DIRECT
+
+# 可选：同时让招聘平台域名跳过 Fake-IP，直接返回真实国内 DNS IP
+# dns:
+#   fake-ip-filter:
+#     - "+.zhipin.com"
+#     - "+.bosszhipin.com"
+#     - "+.liepin.com"
+#     - "+.lietou-static.com"
+#     - "+.51job.com"
+#     - "+.zhaopin.com"
+#     - "+.zhaopin.cn"

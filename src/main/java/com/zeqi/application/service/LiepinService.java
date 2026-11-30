@@ -1,0 +1,1016 @@
+package com.zeqi.application.service;
+
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.zeqi.application.entity.LiepinEntity;
+import com.zeqi.application.entity.LiepinConfigEntity;
+import com.zeqi.application.entity.LiepinOptionEntity;
+import com.zeqi.application.mapper.LiepinConfigMapper;
+import com.zeqi.application.mapper.LiepinOptionMapper;
+import com.zeqi.application.mapper.LiepinMapper;
+import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.platform.LiepinPlatformJobAdapter;
+import com.zeqi.application.scoring.service.JobChangeLogService;
+import com.zeqi.worker.liepin.LiepinConfig;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.*;
+import jakarta.annotation.PostConstruct;
+import javax.sql.DataSource;
+import java.sql.Connection;
+import java.sql.Statement;
+import java.sql.PreparedStatement;
+import java.sql.Timestamp;
+import java.sql.Types;
+import java.util.stream.Collectors;
+
+/**
+ * 猎聘数据服务（Phase 5-B2 升级版）：
+ * 统一管理猎聘配置、观测生命周期 Upsert、异动日志、当日沟通与详情预算统计。
+ */
+@Service
+@Slf4j
+@RequiredArgsConstructor
+public class LiepinService {
+
+    private final LiepinConfigMapper liepinConfigMapper;
+    private final LiepinOptionMapper liepinOptionMapper;
+    // 记录持久化相关依赖（整合自 LiepinRecordService）
+    private final LiepinMapper liepinMapper;
+    private final DataSource dataSource;
+
+    @Autowired(required = false)
+    private JobChangeLogService jobChangeLogService;
+
+    public record UpsertObservationResult(
+            LiepinEntity entity,
+            boolean isNew,
+            boolean changed
+    ) {}
+
+    // ==================== 记录表初始化与快照保存 ====================
+
+    @PostConstruct
+    public void ensureTableExists() {
+        String createSql = "CREATE TABLE IF NOT EXISTS liepin_data (" +
+                " job_id            BIGINT PRIMARY KEY," +
+                " job_title         VARCHAR(200)," +
+                " job_link          VARCHAR(300)," +
+                " job_salary_text   VARCHAR(100)," +
+                " job_area          VARCHAR(100)," +
+                " job_edu_req       VARCHAR(50)," +
+                " job_exp_req       VARCHAR(50)," +
+                " job_publish_time  VARCHAR(50)," +
+                " comp_id           BIGINT," +
+                " comp_name         VARCHAR(200)," +
+                " comp_industry     VARCHAR(100)," +
+                " comp_scale        VARCHAR(50)," +
+                " hr_id             VARCHAR(64)," +
+                " hr_name           VARCHAR(50)," +
+                " hr_title          VARCHAR(100)," +
+                " hr_im_id          VARCHAR(64)," +
+                " delivered         INTEGER DEFAULT 0," +
+                " create_time       DATETIME," +
+                " update_time       DATETIME" +
+                ")";
+        try (Connection conn = dataSource.getConnection(); Statement stmt = conn.createStatement()) {
+            stmt.execute(createSql);
+            // 兼容旧库：尝试添加 delivered 列（如已存在则忽略错误）
+            try {
+                stmt.execute("ALTER TABLE liepin_data ADD COLUMN delivered INTEGER DEFAULT 0");
+            } catch (Exception ignored) {}
+            // 兼容旧库：尝试移除无数据列（SQLite 3.35+ 支持；不支持则忽略错误）
+            try { stmt.execute("ALTER TABLE liepin_data DROP COLUMN job_function"); } catch (Exception ignored) {}
+            try { stmt.execute("ALTER TABLE liepin_data DROP COLUMN job_city"); } catch (Exception ignored) {}
+            try { stmt.execute("ALTER TABLE liepin_data DROP COLUMN comp_full_name"); } catch (Exception ignored) {}
+            try { stmt.execute("ALTER TABLE liepin_data DROP COLUMN comp_kind"); } catch (Exception ignored) {}
+            log.info("确保 liepin_data 表已存在");
+        } catch (Exception e) {
+            log.warn("创建 liepin_data 表失败: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * 保存或更新一条岗位快照（以 job_id 作为主键）
+     */
+    public void saveOrUpdateSnapshot(LiepinEntity entity) {
+        if (entity == null || entity.getJobId() == null) {
+            return;
+        }
+        try {
+            LiepinEntity existing = liepinMapper.selectById(entity.getJobId());
+            LocalDateTime now = LocalDateTime.now();
+            if (existing == null) {
+                entity.setCreateTime(now);
+                entity.setUpdateTime(now);
+                if (entity.getDelivered() == null) entity.setDelivered(0);
+                liepinMapper.insert(entity);
+            } else {
+                // 保留 create_time，更新其他字段与 update_time
+                entity.setCreateTime(existing.getCreateTime());
+                entity.setUpdateTime(now);
+                if (entity.getDelivered() == null) entity.setDelivered(existing.getDelivered());
+                liepinMapper.updateById(entity);
+            }
+        } catch (Exception e) {
+            log.warn("保存猎聘岗位快照失败 job_id={}: {}", entity.getJobId(), e.getMessage());
+        }
+    }
+
+    /**
+     * 仅在不存在时插入岗位快照（默认 delivered=0）；存在则跳过
+     */
+    public void insertSnapshotIfNotExists(LiepinEntity entity) {
+        if (entity == null || entity.getJobId() == null) {
+            return;
+        }
+        try {
+            LiepinEntity existing = liepinMapper.selectById(entity.getJobId());
+            if (existing == null) {
+                LocalDateTime now = LocalDateTime.now();
+                entity.setCreateTime(now);
+                entity.setUpdateTime(now);
+                if (entity.getDelivered() == null) entity.setDelivered(0);
+                liepinMapper.insert(entity);
+            } else {
+                // already exists, skip
+            }
+        } catch (Exception e) {
+            log.warn("插入猎聘岗位快照失败 job_id={}: {}", entity.getJobId(), e.getMessage());
+        }
+    }
+
+    public LiepinEntity getLiepinJobById(Long jobId) {
+        if (jobId == null || liepinMapper == null) return null;
+        return liepinMapper.selectById(jobId);
+    }
+
+    public long countAllJobs() {
+        if (liepinMapper == null) return 0L;
+        Long c = liepinMapper.selectCount(null);
+        return c != null ? c : 0L;
+    }
+
+    public long countTodayDeliveredJobs() {
+        return countDeliveredOn(LocalDate.now());
+    }
+
+    private long countDeliveredOn(LocalDate day) {
+        if (liepinMapper == null) return 0L;
+        Long c = liepinMapper.selectCount(
+                new QueryWrapper<LiepinEntity>()
+                        .and(w -> w.eq("delivery_status", "已投递").or().eq("delivered", 1))
+                        .isNotNull("delivered_at")
+                        .apply(
+                                "date(CASE WHEN typeof(delivered_at) IN ('integer', 'real') " +
+                                "THEN datetime(CASE WHEN ABS(delivered_at) >= 100000000000 THEN delivered_at / 1000.0 ELSE delivered_at END, 'unixepoch', 'localtime') " +
+                                "ELSE delivered_at END) = {0}",
+                                day.toString()
+                        )
+        );
+        return c != null ? c : 0L;
+    }
+
+    public void recordDeliverAttempt() {
+        reserveDeliverAttempt(Long.MAX_VALUE);
+    }
+
+    public long countTodayDeliverAttempts() {
+        LocalDate today = LocalDate.now();
+        return PlatformAttemptBudget.count(dataSource, ScoringModels.PLATFORM_LIEPIN,
+                PlatformAttemptBudget.Kind.DELIVERY, today, () -> countDeliveredOn(today));
+    }
+
+    public boolean reserveDeliverAttempt(long limit) {
+        LocalDate today = LocalDate.now();
+        return PlatformAttemptBudget.reserve(dataSource, ScoringModels.PLATFORM_LIEPIN,
+                PlatformAttemptBudget.Kind.DELIVERY, today, limit, () -> countDeliveredOn(today));
+    }
+
+    public long countTodayDetailFetches() {
+        LocalDate today = LocalDate.now();
+        return PlatformAttemptBudget.count(dataSource, ScoringModels.PLATFORM_LIEPIN,
+                PlatformAttemptBudget.Kind.DETAIL, today, () -> countDetailRowsOn(today));
+    }
+
+    public boolean reserveDetailAttempt(int limit) {
+        LocalDate today = LocalDate.now();
+        return PlatformAttemptBudget.reserve(dataSource, ScoringModels.PLATFORM_LIEPIN,
+                PlatformAttemptBudget.Kind.DETAIL, today, limit, () -> countDetailRowsOn(today));
+    }
+
+    private long countDetailRowsOn(LocalDate day) {
+        if (liepinMapper == null) return 0L;
+        Long c = liepinMapper.selectCount(
+                new QueryWrapper<LiepinEntity>()
+                        .apply("date(last_detail_fetched_at) = {0}", day.toString())
+        );
+        return c != null ? c : 0L;
+    }
+
+    /**
+     * 观测生命周期 Upsert（以 job_id 主键精确匹配，绝不串岗；不以列表摘要占用详情日预算）。
+     */
+    public UpsertObservationResult upsertObservedJob(LiepinEntity incoming, String sourceKeyword, boolean markBaseline) {
+        if (incoming == null || incoming.getJobId() == null) return null;
+        LocalDateTime now = LocalDateTime.now();
+        LiepinEntity existing = liepinMapper.selectById(incoming.getJobId());
+
+        if (existing == null) {
+            incoming.setFirstSeenAt(now);
+            incoming.setLastSeenAt(now);
+            incoming.setSeenCount(1);
+            incoming.setObservationStatus("ACTIVE");
+            incoming.setUserIgnored(0);
+            incoming.setUserArchived(0);
+            incoming.setIsBaseline(markBaseline ? 1 : 0);
+            if (incoming.getDelivered() == null) incoming.setDelivered(0);
+            if (incoming.getDeliveryStatus() == null || incoming.getDeliveryStatus().isBlank()) {
+                incoming.setDeliveryStatus(Integer.valueOf(1).equals(incoming.getDelivered()) ? "已投递" : "未投递");
+            }
+            if (sourceKeyword != null && !sourceKeyword.isBlank()) {
+                incoming.setSearchKeywords(mergeSearchKeywords(null, sourceKeyword));
+            }
+            incoming.setCreateTime(now);
+            incoming.setUpdateTime(now);
+            liepinMapper.insert(incoming);
+            return new UpsertObservationResult(incoming, true, false);
+        }
+
+        LiepinEntity update = new LiepinEntity();
+        update.setJobId(existing.getJobId());
+        update.setLastSeenAt(now);
+        update.setSeenCount((existing.getSeenCount() != null ? existing.getSeenCount() : 1) + 1);
+        if (existing.getFirstSeenAt() == null) {
+            update.setFirstSeenAt(existing.getCreateTime() != null ? existing.getCreateTime() : now);
+        }
+        if (sourceKeyword != null && !sourceKeyword.isBlank()) {
+            update.setSearchKeywords(mergeSearchKeywords(existing.getSearchKeywords(), sourceKeyword));
+        }
+        if (nonBlank(incoming.getTrackIdsJson())) {
+            update.setTrackIdsJson(com.zeqi.application.scoring.service.JobTrackService.mergeTrackIdsJsonList(
+                    existing.getTrackIdsJson(), incoming.getTrackIdsJson()));
+        }
+        String curObs = existing.getObservationStatus() != null ? existing.getObservationStatus().trim() : "";
+        if (!Integer.valueOf(1).equals(existing.getUserIgnored())
+                && !Integer.valueOf(1).equals(existing.getUserArchived())
+                && !"CLOSED_CONFIRMED".equalsIgnoreCase(curObs)) {
+            update.setObservationStatus("ACTIVE");
+        }
+
+        if (nonBlank(incoming.getJobTitle())) update.setJobTitle(incoming.getJobTitle().trim());
+        if (nonBlank(incoming.getJobLink()) && !nonBlank(existing.getJobLink())) update.setJobLink(incoming.getJobLink().trim());
+        if (nonBlank(incoming.getJobSalaryText())) update.setJobSalaryText(incoming.getJobSalaryText().trim());
+        if (nonBlank(incoming.getJobArea())) update.setJobArea(incoming.getJobArea().trim());
+        if (nonBlank(incoming.getJobEduReq())) update.setJobEduReq(incoming.getJobEduReq().trim());
+        if (nonBlank(incoming.getJobExpReq())) update.setJobExpReq(incoming.getJobExpReq().trim());
+        if (nonBlank(incoming.getJobPublishTime())) update.setJobPublishTime(incoming.getJobPublishTime().trim());
+        if (incoming.getCompId() != null && existing.getCompId() == null) update.setCompId(incoming.getCompId());
+        if (nonBlank(incoming.getCompName()) && !nonBlank(existing.getCompName())) update.setCompName(incoming.getCompName().trim());
+        if (nonBlank(incoming.getCompIndustry()) && !nonBlank(existing.getCompIndustry())) update.setCompIndustry(incoming.getCompIndustry().trim());
+        if (nonBlank(incoming.getCompScale()) && !nonBlank(existing.getCompScale())) update.setCompScale(incoming.getCompScale().trim());
+        if (nonBlank(incoming.getFinancingStage()) && !nonBlank(existing.getFinancingStage())) update.setFinancingStage(incoming.getFinancingStage().trim());
+        if (nonBlank(incoming.getHrId()) && !nonBlank(existing.getHrId())) update.setHrId(incoming.getHrId().trim());
+        if (nonBlank(incoming.getHrName()) && !nonBlank(existing.getHrName())) update.setHrName(incoming.getHrName().trim());
+        if (nonBlank(incoming.getHrTitle()) && !nonBlank(existing.getHrTitle())) update.setHrTitle(incoming.getHrTitle().trim());
+        if (nonBlank(incoming.getHrImId()) && !nonBlank(existing.getHrImId())) update.setHrImId(incoming.getHrImId().trim());
+        if (nonBlank(incoming.getHrActiveStatus())) {
+            update.setHrActiveStatus(incoming.getHrActiveStatus().trim());
+            update.setHrStatusObservedAt(now);
+        }
+        if (nonBlank(incoming.getBusinessDistrict()) && !nonBlank(existing.getBusinessDistrict())) {
+            update.setBusinessDistrict(incoming.getBusinessDistrict().trim());
+        }
+        if (nonBlank(incoming.getJobLabels()) && (!nonBlank(existing.getJobLabels()) || incoming.getJobLabels().length() > existing.getJobLabels().length())) {
+            update.setJobLabels(incoming.getJobLabels().trim());
+        }
+        update.setUpdateTime(now);
+        liepinMapper.updateById(update);
+
+        LiepinEntity refreshed = liepinMapper.selectById(existing.getJobId());
+        LiepinEntity effectiveAfter = refreshed != null ? refreshed : existing;
+        boolean anyChanged = false;
+        if (jobChangeLogService != null) {
+            try {
+                var beforeView = LiepinPlatformJobAdapter.toCanonical(existing).toScoringView();
+                var afterView = LiepinPlatformJobAdapter.toCanonical(effectiveAfter).toScoringView();
+                var changes = jobChangeLogService.detectAndRecordChanges(ScoringModels.PLATFORM_LIEPIN, beforeView, afterView, now);
+                if (!changes.isEmpty()) anyChanged = true;
+            } catch (Exception ex) {
+                log.debug("记录猎聘复扫异动失败: {}", ex.getMessage());
+            }
+        }
+        return new UpsertObservationResult(effectiveAfter, false, anyChanged);
+    }
+
+    public void updateDetailFields(
+            Long jobId,
+            String jobDescription,
+            String companyAddress,
+            String introduce,
+            String jobLabels
+    ) {
+        if (jobId == null || liepinMapper == null) return;
+        LocalDateTime now = LocalDateTime.now();
+        LiepinEntity upd = new LiepinEntity();
+        upd.setJobId(jobId);
+        if (nonBlank(jobDescription)) upd.setJobDescription(jobDescription.trim());
+        if (nonBlank(companyAddress)) upd.setCompanyAddress(companyAddress.trim());
+        if (nonBlank(introduce)) upd.setIntroduce(introduce.trim());
+        if (nonBlank(jobLabels)) upd.setJobLabels(jobLabels.trim());
+        upd.setLastDetailFetchedAt(now);
+        upd.setUpdateTime(now);
+        liepinMapper.updateById(upd);
+    }
+
+    public void touchDetailAttempted(Long jobId) {
+        if (jobId == null || liepinMapper == null) return;
+        LocalDateTime now = LocalDateTime.now();
+        LiepinEntity upd = new LiepinEntity();
+        upd.setJobId(jobId);
+        upd.setLastDetailFetchedAt(now);
+        upd.setUpdateTime(now);
+        liepinMapper.updateById(upd);
+    }
+
+    /**
+     * 标记岗位为今日已投递（delivered=1, delivery_status='已投递', delivered_at=now）
+     */
+    public void markDelivered(Long jobId) {
+        if (jobId == null) return;
+        try {
+            LiepinEntity existing = liepinMapper.selectById(jobId);
+            if (existing != null) {
+                LocalDateTime now = LocalDateTime.now();
+                LiepinEntity update = new LiepinEntity();
+                update.setJobId(jobId);
+                update.setDelivered(1);
+                update.setDeliveryStatus("已投递");
+                update.setDeliveredAt(now);
+                update.setDeliveredAtUnknown(0);
+                update.setCreateTime(existing.getCreateTime());
+                update.setUpdateTime(now);
+                liepinMapper.updateById(update);
+            }
+        } catch (Exception e) {
+            log.warn("更新猎聘投递状态失败 job_id={}: {}", jobId, e.getMessage());
+        }
+    }
+
+    /**
+     * 同步官网已处于「继续聊/已沟通」的历史沟通状态，不写入今天的 delivered_at，避免白占今日新沟通额度。
+     */
+    public void syncAlreadyDelivered(Long jobId) {
+        if (jobId == null) return;
+        try {
+            LiepinEntity existing = liepinMapper.selectById(jobId);
+            if (existing != null) {
+                LiepinEntity update = new LiepinEntity();
+                update.setJobId(jobId);
+                update.setDelivered(1);
+                update.setDeliveryStatus("已投递");
+                if (existing.getDeliveredAt() == null) update.setDeliveredAtUnknown(1);
+                update.setCreateTime(existing.getCreateTime());
+                update.setUpdateTime(LocalDateTime.now());
+                liepinMapper.updateById(update);
+            }
+        } catch (Exception e) {
+            log.warn("同步猎聘已有沟通状态失败 job_id={}: {}", jobId, e.getMessage());
+        }
+    }
+
+    private static String mergeSearchKeywords(String existing, String keyword) {
+        if (keyword == null || keyword.isBlank()) return existing;
+        LinkedHashSet<String> set = new LinkedHashSet<>();
+        if (existing != null && !existing.isBlank()) {
+            for (String part : existing.split("[,，]")) {
+                String clean = part.trim();
+                if (!clean.isEmpty()) set.add(clean);
+            }
+        }
+        set.add(keyword.trim());
+        return String.join(",", set);
+    }
+
+    private static boolean nonBlank(String s) {
+        return s != null && !s.trim().isEmpty();
+    }
+
+    /**
+     * 批量插入岗位快照（仅不存在时），减少单次网络响应后的数据库操作时间
+     */
+    public void insertSnapshotsIfNotExistsBatch(java.util.List<LiepinEntity> entities) {
+        if (entities == null || entities.isEmpty()) return;
+
+        // 收集待处理的 jobId
+        java.util.Set<Long> ids = new java.util.HashSet<>();
+        for (LiepinEntity e : entities) {
+            if (e != null && e.getJobId() != null) ids.add(e.getJobId());
+        }
+        if (ids.isEmpty()) return;
+
+        // 批量查询已存在的记录
+        java.util.List<Long> idList = new java.util.ArrayList<>(ids);
+        java.util.List<LiepinEntity> existing = liepinMapper.selectList(
+                new com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<LiepinEntity>()
+                        .in("job_id", idList)
+        );
+        java.util.Set<Long> existingIds = new java.util.HashSet<>();
+        if (existing != null) {
+            for (LiepinEntity e : existing) {
+                if (e != null && e.getJobId() != null) existingIds.add(e.getJobId());
+            }
+        }
+
+        // 过滤出需要插入的记录
+        java.util.List<LiepinEntity> toInsert = new java.util.ArrayList<>();
+        LocalDateTime now = LocalDateTime.now();
+        for (LiepinEntity e : entities) {
+            if (e == null || e.getJobId() == null) continue;
+            if (existingIds.contains(e.getJobId())) continue;
+            if (e.getCreateTime() == null) e.setCreateTime(now);
+            e.setUpdateTime(now);
+            if (e.getDelivered() == null) e.setDelivered(0);
+            toInsert.add(e);
+        }
+        if (toInsert.isEmpty()) return;
+
+        // 使用JDBC批量插入以提升性能
+        String sql = "INSERT INTO liepin_data (" +
+                "job_id, job_title, job_link, job_salary_text, job_area, job_edu_req, job_exp_req, job_publish_time, " +
+                "comp_id, comp_name, comp_industry, comp_scale, " +
+                "hr_id, hr_name, hr_title, hr_im_id, delivered, create_time, update_time) " +
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+        try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            conn.setAutoCommit(false);
+            for (LiepinEntity e : toInsert) {
+                // 1 job_id
+                if (e.getJobId() == null) ps.setNull(1, Types.BIGINT); else ps.setLong(1, e.getJobId());
+                // 2 job_title
+                if (e.getJobTitle() == null) ps.setNull(2, Types.VARCHAR); else ps.setString(2, e.getJobTitle());
+                // 3 job_link
+                if (e.getJobLink() == null) ps.setNull(3, Types.VARCHAR); else ps.setString(3, e.getJobLink());
+                // 4 job_salary_text
+                if (e.getJobSalaryText() == null) ps.setNull(4, Types.VARCHAR); else ps.setString(4, e.getJobSalaryText());
+                // 5 job_area
+                if (e.getJobArea() == null) ps.setNull(5, Types.VARCHAR); else ps.setString(5, e.getJobArea());
+                // 6 job_edu_req
+                if (e.getJobEduReq() == null) ps.setNull(6, Types.VARCHAR); else ps.setString(6, e.getJobEduReq());
+                // 7 job_exp_req
+                if (e.getJobExpReq() == null) ps.setNull(7, Types.VARCHAR); else ps.setString(7, e.getJobExpReq());
+                // 8 job_publish_time
+                if (e.getJobPublishTime() == null) ps.setNull(8, Types.VARCHAR); else ps.setString(8, e.getJobPublishTime());
+                // 9 comp_id
+                if (e.getCompId() == null) ps.setNull(9, Types.BIGINT); else ps.setLong(9, e.getCompId());
+                // 10 comp_name
+                if (e.getCompName() == null) ps.setNull(10, Types.VARCHAR); else ps.setString(10, e.getCompName());
+                // 11 comp_industry
+                if (e.getCompIndustry() == null) ps.setNull(11, Types.VARCHAR); else ps.setString(11, e.getCompIndustry());
+                // 12 comp_scale
+                if (e.getCompScale() == null) ps.setNull(12, Types.VARCHAR); else ps.setString(12, e.getCompScale());
+                // 13 hr_id
+                if (e.getHrId() == null) ps.setNull(13, Types.VARCHAR); else ps.setString(13, e.getHrId());
+                // 14 hr_name
+                if (e.getHrName() == null) ps.setNull(14, Types.VARCHAR); else ps.setString(14, e.getHrName());
+                // 15 hr_title
+                if (e.getHrTitle() == null) ps.setNull(15, Types.VARCHAR); else ps.setString(15, e.getHrTitle());
+                // 16 hr_im_id
+                if (e.getHrImId() == null) ps.setNull(16, Types.VARCHAR); else ps.setString(16, e.getHrImId());
+                // 17 delivered
+                if (e.getDelivered() == null) ps.setNull(17, Types.INTEGER); else ps.setInt(17, e.getDelivered());
+                // 18 create_time
+                if (e.getCreateTime() == null) ps.setNull(18, Types.TIMESTAMP); else ps.setTimestamp(18, Timestamp.valueOf(e.getCreateTime()));
+                // 19 update_time
+                if (e.getUpdateTime() == null) ps.setNull(19, Types.TIMESTAMP); else ps.setTimestamp(19, Timestamp.valueOf(e.getUpdateTime()));
+
+                ps.addBatch();
+            }
+            ps.executeBatch();
+            conn.commit();
+        } catch (Exception e) {
+            log.warn("批量插入猎聘岗位快照失败: {}", e.getMessage());
+        }
+    }
+
+    // ==================== Config相关方法 ====================
+
+    /**
+     * 获取第一条配置记录（通常只有一条）
+     */
+    public LiepinConfigEntity getFirstConfig() {
+        QueryWrapper<LiepinConfigEntity> wrapper = new QueryWrapper<>();
+        wrapper.orderByAsc("id");
+        wrapper.last("LIMIT 1");
+        return liepinConfigMapper.selectOne(wrapper);
+    }
+
+    /**
+     * 从专表构建 LiepinConfig（默认纯采集模式 autoDeliver=false）
+     */
+    public LiepinConfig loadLiepinConfig() {
+        LiepinConfigEntity entity = getFirstConfig();
+        LiepinConfig config = new LiepinConfig();
+        if (entity == null) {
+            config.setKeywords(new ArrayList<>());
+            config.setCityCode("");
+            config.setSalary("");
+            config.setAutoDeliver(Boolean.FALSE);
+            config.setMonitorEnabled(Boolean.FALSE);
+            return config;
+        }
+
+        // 关键词解析：支持 JSON 数组 / 逗号 / 中文逗号
+        List<String> keywords = new ArrayList<>();
+        if (entity.getKeywords() != null && !entity.getKeywords().isBlank()) {
+            String raw = entity.getKeywords().trim().replace('，', ',');
+            if (raw.startsWith("[") && raw.endsWith("]")) {
+                raw = raw.substring(1, raw.length() - 1);
+            }
+            for (String s : raw.split(",")) {
+                String t = s.trim();
+                if (t.length() >= 2 && ((t.startsWith("\"") && t.endsWith("\"")) || (t.startsWith("'") && t.endsWith("'")))) {
+                    t = t.substring(1, t.length() - 1).trim();
+                }
+                if (!t.isEmpty()) keywords.add(t);
+            }
+        }
+        config.setKeywords(keywords);
+
+        // 城市编码：支持中文名、去除“市”后缀、直接填编码，空或“不限”视为全国
+        String cityCode = "";
+        String rawCity = entity.getCity() != null ? entity.getCity().trim() : "";
+        if (!rawCity.isEmpty() && !"不限".equals(rawCity) && !"全国".equals(rawCity)) {
+            String codeByName = getCodeByTypeAndName("city", rawCity);
+            if ((codeByName == null || codeByName.isEmpty()) && rawCity.endsWith("市") && rawCity.length() > 1) {
+                codeByName = getCodeByTypeAndName("city", rawCity.substring(0, rawCity.length() - 1));
+            }
+            if (codeByName != null && !codeByName.isEmpty()) {
+                cityCode = codeByName;
+            } else if (rawCity.chars().allMatch(Character::isDigit)) {
+                cityCode = rawCity;
+            } else {
+                log.warn("猎聘配置中的城市 {} 未在 liepin_option 中找到，回退为不限", rawCity);
+            }
+        }
+        config.setCityCode(cityCode);
+
+        String salaryCode = entity.getSalaryCode() != null ? entity.getSalaryCode().trim() : "";
+        if (salaryCode.isEmpty() || "不限".equals(salaryCode)) {
+            config.setSalary("");
+        } else {
+            String codeByName = getCodeByTypeAndName("salary", salaryCode);
+            config.setSalary((codeByName != null && !codeByName.isEmpty()) ? codeByName : salaryCode);
+        }
+
+        // Phase 5：默认安全纯采集模式（auto_deliver == 1 才允许自动聊一聊）
+        config.setAutoDeliver(Integer.valueOf(1).equals(entity.getAutoDeliver()));
+        config.setMonitorEnabled(Integer.valueOf(1).equals(entity.getMonitorEnabled()));
+        config.setMonitorIntervalMinutes(positiveOr(entity.getMonitorIntervalMinutes(), LiepinConfig.DEFAULT_MONITOR_INTERVAL_MINUTES, 10));
+        config.setMonitorActiveHours(nonBlankOr(entity.getMonitorActiveHours(), LiepinConfig.DEFAULT_MONITOR_ACTIVE_HOURS));
+        config.setMonitorMaxScan(positiveOr(entity.getMonitorMaxScan(), LiepinConfig.DEFAULT_MONITOR_MAX_SCAN, 5));
+        config.setMonitorDetailClickLimit(nonNegativeOr(entity.getMonitorDetailClickLimit(), LiepinConfig.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT));
+        config.setMonitorDailyDetailLimit(nonNegativeOr(entity.getMonitorDailyDetailLimit(), LiepinConfig.DEFAULT_MONITOR_DAILY_DETAIL_LIMIT));
+        config.setMonitorDetailCooldownHours(positiveOr(entity.getMonitorDetailCooldownHours(), LiepinConfig.DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS, 1));
+        config.setMonitorRescanGrades(parseRescanGrades(entity.getMonitorRescanGrades()));
+        config.setDailyDeliverLimit(positiveOr(entity.getDailyDeliverLimit(), LiepinConfig.DEFAULT_DAILY_DELIVER_LIMIT, 1));
+        return config;
+    }
+
+    private static int positiveOr(Integer v, int fallback, int min) {
+        return (v == null || v < min) ? fallback : v;
+    }
+
+    private static int nonNegativeOr(Integer v, int fallback) {
+        return (v == null || v < 0) ? fallback : v;
+    }
+
+    private static String nonBlankOr(String v, String fallback) {
+        return (v == null || v.trim().isEmpty()) ? fallback : v.trim();
+    }
+
+    private static List<String> parseRescanGrades(String raw) {
+        if (raw == null) return List.of("S", "A");
+        String s = raw.trim();
+        if (s.isEmpty() || "NONE".equalsIgnoreCase(s)) return Collections.emptyList();
+        if (s.startsWith("[") && s.endsWith("]")) s = s.substring(1, s.length() - 1);
+        List<String> valid = List.of("S", "A", "B", "C", "D");
+        Set<String> parsed = Arrays.stream(s.split("[,，、;；\\s]+"))
+                .map(t -> t.replace("\"", "").replace("'", "").trim().toUpperCase(Locale.ROOT))
+                .filter(valid::contains)
+                .collect(Collectors.toSet());
+        if (parsed.isEmpty()) return List.of("S", "A");
+        return valid.stream().filter(parsed::contains).toList();
+    }
+
+    /**
+     * 更新配置
+     */
+    public LiepinConfigEntity updateConfig(LiepinConfigEntity config) {
+        config.setUpdatedAt(LocalDateTime.now());
+        liepinConfigMapper.updateById(config);
+        return liepinMapper != null && config.getId() != null
+                ? liepinConfigMapper.selectById(config.getId()) : config;
+    }
+
+    /**
+     * 保存或更新第一条配置（选择性更新全部 P5 监控与安全开关字段）
+     */
+    public LiepinConfigEntity saveOrUpdateFirstSelective(LiepinConfigEntity config) {
+        LiepinConfigEntity existing = getFirstConfig();
+        LocalDateTime now = LocalDateTime.now();
+        if (existing == null) {
+            if (config.getAutoDeliver() == null) config.setAutoDeliver(0);
+            if (config.getMonitorEnabled() == null) config.setMonitorEnabled(0);
+            if (config.getMonitorIntervalMinutes() == null) config.setMonitorIntervalMinutes(LiepinConfig.DEFAULT_MONITOR_INTERVAL_MINUTES);
+            if (config.getMonitorActiveHours() == null || config.getMonitorActiveHours().isBlank()) config.setMonitorActiveHours(LiepinConfig.DEFAULT_MONITOR_ACTIVE_HOURS);
+            if (config.getMonitorMaxScan() == null) config.setMonitorMaxScan(LiepinConfig.DEFAULT_MONITOR_MAX_SCAN);
+            if (config.getMonitorDetailClickLimit() == null) config.setMonitorDetailClickLimit(LiepinConfig.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT);
+            if (config.getMonitorDailyDetailLimit() == null) config.setMonitorDailyDetailLimit(LiepinConfig.DEFAULT_MONITOR_DAILY_DETAIL_LIMIT);
+            if (config.getMonitorDetailCooldownHours() == null) config.setMonitorDetailCooldownHours(LiepinConfig.DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS);
+            if (config.getMonitorRescanGrades() == null || config.getMonitorRescanGrades().isBlank()) config.setMonitorRescanGrades("S,A");
+            if (config.getDailyDeliverLimit() == null) config.setDailyDeliverLimit(LiepinConfig.DEFAULT_DAILY_DELIVER_LIMIT);
+            config.setCreatedAt(now);
+            config.setUpdatedAt(now);
+            liepinConfigMapper.insert(config);
+            return getFirstConfig();
+        }
+        if (config.getKeywords() != null) existing.setKeywords(config.getKeywords());
+        if (config.getCity() != null) existing.setCity(config.getCity());
+        if (config.getSalaryCode() != null) existing.setSalaryCode(config.getSalaryCode());
+        if (config.getAutoDeliver() != null) existing.setAutoDeliver(config.getAutoDeliver());
+        if (config.getMonitorEnabled() != null) existing.setMonitorEnabled(config.getMonitorEnabled());
+        if (config.getMonitorIntervalMinutes() != null) existing.setMonitorIntervalMinutes(config.getMonitorIntervalMinutes());
+        if (config.getMonitorActiveHours() != null) existing.setMonitorActiveHours(config.getMonitorActiveHours());
+        if (config.getMonitorMaxScan() != null) existing.setMonitorMaxScan(config.getMonitorMaxScan());
+        if (config.getMonitorDetailClickLimit() != null) existing.setMonitorDetailClickLimit(config.getMonitorDetailClickLimit());
+        if (config.getMonitorDailyDetailLimit() != null) existing.setMonitorDailyDetailLimit(config.getMonitorDailyDetailLimit());
+        if (config.getMonitorDetailCooldownHours() != null) existing.setMonitorDetailCooldownHours(config.getMonitorDetailCooldownHours());
+        if (config.getMonitorRescanGrades() != null) existing.setMonitorRescanGrades(config.getMonitorRescanGrades());
+        if (config.getDailyDeliverLimit() != null) existing.setDailyDeliverLimit(config.getDailyDeliverLimit());
+        existing.setUpdatedAt(now);
+        liepinConfigMapper.updateById(existing);
+        return liepinConfigMapper.selectById(existing.getId());
+    }
+
+    // ==================== Option相关方法 ====================
+
+    /**
+     * 根据类型获取选项列表
+     */
+    public List<LiepinOptionEntity> getOptionsByType(String type) {
+        QueryWrapper<LiepinOptionEntity> wrapper = new QueryWrapper<>();
+        wrapper.eq("type", type);
+        wrapper.orderByAsc("sort_order", "id");
+        return liepinOptionMapper.selectList(wrapper);
+    }
+
+    /**
+     * 根据类型和代码获取选项
+     */
+    public LiepinOptionEntity getOptionByTypeAndCode(String type, String code) {
+        QueryWrapper<LiepinOptionEntity> wrapper = new QueryWrapper<>();
+        wrapper.eq("type", type);
+        wrapper.eq("code", code);
+        return liepinOptionMapper.selectOne(wrapper);
+    }
+
+    /**
+     * 根据类型和名称获取代码
+     */
+    public String getCodeByTypeAndName(String type, String name) {
+        QueryWrapper<LiepinOptionEntity> wrapper = new QueryWrapper<>();
+        wrapper.eq("type", type);
+        wrapper.eq("name", name);
+        LiepinOptionEntity entity = liepinOptionMapper.selectOne(wrapper);
+        return entity != null ? entity.getCode() : "";
+    }
+
+    /**
+     * 根据类型和代码获取名称
+     */
+    public String getNameByTypeAndCode(String type, String code) {
+        LiepinOptionEntity entity = getOptionByTypeAndCode(type, code);
+        return entity != null ? entity.getName() : code;
+    }
+
+    /**
+     * 规范化城市为名称
+     * 如果传入的是代码，则查找对应的名称；否则直接返回
+     */
+    public String normalizeCityToName(String cityCodeOrName) {
+        if (cityCodeOrName == null || cityCodeOrName.isEmpty()) {
+            return "";
+        }
+        // 尝试作为代码查找
+        LiepinOptionEntity entity = getOptionByTypeAndCode("city", cityCodeOrName);
+        if (entity != null) {
+            return entity.getName();
+        }
+        // 如果找不到，直接返回原值（可能是手动输入的城市名）
+        return cityCodeOrName;
+    }
+
+    // ==================== 分析与列表（参考 BossService） ====================
+
+    public static class SalaryInfo {
+        public Integer minK;
+        public Integer maxK;
+        public Integer months;
+        public Double medianK;
+        public Long annualTotal;
+    }
+
+    /** 统一复用 P5 多平台薪资解析器 */
+    public static SalaryInfo parseSalary(String salaryText) {
+        BossService.SalaryInfo unified = BossService.parseSalary(salaryText);
+        if (unified == null) return null;
+        SalaryInfo info = new SalaryInfo();
+        info.minK = unified.minK;
+        info.maxK = unified.maxK;
+        info.months = unified.months;
+        info.medianK = unified.medianK;
+        info.annualTotal = unified.annualTotal;
+        return info;
+    }
+
+    public static class Kpi {
+        public long total;
+        public long delivered;
+        public long pending;
+        public long filtered; // 猎聘暂无，置0
+        public long failed;   // 猎聘暂无，置0
+        public Double avgMonthlyK; // 平均中位数K
+    }
+
+    public static class NameValue { public String name; public long value; public NameValue(){} public NameValue(String n,long v){name=n;value=v;} }
+    public static class BucketValue { public String bucket; public long value; public BucketValue(){} public BucketValue(String b,long v){bucket=b;value=v;} }
+
+    public static class Charts {
+        public List<NameValue> byStatus;
+        public List<NameValue> byCity;
+        public List<NameValue> byIndustry;
+        public List<NameValue> byCompany;
+        public List<NameValue> byExperience;
+        public List<NameValue> byDegree;
+        public List<BucketValue> salaryBuckets;
+        public List<NameValue> dailyTrend;
+        public List<NameValue> hrActivity;
+    }
+
+    public static class StatsResponse {
+        public Kpi kpi;
+        public Charts charts;
+    }
+
+    public static class PagedResult {
+        public List<LiepinEntity> items;
+        public long total;
+        public int page;
+        public int size;
+    }
+
+    private String nullSafe(String s) { return (s == null || s.trim().isEmpty()) ? "未知" : s.trim(); }
+
+    /**
+     * 获取投递分析统计与图表数据（按筛选条件）
+     */
+    public StatsResponse getLiepinStats(
+            List<String> statuses,
+            String location,
+            String experience,
+            String degree,
+            Double minK,
+            Double maxK,
+            String keyword
+    ) {
+        StatsResponse resp = new StatsResponse();
+        resp.kpi = new Kpi();
+        Charts charts = new Charts();
+        charts.byStatus = new ArrayList<>();
+        charts.byCity = new ArrayList<>();
+        charts.byIndustry = new ArrayList<>();
+        charts.byCompany = new ArrayList<>();
+        charts.byExperience = new ArrayList<>();
+        charts.byDegree = new ArrayList<>();
+        charts.salaryBuckets = new ArrayList<>();
+        charts.dailyTrend = new ArrayList<>();
+        charts.hrActivity = new ArrayList<>();
+
+        try {
+            com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<LiepinEntity> wrapper = new com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<>();
+
+            // 状态：已投递/未投递 -> delivered 1/0
+            if (statuses != null && !statuses.isEmpty()) {
+                Set<Integer> deliveredSet = new HashSet<>();
+                for (String s : statuses) {
+                    if (s != null) {
+                        String t = s.trim();
+                        if ("已投递".equals(t)) deliveredSet.add(1);
+                        if ("未投递".equals(t)) deliveredSet.add(0);
+                    }
+                }
+                if (!deliveredSet.isEmpty()) {
+                    wrapper.in("delivered", deliveredSet);
+                }
+            }
+            if (location != null && !location.trim().isEmpty()) wrapper.eq("job_area", location.trim());
+            if (experience != null && !experience.trim().isEmpty()) wrapper.eq("job_exp_req", experience.trim());
+            if (degree != null && !degree.trim().isEmpty()) wrapper.eq("job_edu_req", degree.trim());
+
+            if (keyword != null && !keyword.trim().isEmpty()) {
+                String kw = keyword.trim();
+                wrapper.and(w -> w.like("comp_name", kw)
+                        .or().like("job_title", kw)
+                        .or().like("hr_name", kw));
+            }
+
+            wrapper.orderByDesc("create_time");
+            List<LiepinEntity> all = liepinMapper.selectList(wrapper);
+
+            // 薪资区间过滤（按中位数K）
+            List<LiepinEntity> filtered = new ArrayList<>();
+            double sumMedian = 0.0; long countMedian = 0;
+            for (LiepinEntity e : all) {
+                SalaryInfo info = parseSalary(e.getJobSalaryText());
+                boolean passSalary;
+                if (minK == null && maxK == null) passSalary = true;
+                else {
+                    if (info == null || info.medianK == null) passSalary = false;
+                    else {
+                        boolean ok = true;
+                        if (minK != null) ok = ok && (info.medianK >= minK);
+                        if (maxK != null) ok = ok && (info.medianK <= maxK);
+                        passSalary = ok;
+                    }
+                }
+                if (passSalary) {
+                    filtered.add(e);
+                    if (info != null && info.medianK != null) { sumMedian += info.medianK; countMedian++; }
+                }
+            }
+
+            // KPI
+            resp.kpi.total = filtered.size();
+            resp.kpi.delivered = filtered.stream().filter(e -> Objects.equals(e.getDelivered(), 1)).count();
+            resp.kpi.pending = filtered.stream().filter(e -> e.getDelivered() == null || Objects.equals(e.getDelivered(), 0)).count();
+            resp.kpi.filtered = 0;
+            resp.kpi.failed = 0;
+            resp.kpi.avgMonthlyK = countMedian > 0 ? Math.round((sumMedian / countMedian) * 100.0) / 100.0 : null;
+
+            // Charts 聚合
+            Map<String, Long> byStatus = filtered.stream()
+                    .collect(Collectors.groupingBy(e -> Objects.equals(e.getDelivered(), 1) ? "已投递" : "未投递", Collectors.counting()));
+            byStatus.forEach((k, v) -> charts.byStatus.add(new NameValue(k, v)));
+
+            Map<String, Long> byCity = filtered.stream()
+                    .collect(Collectors.groupingBy(e -> nullSafe(e.getJobArea()), Collectors.counting()));
+            byCity.entrySet().stream()
+                    .sorted((a, b) -> Long.compare(b.getValue(), a.getValue()))
+                    .limit(10)
+                    .forEach(en -> charts.byCity.add(new NameValue(en.getKey(), en.getValue())));
+
+            Map<String, Long> byIndustry = filtered.stream()
+                    .collect(Collectors.groupingBy(e -> nullSafe(e.getCompIndustry()), Collectors.counting()));
+            byIndustry.entrySet().stream()
+                    .sorted((a, b) -> Long.compare(b.getValue(), a.getValue()))
+                    .limit(10)
+                    .forEach(en -> charts.byIndustry.add(new NameValue(en.getKey(), en.getValue())));
+
+            Map<String, Long> byCompany = filtered.stream()
+                    .collect(Collectors.groupingBy(e -> nullSafe(e.getCompName()), Collectors.counting()));
+            byCompany.entrySet().stream()
+                    .sorted((a, b) -> Long.compare(b.getValue(), a.getValue()))
+                    .limit(10)
+                    .forEach(en -> charts.byCompany.add(new NameValue(en.getKey(), en.getValue())));
+
+            Map<String, Long> byExp = filtered.stream()
+                    .collect(Collectors.groupingBy(e -> nullSafe(e.getJobExpReq()), Collectors.counting()));
+            byExp.forEach((k, v) -> charts.byExperience.add(new NameValue(k, v)));
+
+            Map<String, Long> byDeg = filtered.stream()
+                    .collect(Collectors.groupingBy(e -> nullSafe(e.getJobEduReq()), Collectors.counting()));
+            byDeg.forEach((k, v) -> charts.byDegree.add(new NameValue(k, v)));
+
+            Map<String, Long> byDay = filtered.stream()
+                    .collect(Collectors.groupingBy(e -> {
+                        LocalDateTime t = e.getCreateTime();
+                        return t == null ? "未知" : String.format("%04d-%02d-%02d", t.getYear(), t.getMonthValue(), t.getDayOfMonth());
+                    }, Collectors.counting()));
+            byDay.entrySet().stream()
+                    .sorted(Map.Entry.comparingByKey())
+                    .forEach(en -> charts.dailyTrend.add(new NameValue(en.getKey(), en.getValue())));
+
+            Map<String, Long> hrAct = filtered.stream()
+                    .filter(e -> e.getHrName() != null && !e.getHrName().trim().isEmpty())
+                    .collect(Collectors.groupingBy(e -> nullSafe(e.getHrName()), Collectors.counting()));
+            hrAct.forEach((k, v) -> charts.hrActivity.add(new NameValue(k, v)));
+
+            // 薪资桶
+            long b0_10=0,b10_15=0,b15_20=0,b20_top=0,b_ge_top=0;
+            double maxMedian = 0.0;
+            List<Double> medians = new ArrayList<>();
+            for (LiepinEntity e : filtered) {
+                SalaryInfo info = parseSalary(e.getJobSalaryText());
+                if (info == null || info.medianK == null) continue;
+                double m = info.medianK;
+                medians.add(m);
+                if (m > maxMedian) maxMedian = m;
+            }
+            int topEdge = (int) Math.ceil(maxMedian / 5.0) * 5;
+            if (topEdge <= 20) topEdge = 25;
+            for (double m : medians) {
+                if (m < 10) b0_10++;
+                else if (m < 15) b10_15++;
+                else if (m < 20) b15_20++;
+                else if (m < topEdge) b20_top++;
+                else b_ge_top++;
+            }
+            charts.salaryBuckets.add(new BucketValue("0-10K", b0_10));
+            charts.salaryBuckets.add(new BucketValue("10-15K", b10_15));
+            charts.salaryBuckets.add(new BucketValue("15-20K", b15_20));
+            charts.salaryBuckets.add(new BucketValue("20-" + topEdge + "K", b20_top));
+            charts.salaryBuckets.add(new BucketValue(">=" + topEdge + "K", b_ge_top));
+
+            resp.charts = charts;
+            return resp;
+        } catch (Exception e) {
+            log.error("获取猎聘统计失败: {}", e.getMessage(), e);
+            resp.charts = charts;
+            return resp;
+        }
+    }
+
+    /**
+     * 列表查询（分页 + 筛选 + 关键词 + 薪资区间基于中位数K）
+     */
+    public PagedResult listLiepinJobs(
+            List<String> statuses,
+            String location,
+            String experience,
+            String degree,
+            Double minK,
+            Double maxK,
+            String keyword,
+            int page,
+            int size
+    ) {
+        if (page <= 0) page = 1;
+        if (size <= 0) size = 20;
+
+        com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<LiepinEntity> wrapper = new com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<>();
+
+        if (statuses != null && !statuses.isEmpty()) {
+            Set<Integer> deliveredSet = new HashSet<>();
+            for (String s : statuses) {
+                if (s != null) {
+                    String t = s.trim();
+                    if ("已投递".equals(t)) deliveredSet.add(1);
+                    if ("未投递".equals(t)) deliveredSet.add(0);
+                }
+            }
+            if (!deliveredSet.isEmpty()) wrapper.in("delivered", deliveredSet);
+        }
+        if (location != null && !location.trim().isEmpty()) wrapper.eq("job_area", location.trim());
+        if (experience != null && !experience.trim().isEmpty()) wrapper.eq("job_exp_req", experience.trim());
+        if (degree != null && !degree.trim().isEmpty()) wrapper.eq("job_edu_req", degree.trim());
+
+        if (keyword != null && !keyword.trim().isEmpty()) {
+            String kw = keyword.trim();
+            wrapper.and(w -> w.like("comp_name", kw)
+                    .or().like("job_title", kw)
+                    .or().like("hr_name", kw));
+        }
+
+        wrapper.orderByDesc("create_time");
+        List<LiepinEntity> all = liepinMapper.selectList(wrapper);
+
+        List<LiepinEntity> filtered = new ArrayList<>();
+        for (LiepinEntity e : all) {
+            if (minK == null && maxK == null) {
+                filtered.add(e);
+            } else {
+                SalaryInfo info = parseSalary(e.getJobSalaryText());
+                if (info == null || info.medianK == null) continue;
+                boolean ok = true;
+                if (minK != null) ok = ok && (info.medianK >= minK);
+                if (maxK != null) ok = ok && (info.medianK <= maxK);
+                if (ok) filtered.add(e);
+            }
+        }
+
+        int total = filtered.size();
+        int from = Math.max(0, (page - 1) * size);
+        int to = Math.min(total, from + size);
+
+        PagedResult pr = new PagedResult();
+        pr.items = filtered.subList(from, to);
+        pr.total = total;
+        pr.page = page;
+        pr.size = size;
+        return pr;
+    }
+}

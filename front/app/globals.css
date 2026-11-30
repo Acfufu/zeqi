@@ -1,0 +1,490 @@
+@import "leaflet/dist/leaflet.css";
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    /* 浅色模式（方案 1 · 经典冷灰）：画布 #E9EEF5 → 侧边栏 #FAFBFD → 卡片 #FFFFFF，前后景约 7% 明度差 */
+    --background: 215 38% 93.7%;
+    --foreground: 222 47% 11%;
+    --card: 0 0% 100%;
+    --card-foreground: 222 47% 11%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 222 47% 11%;
+    --primary: 221.2 83.2% 53.3%;
+    --primary-foreground: 210 40% 98%;
+    --secondary: 214 32% 91%;
+    --secondary-foreground: 222.2 47.4% 11.2%;
+    --muted: 214 32% 92%;
+    --muted-foreground: 215.4 16.3% 43%;
+    --accent: 214 32% 91%;
+    --accent-foreground: 222.2 47.4% 11.2%;
+    --destructive: 0 84.2% 60.2%;
+    --destructive-foreground: 210 40% 98%;
+    --border: 214 35% 88.4%;
+    --input: 213 27% 84%;
+    --ring: 221.2 83.2% 53.3%;
+    --radius: 0.625rem;
+
+    /* 兼容辅助色 Token（中性灰阶） */
+    --color-stroke: #d7e0ec;
+    --color-strokedark: #262e3f;
+    --color-hoverdark: #1f2636;
+    --color-titlebg: #adfff8;
+    --color-titlebg2: #ffeac2;
+    --color-titlebgdark: #384052;
+    --color-btndark: #222a3a;
+    --color-blackho: #1e2534;
+    --color-blacksection: #171d29;
+    --color-blacksection-rgb: 23 29 41;
+    --color-primary: #2563eb;
+    --color-primaryho: #1d4ed8;
+    --color-meta: #14b8a6;
+    --color-waterloo: #64748b;
+    --color-manatee: #94a3b8;
+    --color-alabaster: #f8fafc;
+    --color-zumthor: #eff6ff;
+    --color-socialicon: #cbd5e1;
+  }
+
+  .dark {
+    /* 深色模式（方案 1 · 深邃冷炭）：画布 #080B11 → 导航 #0E131D → 卡片 #171D29 */
+    --background: 220 36% 4.9%;
+    --foreground: 210 40% 96%;
+    --card: 220 28% 12.5%;
+    --card-foreground: 210 40% 96%;
+    --popover: 220 28% 13.5%;
+    --popover-foreground: 210 40% 96%;
+    --primary: 217.2 91.2% 60%;
+    --primary-foreground: 222.2 47.4% 11.2%;
+    --secondary: 220 22% 17%;
+    --secondary-foreground: 210 40% 96%;
+    --muted: 220 22% 16%;
+    --muted-foreground: 215 18% 66%;
+    --accent: 220 22% 18%;
+    --accent-foreground: 210 40% 96%;
+    --destructive: 0 62.8% 36%;
+    --destructive-foreground: 210 40% 98%;
+    --border: 220 20% 21%;
+    --input: 220 20% 24%;
+    --ring: 217.2 91.2% 60%;
+  }
+
+  .celadon {
+    /* 新中式旗舰默认主题（宋瓷天青）：画布 #EBF0EC → 侧边栏 #F6F9F6 → 月白玉瓷卡 #FDFDFB */
+    --background: 132 16% 93%;
+    --foreground: 165 17% 14%;
+    --card: 60 33% 99%;
+    --card-foreground: 165 17% 14%;
+    --popover: 60 33% 99%;
+    --popover-foreground: 165 17% 14%;
+    --primary: 177 62% 26%;
+    --primary-foreground: 150 33% 98%;
+    --secondary: 142 17% 92%;
+    --secondary-foreground: 165 20% 18%;
+    --muted: 140 16% 93%;
+    --muted-foreground: 162 10% 39%;
+    --accent: 150 18% 91%;
+    --accent-foreground: 177 62% 22%;
+    --destructive: 9 57% 50%;
+    --destructive-foreground: 12 100% 98%;
+    --border: 136 15% 84.5%;
+    --input: 138 14% 81%;
+    --ring: 177 62% 26%;
+
+    --color-stroke: #d2ddd5;
+    --color-primary: #196b67;
+    --color-primaryho: #145855;
+    --color-meta: #196b67;
+    --color-waterloo: #5b6e68;
+    --color-manatee: #7f918b;
+    --color-alabaster: #f6f9f6;
+    --color-zumthor: #edf6f5;
+    --color-socialicon: #c4d3ca;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-feature-settings: "rlig" 1, "calt" 1;
+  }
+}
+
+/* 保持内容区纯净底色，不再叠加花哨彩色雾面 */
+.accent-teal { --accent-rgb: 20 184 166; }
+.accent-orange { --accent-rgb: 234 88 12; }
+.accent-amber { --accent-rgb: 245 158 11; }
+.accent-sky { --accent-rgb: 2 132 199; }
+
+.content-bg {
+  background-image: none;
+}
+
+@layer utilities {
+  .dropdown-panel {
+    @apply fixed z-[99999] max-h-60 overflow-y-auto rounded-xl border border-[#d7e0ec] bg-white text-slate-800 shadow-xl;
+  }
+
+  .dark .dropdown-panel {
+    @apply border-white/15 bg-[#1a2130] text-slate-100 shadow-2xl;
+  }
+
+  .celadon .dropdown-panel {
+    border-color: #d2ddd5;
+    background-color: #fdfdfb;
+    color: #1d2926;
+    box-shadow: 0 12px 32px rgba(24, 52, 46, 0.12);
+  }
+
+  /* 仅在宋瓷天青主题下显露的元素（纯 CSS 控制，无水合闪烁） */
+  .celadon-only {
+    display: none;
+  }
+  .celadon .celadon-only {
+    display: block;
+  }
+  .celadon-only-flex {
+    display: none;
+  }
+  .celadon .celadon-only-flex {
+    display: flex;
+  }
+  .celadon .celadon-hide {
+    display: none;
+  }
+
+  /* 宋瓷天青：标题有骨（系统宋体衬线），数据如刀（表格数字维持无衬线 tabular-nums） */
+  .celadon .celadon-serif,
+  .celadon h1 {
+    font-family: "Songti SC", "Noto Serif SC", "STSong", "FangSong", Georgia, serif;
+  }
+
+  /* 宋瓷天青：极细对角青瓷折线（用于总览漏斗、页头、版本弹窗等视觉锚点） */
+  .celadon .celadon-corners {
+    position: relative;
+  }
+  .celadon .celadon-corners::before,
+  .celadon .celadon-corners::after {
+    content: "";
+    position: absolute;
+    width: 10px;
+    height: 10px;
+    pointer-events: none;
+    opacity: 0.42;
+    z-index: 1;
+  }
+  .celadon .celadon-corners::before {
+    top: 7px;
+    left: 7px;
+    border-top: 1.5px solid #196b67;
+    border-left: 1.5px solid #196b67;
+    border-top-left-radius: 4px;
+  }
+  .celadon .celadon-corners::after {
+    bottom: 7px;
+    right: 7px;
+    border-bottom: 1.5px solid #196b67;
+    border-right: 1.5px solid #196b67;
+    border-bottom-right-radius: 4px;
+  }
+
+  /* 宋瓷天青：微篆印章五档评级（仅在 celadon 下生效，不改动原现代主题配色） */
+  .celadon .celadon-seal-s {
+    background-color: #c84b37 !important;
+    color: #fff8f6 !important;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.28);
+    font-family: "Songti SC", "Noto Serif SC", "STSong", Georgia, serif;
+  }
+  .celadon .celadon-seal-a {
+    background-color: #196b67 !important;
+    color: #f4fcfb !important;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22);
+    font-family: "Songti SC", "Noto Serif SC", "STSong", Georgia, serif;
+  }
+  .celadon .celadon-seal-b {
+    background-color: #2b628e !important;
+    color: #f5faff !important;
+    font-family: "Songti SC", "Noto Serif SC", "STSong", Georgia, serif;
+  }
+  .celadon .celadon-seal-c {
+    background-color: #f4ebd7 !important;
+    color: #8a6427 !important;
+    border: 1px solid #c7a76c;
+    font-family: "Songti SC", "Noto Serif SC", "STSong", Georgia, serif;
+  }
+  .celadon .celadon-seal-d {
+    background-color: #e5ebe7 !important;
+    color: #55635e !important;
+    border: 1px solid #b8c4bd;
+    font-family: "Songti SC", "Noto Serif SC", "STSong", Georgia, serif;
+  }
+
+  /* 覆盖浏览器自动填充背景色，明暗双态自然一致 */
+  input:-webkit-autofill,
+  input:-webkit-autofill:hover,
+  input:-webkit-autofill:focus,
+  input:-webkit-autofill:active {
+    -webkit-box-shadow: 0 0 0 1000px #f8fafc inset !important;
+    -webkit-text-fill-color: #0f172a !important;
+    transition: background-color 5000s ease-in-out 0s;
+  }
+
+  .dark input:-webkit-autofill,
+  .dark input:-webkit-autofill:hover,
+  .dark input:-webkit-autofill:focus,
+  .dark input:-webkit-autofill:active {
+    -webkit-box-shadow: 0 0 0 1000px #0d111a inset !important;
+    -webkit-text-fill-color: #f1f5f9 !important;
+    transition: background-color 5000s ease-in-out 0s;
+  }
+
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+
+  .animate_top {
+    animation: animateTop 0.45s ease-out;
+  }
+
+  .animate_left {
+    animation: animateLeft 0.45s ease-out;
+  }
+
+  .animate_right {
+    animation: animateRight 0.45s ease-out;
+  }
+
+  @keyframes animateTop {
+    0% {
+      opacity: 0;
+      transform: translateY(-16px);
+    }
+    100% {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes animateLeft {
+    0% {
+      opacity: 0;
+      transform: translateX(-16px);
+    }
+    100% {
+      opacity: 1;
+      transform: translateX(0);
+    }
+  }
+
+  @keyframes animateRight {
+    0% {
+      opacity: 0;
+      transform: translateX(16px);
+    }
+    100% {
+      opacity: 1;
+      transform: translateX(0);
+    }
+  }
+}
+
+/* ============================================================================
+   宋瓷天青（html.celadon）全局温润换肤与质感精雕
+   严格限定在 html.celadon 作用域内，经典冷灰（light）与深邃冷炭（dark）100% 保持原样
+   ============================================================================ */
+html.celadon ::selection {
+  background-color: rgba(25, 107, 103, 0.18);
+  color: #123634;
+}
+
+html.celadon ::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+html.celadon ::-webkit-scrollbar-track {
+  background: transparent;
+}
+html.celadon ::-webkit-scrollbar-thumb {
+  background: rgba(91, 118, 110, 0.28);
+  border-radius: 9999px;
+}
+html.celadon ::-webkit-scrollbar-thumb:hover {
+  background: rgba(25, 107, 103, 0.6);
+}
+
+/* 宋瓷侧边栏素青绢底 + 朱砂激活细竖线 */
+html.celadon aside.zeqi-sidebar {
+  background-color: rgba(246, 249, 246, 0.96);
+  border-right-color: #d2ddd5;
+}
+html.celadon .celadon-nav-bar {
+  background-color: #c84b37 !important;
+}
+
+/* 宋瓷版「墨玉磨砂 Tooltip」（零侵入覆盖全局 Portal Tooltip） */
+html.celadon [role="tooltip"] {
+  background-color: rgba(22, 35, 34, 0.95) !important;
+  border-color: rgba(94, 234, 212, 0.24) !important;
+  color: #eff6f4 !important;
+  box-shadow: 0 10px 28px rgba(16, 36, 34, 0.28) !important;
+}
+
+/* 岗位聚类地图 → 青绿水墨舆图滤镜（零侵入 Leaflet 瓦片层） */
+html.celadon .leaflet-tile-pane {
+  filter: saturate(0.76) hue-rotate(-10deg) contrast(0.96);
+}
+
+/* 卡片、细边、冷灰浅底与主蓝按钮的宋瓷统一调和（覆盖全站既有硬编码类） */
+html.celadon .bg-white {
+  background-color: #fdfdfb;
+}
+html.celadon .bg-white\/90 {
+  background-color: rgba(253, 253, 251, 0.92);
+}
+html.celadon .bg-white\/80 {
+  background-color: rgba(253, 253, 251, 0.84);
+}
+html.celadon .bg-slate-50 {
+  background-color: #f3f7f4;
+}
+html.celadon .bg-slate-50\/80,
+html.celadon .bg-slate-50\/90 {
+  background-color: rgba(243, 247, 244, 0.88);
+}
+html.celadon .bg-slate-100 {
+  background-color: #e9f0ec;
+}
+html.celadon .bg-slate-100\/80,
+html.celadon .bg-slate-100\/90 {
+  background-color: rgba(233, 240, 236, 0.88);
+}
+html.celadon .border-\[\#d7e0ec\] {
+  border-color: #d2ddd5;
+}
+html.celadon .border-slate-200 {
+  border-color: #d4dfd7;
+}
+html.celadon .border-slate-200\/80,
+html.celadon .border-slate-200\/75 {
+  border-color: rgba(212, 223, 215, 0.82);
+}
+html.celadon .divide-slate-100 > :not([hidden]) ~ :not([hidden]) {
+  border-color: #e4ece6;
+}
+html.celadon .text-slate-900 {
+  color: #1d2926;
+}
+html.celadon .text-slate-600 {
+  color: #465a54;
+}
+html.celadon .text-slate-500 {
+  color: #5b6e68;
+}
+html.celadon .text-blue-600,
+html.celadon .text-blue-700 {
+  color: #165e5a;
+}
+html.celadon .bg-blue-600 {
+  background-color: #196b67;
+}
+html.celadon .hover\:bg-blue-700:hover {
+  background-color: #145855;
+}
+html.celadon .bg-blue-500\/12,
+html.celadon .bg-blue-500\/10,
+html.celadon .bg-blue-50\/70 {
+  background-color: rgba(25, 107, 103, 0.11);
+}
+html.celadon .border-blue-500\/30,
+html.celadon .border-blue-500\/25 {
+  border-color: rgba(25, 107, 103, 0.28);
+}
+html.celadon input:-webkit-autofill,
+html.celadon input:-webkit-autofill:hover,
+html.celadon input:-webkit-autofill:focus,
+html.celadon input:-webkit-autofill:active {
+  -webkit-box-shadow: 0 0 0 1000px #f6f9f6 inset !important;
+  -webkit-text-fill-color: #1d2926 !important;
+}
+
+/* ============================================================================
+   全局隐私演示模式（html.privacy-mode）：一键毛玻璃脱敏，适合共享屏幕 / 录屏
+   ============================================================================ */
+html.privacy-mode .privacy-mask {
+  filter: blur(5.5px) !important;
+  user-select: none !important;
+  transition: filter 0.16s ease;
+}
+
+html.privacy-mode .privacy-mask-strong {
+  filter: blur(8px) !important;
+  user-select: none !important;
+  transition: filter 0.16s ease;
+}
+
+/* 密钥输入框圆点遮蔽（替代原生 type="password"，避免 Chrome 误判登录表单弹出「保存密码」） */
+.secret-mask {
+  -webkit-text-security: disc;
+}
+
+/* ============================================================================
+   市场行情大盘容器查询（按右侧主内容区真实宽度响应，不受左侧边栏展开/折叠干扰）
+   使用 minmax(0, 1fr) 根治窄窗下 Chart.js Canvas 或切换条撑破卡片右边界的问题
+   ============================================================================ */
+.market-cq-root {
+  container-type: inline-size;
+  container-name: market-panel;
+  min-width: 0;
+}
+
+.market-kpi-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.875rem;
+}
+
+@container market-panel (min-width: 560px) {
+  .market-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container market-panel (min-width: 1020px) {
+  .market-kpi-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+.market-chart-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+}
+
+@container market-panel (min-width: 1060px) {
+  .market-chart-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.market-ai-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.75rem;
+}
+
+@container market-panel (min-width: 820px) {
+  .market-ai-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}

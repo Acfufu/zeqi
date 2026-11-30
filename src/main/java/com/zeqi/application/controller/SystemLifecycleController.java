@@ -1,0 +1,175 @@
+package com.zeqi.application.controller;
+
+import com.zeqi.application.scoring.service.JobAnalysisQueueService;
+import jakarta.servlet.http.HttpServletRequest;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.SpringApplication;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+import java.net.InetAddress;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Map;
+
+/**
+ * 桌面壳生命周期控制接口（仅在桌面壳注入随机 {@code ZEQI_SHUTDOWN_TOKEN} 且本机回环访问时生效）。
+ * <p>
+ * 用于 Tauri 2 托盘点击「退出择栖」时触发 Spring 容器优雅停机，确保 {@code PlaywrightManager.@PreDestroy}
+ * 释放 Node driver 与受控浏览器、SQLite WAL 正常落盘后再退出进程。
+ */
+@Slf4j
+@RestController
+@RequestMapping("/api/system")
+public class SystemLifecycleController {
+
+    public static final String TOKEN_HEADER = "X-ZeQi-Shutdown-Token";
+
+    private final ConfigurableApplicationContext applicationContext;
+    private final String expectedToken;
+    private final Runnable shutdownAction;
+
+    @Autowired
+    public SystemLifecycleController(ConfigurableApplicationContext applicationContext) {
+        this(applicationContext, resolveConfiguredToken(), null);
+    }
+
+    SystemLifecycleController(
+            ConfigurableApplicationContext applicationContext,
+            String expectedToken,
+            Runnable shutdownAction
+    ) {
+        this.applicationContext = applicationContext;
+        this.expectedToken = expectedToken == null ? "" : expectedToken.trim();
+        this.shutdownAction = shutdownAction;
+    }
+
+    @PostMapping("/shutdown")
+    public ResponseEntity<Map<String, Object>> shutdown(
+            @RequestHeader(value = TOKEN_HEADER, required = false) String providedToken,
+            HttpServletRequest request
+    ) {
+        if (expectedToken.isEmpty()) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
+                    "success", false,
+                    "message", "当前运行模式未启用远程优雅停机"
+            ));
+        }
+
+        String remoteAddr = request != null ? request.getRemoteAddr() : null;
+        if (!isLoopbackAddress(remoteAddr)) {
+            log.warn("拒绝非回环地址触发优雅停机: remoteAddr={}", remoteAddr);
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
+                    "success", false,
+                    "message", "仅允许本机回环地址调用停机接口"
+            ));
+        }
+
+        if (providedToken == null || !constantTimeEquals(expectedToken, providedToken.trim())) {
+            log.warn("拒绝无效停机令牌请求");
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
+                    "success", false,
+                    "message", "停机令牌校验失败"
+            ));
+        }
+
+        log.info("收到桌面壳优雅停机指令，准备释放浏览器引擎与数据库连接并退出...");
+        if (shutdownAction != null) {
+            shutdownAction.run();
+        } else {
+            Thread exitThread = new Thread(() -> {
+                try {
+                    Thread.sleep(120);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+                closeActiveSseStreams(applicationContext);
+                try {
+                    Thread.sleep(60);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+                int code = applicationContext != null
+                        ? SpringApplication.exit(applicationContext, () -> 0)
+                        : 0;
+                System.exit(code);
+            }, "zeqi-graceful-shutdown");
+            exitThread.setDaemon(false);
+            exitThread.start();
+        }
+
+        return ResponseEntity.ok(Map.of(
+                "success", true,
+                "message", "正在优雅关闭择栖服务"
+        ));
+    }
+
+    static void closeActiveSseStreams(ConfigurableApplicationContext ctx) {
+        if (ctx == null || !ctx.isActive()) {
+            return;
+        }
+        try {
+            ctx.getBeansOfType(JobController.class, false, false).values()
+                    .forEach(JobController::closeAllEmitters);
+        } catch (Exception e) {
+            log.debug("停机关闭 JobController SSE 失败（忽略）: {}", e.getMessage());
+        }
+        try {
+            ctx.getBeansOfType(BossController.class, false, false).values()
+                    .forEach(BossController::closeAllEmitters);
+        } catch (Exception e) {
+            log.debug("停机关闭 BossController SSE 失败（忽略）: {}", e.getMessage());
+        }
+        try {
+            ctx.getBeansOfType(ZhilianController.class, false, false).values()
+                    .forEach(ZhilianController::closeAllEmitters);
+        } catch (Exception e) {
+            log.debug("停机关闭 ZhilianController SSE 失败（忽略）: {}", e.getMessage());
+        }
+        try {
+            ctx.getBeansOfType(LiepinController.class, false, false).values()
+                    .forEach(LiepinController::closeAllEmitters);
+        } catch (Exception e) {
+            log.debug("停机关闭 LiepinController SSE 失败（忽略）: {}", e.getMessage());
+        }
+        try {
+            ctx.getBeansOfType(JobAnalysisQueueService.class, false, false).values()
+                    .forEach(JobAnalysisQueueService::closeAllEmitters);
+        } catch (Exception e) {
+            log.debug("停机关闭 AI 队列 SSE 失败（忽略）: {}", e.getMessage());
+        }
+    }
+
+    private static String resolveConfiguredToken() {
+        String prop = System.getProperty("zeqi.shutdown-token");
+        if (prop != null && !prop.isBlank()) {
+            return prop.trim();
+        }
+        String env = System.getenv("ZEQI_SHUTDOWN_TOKEN");
+        return env != null ? env.trim() : "";
+    }
+
+    static boolean isLoopbackAddress(String addr) {
+        if (addr == null || addr.isBlank()) {
+            return false;
+        }
+        try {
+            return InetAddress.getByName(addr.trim()).isLoopbackAddress();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static boolean constantTimeEquals(String a, String b) {
+        return MessageDigest.isEqual(
+                a.getBytes(StandardCharsets.UTF_8),
+                b.getBytes(StandardCharsets.UTF_8)
+        );
+    }
+}
