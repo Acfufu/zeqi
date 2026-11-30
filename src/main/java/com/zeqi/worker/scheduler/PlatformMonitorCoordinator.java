@@ -26,6 +26,8 @@ public class PlatformMonitorCoordinator {
     private static final DateTimeFormatter HHMM_FMT = DateTimeFormatter.ofPattern("H:mm");
     private final AtomicReference<String> activeBrowserPlatform = new AtomicReference<>(null);
     private final AtomicReference<ActiveTrackInfo> activeTrackInfo = new AtomicReference<>(null);
+    private boolean maintenanceFrozen;
+    private int activeAnalysisTasks;
 
     public record ActiveTrackInfo(String platform, Long trackId, String trackName) {}
 
@@ -35,9 +37,33 @@ public class PlatformMonitorCoordinator {
      * @param platform 平台标识（boss / zhilian / liepin / job51）
      * @return true 表示成功占用；false 表示另一平台正在执行抓岗任务
      */
-    public boolean tryAcquireBrowserSlot(String platform) {
+    public synchronized boolean tryAcquireBrowserSlot(String platform) {
         String p = ScoringModels.normalizePlatform(platform);
-        return activeBrowserPlatform.compareAndSet(null, p);
+        return !maintenanceFrozen && activeBrowserPlatform.compareAndSet(null, p);
+    }
+
+    public synchronized boolean tryAcquireAnalysisSlot() {
+        if (maintenanceFrozen) return false;
+        activeAnalysisTasks++;
+        return true;
+    }
+
+    public synchronized void releaseAnalysisSlot() {
+        activeAnalysisTasks--;
+    }
+
+    public synchronized boolean tryFreezeMaintenance() {
+        if (maintenanceFrozen || activeBrowserPlatform.get() != null || activeAnalysisTasks != 0) return false;
+        maintenanceFrozen = true;
+        return true;
+    }
+
+    public synchronized boolean isMaintenanceFrozen() {
+        return maintenanceFrozen;
+    }
+
+    public synchronized void unfreezeMaintenance() {
+        maintenanceFrozen = false;
     }
 
     /**
@@ -62,7 +88,7 @@ public class PlatformMonitorCoordinator {
     /**
      * 释放当前平台占用的自动化抓取槽位。
      */
-    public void releaseBrowserSlot(String platform) {
+    public synchronized void releaseBrowserSlot(String platform) {
         String p = ScoringModels.normalizePlatform(platform);
         activeTrackInfo.updateAndGet(track -> track != null && p.equals(track.platform()) ? null : track);
         activeBrowserPlatform.compareAndSet(p, null);

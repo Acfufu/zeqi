@@ -47,6 +47,14 @@ zeqi:
     eager-init: ${ZEQI_BROWSER_EAGER_INIT:false}
   static-server:
     extra-port-enabled: ${ZEQI_EXTRA_FRONTEND_PORT:false}
+  update:
+    enabled: ${ZEQI_UPDATE_ENABLED:true}
+    auto-check: ${ZEQI_UPDATE_AUTO_CHECK:true}
+    check-interval-hours: ${ZEQI_UPDATE_CHECK_INTERVAL_HOURS:6}
+    manifest-url: ${ZEQI_UPDATE_MANIFEST_URL:https://github.com/banbanzhige/zeqi/releases/latest/download/update-manifest.json}
+    manifest-sig-url: ${ZEQI_UPDATE_MANIFEST_SIG_URL:https://github.com/banbanzhige/zeqi/releases/latest/download/update-manifest.json.sig}
+    shell-version: ${ZEQI_SHELL_VERSION:}
+    updater-protocol: ${ZEQI_UPDATER_PROTOCOL:0}
 
 # 日志配置
 logging:

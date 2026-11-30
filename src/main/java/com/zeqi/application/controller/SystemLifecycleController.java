@@ -83,31 +83,39 @@ public class SystemLifecycleController {
         if (shutdownAction != null) {
             shutdownAction.run();
         } else {
-            Thread exitThread = new Thread(() -> {
-                try {
-                    Thread.sleep(120);
-                } catch (InterruptedException ignored) {
-                    Thread.currentThread().interrupt();
-                }
-                closeActiveSseStreams(applicationContext);
-                try {
-                    Thread.sleep(60);
-                } catch (InterruptedException ignored) {
-                    Thread.currentThread().interrupt();
-                }
-                int code = applicationContext != null
-                        ? SpringApplication.exit(applicationContext, () -> 0)
-                        : 0;
-                System.exit(code);
-            }, "zeqi-graceful-shutdown");
-            exitThread.setDaemon(false);
-            exitThread.start();
+            scheduleGracefulExit(applicationContext, 0);
         }
 
         return ResponseEntity.ok(Map.of(
                 "success", true,
                 "message", "正在优雅关闭择栖服务"
         ));
+    }
+
+    /**
+     * 异步关闭全部 SSE 推送流、优雅销毁 Spring 容器（释放 Playwright 与 SQLite WAL）并以指定退出码结束进程。
+     * 退出码 0 表示正常停机；退出码 42 表示移交 Tauri 桌面壳立即应用已校验更新并重启。
+     */
+    public static void scheduleGracefulExit(ConfigurableApplicationContext applicationContext, int exitCode) {
+        Thread exitThread = new Thread(() -> {
+            try {
+                Thread.sleep(120);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            closeActiveSseStreams(applicationContext);
+            try {
+                Thread.sleep(60);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            int code = applicationContext != null
+                    ? SpringApplication.exit(applicationContext, () -> exitCode)
+                    : exitCode;
+            System.exit(code);
+        }, exitCode == 0 ? "zeqi-graceful-shutdown" : "zeqi-update-restart");
+        exitThread.setDaemon(false);
+        exitThread.start();
     }
 
     static void closeActiveSseStreams(ConfigurableApplicationContext ctx) {
@@ -155,7 +163,7 @@ public class SystemLifecycleController {
         return env != null ? env.trim() : "";
     }
 
-    static boolean isLoopbackAddress(String addr) {
+    public static boolean isLoopbackAddress(String addr) {
         if (addr == null || addr.isBlank()) {
             return false;
         }

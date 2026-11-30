@@ -1,5 +1,7 @@
+mod updater;
+
 use serde::Serialize;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -114,6 +116,7 @@ struct AppState {
     layout: Mutex<Option<LaunchLayout>>,
     backend: Mutex<Option<BackendHandle>>,
     startup: Mutex<StartupState>,
+    splash_url: Mutex<Option<Url>>,
     quitting: Arc<AtomicBool>,
 }
 
@@ -129,6 +132,7 @@ impl AppState {
                 port: DEFAULT_PORT,
                 logs_dir: String::new(),
             }),
+            splash_url: Mutex::new(None),
             quitting: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -498,18 +502,45 @@ fn choose_available_port(preferred: u16) -> u16 {
     choose_available_port_with_candidates(preferred, FALLBACK_PORTS, env_override)
 }
 
-fn http_check_health(port: u16) -> bool {
+fn parse_health_response_version(raw: &str) -> Option<String> {
+    let (head, body) = raw.split_once("\r\n\r\n").or_else(|| raw.split_once("\n\n"))?;
+    if !head.contains(" 200 ") {
+        return None;
+    }
+    let json_start = body.find('{')?;
+    let json_end = body.rfind('}')?;
+    if json_end < json_start {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(&body[json_start..=json_end]).ok()?;
+    if val.get("status").and_then(|v| v.as_str()) != Some("UP") {
+        return None;
+    }
+    if val.get("service").and_then(|v| v.as_str()) != Some("ZeQi") {
+        return None;
+    }
+    if val.get("ready").and_then(|v| v.as_bool()) == Some(false) {
+        return None;
+    }
+    Some(
+        val.get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+    )
+}
+
+fn http_check_health_version(port: u16) -> Option<String> {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(350)) else {
-        return false;
-    };
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(350)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
     let req = format!(
         "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     );
     if stream.write_all(req.as_bytes()).is_err() {
-        return false;
+        return None;
     }
     let mut data = Vec::with_capacity(1024);
     let mut chunk = [0u8; 512];
@@ -521,10 +552,10 @@ fn http_check_health(port: u16) -> bool {
         }
     }
     if data.is_empty() {
-        return false;
+        return None;
     }
     let text = String::from_utf8_lossy(&data);
-    text.contains(" 200 ") && text.contains("\"UP\"") && text.contains("\"ZeQi\"")
+    parse_health_response_version(&text)
 }
 
 fn http_post_shutdown(port: u16, token: &str) -> bool {
@@ -800,7 +831,26 @@ fn stop_backend_gracefully(app: &AppHandle, detach_webview: bool) {
 
 fn spawn_backend_worker(app: AppHandle) {
     std::thread::spawn(move || {
-        let layout = match discover_launch_layout() {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(work) = exe.parent() {
+                let data = work.join("data");
+                if updater::has_update_journal(&data) {
+                    let logs = data.join("logs");
+                    update_startup_state(&app, StartupState {
+                        phase: "updating".into(),
+                        message: "正在恢复上一次中断的更新…".into(),
+                        log_tail: String::new(),
+                        port: DEFAULT_PORT,
+                        logs_dir: logs.display().to_string(),
+                    });
+                    if let Err(err) = updater::recover_interrupted_update(work, &data) {
+                        show_update_recovery_error(&app, &logs, &err);
+                        return;
+                    }
+                }
+            }
+        }
+        let mut layout = match discover_launch_layout() {
             Ok(l) => l,
             Err(err) => {
                 let fallback_dir = fallback_logs_dir();
@@ -836,6 +886,65 @@ fn spawn_backend_worker(app: AppHandle) {
             *guard = Some(layout.clone());
         }
 
+        // 便携模式下启动后端前检查并应用已验签的待定更新（支持立即重启与下次启动两种模式）
+        let mut active_update_tx: Option<updater::AppliedUpdateTx> = None;
+        if layout.mode == "PORTABLE" {
+            if let Some(ref data_dir) = layout.data_dir {
+                if updater::has_pending_update(data_dir) {
+                    append_launcher_log(
+                        &layout.launcher_log,
+                        "检测到待应用更新票据，开始二次验签与原子替换…",
+                    );
+                    update_startup_state(
+                        &app,
+                        StartupState {
+                            phase: "updating".into(),
+                            message: "正在校验数字签名并应用择栖新版本…".into(),
+                            log_tail: String::new(),
+                            port: DEFAULT_PORT,
+                            logs_dir: layout.logs_dir.display().to_string(),
+                        },
+                    );
+                    match updater::apply_pending_update(
+                        &layout.work_dir,
+                        data_dir,
+                        env!("CARGO_PKG_VERSION"),
+                        &updater::PRODUCTION_PUBLIC_KEY,
+                    ) {
+                        Ok(Some(tx)) => {
+                            append_launcher_log(
+                                &layout.launcher_log,
+                                &format!(
+                                    "已完成组件原子替换（v{} -> v{}），准备拉起新版后端进行健康自检",
+                                    tx.from_version, tx.target_version
+                                ),
+                            );
+                            // 运行时入口或模板库可能随组件一起变更。
+                            match discover_launch_layout() {
+                                Ok(next) => layout = next,
+                                Err(err) => {
+                                    rollback_and_restart(app, &layout, tx, &err);
+                                    return;
+                                }
+                            }
+                            active_update_tx = Some(tx);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            if updater::has_update_journal(data_dir) {
+                                show_update_recovery_error(&app, &layout.logs_dir, &err);
+                                return;
+                            }
+                            append_launcher_log(
+                                &layout.launcher_log,
+                                &format!("应用待定更新未通过校验，已保留现有版本继续启动: {err}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         let port = choose_available_port(DEFAULT_PORT);
         if port != DEFAULT_PORT {
             append_launcher_log(
@@ -848,24 +957,33 @@ fn spawn_backend_worker(app: AppHandle) {
         }
         let shutdown_token = generate_shutdown_token();
 
+        let starting_msg = match active_update_tx.as_ref() {
+            Some(tx) => format!("正在启动择栖 v{} 并验证服务健康…", tx.target_version),
+            None => format!("正在启动择栖后端引擎（127.0.0.1:{}）…", port),
+        };
         update_startup_state(
             &app,
             StartupState {
-                phase: "starting".into(),
-                message: format!("正在启动择栖后端引擎（127.0.0.1:{}）…", port),
+                phase: if active_update_tx.is_some() { "updating".into() } else { "starting".into() },
+                message: starting_msg,
                 log_tail: String::new(),
                 port,
                 logs_dir: layout.logs_dir.display().to_string(),
             },
         );
 
-        let log_file = match OpenOptions::new()
+        let (log_file, err_file) = match OpenOptions::new()
             .create(true)
             .append(true)
             .open(&layout.launcher_log)
+            .and_then(|file| file.try_clone().map(|stderr| (file, stderr)))
         {
             Ok(f) => f,
             Err(e) => {
+                if let Some(tx) = active_update_tx.take() {
+                    rollback_and_restart(app, &layout, tx, &format!("无法写入启动日志: {e}"));
+                    return;
+                }
                 update_startup_state(
                     &app,
                     StartupState {
@@ -879,13 +997,6 @@ fn spawn_backend_worker(app: AppHandle) {
                 return;
             }
         };
-        let err_file: File = log_file.try_clone().unwrap_or_else(|_| {
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&layout.launcher_log)
-                .expect("reopen launcher.log")
-        });
 
         let mut cmd = Command::new(&layout.java_exe);
         cmd.current_dir(&layout.work_dir)
@@ -897,6 +1008,8 @@ fn spawn_backend_worker(app: AppHandle) {
             .arg("-jar")
             .arg(&layout.jar_path)
             .env("ZEQI_RUN_MODE", "desktop")
+            .env("ZEQI_SHELL_VERSION", env!("CARGO_PKG_VERSION"))
+            .env("ZEQI_UPDATER_PROTOCOL", "1")
             .env("SERVER_ADDRESS", "127.0.0.1")
             .env("SERVER_PORT", port.to_string())
             .env("ZEQI_SHUTDOWN_TOKEN", &shutdown_token)
@@ -925,6 +1038,10 @@ fn spawn_backend_worker(app: AppHandle) {
             Ok(c) => c,
             Err(e) => {
                 append_launcher_log(&layout.launcher_log, &format!("拉起 Java 进程失败: {e}"));
+                if let Some(tx) = active_update_tx.take() {
+                    rollback_and_restart(app, &layout, tx, &format!("拉起新版 Java 进程失败: {e}"));
+                    return;
+                }
                 update_startup_state(
                     &app,
                     StartupState {
@@ -938,6 +1055,7 @@ fn spawn_backend_worker(app: AppHandle) {
                 return;
             }
         };
+        let spawned_pid = child.id();
 
         #[cfg(windows)]
         let job = {
@@ -965,10 +1083,33 @@ fn spawn_backend_worker(app: AppHandle) {
                 return;
             }
 
-            if http_check_health(port) {
+            if let Some(live_ver) = http_check_health_version(port) {
+                if let Some(tx) = active_update_tx.take() {
+                    let norm_live = updater::normalize_version(&live_ver);
+                    if norm_live != tx.target_version {
+                        let reason = format!(
+                            "健康检查返回版本 v{}，与预期 v{} 不符",
+                            norm_live, tx.target_version
+                        );
+                        rollback_and_restart(app, &layout, tx, &reason);
+                        return;
+                    }
+                    append_launcher_log(
+                        &layout.launcher_log,
+                        &format!("择栖 v{} 更新自检通过，提交更新事务", tx.target_version),
+                    );
+                    if let Err(err) = tx.commit() {
+                        append_launcher_log(&layout.launcher_log, &format!("提交更新事务失败: {err}"));
+                        stop_backend_gracefully(&app, false);
+                        // 再读持久事务，按实际记录的提交状态完成清理或回滚。
+                        spawn_backend_worker(app);
+                        return;
+                    }
+                }
+
                 append_launcher_log(
                     &layout.launcher_log,
-                    &format!("后端健康检查通过，用时 {} ms，跳转主工作台", start.elapsed().as_millis()),
+                    &format!("后端健康检查通过（v{}），用时 {} ms，跳转主工作台", live_ver, start.elapsed().as_millis()),
                 );
                 update_startup_state(
                     &app,
@@ -984,6 +1125,11 @@ fn spawn_backend_worker(app: AppHandle) {
                     if let Ok(url) = Url::parse(&format!("http://127.0.0.1:{port}/")) {
                         let _ = win.navigate(url);
                     }
+                }
+
+                // 便携模式下持续监听当前后端子进程：若收到退出码 42 且存在待应用更新，自动原地切换并重启
+                if layout.mode == "PORTABLE" {
+                    watch_backend_for_update_restart(app, layout, spawned_pid);
                 }
                 return;
             }
@@ -1001,8 +1147,19 @@ fn spawn_backend_worker(app: AppHandle) {
                 });
 
             if let Some(status) = exited_status {
+                if let Some(tx) = active_update_tx.take() {
+                    rollback_and_restart(app, &layout, tx, &format!("新版本进程提前退出（{status}）"));
+                    return;
+                }
                 let msg = format!("择栖后端进程提前退出（退出码: {}），请查看下方日志排查。", status);
                 append_launcher_log(&layout.launcher_log, &msg);
+                if status.code() == Some(updater::EXIT_CODE_APPLY_UPDATE)
+                    && update_restart_is_pending(&app, &layout)
+                {
+                    stop_backend_gracefully(&app, false);
+                    restart_for_update(app, &layout);
+                    return;
+                }
                 update_startup_state(
                     &app,
                     StartupState {
@@ -1024,6 +1181,10 @@ fn spawn_backend_worker(app: AppHandle) {
             HEALTH_POLL_TIMEOUT_SECS, port
         );
         append_launcher_log(&layout.launcher_log, &timeout_msg);
+        if let Some(tx) = active_update_tx.take() {
+            rollback_and_restart(app, &layout, tx, "新版本启动健康检查超时");
+            return;
+        }
         update_startup_state(
             &app,
             StartupState {
@@ -1035,6 +1196,105 @@ fn spawn_backend_worker(app: AppHandle) {
             },
         );
     });
+}
+
+fn show_update_recovery_error(app: &AppHandle, logs: &Path, detail: &str) {
+    let log = logs.join("launcher.log");
+    let log_tail = if updater::assert_plain_path(&log).is_ok() {
+        append_launcher_log(&log, detail);
+        read_log_tail(&log, 25)
+    } else {
+        String::new()
+    };
+    update_startup_state(app, StartupState {
+        phase: "error".into(),
+        message: "更新恢复暂未完成，已保留备份。请关闭占用安装文件的程序后点击重试。".into(),
+        log_tail,
+        port: DEFAULT_PORT,
+        logs_dir: logs.display().to_string(),
+    });
+}
+
+fn rollback_and_restart(app: AppHandle, layout: &LaunchLayout, tx: updater::AppliedUpdateTx, reason: &str) {
+    append_launcher_log(&layout.launcher_log, &format!("开始恢复更新: {reason}"));
+    stop_backend_gracefully(&app, false);
+    match tx.rollback() {
+        Ok(()) => spawn_backend_worker(app),
+        Err(err) => show_update_recovery_error(&app, &layout.logs_dir, &err),
+    }
+}
+
+fn update_restart_is_pending(app: &AppHandle, layout: &LaunchLayout) -> bool {
+    !app.state::<AppState>().quitting.load(Ordering::SeqCst)
+        && layout.mode == "PORTABLE"
+        && layout.data_dir.as_deref().is_some_and(updater::has_pending_update)
+}
+
+fn restart_for_update(app: AppHandle, layout: &LaunchLayout) {
+    append_launcher_log(&layout.launcher_log, "收到后端更新重启请求，切回启动页");
+    update_startup_state(&app, StartupState {
+        phase: "updating".into(),
+        message: "正在重启并应用择栖新版本…".into(),
+        log_tail: String::new(),
+        port: DEFAULT_PORT,
+        logs_dir: layout.logs_dir.display().to_string(),
+    });
+    if let Some(win) = app.get_webview_window("main") {
+        if let Ok(guard) = app.state::<AppState>().splash_url.lock() {
+            if let Some(splash) = guard.as_ref() {
+                let _ = win.navigate(splash.clone());
+            }
+        }
+        let _ = win.show();
+    }
+    if !app.state::<AppState>().quitting.load(Ordering::SeqCst) {
+        spawn_backend_worker(app);
+    }
+}
+
+fn watch_backend_for_update_restart(
+    app: AppHandle,
+    layout: LaunchLayout,
+    expected_pid: u32,
+) {
+    loop {
+        std::thread::sleep(Duration::from_millis(350));
+        if app.state::<AppState>().quitting.load(Ordering::SeqCst) {
+            return;
+        }
+        let exit_code_opt: Option<Option<i32>> = {
+            let state = app.state::<AppState>();
+            let Ok(mut guard) = state.backend.lock() else {
+                return;
+            };
+            let Some(handle) = guard.as_mut() else {
+                return;
+            };
+            let Some(child) = handle.child.as_mut() else {
+                return;
+            };
+            if child.id() != expected_pid {
+                return;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let code = status.code();
+                    // 进程已退出，立即释放 BackendHandle 以便 Windows 释放 JAR 句柄
+                    *guard = None;
+                    Some(code)
+                }
+                Ok(None) => None,
+                Err(_) => return,
+            }
+        };
+
+        if let Some(code) = exit_code_opt {
+            if code == Some(updater::EXIT_CODE_APPLY_UPDATE) && update_restart_is_pending(&app, &layout) {
+                restart_for_update(app, &layout);
+            }
+            return;
+        }
+    }
 }
 
 fn show_and_focus_main(app: &AppHandle) {
@@ -1135,6 +1395,16 @@ pub fn run() {
             .min_inner_size(1024.0, 680.0)
             .center()
             .resizable(true)
+            .on_page_load(|window, event| {
+                let url = event.url();
+                if (url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost"))
+                    && (url.path() == "/" || url.path() == "/index.html")
+                {
+                    if let Ok(mut splash) = window.state::<AppState>().splash_url.lock() {
+                        *splash = Some(url.clone());
+                    }
+                }
+            })
             .on_navigation(|url| {
                 // 允许 tauri 内部启动页与本机回环工作台；外部网页链接（如 Boss 岗位原链/背调来源）交由系统浏览器打开
                 let scheme = url.scheme();
@@ -1262,6 +1532,21 @@ mod tests {
         let found = find_repo_jar(&tmp).expect("should find jar");
         assert_eq!(found.file_name().and_then(|n| n.to_str()), Some(expected_name.as_str()));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_health_response_extracts_version_only_for_healthy_zeqi() {
+        let ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"status\":\"UP\",\"service\":\"ZeQi\",\"version\":\"1.4.1\"}";
+        assert_eq!(parse_health_response_version(ok).as_deref(), Some("1.4.1"));
+
+        let down = "HTTP/1.1 200 OK\r\n\r\n{\"status\":\"DOWN\",\"service\":\"ZeQi\",\"version\":\"1.4.1\"}";
+        assert!(parse_health_response_version(down).is_none());
+
+        let other = "HTTP/1.1 500 Internal Server Error\r\n\r\n{\"status\":\"UP\",\"service\":\"ZeQi\",\"version\":\"1.4.1\"}";
+        assert!(parse_health_response_version(other).is_none());
+
+        let starting = "HTTP/1.1 200 OK\r\n\r\n{\"status\":\"UP\",\"service\":\"ZeQi\",\"version\":\"1.4.1\",\"ready\":false}";
+        assert!(parse_health_response_version(starting).is_none());
     }
 
     #[test]

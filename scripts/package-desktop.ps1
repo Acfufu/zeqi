@@ -18,6 +18,13 @@ param(
     [switch]$SkipBackend,
     [switch]$SkipTauri,
     [switch]$SkipZip,
+    [switch]$EmitUpdateArtifacts,
+    [switch]$SkipSign,
+    [string]$SigningKeyPath = '',
+    [string]$MinShellVersion = '',
+    [string]$FullPackageUrl = '',
+    [string[]]$Highlights = @(),
+    [string[]]$MirrorBaseUrls = @(),
     [string]$OutDir = '',
     [string]$Version = ''
 )
@@ -26,6 +33,8 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $RepoRoot
+$DefaultMinShellVersion = '1.1.0'
+$UpdatePublicKey = '94b5b312f441ff6cb719f09f798e38d416987d7d10690f15aae14a391156d56a'
 
 function Resolve-AppVersion {
     param([string]$OverrideVersion)
@@ -127,6 +136,79 @@ function Merge-PackageChecksums([string]$Existing, [string]$Destination, [System
     ), [Text.UTF8Encoding]::new($false))
 }
 
+function Assert-SemVer([string]$Value) {
+    $numeric = '(?:0|[1-9][0-9]*)'
+    $pre = "(?:$numeric|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+    if ($Value -cnotmatch "^${numeric}\.${numeric}\.${numeric}(?:-${pre}(?:\.${pre})*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$") {
+        throw "更新资产需要有效的语义化版本号：$Value"
+    }
+}
+
+function Get-BootJarVersion([string]$Jar) {
+    Assert-NoReparsePoint $Jar
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead($Jar)
+    try {
+        foreach ($name in 'BOOT-INF/classes/META-INF/build-info.properties', 'META-INF/build-info.properties') {
+            $entry = $archive.GetEntry($name)
+            if (-not $entry) { continue }
+            $reader = [IO.StreamReader]::new($entry.Open())
+            try {
+                $info = $reader.ReadToEnd()
+                if ($info -match '(?m)^build\.version\s*=\s*([^\r\n]+)') { return $Matches[1].Trim() }
+            } finally { $reader.Dispose() }
+        }
+        throw '后端运行包缺少 build.version，请重新构建 bootJar'
+    } finally { $archive.Dispose() }
+}
+
+function Add-PackageOutput(
+    [System.Collections.IDictionary]$Outputs, [string]$Destination, [string]$Source
+) {
+    foreach ($existing in $Outputs.Keys) {
+        if ($existing -ieq $Destination -or
+            $existing.StartsWith($Destination + '\', [StringComparison]::OrdinalIgnoreCase) -or
+            $Destination.StartsWith($existing + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw "发布目的地冲突：$Destination 与 $existing"
+        }
+    }
+    $Outputs.Add($Destination, $Source)
+}
+
+function Assert-OwnedUpdateAssets([string]$Directory, [bool]$Signed) {
+    if (-not (Test-Path -LiteralPath $Directory)) { return }
+    Assert-NoReparsePoint $Directory -Tree
+    try {
+        $manifestPath = Join-Path $Directory 'update-manifest.json'
+        $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($manifest.schemaVersion -ne 1 -or $manifest.version -cne $AppVersion -or -not $manifest.components) {
+            throw '既有目录的清单不是本次发布版本'
+        }
+        $allowed = @('update-manifest.json')
+        foreach ($property in $manifest.components.PSObject.Properties) {
+            $asset = [string]$property.Value.asset
+            if ($asset -notmatch '^[A-Za-z0-9][A-Za-z0-9._+-]*$' -or $asset -in $allowed) {
+                throw '既有目录的清单包含非法或重复资产'
+            }
+            $allowed += $asset
+        }
+        if ($Signed) {
+            $allowed += 'update-manifest.json.sig'
+            $signTool = Join-Path $RepoRoot 'scripts\SignUpdateManifest.java'
+            $sig = Join-Path $Directory 'update-manifest.json.sig'
+            & (Join-Path $JdkHome 'bin\java.exe') $signTool verify $UpdatePublicKey $manifestPath $sig
+            if ($LASTEXITCODE -ne 0) { throw '既有目录的签名不属于择栖正式发布' }
+        }
+        foreach ($child in Get-ChildItem -LiteralPath $Directory -Force) {
+            if ($child.PSIsContainer -or $child.Name -notin $allowed) {
+                throw "既有目录存在其他文件：$($child.Name)"
+            }
+        }
+    } catch {
+        throw "发布资产目录不可替换：$Directory。$($_.Exception.Message)"
+    }
+}
+
 function Publish-PackageOutputs([System.Collections.IDictionary]$Outputs, [string]$Recovery) {
     $saved = [ordered]@{}
     $installed = [ordered]@{}
@@ -154,6 +236,16 @@ function Publish-PackageOutputs([System.Collections.IDictionary]$Outputs, [strin
 
 $AppVersion = Resolve-AppVersion -OverrideVersion $Version
 if ($AppVersion -notmatch '^[a-zA-Z0-9][a-zA-Z0-9.+-]*$') { throw '无效的包版本号' }
+$ResolvedMinShell = if ($MinShellVersion.Trim()) { $MinShellVersion.Trim() -replace '^[vV]', '' } else { $DefaultMinShellVersion }
+if ($EmitUpdateArtifacts) {
+    Assert-SemVer $AppVersion
+    Assert-SemVer $ResolvedMinShell
+    if ($FullPackageUrl.Trim()) {
+        $FullPackageUrl = $FullPackageUrl.Trim()
+        $uri = [Uri]::new($FullPackageUrl, [UriKind]::Absolute)
+        if ($uri.Scheme -ne 'https' -or -not $uri.Host -or $uri.UserInfo) { throw '完整包地址必须是 HTTPS 下载链接' }
+    }
+}
 $JdkHome = Resolve-Jdk21Home
 $env:JAVA_HOME = $JdkHome
 $env:Path = "$JdkHome\bin;$env:USERPROFILE\.cargo\bin;$env:Path"
@@ -164,9 +256,14 @@ $EditionName = if ($IncludeChrome -or $ChromeDir) { 'ZeQi-Portable-Full' } else 
 $ProjectDist = if ($env:ZEQI_DIST_ROOT) {
     [IO.Path]::GetFullPath($env:ZEQI_DIST_ROOT).TrimEnd('\')
 } else {
-    Join-Path $RepoRoot 'dist-desktop'
+    'E:\dist\ZeQi'
 }
-if ([IO.Path]::GetPathRoot($ProjectDist).TrimEnd('\') -ieq $ProjectDist) {
+$SharedDist = 'E:\dist'
+if ($ProjectDist.StartsWith('\\?\') -or $ProjectDist.StartsWith('\\.\') -or
+    [IO.Path]::GetPathRoot($ProjectDist).TrimEnd('\') -ieq $ProjectDist -or $ProjectDist -ieq $SharedDist -or
+    ($ProjectDist.StartsWith($SharedDist + '\', [StringComparison]::OrdinalIgnoreCase) -and
+        $ProjectDist -ine 'E:\dist\ZeQi' -and
+        -not $ProjectDist.StartsWith('E:\dist\ZeQi\', [StringComparison]::OrdinalIgnoreCase))) {
     throw '请为择栖指定独立发布目录'
 }
 if (-not $OutDir) { $OutDir = $EditionName }
@@ -177,8 +274,9 @@ $PackageLeaf = Split-Path -Path $PackageDir -Leaf
 $ZipName = "$EditionName-v$AppVersion-win-x64.zip"
 $ChecksumName = "SHA256SUMS-v$AppVersion.txt"
 $TemplateName = 'zeqi.db.template'
+$ReleaseAssetsLeaf = "release-assets-v$AppVersion"
 if ($PackageDir -ieq $Staging -or $PackageDir.StartsWith($Staging + '\', [StringComparison]::OrdinalIgnoreCase) -or
-    $PackageLeaf -in @($ZipName, $ChecksumName, $TemplateName)) {
+    $PackageLeaf -in @($ZipName, $ChecksumName, $TemplateName, $ReleaseAssetsLeaf, "$ReleaseAssetsLeaf-unsigned")) {
     throw '输出目录与打包保留路径冲突'
 }
 
@@ -217,6 +315,9 @@ $BootJar = Get-ChildItem (Join-Path $RepoRoot 'build\libs') -Filter '*.jar' -Err
     Sort-Object LastWriteTime -Descending |
     Select-Object -First 1
 if (-not $BootJar) { throw '未找到 build/libs 下的 bootJar，请移除 -SkipBackend 重新构建' }
+if ($EmitUpdateArtifacts -and (Get-BootJarVersion $BootJar.FullName) -cne $AppVersion) {
+    throw '后端 JAR 的构建版本与发布版本不一致，请重新构建匹配版本的 bootJar'
+}
 
 $PatchrightPkg = Join-Path $RepoRoot 'build\patchright-driver\package'
 if (-not (Test-Path (Join-Path $PatchrightPkg 'cli.js'))) {
@@ -432,7 +533,7 @@ $StagedTemplate = Join-Path $StageRoot $TemplateName
 Copy-Item -LiteralPath (Join-Path $TemplateDir 'zeqi.db') -Destination $StagedTemplate
 $Hashes = [ordered]@{}
 $Outputs = [ordered]@{}
-$Outputs[$PackageDir] = $OutDir
+Add-PackageOutput $Outputs $PackageDir $OutDir
 if (-not $SkipZip) {
     $ZipPath = Resolve-PackageOutputPath (Join-Path $DistParent $ZipName) $ProjectDist
     $StagedZip = Join-Path $StageRoot $ZipName
@@ -460,21 +561,198 @@ if (-not $SkipZip) {
         $archive.Dispose()
     }
     $Hashes[$ZipName] = (Get-FileHash -LiteralPath $StagedZip -Algorithm SHA256).Hash.ToLowerInvariant()
-    $Outputs[$ZipPath] = $StagedZip
+    Add-PackageOutput $Outputs $ZipPath $StagedZip
 }
 $Hashes[$TemplateName] = (Get-FileHash -LiteralPath $StagedTemplate -Algorithm SHA256).Hash.ToLowerInvariant()
-$Outputs[$ReleaseTemplatePath] = $StagedTemplate
+Add-PackageOutput $Outputs $ReleaseTemplatePath $StagedTemplate
+
+$ReleaseUpdateDir = $null
+$SignedUpdateAssets = $false
+if ($EmitUpdateArtifacts) {
+    Write-Host "`n正在生成自更新器分组件资产与签名清单 (v$AppVersion)..." -ForegroundColor Yellow
+    $StagedUpdateDir = Join-Path $StageRoot $ReleaseAssetsLeaf
+    New-Item -ItemType Directory -Path $StagedUpdateDir -Force | Out-Null
+
+    $AppAssetName = "zeqi-app-v$AppVersion.jar"
+    $AppAssetPath = Join-Path $StagedUpdateDir $AppAssetName
+    Copy-Item -LiteralPath (Join-Path $AppDir 'zeqi.jar') -Destination $AppAssetPath -Force
+
+    $TplAssetPath = Join-Path $StagedUpdateDir $TemplateName
+    Copy-Item -LiteralPath $StagedTemplate -Destination $TplAssetPath -Force
+
+    $LegalAssetName = "zeqi-legal-v$AppVersion.zip"
+    $LegalAssetPath = Join-Path $StagedUpdateDir $LegalAssetName
+    $legalZip = [IO.Compression.ZipFile]::Open($LegalAssetPath, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($legalName in @('LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md')) {
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $legalZip,
+                (Join-Path $OutDir $legalName),
+                $legalName,
+                [IO.Compression.CompressionLevel]::Optimal
+            ) | Out-Null
+        }
+    } finally {
+        $legalZip.Dispose()
+    }
+
+    $PatchrightVer = '1.62.1'
+    $PatchrightVerFile = Join-Path $DriverDir '.version'
+    if (Test-Path -LiteralPath $PatchrightVerFile) {
+        $vRaw = (Get-Content -LiteralPath $PatchrightVerFile -Raw -Encoding UTF8).Trim()
+        if ($vRaw) { $PatchrightVer = $vRaw }
+    }
+    Assert-SemVer $PatchrightVer
+    $PatchrightAssetName = "zeqi-patchright-v$PatchrightVer.zip"
+    $PatchrightAssetPath = Join-Path $StagedUpdateDir $PatchrightAssetName
+    [IO.Compression.ZipFile]::CreateFromDirectory(
+        $DriverDir,
+        $PatchrightAssetPath,
+        [IO.Compression.CompressionLevel]::Optimal,
+        $false
+    )
+
+    $ShellAssetName = "zeqi-shell-v$AppVersion-win-x64.exe"
+    $ShellAssetPath = Join-Path $StagedUpdateDir $ShellAssetName
+    Copy-Item -LiteralPath (Join-Path $OutDir 'ZeQi.exe') -Destination $ShellAssetPath -Force
+
+    $MirrorList = New-Object System.Collections.Generic.List[string]
+    foreach ($m in $MirrorBaseUrls) {
+        if ($m -and $m.Trim()) { $MirrorList.Add($m.Trim()) }
+    }
+    $DefaultMirror = 'https://github.com/banbanzhige/zeqi/releases/download/{tag}/{asset}'
+    if (-not $MirrorList.Contains($DefaultMirror)) { $MirrorList.Add($DefaultMirror) }
+
+    $HighlightList = New-Object System.Collections.Generic.List[string]
+    foreach ($h in $Highlights) {
+        if ($h -and $h.Trim()) { $HighlightList.Add($h.Trim()) }
+    }
+    if ($HighlightList.Count -eq 0) {
+        $HighlightList.Add("择栖 ZeQi v$AppVersion 常规功能升级与稳定性优化")
+    }
+
+    $ManifestObj = [ordered]@{
+        schemaVersion   = 1
+        version         = $AppVersion
+        publishedAt     = [DateTimeOffset]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        minShellVersion = $ResolvedMinShell
+        releasePageUrl  = "https://github.com/banbanzhige/zeqi/releases/tag/v$AppVersion"
+        highlights      = @($HighlightList)
+        mirrors         = @($MirrorList)
+        components      = [ordered]@{
+            app = [ordered]@{
+                version = $AppVersion
+                kind    = 'file'
+                target  = 'app/zeqi.jar'
+                asset   = $AppAssetName
+                size    = (Get-Item -LiteralPath $AppAssetPath).Length
+                sha256  = (Get-FileHash -LiteralPath $AppAssetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+            template = [ordered]@{
+                version = $AppVersion
+                kind    = 'file'
+                target  = 'app/template/zeqi.db'
+                asset   = $TemplateName
+                size    = (Get-Item -LiteralPath $TplAssetPath).Length
+                sha256  = (Get-FileHash -LiteralPath $TplAssetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+            legal = [ordered]@{
+                version        = $AppVersion
+                kind           = 'zip-files'
+                target         = '.'
+                allowedEntries = @('LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md')
+                asset          = $LegalAssetName
+                size           = (Get-Item -LiteralPath $LegalAssetPath).Length
+                sha256         = (Get-FileHash -LiteralPath $LegalAssetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+            patchright = [ordered]@{
+                version = $PatchrightVer
+                kind    = 'zip-dir'
+                target  = 'runtime/patchright-driver'
+                asset   = $PatchrightAssetName
+                size    = (Get-Item -LiteralPath $PatchrightAssetPath).Length
+                sha256  = (Get-FileHash -LiteralPath $PatchrightAssetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+            shell = [ordered]@{
+                version = $AppVersion
+                kind    = 'shell-exe'
+                target  = 'ZeQi.exe'
+                asset   = $ShellAssetName
+                size    = (Get-Item -LiteralPath $ShellAssetPath).Length
+                sha256  = (Get-FileHash -LiteralPath $ShellAssetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+        }
+    }
+
+    if ($FullPackageUrl) {
+        $ManifestObj['fullPackageUrl'] = $FullPackageUrl
+    } elseif (-not $SkipZip) {
+        $ManifestObj['fullPackageUrl'] = "https://github.com/banbanzhige/zeqi/releases/download/v$AppVersion/$ZipName"
+    }
+
+    $ManifestPath = Join-Path $StagedUpdateDir 'update-manifest.json'
+    $ManifestJson = ($ManifestObj | ConvertTo-Json -Depth 10) + "`n"
+    [System.IO.File]::WriteAllText($ManifestPath, $ManifestJson, [System.Text.UTF8Encoding]::new($false))
+
+    $ResolvedKeyPath = ''
+    if (-not $SkipSign) {
+        $ResolvedKeyPath = $SigningKeyPath
+        if (-not $ResolvedKeyPath -and $env:ZEQI_UPDATE_SIGNING_KEY) { $ResolvedKeyPath = $env:ZEQI_UPDATE_SIGNING_KEY }
+        if (-not $ResolvedKeyPath) {
+            $KeyCandidates = @(
+                (Join-Path (Split-Path -Parent $RepoRoot) '.zeqi-release-signing\zeqi-update-ed25519.pkcs8'),
+                (Join-Path $env:USERPROFILE '.zeqi-release-signing\zeqi-update-ed25519.pkcs8')
+            )
+            foreach ($cand in $KeyCandidates) {
+                if ($cand -and (Test-Path -LiteralPath $cand -PathType Leaf -ErrorAction SilentlyContinue)) {
+                    $ResolvedKeyPath = $cand
+                    break
+                }
+            }
+        }
+    }
+    if ($ResolvedKeyPath) {
+        if (-not (Test-Path -LiteralPath $ResolvedKeyPath -PathType Leaf -ErrorAction SilentlyContinue)) {
+            throw '指定的签名私钥文件不存在，请检查 -SigningKeyPath 或 ZEQI_UPDATE_SIGNING_KEY'
+        }
+        $SigPath = Join-Path $StagedUpdateDir 'update-manifest.json.sig'
+        $SignTool = Join-Path $RepoRoot 'scripts\SignUpdateManifest.java'
+        & (Join-Path $JdkHome 'bin\java.exe') $SignTool sign $ResolvedKeyPath $ManifestPath $SigPath
+        if ($LASTEXITCODE -ne 0) { throw '签名 update-manifest.json 失败' }
+        & (Join-Path $JdkHome 'bin\java.exe') $SignTool verify $UpdatePublicKey $ManifestPath $SigPath
+        if ($LASTEXITCODE -ne 0) { throw '自检 update-manifest.json.sig 签名失败（私钥与内置公钥不匹配）' }
+        Write-Host "✓ 已签发并校验 update-manifest.json.sig" -ForegroundColor Green
+        $SignedUpdateAssets = $true
+    } else {
+        Write-Warning '未找到 Ed25519 私钥，已仅输出未签名的 update-manifest.json（可通过 -SigningKeyPath 或 ZEQI_UPDATE_SIGNING_KEY 指定私钥签名）'
+    }
+
+    $UpdateAssetsLeaf = if ($SignedUpdateAssets) { $ReleaseAssetsLeaf } else { "$ReleaseAssetsLeaf-unsigned" }
+    $ReleaseUpdateDir = Resolve-PackageOutputPath (Join-Path $DistParent $UpdateAssetsLeaf) $ProjectDist
+    Assert-NoReparsePoint $StagedUpdateDir -Tree
+    foreach ($component in $ManifestObj.components.Values) {
+        $asset = Join-Path $StagedUpdateDir $component.asset
+        if ((Get-Item -LiteralPath $asset).Length -ne $component.size -or
+            (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash -ine $component.sha256) {
+            throw "发布资产校验失败：$($component.asset)"
+        }
+    }
+    Add-PackageOutput $Outputs $ReleaseUpdateDir $StagedUpdateDir
+}
+
 $ChecksumPath = Resolve-PackageOutputPath (Join-Path $DistParent $ChecksumName) $ProjectDist
 $StagedChecksums = Join-Path $StageRoot $ChecksumName
-$Outputs[$ChecksumPath] = $StagedChecksums
+Add-PackageOutput $Outputs $ChecksumPath $StagedChecksums
 
 $LockPath = Resolve-PackageOutputPath (Join-Path $Staging 'publish.lock') $ProjectDist
 $PublishLock = [IO.File]::Open($LockPath, 'OpenOrCreate', 'ReadWrite', 'None')
 try {
+    Assert-NoReparsePoint $StageRoot -Tree
     foreach ($destination in $Outputs.Keys) { Assert-NoReparsePoint $destination -Tree }
+    if ($ReleaseUpdateDir) { Assert-OwnedUpdateAssets $ReleaseUpdateDir $SignedUpdateAssets }
     if (Test-Path -LiteralPath $PackageDir) {
         $unexpected = Get-ChildItem -LiteralPath $PackageDir -Force |
-            Where-Object { $_.Name -notin @('ZeQi.exe', 'app', 'runtime', 'data', '使用说明.txt') } |
+            Where-Object { $_.Name -notin @('ZeQi.exe', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'app', 'runtime', 'data', '使用说明.txt') } |
             Select-Object -First 1
         $personalData = (Test-Path -LiteralPath (Join-Path $PackageDir 'data')) -and
             (Get-ChildItem -LiteralPath (Join-Path $PackageDir 'data') -Force | Select-Object -First 1)
@@ -485,7 +763,8 @@ try {
         }
     }
     foreach ($destination in $Outputs.Keys) {
-        if ($destination -ine $PackageDir -and (Test-Path -LiteralPath $destination -PathType Container)) {
+        $sourceIsDir = Test-Path -LiteralPath $Outputs[$destination] -PathType Container
+        if (-not $sourceIsDir -and (Test-Path -LiteralPath $destination -PathType Container)) {
             throw "发布文件路径已被目录占用：$destination"
         }
     }

@@ -4,6 +4,8 @@ import com.zeqi.application.config.ZeQiRuntimeProperties;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.availability.ApplicationAvailability;
+import org.springframework.boot.availability.ReadinessState;
 import org.springframework.boot.info.BuildProperties;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.CrossOrigin;
@@ -28,6 +30,9 @@ public class HealthController {
     private final String fallbackVersion;
     private final String appName;
     private final String appSlogan;
+
+    @Autowired(required = false)
+    private ApplicationAvailability availability;
 
     public HealthController(
             ObjectProvider<BuildProperties> buildPropertiesProvider,
@@ -82,6 +87,7 @@ public class HealthController {
         response.put("slogan", appSlogan);
         response.put("version", version);
         response.put("runMode", runMode);
+        response.put("ready", availability == null || availability.getReadinessState() == ReadinessState.ACCEPTING_TRAFFIC);
         if (buildTime != null) {
             response.put("buildTime", buildTime.toString());
         }

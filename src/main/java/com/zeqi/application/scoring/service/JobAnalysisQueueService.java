@@ -77,6 +77,9 @@ public class JobAnalysisQueueService {
     @Autowired(required = false)
     private com.zeqi.application.notification.service.NotificationRhythmService notificationRhythmService;
 
+    @Autowired(required = false)
+    private com.zeqi.worker.scheduler.PlatformMonitorCoordinator monitorCoordinator;
+
     private long resolveTrackId(Long requestedTrackId) {
         if (requestedTrackId != null && requestedTrackId > 0) return requestedTrackId;
         return jobTrackService != null
@@ -493,9 +496,14 @@ public class JobAnalysisQueueService {
     }
 
     private void triggerWorker() {
+        if (monitorCoordinator != null && monitorCoordinator.isMaintenanceFrozen()) return;
         if (workerScheduled.compareAndSet(false, true)) {
             workerExecutor.submit(this::drainQueueLoop);
         }
+    }
+
+    public void resumeDispatchAfterMaintenance() {
+        if (autoDispatchEnabled && hasQueuedTasks()) triggerWorker();
     }
 
     private void drainQueueLoop() {
@@ -519,6 +527,16 @@ public class JobAnalysisQueueService {
      * @return 是否实际处理了一条任务
      */
     public boolean processNextQueuedTaskOnce() {
+        var coordinator = monitorCoordinator;
+        if (coordinator != null && !coordinator.tryAcquireAnalysisSlot()) return false;
+        try {
+            return processClaimedTaskOnce();
+        } finally {
+            if (coordinator != null) coordinator.releaseAnalysisSlot();
+        }
+    }
+
+    private boolean processClaimedTaskOnce() {
         JobAnalysisTaskEntity task = claimNextQueuedTask();
         if (task == null) {
             return false;

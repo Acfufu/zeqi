@@ -304,7 +304,13 @@
       statusBadge.classList.remove('error');
       hintText.style.display = '';
       errorBox.classList.remove('visible');
-      statusText.textContent = state.message || '正在唤醒本地服务引擎…';
+      if (state.phase === 'updating') {
+        statusText.textContent = state.message || '正在校验并安全应用择栖新版本…';
+        hintText.textContent = '已自动备份本地数据库，正在替换组件并验证服务健康，请勿关闭窗口';
+      } else {
+        statusText.textContent = state.message || '正在唤醒本地服务引擎…';
+        hintText.textContent = '首次启动需初始化本地数据库，通常只需 3～8 秒';
+      }
     }
 
     async function bootstrap() {

@@ -63,6 +63,8 @@ public class ZeQiRuntimeProperties {
 
     private StaticServerProperties staticServer = new StaticServerProperties();
 
+    private UpdateProperties update = new UpdateProperties();
+
     @Data
     public static class BrowserProperties {
         /** 显式指定的浏览器可执行文件路径（最高优先级） */
@@ -82,6 +84,33 @@ public class ZeQiRuntimeProperties {
     public static class StaticServerProperties {
         /** 是否额外监听 6866 端口提供静态页（默认 false，统一走 9527 单端口） */
         private boolean extraPortEnabled = false;
+    }
+
+    @Data
+    public static class UpdateProperties {
+        /** 是否启用内置版本检查与自更新接口 */
+        private boolean enabled = true;
+
+        /** 启动后是否延迟静默检查更新（默认 true，6 小时节流且失败不打扰） */
+        private boolean autoCheck = true;
+
+        /** 静默检查最小间隔（小时） */
+        private int checkIntervalHours = 6;
+
+        /** 更新清单固定入口（默认 GitHub Releases latest） */
+        private String manifestUrl = "https://github.com/banbanzhige/zeqi/releases/latest/download/update-manifest.json";
+
+        /** 更新清单 Ed25519 签名固定入口 */
+        private String manifestSigUrl = "https://github.com/banbanzhige/zeqi/releases/latest/download/update-manifest.json.sig";
+
+        /** 可选备用清单镜像前缀列表（用于国内加速回退） */
+        private List<String> manifestMirrors = new ArrayList<>();
+
+        /** 由桌面壳通过 ZEQI_SHELL_VERSION 注入的当前 ZeQi.exe 外壳版本 */
+        private String shellVersion = "";
+
+        /** 由支持停机交接的桌面壳注入。缺失时只提供检查和手动下载。 */
+        private int updaterProtocol;
     }
 
     public RunMode getResolvedRunMode() {

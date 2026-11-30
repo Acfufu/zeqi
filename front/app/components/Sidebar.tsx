@@ -2,7 +2,7 @@
 
 import Link from 'next/link'
 import { usePathname } from 'next/navigation'
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTheme } from 'next-themes'
 import {
   Bell,
@@ -35,6 +35,7 @@ import {
   formatVersionTag,
 } from '@/lib/brand'
 import { createSSEWithBackoff } from '@/lib/sse'
+import { fetchUpdateStatus, latestUpdateStatus, type UpdateStatusDto } from '@/lib/updater'
 
 type LoginInfo = { isLoggedIn: boolean; checked: boolean; savedSession?: boolean }
 type ActiveAiInfo = {
@@ -87,6 +88,10 @@ export default function Sidebar({
   const [backendBuildTime, setBackendBuildTime] = useState<string | null>(null)
   const [changelogOpen, setChangelogOpen] = useState(false)
   const [hasUnreadRelease, setHasUnreadRelease] = useState(false)
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatusDto | null>(null)
+  const syncUpdateStatus = useCallback((next: UpdateStatusDto | null) => {
+    setUpdateStatus((current) => latestUpdateStatus(current, next))
+  }, [])
   const [themeMenuOpen, setThemeMenuOpen] = useState(false)
   const themeMenuRef = useRef<HTMLDivElement | null>(null)
   const checkingRef = useRef(false)
@@ -162,6 +167,10 @@ export default function Sidebar({
         if (typeof data.buildTime === 'string' && data.buildTime.trim()) {
           setBackendBuildTime(data.buildTime.trim())
         }
+        const upd = await fetchUpdateStatus(controller.signal)
+        if (upd) {
+          syncUpdateStatus(upd)
+        }
       } catch {
         setHealth('unknown')
       } finally {
@@ -173,7 +182,7 @@ export default function Sidebar({
     void check()
     const interval = setInterval(check, 30000)
     return () => clearInterval(interval)
-  }, [])
+  }, [syncUpdateStatus])
 
   // 2. 订阅平台登录态 SSE
   useEffect(() => {
@@ -706,9 +715,16 @@ export default function Sidebar({
         {(() => {
           const displayVersion = formatVersionTag(backendVersion || BRAND.version)
           const versionMismatch = Boolean(backendVersion && backendVersion !== BRAND.version)
+          const hasRemoteUpdate = Boolean(updateStatus?.updateAvailable && updateStatus.latestVersion)
+          const hasRollbackNotice = Boolean(updateStatus?.lastOutcome && updateStatus.lastOutcome.status !== 'SUCCESS')
+          const showBadgeDot = hasUnreadRelease || versionMismatch || hasRemoteUpdate || hasRollbackNotice
           const latestTitle = CHANGELOG[0]?.title || ''
           const tooltipText = versionMismatch
             ? `后端 ${formatVersionTag(backendVersion)} 与前端 ${formatVersionTag(BRAND.version)} 不一致 · 点击查看版本日志`
+            : hasRemoteUpdate && updateStatus?.latestVersion
+            ? `发现新版本 ${formatVersionTag(updateStatus.latestVersion)} · 点击查看更新详情`
+            : hasRollbackNotice
+            ? `上次更新状态提醒 · 点击查看详情`
             : `后端服务：${healthMeta.label} · ${displayVersion}${latestTitle ? `（${latestTitle}）` : ''} · 点击查看更新日志`
 
           return (
@@ -725,10 +741,10 @@ export default function Sidebar({
               >
                 <span className="relative flex h-2 w-2 shrink-0">
                   <span className={`h-2 w-2 rounded-full ${healthMeta.dot}`} />
-                  {collapsed && (hasUnreadRelease || versionMismatch) && (
+                  {collapsed && showBadgeDot && (
                     <span
                       className={`absolute -right-1 -top-1 h-1.5 w-1.5 rounded-full ${
-                        versionMismatch ? 'bg-amber-500' : 'bg-teal-500'
+                        versionMismatch || hasRollbackNotice ? 'bg-amber-500' : 'bg-teal-500'
                       }`}
                     />
                   )}
@@ -744,16 +760,18 @@ export default function Sidebar({
                     </span>
                     <span
                       className={`relative inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums transition-colors ${
-                        versionMismatch
+                        versionMismatch || hasRollbackNotice
                           ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                          : hasRemoteUpdate
+                          ? 'border-teal-500/40 bg-teal-500/12 text-teal-700 dark:text-teal-300'
                           : 'border-slate-200/80 dark:border-white/10 bg-slate-100/80 dark:bg-white/[0.06] text-slate-500 dark:text-slate-400 group-hover:border-teal-500/30 group-hover:text-teal-700 dark:group-hover:text-teal-300'
                       }`}
                     >
                       {displayVersion}
-                      {(hasUnreadRelease || versionMismatch) && (
+                      {showBadgeDot && (
                         <span
                           className={`h-1.5 w-1.5 rounded-full ${
-                            versionMismatch ? 'bg-amber-500' : 'bg-teal-500'
+                            versionMismatch || hasRollbackNotice ? 'bg-amber-500' : 'bg-teal-500'
                           }`}
                         />
                       )}
@@ -883,6 +901,8 @@ export default function Sidebar({
       <ChangelogModal
         open={changelogOpen}
         onClose={() => setChangelogOpen(false)}
+        initialUpdateStatus={updateStatus}
+        onUpdateStatusChange={syncUpdateStatus}
         backendMeta={{
           statusLabel: healthMeta.label,
           statusKey: health,
