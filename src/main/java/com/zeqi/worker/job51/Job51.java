@@ -10,6 +10,7 @@ import com.microsoft.playwright.ElementHandle;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Response;
+import com.microsoft.playwright.TimeoutError;
 import com.microsoft.playwright.options.WaitForSelectorState;
 import com.microsoft.playwright.options.WaitUntilState;
 import lombok.Getter;
@@ -1424,16 +1425,26 @@ public class Job51 {
         return e;
     }
 
-    private Locator resolveCardLocator() {
+    Locator resolveCardLocator() {
+        Locator firstVisible = null;
         for (String sel : CARD_SELECTOR_PRIORITY) {
             try {
-                Locator loc = page.locator(sel);
+                Locator loc = page.locator(sel + ":visible");
                 if (loc.count() > 0) {
-                    return loc;
+                    if (firstListedJobId(loc) != null) return loc;
+                    if (firstVisible == null) firstVisible = loc;
                 }
             } catch (Exception ignored) {}
         }
-        return page.locator(CARD_SELECTORS);
+        return firstVisible != null ? firstVisible : page.locator(CARD_SELECTOR_PRIORITY[0] + ":visible");
+    }
+
+    private Long firstListedJobId(Locator cards) {
+        for (int i = 0, count = cards.count(); i < count; i++) {
+            Long id = extractJobIdFromCard(cards.nth(i));
+            if (id != null) return id;
+        }
+        return null;
     }
 
     Locator resolveVerifiedCardForJob(int expectedIndex, Long expectedJobId) {
@@ -1490,10 +1501,15 @@ public class Job51 {
     }
 
     private boolean jumpToPage(int pageNum) {
+        Long previousFirstId = firstListedJobId(resolveCardLocator());
         for (int retry = 0; retry < 2; retry++) {
             try {
                 if (shouldStop()) return false;
                 closeAnyModalOverlays();
+                Integer activePage = readActiveSearchPage();
+                if (Objects.equals(activePage, pageNum)) {
+                    return waitForPageChange(pageNum, previousFirstId, false);
+                }
                 Runnable clickAction = null;
 
                 // 优先适配新版 Element-UI 分页组件（.el-pagination）
@@ -1515,7 +1531,7 @@ public class Job51 {
                             break;
                         }
                     }
-                    if (clickAction == null) {
+                    if (clickAction == null && (activePage == null || activePage == pageNum - 1)) {
                         Locator nextBtn = elPager.first().locator("button.btn-next").first();
                         if (nextBtn.count() > 0
                                 && nextBtn.getAttribute("disabled") == null
@@ -1545,20 +1561,26 @@ public class Job51 {
                 }
 
                 final Runnable trigger = clickAction;
+                boolean[] actionCompleted = {false};
+                boolean responseReceived = false;
                 try {
                     page.waitForResponse(r -> {
                         try {
                             String u = r.url();
                             return u != null && u.contains("/api/job/search-pc") && r.status() == 200;
                         } catch (Exception ignored) { return false; }
-                    }, new Page.WaitForResponseOptions().setTimeout(6_000), trigger);
-                } catch (Exception waitEx) {
-                    if (lastPageApiEntities.isEmpty()) {
-                        PlaywrightUtil.sleepMs(1200);
-                    }
+                    }, new Page.WaitForResponseOptions().setTimeout(6_000), () -> {
+                        trigger.run();
+                        actionCompleted[0] = true;
+                    });
+                    responseReceived = true;
+                } catch (TimeoutError waitEx) {
+                    if (!actionCompleted[0]) throw waitEx;
                 }
-                page.evaluate("window.scrollTo(0, 0)");
-                return true;
+                if (waitForPageChange(pageNum, previousFirstId, responseReceived)) {
+                    page.evaluate("window.scrollTo(0, 0)");
+                    return true;
+                }
             } catch (Exception e) {
                 if (isSecurityOrLoginPage(page)) {
                     hitSecurityVerify = true;
@@ -1568,6 +1590,38 @@ public class Job51 {
             }
         }
         return false;
+    }
+
+    private Integer readActiveSearchPage() {
+        try {
+            Locator current = page.locator(".el-pager li.number.is-active:visible, .el-pager li.number.active:visible, "
+                    + ".el-pagination [aria-current='page']:visible").first();
+            return current.count() > 0 ? Integer.valueOf(safeStr(current.textContent()).trim()) : null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private boolean waitForPageChange(int pageNum, Long previousFirstId, boolean responseReceived) {
+        for (int check = 0; check < 5; check++) {
+            if (shouldStop()) return false;
+            if (isSecurityOrLoginPage(page)) {
+                hitSecurityVerify = true;
+                return false;
+            }
+            Integer activePage = readActiveSearchPage();
+            Long currentFirstId = firstListedJobId(resolveCardLocator());
+            if (isConfirmedPageChange(pageNum, activePage, previousFirstId, currentFirstId, responseReceived)) return true;
+            if (check < 4) PlaywrightUtil.sleepMs(300);
+        }
+        return false;
+    }
+
+    static boolean isConfirmedPageChange(int targetPage, Integer activePage, Long previousFirstId,
+                                         Long currentFirstId, boolean responseReceived) {
+        boolean cardChanged = previousFirstId != null && currentFirstId != null && !previousFirstId.equals(currentFirstId);
+        if (activePage == null) return cardChanged;
+        return activePage == targetPage && (responseReceived || cardChanged || previousFirstId == null);
     }
 
     /**

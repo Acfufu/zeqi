@@ -16,6 +16,7 @@ import com.zeqi.worker.zhilian.ZhilianConfig;
 import com.microsoft.playwright.Page;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.ArgumentCaptor;
 import org.sqlite.SQLiteDataSource;
 
 import javax.sql.DataSource;
@@ -192,6 +193,12 @@ class ZhilianWorkbenchP5B1Test {
         assertEquals("高回复率", job.getHrActiveStatus());
         assertEquals("最新", job.getRecruitmentStatus());
         assertEquals("已投递", job.getDeliveryStatus());
+        var noLongerNew = ZhiLian.parseSearchApiJson(modernJson.replace("\"isNewPosition\": 1", "\"isNewPosition\": 0"))
+                .get(job.getJobId());
+        assertEquals("招聘中", noLongerNew.getRecruitmentStatus());
+        var statusMissing = ZhiLian.parseSearchApiJson(modernJson.replace("\"isNewPosition\": 1,", ""))
+                .get(job.getJobId());
+        assertNull(statusMissing.getRecruitmentStatus());
 
         List<String> labels = PreScreenScoringService.parseStringList(job.getJobLabels());
         assertTrue(labels.contains("分镜导演"));
@@ -314,6 +321,76 @@ class ZhilianWorkbenchP5B1Test {
         var resUnkeyed = service.upsertObservedJob(unkeyed, "Java", false);
         assertTrue(resUnkeyed.isNew());
         assertEquals(3, inserted.size());
+    }
+
+    @Test
+    void rescanRejectsMaskedSalaryAndOnlyRefreshesExplicitStatusForOpenJobs() {
+        ZhilianJobDataMapper mapper = mock(ZhilianJobDataMapper.class);
+        ZhilianService service = new ZhilianService(null, null, mapper, null);
+        ZhilianJobDataEntity existing = new ZhilianJobDataEntity();
+        existing.setId(42L);
+        existing.setJobId("ZL-42");
+        existing.setSalary("15-20K");
+        existing.setRecruitmentStatus("最新");
+        existing.setObservationStatus("ACTIVE");
+        when(mapper.selectOne(any())).thenReturn(existing);
+        when(mapper.selectById(42L)).thenReturn(existing);
+
+        ZhilianJobDataEntity rescan = new ZhilianJobDataEntity();
+        rescan.setJobId("ZL-42");
+        rescan.setSalary("**-**K");
+        assertFalse(service.upsertObservedJob(rescan, "Java", false).salaryChanged());
+
+        rescan.setSalary("登录后查看薪资");
+        rescan.setRecruitmentStatus("招聘中");
+        assertFalse(service.upsertObservedJob(rescan, "Java", false).salaryChanged());
+
+        existing.setObservationStatus("CLOSED_CONFIRMED");
+        existing.setRecruitmentStatus("停止招聘");
+        service.upsertObservedJob(rescan, "Java", false);
+
+        var updates = ArgumentCaptor.forClass(ZhilianJobDataEntity.class);
+        verify(mapper, times(3)).updateById(updates.capture());
+        assertNull(updates.getAllValues().get(0).getRecruitmentStatus());
+        assertEquals("招聘中", updates.getAllValues().get(1).getRecruitmentStatus());
+        assertNull(updates.getAllValues().get(2).getRecruitmentStatus());
+        assertNull(updates.getAllValues().get(2).getObservationStatus());
+        updates.getAllValues().forEach(update -> {
+            assertNull(update.getSalary(), "脱敏薪资不应覆盖既有薪资");
+            assertNull(update.getUpdateTime(), "复扫不应修改投递计数使用的时间");
+        });
+
+        when(mapper.selectOne(any())).thenReturn(null);
+        assertNull(service.upsertObservedJob(rescan, "Java", false).entity().getSalary());
+        verify(mapper).insert(rescan);
+    }
+
+    @Test
+    void detailAttemptPreservesUpdateTimeAndMergesWelfareWithListLabels() {
+        ZhilianJobDataMapper mapper = mock(ZhilianJobDataMapper.class);
+        ZhilianJobDataEntity existing = new ZhilianJobDataEntity();
+        existing.setJobLabels("[\"Java\",\"Spring Boot\"]");
+        when(mapper.selectById(42L)).thenReturn(existing);
+        ZhilianService service = new ZhilianService(null, null, mapper, null);
+
+        service.updateDetailFields(42L, "负责平台研发", null, null, null, null, "[\"Java\",\"周末双休\"]");
+        service.touchDetailAttempted(42L);
+
+        var updates = ArgumentCaptor.forClass(ZhilianJobDataEntity.class);
+        verify(mapper, times(2)).updateById(updates.capture());
+        var successful = updates.getAllValues().get(0);
+        assertEquals(42L, successful.getId());
+        assertEquals("负责平台研发", successful.getJobDescription());
+        assertEquals(List.of("Java", "Spring Boot", "周末双休"),
+                PreScreenScoringService.parseStringList(successful.getJobLabels()));
+        var failed = updates.getAllValues().get(1);
+        assertEquals(42L, failed.getId());
+        assertNull(failed.getJobDescription());
+        assertNull(failed.getJobLabels());
+        updates.getAllValues().forEach(update -> {
+            assertNotNull(update.getLastDetailFetchedAt());
+            assertNull(update.getUpdateTime());
+        });
     }
 
     @Test

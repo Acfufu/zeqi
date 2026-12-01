@@ -749,28 +749,40 @@ class JobTrackMultiDirectionTest {
         // 2. 猎聘运行时编码与 min$max 映射
         LiepinConfig baseLp = new LiepinConfig();
         baseLp.setCityCode("410");
+        baseLp.setAutoDeliver(true);
         LiepinConfig rtLp = env.trackService.buildRuntimeLiepinConfig(baseLp, track, profile);
         assertEquals("050090", rtLp.getCityCode());
         assertEquals("18$30", rtLp.getSalary());
+        assertTrue(rtLp.getAutoDeliver());
 
         // 3. 智联运行时编码与月薪元范围映射
         ZhilianConfig baseZl = new ZhilianConfig();
         baseZl.setCityCode("0");
+        baseZl.setAutoDeliver(true);
         ZhilianConfig rtZl = env.trackService.buildRuntimeZhilianConfig(baseZl, track, profile);
         assertEquals("765", rtZl.getCityCode());
         assertEquals("18000,30000", rtZl.getSalary());
+        assertTrue(rtZl.getAutoDeliver());
 
         // 4. 51job 运行时地区码与多档薪资编码映射
         Job51Config baseJ51 = new Job51Config();
         baseJ51.setJobArea(List.of("020000"));
+        baseJ51.setAutoDeliver(true);
         Job51Config rtJ51 = env.trackService.buildRuntimeJob51Config(baseJ51, track, profile);
         assertEquals(List.of("040000"), rtJ51.getJobArea());
         assertEquals(List.of("08", "09"), rtJ51.getSalary());
+        assertTrue(rtJ51.getAutoDeliver());
 
         // 5. 猎聘 / 智联 / 51job 在显式配置了未命中字典的城市时退回全国，绝不静默误采平台旧默认城市（如上海）
-        assertEquals("", env.trackService.buildRuntimeLiepinConfig(baseLp, track, unknownCityProf).getCityCode());
-        assertEquals("0", env.trackService.buildRuntimeZhilianConfig(baseZl, track, unknownCityProf).getCityCode());
-        assertEquals(List.of(), env.trackService.buildRuntimeJob51Config(baseJ51, track, unknownCityProf).getJobArea());
+        LiepinConfig fallbackLp = env.trackService.buildRuntimeLiepinConfig(baseLp, track, unknownCityProf);
+        ZhilianConfig fallbackZl = env.trackService.buildRuntimeZhilianConfig(baseZl, track, unknownCityProf);
+        Job51Config fallbackJ51 = env.trackService.buildRuntimeJob51Config(baseJ51, track, unknownCityProf);
+        assertEquals("", fallbackLp.getCityCode());
+        assertEquals("0", fallbackZl.getCityCode());
+        assertEquals(List.of(), fallbackJ51.getJobArea());
+        assertFalse(fallbackLp.getAutoDeliver());
+        assertFalse(fallbackZl.getAutoDeliver());
+        assertFalse(fallbackJ51.getAutoDeliver());
     }
 
     @Test

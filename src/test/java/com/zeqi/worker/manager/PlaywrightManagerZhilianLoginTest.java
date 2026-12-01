@@ -3,8 +3,11 @@ package com.zeqi.worker.manager;
 import com.microsoft.playwright.BrowserContext;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
+import com.microsoft.playwright.PlaywrightException;
 import com.microsoft.playwright.options.Cookie;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
 
@@ -53,9 +56,9 @@ class PlaywrightManagerZhilianLoginTest {
 
     @Test
     void identifiesPassportAndLoginUrlsAsNotLoggedIn() {
-        assertTrue(PlaywrightManager.isZhilianLoginUrl(null));
-        assertTrue(PlaywrightManager.isZhilianLoginUrl(""));
-        assertTrue(PlaywrightManager.isZhilianLoginUrl("about:blank"));
+        assertFalse(PlaywrightManager.isZhilianLoginUrl(null));
+        assertFalse(PlaywrightManager.isZhilianLoginUrl(""));
+        assertFalse(PlaywrightManager.isZhilianLoginUrl("about:blank"));
         assertTrue(PlaywrightManager.isZhilianLoginUrl("https://passport.zhaopin.com/login"));
         assertTrue(PlaywrightManager.isZhilianLoginUrl("https://passport.zhaopin.com/login?bkurl=https%3A%2F%2Fwww.zhaopin.com"));
         assertTrue(PlaywrightManager.isZhilianLoginUrl("https://www.zhaopin.com/login"));
@@ -66,6 +69,8 @@ class PlaywrightManagerZhilianLoginTest {
                 "业务页 query 参数包含登录回跳地址时绝不能误判为登录页");
         assertFalse(PlaywrightManager.isZhilianLoginUrl("https://i.zhaopin.com/resume?redirect=/login"),
                 "个人中心 query 参数包含 /login 时绝不能误判为登录页");
+        assertFalse(PlaywrightManager.isZhilianLoginUrl("https://example.test/login?next=https://passport.zhaopin.com/login"));
+        assertFalse(PlaywrightManager.isZhilianLoginUrl("https://passport.zhaopin.com.example.test/login"));
     }
 
     @Test
@@ -209,7 +214,83 @@ class PlaywrightManagerZhilianLoginTest {
         pm.checkZhilianLoginStatus(staleHomePage);
 
         assertTrue(pm.isLoggedIn("zhilian"), "新开智联标签页完成扫码登录后应立即同步登录状态");
+        assertTrue(pm.triggerZhilianLoginOnPage(staleHomePage));
+        verify(loggedInTab).bringToFront();
+        verify(staleHomePage, never()).bringToFront();
         verify(staleHomePage, never()).navigate(anyString(), any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void explicitLogoutIgnoresStaleUserCenterUntilAuthCookieChanges(boolean clearFails) {
+        PlaywrightManager pm = spy(new PlaywrightManager());
+        doReturn(true).when(pm).isInitialized();
+        doAnswer(inv -> {
+            inv.<Runnable>getArgument(0).run();
+            return null;
+        }).when(pm).runOnPlaywright(any());
+
+        BrowserContext ctx = mock(BrowserContext.class);
+        long future = (System.currentTimeMillis() / 1000L) + 3600L;
+        when(ctx.cookies()).thenReturn(List.of(cookie("at", "old-fixture", ".zhaopin.com", future)));
+        if (clearFails) doThrow(new PlaywrightException("mock clear failure")).when(ctx).clearCookies();
+        Page primary = mock(Page.class);
+        when(primary.url()).thenReturn("https://passport.zhaopin.com/login");
+        Page center = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(center.url()).thenReturn("https://i.zhaopin.com/");
+        when(center.locator(anyString())).thenReturn(empty);
+        when(ctx.pages()).thenReturn(List.of(primary, center));
+        pm.setContextForTest(ctx);
+        pm.setZhilianPageForTest(primary);
+
+        if (clearFails) assertThrows(RuntimeException.class, pm::clearZhilianCookies);
+        else pm.clearZhilianCookies();
+        // 模拟清理失败或旧标签页重新带回原值。
+        pm.checkZhilianLoginStatus(primary);
+        assertFalse(pm.isLoggedIn("zhilian"));
+
+        when(ctx.cookies()).thenReturn(List.of(cookie("at", "fresh-fixture", ".zhaopin.com", future)));
+        pm.checkZhilianLoginStatus(primary);
+        assertTrue(pm.isLoggedIn("zhilian"));
+    }
+
+    @Test
+    void foreignLoginPageDoesNotClearZhilianStateOrGetAdopted() {
+        PlaywrightManager pm = new PlaywrightManager();
+        BrowserContext ctx = mock(BrowserContext.class);
+        Page external = mock(Page.class);
+        when(external.url()).thenReturn("https://example.test/signin?from=https://www.zhaopin.com/");
+        when(ctx.pages()).thenReturn(List.of(external));
+        pm.setContextForTest(ctx);
+
+        assertNull(org.springframework.test.util.ReflectionTestUtils.invokeMethod(pm, "adoptOpenZhilianPageIfClosed"));
+        pm.setLoginStatus("zhilian", true);
+        pm.checkZhilianLoginStatus(external);
+        assertTrue(pm.isLoggedIn("zhilian"));
+        verify(external, never()).onFrameNavigated(any());
+    }
+
+    @Test
+    void blankTabNavigatesToPassportAndQrCrashPropagates() {
+        PlaywrightManager pm = new PlaywrightManager();
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        Locator toggle = visibleLocator("");
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.locator("div.zppp-panel-normal-bar__img")).thenReturn(toggle);
+        final String[] currentUrl = {"about:blank"};
+        when(page.url()).thenAnswer(inv -> currentUrl[0]);
+        when(page.navigate(eq("https://passport.zhaopin.com/login"), any(Page.NavigateOptions.class)))
+                .thenAnswer(inv -> {
+                    currentUrl[0] = "https://passport.zhaopin.com/login";
+                    return null;
+                });
+        var crash = new PlaywrightException("TargetClosedError: Page crashed");
+        doThrow(crash).when(toggle).click(any(Locator.ClickOptions.class));
+
+        assertSame(crash, assertThrows(PlaywrightException.class, () -> pm.triggerZhilianLoginOnPage(page)));
+        verify(page).navigate(eq("https://passport.zhaopin.com/login"), any(Page.NavigateOptions.class));
     }
 
     @Test

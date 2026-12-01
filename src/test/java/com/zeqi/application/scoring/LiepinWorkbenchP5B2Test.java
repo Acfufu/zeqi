@@ -7,6 +7,7 @@ import com.baomidou.mybatisplus.core.config.GlobalConfig;
 import com.baomidou.mybatisplus.core.toolkit.GlobalConfigUtils;
 import com.zeqi.application.entity.LiepinEntity;
 import com.zeqi.application.mapper.LiepinMapper;
+import com.zeqi.application.mapper.LiepinOptionMapper;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.platform.LiepinPlatformJobAdapter;
 import com.zeqi.application.scoring.service.JobChangeLogService;
@@ -428,6 +429,13 @@ class LiepinWorkbenchP5B2Test {
     }
 
     @Test
+    void detailDescriptionDropsHeadingOnlyButKeepsRealContent() {
+        assertNull(Liepin.cleanJobDescription(" 职位描述\n岗位职责： "));
+        assertEquals("负责电商短视频制作、发布与后续数据分析",
+                Liepin.cleanJobDescription("职位描述\n岗位职责：负责电商短视频制作、发布与后续数据分析"));
+    }
+
+    @Test
     void sqliteInsertPreservesExplicitJobIdUnderGlobalAutoIdTypeMergesLabelsAndSeedsCityOptions() throws Exception {
         DataSource ds = createSqliteDataSource(tempDir.resolve("liepin_idtype_input.db"));
         MybatisConfiguration configuration = new MybatisConfiguration(
@@ -438,10 +446,11 @@ class LiepinWorkbenchP5B2Test {
         globalConfig.setDbConfig(dbConfig);
         GlobalConfigUtils.setGlobalConfig(configuration, globalConfig);
         configuration.addMapper(LiepinMapper.class);
+        configuration.addMapper(LiepinOptionMapper.class);
         SqlSessionTemplate sql = new SqlSessionTemplate(new MybatisSqlSessionFactoryBuilder().build(configuration));
         LiepinMapper mapper = sql.getMapper(LiepinMapper.class);
 
-        LiepinService svc = new LiepinService(null, null, mapper, ds);
+        LiepinService svc = new LiepinService(null, sql.getMapper(LiepinOptionMapper.class), mapper, ds);
         svc.ensureTableExists();
         new ScoringSchemaInitializer(ds).ensureSchema();
 
@@ -452,6 +461,16 @@ class LiepinWorkbenchP5B2Test {
             assertTrue(rs.next(), "应自动补齐南宁城市编码");
             assertEquals("110020", rs.getString(1));
         }
+        try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement()) {
+            stmt.executeUpdate("UPDATE liepin_option SET name = '南宁市' WHERE type = 'city' AND code = '110020'");
+            svc.ensureLiepinCityOptions();
+            try (var rs = stmt.executeQuery("SELECT COUNT(*) FROM liepin_option WHERE type = 'city' AND code = '110020'")) {
+                assertTrue(rs.next());
+                assertEquals(1, rs.getInt(1));
+            }
+            stmt.executeUpdate("INSERT INTO liepin_option (type, name, code) VALUES ('city', '南宁', '110020')");
+        }
+        assertEquals("南宁市", svc.getNameByTypeAndCode("city", "110020"), "旧库同码记录应稳定读取最早一条");
 
         // 2. 验证全局 IdType.AUTO 下，SQLite BIGINT PRIMARY KEY 插入后 jobId 绝不被 rowid=1 覆写
         LiepinEntity incoming = new LiepinEntity();
@@ -486,11 +505,14 @@ class LiepinWorkbenchP5B2Test {
         LiepinEntity rescan = new LiepinEntity();
         rescan.setJobId(86948371L);
         rescan.setJobTitle("AI运营");
+        rescan.setJobLabels("[\"AIGC\",\"电商\",\"视频剪辑\",\"内容策划\",\"数据分析\"]");
         rescan.setDeliveryStatus("已投递");
         svc.upsertObservedJob(rescan, "ai视频", false);
         LiepinEntity afterRescan = mapper.selectById(86948371L);
         assertEquals(2, afterRescan.getSeenCount());
         assertEquals(initialUpdateTime, afterRescan.getUpdateTime(), "监控复扫绝不能篡改 update_time");
+        assertTrue(PreScreenScoringService.parseStringList(afterRescan.getJobLabels())
+                .containsAll(List.of("AIGC", "双休", "视频剪辑")));
         assertEquals(1, afterRescan.getDelivered());
         assertEquals(1, afterRescan.getDeliveredAtUnknown());
         assertNull(afterRescan.getDeliveredAt());

@@ -2,10 +2,12 @@ package com.zeqi.worker.liepin;
 
 import com.zeqi.application.entity.LiepinEntity;
 import com.zeqi.application.service.LiepinService;
+import com.zeqi.worker.utils.PlaywrightUtil;
 import com.microsoft.playwright.ElementHandle;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
 import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -36,6 +38,48 @@ class LiepinChatReceiptTest {
         when(loc.textContent()).thenReturn(text);
         when(loc.getAttribute("class")).thenReturn(cssClass);
         return loc;
+    }
+
+    @Test
+    void firstEmptySearchPageContinuesButSecondEmptyPageStops() {
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        Locator pager = visibleLocator("", "");
+        Locator next = visibleLocator("下一页", "ant-pagination-next");
+        when(page.url()).thenReturn("https://www.liepin.com/zhaopin/");
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.locator(Locators.PAGINATION_BOX)).thenReturn(pager);
+        when(pager.locator("li")).thenReturn(empty);
+        when(pager.locator(Locators.NEXT_PAGE)).thenReturn(next);
+        when(next.locator("button.ant-pagination-item-link")).thenReturn(empty);
+        Liepin worker = new Liepin();
+        worker.setPage(page);
+        worker.setConfig(new LiepinConfig());
+        worker.setLiepinService(mock(LiepinService.class));
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            ReflectionTestUtils.invokeMethod(worker, "collectByKeyword", "Java", Liepin.ExecutionMode.MONITOR_SCAN, false);
+        }
+        verify(next).click();
+        verify(page, times(2)).waitForSelector(eq(Locators.JOB_CARDS), any(Page.WaitForSelectorOptions.class));
+    }
+
+    @Test
+    void detailDescriptionFallsThroughFromHeadingToBody() {
+        LiepinService svc = mock(LiepinService.class);
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        String description = "负责电商短视频制作、发布与后续数据分析";
+        Locator heading = visibleLocator("职位描述", "");
+        Locator body = visibleLocator(description, "");
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.locator("dd[data-selector='job-intro-content']")).thenReturn(heading);
+        when(page.locator(".job-description")).thenReturn(body);
+        Liepin worker = new Liepin();
+        worker.setLiepinService(svc);
+
+        assertTrue(Boolean.TRUE.equals(ReflectionTestUtils.invokeMethod(worker, "enrichDetailFromCurrentPage", page, 42L)));
+        verify(svc).updateDetailFields(42L, description, null, null, null);
     }
 
     @Test

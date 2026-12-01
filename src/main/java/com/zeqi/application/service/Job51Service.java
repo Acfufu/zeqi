@@ -10,6 +10,7 @@ import com.zeqi.application.mapper.Job51OptionMapper;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.platform.Job51PlatformJobAdapter;
 import com.zeqi.application.scoring.service.JobChangeLogService;
+import com.zeqi.application.util.JobLabels;
 import com.zeqi.worker.job51.Job51;
 import com.zeqi.worker.job51.Job51Config;
 import jakarta.annotation.PostConstruct;
@@ -202,6 +203,7 @@ public class Job51Service {
         String v = input.trim();
         QueryWrapper<Job51OptionEntity> byCode = new QueryWrapper<>();
         byCode.eq("type", type).eq("code", v);
+        if ("jobArea".equals(type)) byCode.orderByAsc("id").last("LIMIT 1");
         Job51OptionEntity c = job51OptionMapper.selectOne(byCode);
         if (c != null) return c.getCode();
 
@@ -252,10 +254,13 @@ public class Job51Service {
         };
         try (Connection conn = dataSource.getConnection(); Statement stmt = conn.createStatement()) {
             Set<String> existingNames = new HashSet<>();
-            try (var rs = stmt.executeQuery("SELECT name FROM job51_option WHERE type = 'jobArea'")) {
+            Set<String> existingCodes = new HashSet<>();
+            try (var rs = stmt.executeQuery("SELECT name, code FROM job51_option WHERE type = 'jobArea'")) {
                 while (rs.next()) {
-                    String n = rs.getString(1);
-                    if (n != null && !n.isBlank()) existingNames.add(n.trim());
+                    String name = rs.getString(1);
+                    String code = rs.getString(2);
+                    if (nonBlank(name)) existingNames.add(name.trim().replaceFirst("市$", ""));
+                    if (nonBlank(code)) existingCodes.add(code.trim());
                 }
             }
             int added = 0;
@@ -265,7 +270,7 @@ public class Job51Service {
                 for (int i = 0; i < officialAreas.length; i++) {
                     String name = officialAreas[i][0];
                     String code = officialAreas[i][1];
-                    if (existingNames.contains(name)) continue;
+                    if (existingNames.contains(name) || existingCodes.contains(code)) continue;
                     ps.setString(1, name);
                     ps.setString(2, code);
                     ps.setInt(3, i + 1);
@@ -273,6 +278,7 @@ public class Job51Service {
                     ps.setString(5, nowStr);
                     ps.addBatch();
                     existingNames.add(name);
+                    existingCodes.add(code);
                     added++;
                 }
                 if (added > 0) {
@@ -591,9 +597,6 @@ public class Job51Service {
         return new UpsertObservationResult(effectiveAfter, false, anyChanged);
     }
 
-    private static final com.fasterxml.jackson.databind.ObjectMapper LABEL_MAPPER =
-            new com.fasterxml.jackson.databind.ObjectMapper();
-
     public void updateDetailFields(
             Long jobId,
             String jobDescription,
@@ -610,7 +613,7 @@ public class Job51Service {
         if (nonBlank(companyAddress)) upd.setCompanyAddress(companyAddress.trim());
         if (nonBlank(introduce)) upd.setIntroduce(introduce.trim());
         if (nonBlank(jobLabels)) {
-            String merged = mergeLabelsJson(existing != null ? existing.getJobLabels() : null, jobLabels);
+            String merged = JobLabels.mergeJson(existing != null ? existing.getJobLabels() : null, jobLabels);
             if (nonBlank(merged)) upd.setJobLabels(merged);
         }
         upd.setLastDetailFetchedAt(now);
@@ -625,22 +628,6 @@ public class Job51Service {
         upd.setJobId(jobId);
         upd.setLastDetailFetchedAt(now);
         job51Mapper.updateById(upd);
-    }
-
-    private static String mergeLabelsJson(String existingRaw, String incomingRaw) {
-        LinkedHashSet<String> merged = new LinkedHashSet<>();
-        if (nonBlank(existingRaw)) {
-            merged.addAll(com.zeqi.application.scoring.service.PreScreenScoringService.parseStringList(existingRaw));
-        }
-        if (nonBlank(incomingRaw)) {
-            merged.addAll(com.zeqi.application.scoring.service.PreScreenScoringService.parseStringList(incomingRaw));
-        }
-        if (merged.isEmpty()) return null;
-        try {
-            return LABEL_MAPPER.writeValueAsString(new ArrayList<>(merged));
-        } catch (Exception ignored) {
-            return incomingRaw.trim();
-        }
     }
 
     private static String mergeSearchKeywords(String existing, String keyword) {

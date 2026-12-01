@@ -17,6 +17,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.annotation.Scope;
 import org.springframework.stereotype.Component;
 
+import java.net.URI;
+import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
@@ -26,6 +28,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -100,6 +103,15 @@ public class ZhiLian {
     private static final String HOME_URL = "https://www.zhaopin.com/sou/";
     private static final String JOBS_SPLIT_URL = "https://www.zhaopin.com/jobs/";
     private static final String MODERN_CARD_SELECTOR = ".job-list-panel > .job-card";
+    private static final String MODERN_CARD_TITLE = ".job-card__title-clamp, .job-card__title-main";
+    private static final String MODERN_CARD_COMPANY = "a.job-card__company-name, .job-card__company-name";
+    private static final String MODERN_DETAIL_TITLE =
+            ".job-detail-summary__title, .job-detail-summary__job-title, .job-detail-summary__job-name, "
+                    + ".job-detail-summary__position-name, .job-detail-title, h1";
+    private static final String MODERN_DETAIL_COMPANY =
+            ".job-detail-summary__company, .job-detail-summary__company-name, .company-info__name, "
+                    + ".company-info__company-name, a[href*='/company/']";
+    private static final String[] MODERN_JOB_ID_ATTRIBUTES = {"data-job-id", "data-jobid", "data-position-number"};
     private static final String LEGACY_CARD_SELECTOR = "div.joblist-box__item";
 
     @Setter
@@ -315,13 +327,13 @@ public class ZhiLian {
             }
 
             // 1. 点击前仅检查目标申请按钮自身状态（绝不扫整页无关「收藏成功」等 toast），且仅同步已有状态不写入今天 delivered_at
-            if (isAlreadyAppliedButtonVisible(page)) {
+            if (isAlreadyAppliedButtonVisible(page::locator)) {
                 zhilianService.syncAlreadyDeliveredById(entity.getId());
                 return new SingleDeliverResult(true, "已投递", "智联页面申请按钮显示「已申请/已投递」，已同步为已投递");
             }
 
             // 2. 查找申请按钮
-            Locator applyBtn = findDetailApplyButton(page);
+            Locator applyBtn = findDetailApplyButton(page::locator);
             if (applyBtn == null) {
                 return new SingleDeliverResult(false, "未投递", "未在智联详情页找到可点击的「申请职位」按钮（岗位可能已下线或页面结构变化），建议点原页手动投递");
             }
@@ -451,9 +463,9 @@ public class ZhiLian {
         );
     }
 
-    private boolean isAlreadyAppliedButtonVisible(Page targetPage) {
+    private boolean isAlreadyAppliedButtonVisible(Function<String, Locator> locator) {
         try {
-            Locator appliedBtn = targetPage.locator(
+            Locator appliedBtn = locator.apply(
                     "button.job-detail-summary__apply:has-text('已申请'), button.job-detail-summary__apply:has-text('已投递'), " +
                     ".job-detail-summary__apply--applied, " +
                     "button.summary-plane__action:has-text('已申请'), button.summary-plane__action:has-text('已投递'), " +
@@ -575,26 +587,18 @@ public class ZhiLian {
             // 清理智联新版首次访问遮罩（im-message-entry-guide__mask），避免拦截点击/滚动
             dismissOverlayGuides(page);
 
-            // 若重定向或落在旧版 /sou/ 且未带 kw 参数，则回退输入框提交
-            String landedUrl = safeUrl(page);
-            boolean landedOnModernSplit = landedUrl.contains("/jobs/");
-            if (!landedOnModernSplit && !landedUrl.contains("kw=")) {
-                Locator keywordInput = findKeywordInput();
-                if (keywordInput != null && keywordInput.count() > 0) {
-                    keywordInput.fill("");
-                    keywordInput.fill(keyword);
-                    try {
-                        keywordInput.press("Enter");
-                    } catch (Exception ignored) {}
-                    PlaywrightUtil.sleep(2);
-                    if (isSecurityOrLoginPage(page)) {
-                        hitSecurityVerify = true;
-                        log.warn("智联关键词搜索命中安全验证: {}", safeUrl(page));
-                        return;
-                    }
-                    landedOnModernSplit = safeUrl(page).contains("/jobs/");
-                }
+            boolean keywordConfirmed = confirmSearchKeyword(keyword);
+            if (isSecurityOrLoginPage(page)) {
+                hitSecurityVerify = true;
+                log.warn("智联关键词搜索命中安全验证");
+                return;
             }
+            if (!keywordConfirmed) {
+                log.warn("未确认智联页面已搜索关键词【{}】，跳过本词", keyword);
+                sendProgress("智联未确认已搜索「" + keyword + "」，已跳过", null, null);
+                return;
+            }
+            boolean landedOnModernSplit = safeUrl(page).contains("/jobs/");
 
             // 等待新版左右分栏卡片（.job-list-panel > .job-card）或旧版卡片（div.joblist-box__item）或空结果态
             String layoutKind = waitForSearchLayoutOrEmpty(12_000);
@@ -683,6 +687,54 @@ public class ZhiLian {
         }
     }
 
+    static String searchKeywordFromUrl(String url) {
+        try {
+            String query = URI.create(url).getRawQuery();
+            if (query == null) return null;
+            for (String param : query.split("&")) {
+                if (param.startsWith("kw=")) {
+                    return URLDecoder.decode(param.substring(3), StandardCharsets.UTF_8).trim();
+                }
+            }
+        } catch (IllegalArgumentException | NullPointerException ignored) {
+        }
+        return null;
+    }
+
+    private boolean confirmSearchKeyword(String keyword) {
+        String expected = keyword.trim();
+        if (expected.equals(searchKeywordFromUrl(safeUrl(page)))) return true;
+        Locator input = findKeywordInput();
+        if (input == null) return false;
+        String previousCard = firstSearchCardText();
+        try {
+            input.fill(expected);
+            keywordApiBatch.clear();
+            keywordApiEndPage = false;
+            keywordApiTotalCount = -1;
+            input.press("Enter");
+            PlaywrightUtil.sleep(2);
+            String actual = searchKeywordFromUrl(safeUrl(page));
+            if (actual != null) return expected.equals(actual);
+            Locator currentInput = findKeywordInput();
+            String currentCard = firstSearchCardText();
+            return currentInput != null && expected.equals(currentInput.inputValue().trim())
+                    && !currentCard.isBlank() && !currentCard.equals(previousCard);
+        } catch (Exception e) {
+            log.debug("智联搜索框提交失败: {}", e.getMessage());
+            return false;
+        }
+    }
+
+    private String firstSearchCardText() {
+        try {
+            Locator card = page.locator(MODERN_CARD_SELECTOR + ", " + LEGACY_CARD_SELECTOR).first();
+            return card.count() > 0 ? safeStr(card.textContent(new Locator.TextContentOptions().setTimeout(500))).trim() : "";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
     /**
      * 采集智联 2026 新版左右分栏搜索页（/jobs/）：
      * - 第 1 页优先提取 SSR 注入的 window.__INITIAL_STATE__.positionList（天然内嵌完整 jobDetailData，零点击拿全 JD 与经纬度）；
@@ -716,6 +768,7 @@ public class ZhiLian {
         int scannedForKeyword = 0;
         int scrollRound = 0;
         int noGrowthStreak = 0;
+        int domSupplementFrom = -1;
 
         while (scannedForKeyword < maxScanForKeyword) {
             if (shouldStop()) {
@@ -736,8 +789,11 @@ public class ZhiLian {
                 pool.addAll(keywordApiBatch);
             }
             if (pool.isEmpty()) {
-                pool.addAll(extractModernCardEntitiesFromDom(page));
+                pool.addAll(extractModernCardEntitiesFromDom(page, 0));
+            } else if (domSupplementFrom >= 0) {
+                pool.addAll(extractModernCardEntitiesFromDom(page, domSupplementFrom));
             }
+            domSupplementFrom = -1;
 
             int newlyProcessedInPass = 0;
             for (int idx = 0; idx < pool.size() && scannedForKeyword < maxScanForKeyword; idx++) {
@@ -747,9 +803,7 @@ public class ZhiLian {
                 }
                 ZhilianJobDataEntity entity = pool.get(idx);
                 if (entity == null) continue;
-                String dedupeKey = !isBlank(entity.getJobId())
-                        ? entity.getJobId().trim()
-                        : (safeStr(entity.getCompanyName()) + "|" + safeStr(entity.getJobTitle()));
+                String dedupeKey = modernDedupeKey(entity);
                 if (dedupeKey.isBlank() || !processedKeys.add(dedupeKey)) {
                     continue;
                 }
@@ -800,7 +854,7 @@ public class ZhiLian {
 
                 // 仅当双保险明确允许自动投递时，才在右侧详情面板执行投递
                 if (effectiveAutoDeliver && !ignoredOrClosed && !"已投递".equals(saved.getDeliveryStatus()) && !isLimit) {
-                    tryDeliverOnModernSplitPane(saved, idx);
+                    tryDeliverOnModernSplitPane(saved);
                     if (hitSecurityVerify || stoppedByUser || isLimit) {
                         return;
                     }
@@ -849,6 +903,9 @@ public class ZhiLian {
                 }
             }
             scrollRound++;
+            if (keywordApiBatch.size() == prevApiSize && safeLocatorCount(page, MODERN_CARD_SELECTOR) > prevCardCount) {
+                domSupplementFrom = prevCardCount;
+            }
 
             if (isSecurityOrLoginPage(page) || isGuestMaskedSearchPage(page)) {
                 hitSecurityVerify = true;
@@ -873,50 +930,56 @@ public class ZhiLian {
         }
     }
 
-    private void tryDeliverOnModernSplitPane(ZhilianJobDataEntity saved, int cardIdx) {
+    private void tryDeliverOnModernSplitPane(ZhilianJobDataEntity saved) {
         if (saved == null || page == null) return;
         int dailyCap = config.getDailyDeliverLimit() != null
                 ? config.getDailyDeliverLimit()
                 : ZhilianConfig.DEFAULT_DAILY_DELIVER_LIMIT;
         try {
             dismissOverlayGuides(page);
-            Locator cards = page.locator(MODERN_CARD_SELECTOR);
-            if (cardIdx < 0 || cardIdx >= cards.count()) return;
-            cards.nth(cardIdx).scrollIntoViewIfNeeded();
-            cards.nth(cardIdx).click(new Locator.ClickOptions().setTimeout(8_000));
+            Locator card = findModernCardForJob(saved);
+            ElementHandle cardHandle = card != null ? safeElementHandle(card) : null;
+            if (cardHandle == null) return;
+            cardHandle.scrollIntoViewIfNeeded(new ElementHandle.ScrollIntoViewIfNeededOptions().setTimeout(8_000));
+            if (shouldStop()) { stoppedByUser = true; return; }
+            cardHandle.click(new ElementHandle.ClickOptions().setTimeout(8_000));
             PlaywrightUtil.sleep(1);
 
             if (shouldStop()) { stoppedByUser = true; return; }
             if (isSecurityOrLoginPage(page)) { hitSecurityVerify = true; return; }
-            if (isAlreadyAppliedButtonVisible(page)) {
+            Locator panel = page.locator(".job-detail-panel:visible");
+            if (panel.count() != 1 || !matchesModernDetail(panel, saved)) return;
+            if (isAlreadyAppliedButtonVisible(panel::locator)) {
                 if (saved.getId() != null) zhilianService.syncAlreadyDeliveredById(saved.getId());
                 return;
             }
-            Locator applyBtn = findDetailApplyButton(page);
+            Locator applyBtn = findDetailApplyButton(panel::locator);
             if (applyBtn == null) return;
 
             ElementHandle clickedHandle = safeElementHandle(applyBtn);
+            if (clickedHandle == null) return;
             AtomicBoolean popupSawSuccess = new AtomicBoolean(false);
             AtomicReference<String> popupFailureReason = new AtomicReference<>(null);
             Consumer<Page> closer = createApplyPopupHandler(popupSawSuccess, popupFailureReason);
             page.context().onPage(closer);
             try {
-                applyBtn.scrollIntoViewIfNeeded();
+                clickedHandle.scrollIntoViewIfNeeded(new ElementHandle.ScrollIntoViewIfNeededOptions().setTimeout(8_000));
                 if (shouldStop()) { stoppedByUser = true; return; }
+                if (!matchesModernDetail(panel, saved)) return;
                 if (!zhilianService.reserveDeliverAttempt(dailyCap)) {
                     isLimit = true;
                     log.info("智联自动投递尝试已达今日自定义上限 {}", dailyCap);
                     return;
                 }
                 if (shouldStop()) { stoppedByUser = true; return; }
-                applyBtn.click(new Locator.ClickOptions().setTimeout(10_000));
+                clickedHandle.click(new ElementHandle.ClickOptions().setTimeout(10_000));
                 PlaywrightUtil.sleep(1);
             } finally {
                 try { page.context().offPage(closer); } catch (Exception ignored) {}
             }
 
             ApplyOutcome outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle, popupSawSuccess.get(), popupFailureReason.get());
-            if (hitSecurityVerify || isLimit) return;
+            if (hitSecurityVerify || isLimit || !matchesModernDetail(panel, saved)) return;
             if (outcome.state() == ApplyState.CONFIRMED_SUCCESS) {
                 if (saved.getId() != null) zhilianService.markDeliveredById(saved.getId());
                 else if (!isBlank(saved.getJobId())) zhilianService.markDeliveredByJobId(saved.getJobId());
@@ -928,6 +991,94 @@ public class ZhiLian {
         } catch (Exception e) {
             log.warn("智联新版分栏自动投递点击失败，跳过岗位 {}: {}", saved.getJobTitle(), e.getMessage());
         }
+    }
+
+    Locator findModernCardForJob(ZhilianJobDataEntity saved) {
+        String expectedId = safeStr(saved.getJobId()).trim();
+        if (expectedId.matches("[A-Za-z0-9_-]+")) {
+            List<String> selectors = new ArrayList<>();
+            for (String attr : MODERN_JOB_ID_ATTRIBUTES) {
+                selectors.add(MODERN_CARD_SELECTOR + "[" + attr + "='" + expectedId + "']:visible");
+            }
+            selectors.add(MODERN_CARD_SELECTOR + ":visible:has(a[href*='/" + expectedId + ".htm'])");
+            Locator keyed = page.locator(String.join(", ", selectors)).first();
+            if (keyed.count() > 0) {
+                ModernJobIdentity identity = readModernJobIdentity(keyed, keyed);
+                return expectedId.equalsIgnoreCase(identity.id()) ? keyed : null;
+            }
+        }
+
+        Locator matched = findUniqueModernCardByText(saved);
+        if (matched == null || !isVisibleSafe(matched)) return null;
+        ModernJobIdentity identity = readModernJobIdentity(matched, matched);
+        return !identity.conflicting() && identity.id() == null ? matched : null;
+    }
+
+    private Locator findUniqueModernCardByText(ZhilianJobDataEntity saved) {
+        if (isBlank(saved.getJobTitle()) || isBlank(saved.getCompanyName())) return null;
+        Locator cards = page.locator(MODERN_CARD_SELECTOR);
+        Locator matched = null;
+        for (int i = 0, count = cards.count(); i < count; i++) {
+            Locator card = cards.nth(i);
+            if (!matchesModernJobText(card, saved, MODERN_CARD_TITLE, MODERN_CARD_COMPANY)) continue;
+            if (matched != null) return null;
+            matched = card;
+        }
+        return matched;
+    }
+
+    boolean matchesModernDetail(Locator panel, ZhilianJobDataEntity saved) {
+        if (panel.count() != 1 || "true".equalsIgnoreCase(panel.getAttribute("aria-busy"))) return false;
+        String expectedId = safeStr(saved.getJobId()).trim();
+        Locator summary = panel.locator(".job-detail-summary").first();
+        Locator details = summary.count() > 0 ? summary : panel;
+        ModernJobIdentity identity = readModernJobIdentity(panel, details);
+        if (identity.conflicting()) return false;
+        if (identity.id() != null && !expectedId.isEmpty()) return expectedId.equalsIgnoreCase(identity.id());
+        return matchesModernJobText(panel, saved, MODERN_DETAIL_TITLE, MODERN_DETAIL_COMPANY)
+                && findUniqueModernCardByText(saved) != null;
+    }
+
+    private boolean matchesModernJobText(Locator parent, ZhilianJobDataEntity job, String titleSelector, String companySelector) {
+        return !isBlank(job.getJobTitle()) && !isBlank(job.getCompanyName())
+                && job.getJobTitle().trim().equals(safeGetText(parent, titleSelector).trim())
+                && job.getCompanyName().trim().equals(safeGetText(parent, companySelector).trim());
+    }
+
+    private record ModernJobIdentity(String id, String link, boolean conflicting) {}
+
+    private ModernJobIdentity readModernJobIdentity(Locator container, Locator details) {
+        String id = null;
+        String link = null;
+        for (Locator source : container == details ? List.of(container) : List.of(container, details)) {
+            for (String attr : MODERN_JOB_ID_ATTRIBUTES) {
+                String candidate = safeStr(source.getAttribute(attr)).trim();
+                if (!candidate.matches("[A-Za-z0-9_-]+")) continue;
+                if (id != null && !id.equalsIgnoreCase(candidate)) return new ModernJobIdentity(null, null, true);
+                id = candidate;
+            }
+        }
+        Locator links = details.locator("a[href*='/jobdetail/'], a[href*='jobs.zhaopin.com/']");
+        for (int i = 0, count = links.count(); i < count; i++) {
+            String href = links.nth(i).getAttribute("href");
+            if (isBlank(href)) continue;
+            try {
+                URI uri = URI.create(JOBS_SPLIT_URL).resolve(href);
+                String host = safeStr(uri.getHost()).toLowerCase(Locale.ROOT);
+                if (!"https".equalsIgnoreCase(uri.getScheme()) && !"http".equalsIgnoreCase(uri.getScheme())) continue;
+                if (!(host.equals("zhaopin.com") || host.endsWith(".zhaopin.com"))) continue;
+                String linkedId = extractJobIdFromLinkStatic(uri.getPath());
+                if (linkedId == null || !linkedId.matches("[A-Za-z0-9_-]+")) continue;
+                if (id != null && !id.equalsIgnoreCase(linkedId)) return new ModernJobIdentity(null, null, true);
+                id = linkedId;
+                if (link == null) link = uri.toString();
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        if (link == null && id != null) {
+            link = "https://www.zhaopin.com/jobdetail/" + id + ".htm";
+        }
+        return new ModernJobIdentity(id, link, false);
     }
 
     private String waitForSearchLayoutOrEmpty(long timeoutMs) {
@@ -1006,19 +1157,25 @@ public class ZhiLian {
         }
     }
 
-    private List<ZhilianJobDataEntity> extractModernCardEntitiesFromDom(Page targetPage) {
+    static String modernDedupeKey(ZhilianJobDataEntity entity) {
+        if (!isBlank(entity.getJobId())) return entity.getJobId().trim();
+        return safeStr(entity.getCompanyName()).trim() + "|" + safeStr(entity.getJobTitle()).trim()
+                + "|" + safeStr(entity.getLocation()).trim();
+    }
+
+    private List<ZhilianJobDataEntity> extractModernCardEntitiesFromDom(Page targetPage, int startIndex) {
         List<ZhilianJobDataEntity> out = new ArrayList<>();
         if (targetPage == null) return out;
         try {
             Locator cards = targetPage.locator(MODERN_CARD_SELECTOR);
             int n = cards.count();
-            for (int i = 0; i < n; i++) {
+            for (int i = startIndex; i < n; i++) {
                 Locator card = cards.nth(i);
-                String title = safeGetText(card, ".job-card__title-clamp, .job-card__title-main").trim();
+                String title = safeGetText(card, MODERN_CARD_TITLE).trim();
                 if (title.isEmpty()) continue;
                 String salary = safeGetText(card, ".job-card__salary").trim();
                 String location = safeGetText(card, ".job-card__location").trim().replaceAll("\\s+", "·");
-                String companyName = safeGetText(card, "a.job-card__company-name, .job-card__company-name").trim();
+                String companyName = safeGetText(card, MODERN_CARD_COMPANY).trim();
                 List<String> tags = collectTexts(card, ".job-card__skill-tags .job-card__skill-tag");
                 String degree = null;
                 String experience = null;
@@ -1034,6 +1191,10 @@ public class ZhiLian {
                     }
                 }
                 ZhilianJobDataEntity entity = new ZhilianJobDataEntity();
+                ModernJobIdentity identity = readModernJobIdentity(card, card);
+                if (identity.conflicting()) continue;
+                entity.setJobId(identity.id());
+                entity.setJobLink(identity.link());
                 entity.setJobTitle(title);
                 entity.setSalary(salary);
                 entity.setLocation(location);
@@ -1071,8 +1232,18 @@ public class ZhiLian {
             Object res = targetPage.evaluate("""
                 () => {
                   if (document.querySelector('.job-list-login-gate__card, .job-detail-login-gate')) return true;
-                  const salaries = [...document.querySelectorAll('.job-card__salary')].slice(0, 5).map(e => (e.textContent || '').trim());
-                  return salaries.length > 0 && salaries.every(s => s.includes('**'));
+                  const allMasked = (values) => {
+                    const salaries = values.filter(s => typeof s === 'string' && s.trim());
+                    return salaries.length > 0 && salaries.every(s => s.includes('**') || s.includes('登录'));
+                  };
+                  const cardSalaries = [...document.querySelectorAll('.job-card__salary')].slice(0, 5).map(e => e.textContent);
+                  const ssr = window.__INITIAL_STATE__?.positionList;
+                  const ssrSalaries = Array.isArray(ssr) ? ssr.slice(0, 5).map(item => [
+                    item?.salary60, item?.salaryReal, item?.salary,
+                    item?.jobDetailData?.position?.base?.salary,
+                    item?.jobDetailData?.position?.base?.salaryReal,
+                  ].find(s => typeof s === 'string' && s.trim())) : [];
+                  return allMasked(cardSalaries) || allMasked(ssrSalaries);
                 }
             """);
             return Boolean.TRUE.equals(res);
@@ -1613,8 +1784,11 @@ public class ZhiLian {
                     }
                 }
 
-                if (item.path("isNewPosition").asInt(0) == 1) {
+                int newPosition = item.path("isNewPosition").asInt(-1);
+                if (newPosition == 1) {
                     e.setRecruitmentStatus("最新");
+                } else if (newPosition == 0) {
+                    e.setRecruitmentStatus("招聘中");
                 }
                 if (item.path("hasAppliedPosition").asBoolean(false)) {
                     e.setDeliveryStatus("已投递");
@@ -1696,7 +1870,7 @@ public class ZhiLian {
         }
     }
 
-    private Locator findDetailApplyButton(Page targetPage) {
+    private Locator findDetailApplyButton(Function<String, Locator> locator) {
         String[] selectors = new String[] {
                 "button.job-detail-summary__apply",
                 "button.summary-plane__action",
@@ -1709,7 +1883,7 @@ public class ZhiLian {
         };
         for (String sel : selectors) {
             try {
-                Locator loc = targetPage.locator(sel).first();
+                Locator loc = locator.apply(sel).first();
                 if (loc.count() > 0 && isVisibleSafe(loc)) {
                     return loc;
                 }

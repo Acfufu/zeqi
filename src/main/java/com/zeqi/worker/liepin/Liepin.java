@@ -772,6 +772,7 @@ public class Liepin {
                 : Integer.MAX_VALUE;
         int modeMaxPages = mode == ExecutionMode.MONITOR_SCAN ? 5 : 30;
         int scannedForKeyword = 0;
+        int consecutiveEmptyPages = 0;
 
         try {
             lastPageApiEntities.clear();
@@ -818,7 +819,12 @@ public class Liepin {
                         ? Integer.MAX_VALUE
                         : Math.max(0, maxScanForKeyword - scannedForKeyword);
                 int processed = collectCurrentPage(cleanKeyword, remainingBudget, effectiveAutoDeliver);
-                if (processed <= 0 || hitSecurityVerify || stoppedByUser) {
+                if (processed < 0 || hitSecurityVerify || stoppedByUser) {
+                    break;
+                }
+                consecutiveEmptyPages = processed == 0 ? consecutiveEmptyPages + 1 : 0;
+                if (consecutiveEmptyPages >= 2) {
+                    log.warn("猎聘关键词【{}】连续两页未采到岗位，停止翻页", cleanKeyword);
                     break;
                 }
                 scannedForKeyword += processed;
@@ -1150,12 +1156,12 @@ public class Liepin {
             String link = normalizeJobLink(job.getJobLink());
             if (job.getJobId() == null || isBlank(link)) continue;
 
-            if (!liepinService.reserveDetailAttempt(dailyCap)) break;
             if (detailClickedCount > 0) {
                 // 详情页补抓保留拟人间隔（2.5~4.0s），避免连续高频新开标签页触发猎聘滑块验证
                 PlaywrightUtil.sleepMs(2500L + java.util.concurrent.ThreadLocalRandom.current().nextInt(1500));
                 if (shouldStop() || hitSecurityVerify) break;
             }
+            if (!liepinService.reserveDetailAttempt(dailyCap)) break;
             detailClickedCount++;
             boolean updated = false;
             Page detailPage = null;
@@ -1166,7 +1172,7 @@ public class Liepin {
                         .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
                 try {
                     detailPage.waitForSelector(
-                            "dd[data-selector='job-intro-content'], .job-intro-container dd, section.job-intro-container",
+                            "dd[data-selector='job-intro-content'], .job-intro-container dd, .job-description",
                             new Page.WaitForSelectorOptions().setTimeout(5_000));
                 } catch (Exception ignored) {
                     PlaywrightUtil.sleep(1);
@@ -1199,13 +1205,17 @@ public class Liepin {
 
     private boolean enrichDetailFromCurrentPage(Page detailPage, Long jobId) {
         if (detailPage == null || jobId == null || liepinService == null) return false;
-        String jd = extractFirstText(detailPage,
+        String jd = null;
+        for (String selector : new String[] {
                 "dd[data-selector='job-intro-content']",
                 ".job-intro-container dd",
-                "section.job-intro-container",
                 "[class*='job-intro-content']",
                 ".job-description",
-                ".paragraph-box");
+                ".paragraph-box",
+                "section.job-intro-container"}) {
+            jd = cleanJobDescription(extractFirstText(detailPage, selector));
+            if (jd != null) break;
+        }
         String address = extractFirstText(detailPage,
                 "[class*='company-address']",
                 "[class*='work-addr']",
@@ -1223,6 +1233,12 @@ public class Liepin {
         }
         liepinService.updateDetailFields(jobId, jd, address, introduce, welfareLabelsJson);
         return true;
+    }
+
+    public static String cleanJobDescription(String raw) {
+        if (isBlank(raw)) return null;
+        String cleaned = raw.trim().replaceFirst("^(?:(?:职位描述|岗位职责)[\\s：:]*)+", "").trim();
+        return cleaned.length() >= 15 ? cleaned : null;
     }
 
     public static String cleanCompanyIntroduce(String raw) {

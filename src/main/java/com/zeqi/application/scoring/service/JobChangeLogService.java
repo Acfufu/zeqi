@@ -423,7 +423,8 @@ public class JobChangeLogService {
         if (s.contains("年") || s.contains("很久")) return 0;
         if (s.contains("本月") || s.contains("2周") || s.contains("两周")) return 2;
         if (s.contains("月")) return 1;
-        if (s.contains("刚刚") || s.contains("在线") || s.contains("今日") || s.contains("小时")) return 4;
+        if (s.contains("刚刚") || s.contains("在线") || s.contains("今日") || s.contains("小时")
+                || s.contains("当前活跃") || s.contains("分钟")) return 4;
         if (s.contains("本周") || s.contains("3日") || s.contains("近")) return 3;
         return -1;
     }

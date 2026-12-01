@@ -85,6 +85,8 @@ public class PlaywrightManager {
 
     // 用户本次主动点击退出登录的平台（避免懒启动待命期间再把旧本地文件误判为“已存凭证”）
     private final Set<String> explicitlyLoggedOutPlatforms = ConcurrentHashMap.newKeySet();
+    private volatile boolean zhilianLogoutInProgress;
+    private volatile Set<Integer> zhilianAuthAtLogout = Set.of();
 
     // 持久化上下文启动时自带的空白页：创建第一个业务页后立即关闭，避免空白页长期挂起 CDP
     private final List<Page> startupBlankPages = new ArrayList<>();
@@ -1490,46 +1492,42 @@ public class PlaywrightManager {
     }
 
     static boolean isZhilianLoginUrl(String url) {
-        if (url == null || url.isBlank()) {
-            return true;
-        }
-        String lower = url.split("[?#]", 2)[0].toLowerCase(Locale.ROOT);
-        return lower.startsWith("about:")
-                || lower.contains("passport.zhaopin.com")
-                || lower.contains("login.zhaopin.com")
-                || lower.contains("/login")
-                || lower.contains("/signin");
+        java.net.URI uri = parseZhaopinUrl(url);
+        if (uri == null) return false;
+        String host = uri.getHost();
+        String path = uri.getPath() != null ? uri.getPath().toLowerCase(Locale.ROOT) : "";
+        return "passport.zhaopin.com".equalsIgnoreCase(host)
+                || "login.zhaopin.com".equalsIgnoreCase(host)
+                || path.contains("/login") || path.contains("/signin");
     }
 
     private static boolean isZhilianBusinessUrl(String url) {
-        if (url == null || url.isBlank()) {
-            return false;
-        }
-        String hostAndPath = url.split("[?#]", 2)[0].toLowerCase(Locale.ROOT);
-        if (!hostAndPath.startsWith("http://") && !hostAndPath.startsWith("https://")) {
-            return false;
-        }
+        return isZhaopinHost(url) && !isZhilianLoginUrl(url);
+    }
+
+    private static boolean isZhaopinHost(String url) {
+        return parseZhaopinUrl(url) != null;
+    }
+
+    private static java.net.URI parseZhaopinUrl(String url) {
+        if (url == null || url.isBlank()) return null;
         try {
-            String host = java.net.URI.create(hostAndPath).getHost();
-            if (host == null) {
-                return false;
-            }
+            java.net.URI uri = java.net.URI.create(url);
+            String host = uri.getHost();
+            if (host == null || (!"https".equalsIgnoreCase(uri.getScheme())
+                    && !"http".equalsIgnoreCase(uri.getScheme()))) return null;
             String lowerHost = host.toLowerCase(Locale.ROOT);
-            boolean zhaopinHost = lowerHost.equals("zhaopin.com") || lowerHost.endsWith(".zhaopin.com");
-            return zhaopinHost && !isZhilianLoginUrl(url);
-        } catch (Exception e) {
-            return false;
+            return lowerHost.equals("zhaopin.com") || lowerHost.endsWith(".zhaopin.com") ? uri : null;
+        } catch (IllegalArgumentException e) {
+            return null;
         }
     }
 
     private static boolean isZhilianUserCenterUrl(String url) {
-        if (url == null || url.isBlank()) {
-            return false;
-        }
-        String hostAndPath = url.split("[?#]", 2)[0].toLowerCase(Locale.ROOT);
-        return hostAndPath.contains("://i.zhaopin.com")
-                || hostAndPath.contains("://c.zhaopin.com")
-                || hostAndPath.contains("://my.zhaopin.com");
+        java.net.URI uri = parseZhaopinUrl(url);
+        if (uri == null) return false;
+        String host = uri.getHost().toLowerCase(Locale.ROOT);
+        return "i.zhaopin.com".equals(host) || "c.zhaopin.com".equals(host) || "my.zhaopin.com".equals(host);
     }
 
     private static String stripUrlQuery(String url) {
@@ -1552,26 +1550,30 @@ public class PlaywrightManager {
      * 检查浏览器上下文中是否存在未过期的智联登录态 Cookie（at / rt）。
      */
     private boolean hasActiveZhilianAuthCookie() {
+        if (zhilianLogoutInProgress) return false;
+        Set<Integer> oldAuth = explicitlyLoggedOutPlatforms.contains("zhilian") ? zhilianAuthAtLogout : Set.of();
+        return activeZhilianAuthCookies().stream().anyMatch(cookie -> !oldAuth.contains(zhilianAuthFingerprint(cookie)));
+    }
+
+    private static int zhilianAuthFingerprint(Cookie cookie) {
+        return java.util.Objects.hash(cookie.name, cookie.domain, cookie.path, cookie.value);
+    }
+
+    private List<Cookie> activeZhilianAuthCookies() {
         if (context == null || browserClosed) {
-            return false;
+            return List.of();
         }
         try {
             long nowEpochSec = System.currentTimeMillis() / 1000L;
             List<Cookie> zhilianCookies = filterCookiesByDomain(context.cookies(), ZHILIAN_DOMAIN);
-            for (Cookie cookie : zhilianCookies) {
-                if (cookie != null
-                        && cookie.name != null
-                        && ZHILIAN_LOGIN_COOKIES.contains(cookie.name)
-                        && cookie.value != null
-                        && !cookie.value.isBlank()
-                        && (cookie.expires == null || cookie.expires <= 0 || cookie.expires > nowEpochSec)) {
-                    return true;
-                }
-            }
+            return zhilianCookies.stream().filter(cookie -> cookie != null
+                    && cookie.name != null && ZHILIAN_LOGIN_COOKIES.contains(cookie.name)
+                    && cookie.value != null && !cookie.value.isBlank()
+                    && (cookie.expires == null || cookie.expires <= 0 || cookie.expires > nowEpochSec)).toList();
         } catch (Exception e) {
             log.debug("智联招聘：读取登录态 Cookie 失败: {}", e.getMessage());
+            return List.of();
         }
-        return false;
     }
 
     /**
@@ -1616,6 +1618,11 @@ public class PlaywrightManager {
             } catch (Exception ignore) {
             }
 
+            boolean hasAuthCookie = hasActiveZhilianAuthCookie();
+            if (explicitlyLoggedOutPlatforms.contains("zhilian") && !hasAuthCookie) {
+                return ZhilianLoginState.SIGNED_OUT;
+            }
+
             // 3. 明确已登录特征：
             // (a) 已进入个人中心域（i.zhaopin.com / c.zhaopin.com / my.zhaopin.com）
             if (isZhilianUserCenterUrl(currentUrl)) {
@@ -1624,7 +1631,7 @@ public class PlaywrightManager {
             }
 
             // (b) 浏览器上下文存在有效未过期的智联登录态 Cookie（at / rt）
-            if (hasActiveZhilianAuthCookie()) {
+            if (hasAuthCookie) {
                 log.debug("智联招聘登录检测：检测到有效智联登录态 Cookie，判定已登录");
                 return ZhilianLoginState.SIGNED_IN;
             }
@@ -1659,9 +1666,15 @@ public class PlaywrightManager {
      * 兼容用户在智联首页手动点击「登录/注册」或扫码后新开标签页完成登录、而原 zhilianPage 停留在未刷新旧页的场景。
      */
     ZhilianLoginState observeZhilianLoginAcrossContext(Page primaryPage) {
+        return observeZhilianSession(primaryPage).state();
+    }
+
+    private record ZhilianLoginObservation(ZhilianLoginState state, Page signedInPage) {}
+
+    private ZhilianLoginObservation observeZhilianSession(Page primaryPage) {
         ZhilianLoginState primaryState = observeZhilianLogin(primaryPage);
         if (primaryState == ZhilianLoginState.SIGNED_IN) {
-            return ZhilianLoginState.SIGNED_IN;
+            return new ZhilianLoginObservation(primaryState, primaryPage);
         }
         if (context != null && !browserClosed) {
             try {
@@ -1686,7 +1699,7 @@ public class PlaywrightManager {
                                 } else {
                                     log.debug("智联招聘登录检测：同上下文其他智联标签页仍处于已登录态 ({})", stripUrlQuery(candidateUrl));
                                 }
-                                return ZhilianLoginState.SIGNED_IN;
+                                return new ZhilianLoginObservation(ZhilianLoginState.SIGNED_IN, candidate);
                             }
                         } catch (Exception ignored) {
                         }
@@ -1695,7 +1708,7 @@ public class PlaywrightManager {
             } catch (Exception ignored) {
             }
         }
-        return primaryState;
+        return new ZhilianLoginObservation(primaryState, null);
     }
 
     /**
@@ -1769,7 +1782,7 @@ public class PlaywrightManager {
 
     private int countOpenZhilianTabs() {
         if (context == null || browserClosed) {
-            return zhilianPage != null ? 1 : 0;
+            return 0;
         }
         int count = 0;
         try {
@@ -1780,7 +1793,7 @@ public class PlaywrightManager {
                         continue;
                     }
                     try {
-                        if (!candidate.isClosed() && safePageUrl(candidate).toLowerCase(Locale.ROOT).contains("zhaopin.com")) {
+                        if (!candidate.isClosed() && isZhaopinHost(safePageUrl(candidate))) {
                             count++;
                         }
                     } catch (Exception ignored) {
@@ -1816,7 +1829,7 @@ public class PlaywrightManager {
                             continue;
                         }
                         String url = safePageUrl(candidate);
-                        if (url.toLowerCase(Locale.ROOT).contains("zhaopin.com")) {
+                        if (isZhaopinHost(url)) {
                             zhilianPage = candidate;
                             setupZhilianLoginMonitoring(candidate);
                             log.info("智联招聘原标签页已关闭，自动接管当前打开的智联标签页: {}", stripUrlQuery(url));
@@ -1845,13 +1858,11 @@ public class PlaywrightManager {
             throw new RuntimeException("智联招聘页面未初始化");
         }
         try {
-            targetPage.bringToFront();
-
-            if (observeZhilianLoginAcrossContext(targetPage) == ZhilianLoginState.SIGNED_IN) {
-                onZhilianLoginSuccess();
+            if (focusSignedInZhilianPage(targetPage)) {
                 log.info("检测到已登录智联招聘，跳过登录触发");
                 return true;
             }
+            targetPage.bringToFront();
 
             // 未登录时直接导航至官方 Passport 登录页（不再滞留在首页盲找二维码按钮）
             String currentUrl = safePageUrl(targetPage);
@@ -1861,13 +1872,10 @@ public class PlaywrightManager {
                             .setTimeout(60_000)
                             .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
                 } catch (Exception navEx) {
-                    if (com.zeqi.application.util.UserFriendlyErrorTranslator.isBrowserClosed(navEx)) {
+                    if (com.zeqi.application.util.UserFriendlyErrorTranslator.isBrowserFatalError(navEx) || targetPage.isClosed()) {
                         throw navEx;
                     }
-                    if (observeZhilianLoginAcrossContext(targetPage) == ZhilianLoginState.SIGNED_IN) {
-                        onZhilianLoginSuccess();
-                        return true;
-                    }
+                    if (focusSignedInZhilianPage(targetPage)) return true;
                     if (!isZhilianLoginUrl(safePageUrl(targetPage))) {
                         throw new RuntimeException("打开智联招聘登录页失败: " + navEx.getMessage(), navEx);
                     }
@@ -1876,9 +1884,9 @@ public class PlaywrightManager {
             }
 
             // 若 Passport 自动 SSO 跳转回已登录业务页，直接同步登录态
-            if (observeZhilianLoginAcrossContext(targetPage) == ZhilianLoginState.SIGNED_IN) {
-                onZhilianLoginSuccess();
-                return true;
+            if (focusSignedInZhilianPage(targetPage)) return true;
+            if (!isZhilianLoginUrl(safePageUrl(targetPage))) {
+                throw new IllegalStateException("未能打开智联招聘登录页，请重试");
             }
 
             // 等待登录面板渲染（短暂非致命等待，避免卡住 HTTP 请求）
@@ -1888,16 +1896,13 @@ public class PlaywrightManager {
                         new Page.WaitForSelectorOptions().setTimeout(8_000)
                 );
             } catch (Exception waitEx) {
-                if (com.zeqi.application.util.UserFriendlyErrorTranslator.isBrowserClosed(waitEx)) {
+                if (com.zeqi.application.util.UserFriendlyErrorTranslator.isBrowserFatalError(waitEx) || targetPage.isClosed()) {
                     throw waitEx;
                 }
                 log.debug("智联登录页等待面板元素超时（可继续手动扫码）: {}", waitEx.getMessage());
             }
 
-            if (observeZhilianLoginAcrossContext(targetPage) == ZhilianLoginState.SIGNED_IN) {
-                onZhilianLoginSuccess();
-                return true;
-            }
+            if (focusSignedInZhilianPage(targetPage)) return true;
 
             targetPage.bringToFront();
             // 若当前处于账号/短信登录视图，尝试切换至二维码扫码视图
@@ -1910,7 +1915,7 @@ public class PlaywrightManager {
                     log.info("智联登录页已就绪，等待用户在浏览器扫码（后台登录监控将自动同步登录态）");
                 }
             } catch (Exception clickEx) {
-                if (com.zeqi.application.util.UserFriendlyErrorTranslator.isBrowserClosed(clickEx)) {
+                if (com.zeqi.application.util.UserFriendlyErrorTranslator.isBrowserFatalError(clickEx) || targetPage.isClosed()) {
                     throw clickEx;
                 }
                 log.debug("智联二维码切换按钮点击失败（登录页已打开，可手动选择扫码）: {}", clickEx.getMessage());
@@ -1923,6 +1928,14 @@ public class PlaywrightManager {
             log.error("触发智联登录流程失败: {}", e.getMessage(), e);
             throw new RuntimeException("触发智联登录流程失败", e);
         }
+    }
+
+    private boolean focusSignedInZhilianPage(Page primaryPage) {
+        Page signedInPage = observeZhilianSession(primaryPage).signedInPage();
+        if (signedInPage == null) return false;
+        signedInPage.bringToFront();
+        onZhilianLoginSuccess();
+        return true;
     }
 
     /**
@@ -1993,6 +2006,7 @@ public class PlaywrightManager {
 
         // 更新登录状态并通知
         setLoginStatus("zhilian", true);
+        zhilianAuthAtLogout = Set.of();
 
         // 登录成功时保存 Cookie 到数据库
         saveZhilianCookiesToDatabase("login success");
@@ -2054,8 +2068,19 @@ public class PlaywrightManager {
      * 清理智联招聘上下文中的Cookie
      */
     public void clearZhilianCookies() {
+        zhilianLogoutInProgress = true;
         explicitlyLoggedOutPlatforms.add("zhilian");
-        clearContextCookiesSafely();
+        try {
+            if (!isInitialized()) return;
+            runOnPlaywright(() -> {
+                zhilianAuthAtLogout = activeZhilianAuthCookies().stream()
+                        .map(PlaywrightManager::zhilianAuthFingerprint)
+                        .collect(java.util.stream.Collectors.toUnmodifiableSet());
+                clearContextCookiesSafely();
+            });
+        } finally {
+            zhilianLogoutInProgress = false;
+        }
     }
 
     /**

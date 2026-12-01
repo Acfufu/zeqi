@@ -2,13 +2,16 @@ package com.zeqi.worker.zhilian;
 
 import com.zeqi.application.entity.ZhilianJobDataEntity;
 import com.zeqi.application.service.ZhilianService;
+import com.zeqi.worker.utils.PlaywrightUtil;
 import com.microsoft.playwright.BrowserContext;
 import com.microsoft.playwright.ElementHandle;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
 import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -41,6 +44,93 @@ class ZhilianApplyReceiptTest {
         when(loc.textContent()).thenReturn(text);
         when(loc.getAttribute("class")).thenReturn(cssClass);
         return loc;
+    }
+
+    @Test
+    void modernCardUsesPlatformIdAndRejectsDifferentDetailBeforeApply() {
+        ZhilianService svc = mock(ZhilianService.class);
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        Locator expectedCard = visibleLocator("测试岗位", "job-card");
+        Locator stalePanel = visibleLocator("另一岗位", "job-detail-panel");
+        when(expectedCard.locator(anyString())).thenReturn(empty);
+        when(expectedCard.getAttribute("data-position-number")).thenReturn("CC101J1");
+        when(stalePanel.locator(anyString())).thenReturn(empty);
+        when(stalePanel.getAttribute("data-job-id")).thenReturn("CC202J2");
+        when(page.url()).thenReturn("https://www.zhaopin.com/jobs/?kw=Java");
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.locator(argThat(s -> s != null && s.contains("data-position-number='CC101J1'"))))
+                .thenReturn(expectedCard);
+        when(page.locator(".job-detail-panel:visible")).thenReturn(stalePanel);
+        ElementHandle cardHandle = mock(ElementHandle.class);
+        when(expectedCard.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(cardHandle);
+
+        ZhilianJobDataEntity job = new ZhilianJobDataEntity();
+        job.setId(3L);
+        job.setJobId("CC101J1");
+        job.setJobTitle("测试岗位");
+        job.setCompanyName("合成企业");
+        ZhiLian worker = new ZhiLian(svc);
+        worker.setPage(page);
+        worker.setConfig(new ZhilianConfig());
+
+        assertSame(expectedCard, worker.findModernCardForJob(job));
+        assertFalse(worker.matchesModernDetail(stalePanel, job));
+        ReflectionTestUtils.invokeMethod(worker, "tryDeliverOnModernSplitPane", job);
+        verify(cardHandle).click(any(ElementHandle.ClickOptions.class));
+        verifyNoInteractions(svc);
+
+        Locator summary = visibleLocator("测试岗位", "job-detail-summary");
+        Locator detailsLink = visibleLocator("查看详情", "");
+        when(stalePanel.locator(".job-detail-summary")).thenReturn(summary);
+        when(summary.locator(anyString())).thenReturn(detailsLink);
+        when(detailsLink.getAttribute("href")).thenReturn("/jobdetail/CC101J1.htm");
+        assertFalse(worker.matchesModernDetail(stalePanel, job), "详情链接与面板岗位 ID 冲突时必须跳过");
+
+        when(stalePanel.getAttribute("data-job-id")).thenReturn("CC101J1");
+        assertTrue(worker.matchesModernDetail(stalePanel, job));
+    }
+
+    @Test
+    void searchWithoutKeywordResubmitsAndRequiresChangedResultsOrMatchingUrl() {
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        Locator input = visibleLocator("", "");
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.locator("input[placeholder*='职位']")).thenReturn(input);
+        when(input.inputValue()).thenReturn("Java");
+        var currentUrl = new AtomicReference<>("https://www.zhaopin.com/jobs/");
+        when(page.url()).thenAnswer(inv -> currentUrl.get());
+        ZhiLian worker = new ZhiLian(mock(ZhilianService.class));
+        worker.setPage(page);
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            assertFalse(Boolean.TRUE.equals(ReflectionTestUtils.invokeMethod(worker, "confirmSearchKeyword", "Java")));
+
+            doAnswer(inv -> {
+                currentUrl.set("https://www.zhaopin.com/jobs/?kw=Java");
+                return null;
+            }).when(input).press("Enter");
+            assertTrue(Boolean.TRUE.equals(ReflectionTestUtils.invokeMethod(worker, "confirmSearchKeyword", "Java")));
+        }
+        verify(input, times(2)).fill("Java");
+        verify(input, times(2)).press("Enter");
+    }
+
+    @Test
+    void unkeyedModernCandidatesUseLocationAndSearchOnlyReadsActualKeywordParameter() {
+        var downtown = new ZhilianJobDataEntity();
+        downtown.setJobTitle("测试岗位");
+        downtown.setCompanyName("合成企业");
+        downtown.setLocation("南宁·青秀区");
+        var otherDistrict = new ZhilianJobDataEntity();
+        otherDistrict.setJobTitle(downtown.getJobTitle());
+        otherDistrict.setCompanyName(downtown.getCompanyName());
+        otherDistrict.setLocation("南宁·良庆区");
+        assertNotEquals(ZhiLian.modernDedupeKey(downtown), ZhiLian.modernDedupeKey(otherDistrict));
+        assertEquals("Java 开发", ZhiLian.searchKeywordFromUrl(
+                "https://www.zhaopin.com/jobs/?jl=0&kw=Java+%E5%BC%80%E5%8F%91"));
+        assertNull(ZhiLian.searchKeywordFromUrl("https://www.zhaopin.com/jobs/?from=%2Fjobs%2F%3Fkw%3DJava"));
     }
 
     @Test

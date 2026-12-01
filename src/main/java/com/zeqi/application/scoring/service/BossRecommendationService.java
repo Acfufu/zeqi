@@ -1545,10 +1545,10 @@ public class BossRecommendationService {
         String hrActive = BossService.recentHrStatus(job, now);
         String recruit = job.getRecruitmentStatus() != null ? job.getRecruitmentStatus().trim() : "";
 
-        boolean veryActiveHr = hrActive.contains("刚刚") || hrActive.contains("在线")
-                || hrActive.contains("今日") || hrActive.contains("小时");
-        boolean warmHr = veryActiveHr || hrActive.contains("本周") || hrActive.contains("3日") || hrActive.contains("近");
-        boolean coldHr = hrActive.contains("年") || hrActive.contains("半年前") || hrActive.contains("月") || hrActive.contains("很久");
+        int hrRank = JobChangeLogService.hrHeatRank(hrActive);
+        boolean veryActiveHr = hrRank >= 4;
+        boolean warmHr = hrRank >= 3;
+        boolean coldHr = hrRank == 0 || hrRank == 1;
 
         boolean isFresh = false;
         LocalDateTime refTime = job.getFirstSeenAt() != null ? job.getFirstSeenAt() : job.getCreatedAt();

@@ -10,6 +10,7 @@ import com.zeqi.application.mapper.LiepinMapper;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.platform.LiepinPlatformJobAdapter;
 import com.zeqi.application.scoring.service.JobChangeLogService;
+import com.zeqi.application.util.JobLabels;
 import com.zeqi.worker.liepin.LiepinConfig;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -126,10 +127,13 @@ public class LiepinService {
                     " updated_at DATETIME," +
                     " sort_order INTEGER)");
             Set<String> existingNames = new HashSet<>();
-            try (var rs = stmt.executeQuery("SELECT name FROM liepin_option WHERE type = 'city'")) {
+            Set<String> existingCodes = new HashSet<>();
+            try (var rs = stmt.executeQuery("SELECT name, code FROM liepin_option WHERE type = 'city'")) {
                 while (rs.next()) {
-                    String n = rs.getString(1);
-                    if (n != null && !n.isBlank()) existingNames.add(n.trim());
+                    String name = rs.getString(1);
+                    String code = rs.getString(2);
+                    if (nonBlank(name)) existingNames.add(name.trim().replaceFirst("市$", ""));
+                    if (nonBlank(code)) existingCodes.add(code.trim());
                 }
             }
             int added = 0;
@@ -139,7 +143,7 @@ public class LiepinService {
                 for (int i = 0; i < officialCities.length; i++) {
                     String name = officialCities[i][0];
                     String code = officialCities[i][1];
-                    if (existingNames.contains(name)) continue;
+                    if (existingNames.contains(name) || existingCodes.contains(code)) continue;
                     ps.setString(1, name);
                     ps.setString(2, code);
                     ps.setString(3, nowStr);
@@ -147,6 +151,7 @@ public class LiepinService {
                     ps.setInt(5, i + 1);
                     ps.addBatch();
                     existingNames.add(name);
+                    existingCodes.add(code);
                     added++;
                 }
                 if (added > 0) {
@@ -361,8 +366,8 @@ public class LiepinService {
         if (nonBlank(incoming.getBusinessDistrict()) && !nonBlank(existing.getBusinessDistrict())) {
             update.setBusinessDistrict(incoming.getBusinessDistrict().trim());
         }
-        if (nonBlank(incoming.getJobLabels()) && (!nonBlank(existing.getJobLabels()) || incoming.getJobLabels().length() > existing.getJobLabels().length())) {
-            update.setJobLabels(incoming.getJobLabels().trim());
+        if (nonBlank(incoming.getJobLabels())) {
+            update.setJobLabels(JobLabels.mergeJson(existing.getJobLabels(), incoming.getJobLabels()));
         }
         if ("已投递".equals(incoming.getDeliveryStatus())
                 && !"已投递".equals(existing.getDeliveryStatus())
@@ -392,9 +397,6 @@ public class LiepinService {
         return new UpsertObservationResult(effectiveAfter, false, anyChanged);
     }
 
-    private static final com.fasterxml.jackson.databind.ObjectMapper LABEL_MAPPER =
-            new com.fasterxml.jackson.databind.ObjectMapper();
-
     public void updateDetailFields(
             Long jobId,
             String jobDescription,
@@ -411,7 +413,7 @@ public class LiepinService {
         if (nonBlank(companyAddress)) upd.setCompanyAddress(companyAddress.trim());
         if (nonBlank(introduce)) upd.setIntroduce(introduce.trim());
         if (nonBlank(jobLabels)) {
-            String merged = mergeLabelsJson(existing != null ? existing.getJobLabels() : null, jobLabels);
+            String merged = JobLabels.mergeJson(existing != null ? existing.getJobLabels() : null, jobLabels);
             if (nonBlank(merged)) upd.setJobLabels(merged);
         }
         upd.setLastDetailFetchedAt(now);
@@ -426,22 +428,6 @@ public class LiepinService {
         upd.setJobId(jobId);
         upd.setLastDetailFetchedAt(now);
         liepinMapper.updateById(upd);
-    }
-
-    private static String mergeLabelsJson(String existingRaw, String incomingRaw) {
-        LinkedHashSet<String> merged = new LinkedHashSet<>();
-        if (nonBlank(existingRaw)) {
-            merged.addAll(com.zeqi.application.scoring.service.PreScreenScoringService.parseStringList(existingRaw));
-        }
-        if (nonBlank(incomingRaw)) {
-            merged.addAll(com.zeqi.application.scoring.service.PreScreenScoringService.parseStringList(incomingRaw));
-        }
-        if (merged.isEmpty()) return null;
-        try {
-            return LABEL_MAPPER.writeValueAsString(new ArrayList<>(merged));
-        } catch (Exception ignored) {
-            return incomingRaw.trim();
-        }
     }
 
     /**
@@ -782,6 +768,7 @@ public class LiepinService {
         QueryWrapper<LiepinOptionEntity> wrapper = new QueryWrapper<>();
         wrapper.eq("type", type);
         wrapper.eq("code", code);
+        if ("city".equals(type)) wrapper.orderByAsc("id").last("LIMIT 1");
         return liepinOptionMapper.selectOne(wrapper);
     }
 

@@ -869,10 +869,11 @@ public class JobTrackService {
         // 城市编码（按 liepin_option 映射为真实城市码；“全国/不限”映射为 ""；若显式配置了城市但字典未命中则退回全国并告警，绝不静默误采默认“上海”）
         String rawLpCity = profile != null ? profile.getHomeCity() : null;
         String lpCity = resolveLiepinCityCode(rawLpCity);
+        boolean unresolvedCity = lpCity == null && rawLpCity != null && !rawLpCity.isBlank();
         if (lpCity != null) {
             copy.setCityCode(lpCity);
-        } else if (rawLpCity != null && !rawLpCity.isBlank()) {
-            log.warn("猎聘城市字典未命中「{}」，运行时将按全国搜索以避免误采平台默认城市", rawLpCity.trim());
+        } else if (unresolvedCity) {
+            log.warn("猎聘城市字典未命中「{}」，本轮按全国纯采集", rawLpCity.trim());
             copy.setCityCode("");
         } else {
             copy.setCityCode(base.getCityCode());
@@ -882,7 +883,7 @@ public class JobTrackService {
         String lpSalary = resolveLiepinSalaryCode(profile);
         copy.setSalary(lpSalary != null ? lpSalary : base.getSalary());
 
-        copy.setAutoDeliver(base.getAutoDeliver());
+        copy.setAutoDeliver(unresolvedCity ? Boolean.FALSE : base.getAutoDeliver());
         copy.setMonitorEnabled(base.getMonitorEnabled());
         copy.setMonitorIntervalMinutes(base.getMonitorIntervalMinutes());
         copy.setMonitorActiveHours(base.getMonitorActiveHours());
@@ -904,10 +905,11 @@ public class JobTrackService {
         // 城市编码（按 zhilian_option 映射为真实城市码；“全国/不限”映射为 "0"；若显式配置了城市但字典未命中则退回全国并告警）
         String rawZlCity = profile != null ? profile.getHomeCity() : null;
         String zlCity = resolveZhilianCityCode(rawZlCity);
+        boolean unresolvedCity = zlCity == null && rawZlCity != null && !rawZlCity.isBlank();
         if (zlCity != null) {
             copy.setCityCode(zlCity);
-        } else if (rawZlCity != null && !rawZlCity.isBlank()) {
-            log.warn("智联城市字典未命中「{}」，运行时将按全国搜索以避免误采平台默认城市", rawZlCity.trim());
+        } else if (unresolvedCity) {
+            log.warn("智联城市字典未命中「{}」，本轮按全国纯采集", rawZlCity.trim());
             copy.setCityCode("0");
         } else {
             copy.setCityCode(base.getCityCode());
@@ -917,7 +919,7 @@ public class JobTrackService {
         String zlSalary = resolveZhilianSalaryRange(profile);
         copy.setSalary(zlSalary != null ? zlSalary : base.getSalary());
 
-        copy.setAutoDeliver(base.getAutoDeliver());
+        copy.setAutoDeliver(unresolvedCity ? Boolean.FALSE : base.getAutoDeliver());
         copy.setMonitorEnabled(base.getMonitorEnabled());
         copy.setMonitorIntervalMinutes(base.getMonitorIntervalMinutes());
         copy.setMonitorActiveHours(base.getMonitorActiveHours());
@@ -939,10 +941,11 @@ public class JobTrackService {
         // 地区编码列表（按 job51_option 映射为真实地区码；“全国/不限”映射为空列表；若显式配置了城市但字典未命中则退回全国并告警）
         String rawJ51City = profile != null ? profile.getHomeCity() : null;
         List<String> j51Areas = resolveJob51AreaCodes(rawJ51City);
+        boolean unresolvedCity = j51Areas == null && rawJ51City != null && !rawJ51City.isBlank();
         if (j51Areas != null) {
             copy.setJobArea(j51Areas);
-        } else if (rawJ51City != null && !rawJ51City.isBlank()) {
-            log.warn("51job 地区字典未命中「{}」，运行时将按全国搜索以避免误采平台默认城市", rawJ51City.trim());
+        } else if (unresolvedCity) {
+            log.warn("51job 地区字典未命中「{}」，本轮按全国纯采集", rawJ51City.trim());
             copy.setJobArea(Collections.emptyList());
         } else {
             copy.setJobArea(base.getJobArea());
@@ -952,7 +955,7 @@ public class JobTrackService {
         List<String> j51Salaries = resolveJob51SalaryCodes(profile);
         copy.setSalary(!j51Salaries.isEmpty() ? j51Salaries : base.getSalary());
 
-        copy.setAutoDeliver(base.getAutoDeliver());
+        copy.setAutoDeliver(unresolvedCity ? Boolean.FALSE : base.getAutoDeliver());
         copy.setMonitorEnabled(base.getMonitorEnabled());
         copy.setMonitorIntervalMinutes(base.getMonitorIntervalMinutes());
         copy.setMonitorActiveHours(base.getMonitorActiveHours());
@@ -1041,8 +1044,10 @@ public class JobTrackService {
         if (trimmed.chars().allMatch(Character::isDigit)) return trimmed;
         if (liepinService == null) return null;
         String code = liepinService.getCodeByTypeAndName("city", trimmed);
-        if ((code == null || code.isBlank()) && trimmed.endsWith("市") && trimmed.length() > 1) {
-            code = liepinService.getCodeByTypeAndName("city", trimmed.substring(0, trimmed.length() - 1));
+        if (code == null || code.isBlank()) {
+            String alias = trimmed.endsWith("市") && trimmed.length() > 1
+                    ? trimmed.substring(0, trimmed.length() - 1) : trimmed + "市";
+            code = liepinService.getCodeByTypeAndName("city", alias);
         }
         return (code != null && !code.isBlank()) ? code.trim() : null;
     }
@@ -1095,7 +1100,7 @@ public class JobTrackService {
             for (Job51OptionEntity opt : opts) {
                 if (opt == null || opt.getCode() == null || opt.getCode().isBlank()) continue;
                 String name = opt.getName() != null ? opt.getName().trim() : "";
-                if (trimmed.equals(name) || stripped.equals(name) || trimmed.equals(opt.getCode().trim())) {
+                if (trimmed.equals(name) || stripped.equals(name.replaceFirst("市$", "")) || trimmed.equals(opt.getCode().trim())) {
                     String code = opt.getCode().trim();
                     if (!"0".equals(code)) return List.of(code);
                 }

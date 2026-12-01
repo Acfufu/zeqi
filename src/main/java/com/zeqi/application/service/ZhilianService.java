@@ -10,6 +10,7 @@ import com.zeqi.application.mapper.ZhilianJobDataMapper;
 import com.zeqi.application.mapper.ZhilianOptionMapper;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.service.JobChangeLogService;
+import com.zeqi.application.util.JobLabels;
 import com.zeqi.worker.zhilian.ZhilianConfig;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
@@ -43,6 +44,10 @@ public class ZhilianService {
             boolean salaryChanged,
             String previousSalary
     ) {}
+
+    public static boolean isMaskedSalary(String salary) {
+        return salary != null && (salary.contains("**") || salary.contains("登录"));
+    }
 
     /** 获取第一条配置（通常只有一条） */
     public ZhilianConfigEntity getFirstConfig() {
@@ -429,6 +434,8 @@ public class ZhilianService {
         if ((jid == null || jid.isEmpty()) && (title == null || title.isEmpty())) {
             return null;
         }
+        String salary = safeTrim(incoming.getSalary());
+        String newSalary = isMaskedSalary(salary) ? null : salary;
         LocalDateTime now = LocalDateTime.now();
 
         ZhilianJobDataEntity existing = null;
@@ -444,6 +451,7 @@ public class ZhilianService {
             incoming.setJobId(jid);
             incoming.setJobTitle(title);
             incoming.setCompanyName(company);
+            incoming.setSalary(newSalary);
             incoming.setFirstSeenAt(now);
             incoming.setLastSeenAt(now);
             incoming.setSeenCount(1);
@@ -474,7 +482,6 @@ public class ZhilianService {
         }
 
         String oldSalary = safeTrim(existing.getSalary());
-        String newSalary = safeTrim(incoming.getSalary());
         boolean salaryChanged = newSalary != null && !newSalary.isEmpty()
                 && oldSalary != null && !oldSalary.isEmpty()
                 && !oldSalary.equalsIgnoreCase(newSalary);
@@ -519,8 +526,8 @@ public class ZhilianService {
             update.setHrActiveStatus(incoming.getHrActiveStatus().trim());
             update.setHrStatusObservedAt(now);
         }
-        if (nonBlank(incoming.getJobLabels()) && (!nonBlank(existing.getJobLabels()) || incoming.getJobLabels().length() > existing.getJobLabels().length())) {
-            update.setJobLabels(incoming.getJobLabels().trim());
+        if (nonBlank(incoming.getJobLabels())) {
+            update.setJobLabels(JobLabels.mergeJson(existing.getJobLabels(), incoming.getJobLabels()));
         }
         if (nonBlank(incoming.getJobDescription()) && (!nonBlank(existing.getJobDescription()) || incoming.getJobDescription().length() > existing.getJobDescription().length())) {
             update.setJobDescription(incoming.getJobDescription().trim());
@@ -539,6 +546,10 @@ public class ZhilianService {
             if (existing.getDeliveredAt() == null) {
                 update.setDeliveredAtUnknown(1);
             }
+        }
+        if (nonBlank(incoming.getRecruitmentStatus()) && !"CLOSED_CONFIRMED".equalsIgnoreCase(curObs)
+                && !BossService.isClosedRecruitmentStatus(existing.getRecruitmentStatus())) {
+            update.setRecruitmentStatus(incoming.getRecruitmentStatus().trim());
         }
         // 监控复扫仅刷新观测字段与缺失补全，严禁修改 update_time
         zhilianJobDataMapper.updateById(update);
@@ -570,9 +581,11 @@ public class ZhilianService {
         if (nonBlank(introduce)) upd.setIntroduce(introduce.trim());
         if (nonBlank(hrName)) upd.setHrName(hrName.trim());
         if (nonBlank(hrTitle)) upd.setHrTitle(hrTitle.trim());
-        if (nonBlank(jobLabels)) upd.setJobLabels(jobLabels.trim());
+        if (nonBlank(jobLabels)) {
+            ZhilianJobDataEntity existing = zhilianJobDataMapper.selectById(id);
+            upd.setJobLabels(JobLabels.mergeJson(existing != null ? existing.getJobLabels() : null, jobLabels));
+        }
         upd.setLastDetailFetchedAt(now);
-        upd.setUpdateTime(now);
         zhilianJobDataMapper.updateById(upd);
     }
 
@@ -582,7 +595,6 @@ public class ZhilianService {
         ZhilianJobDataEntity upd = new ZhilianJobDataEntity();
         upd.setId(id);
         upd.setLastDetailFetchedAt(now);
-        upd.setUpdateTime(now);
         zhilianJobDataMapper.updateById(upd);
     }
 

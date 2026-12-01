@@ -285,6 +285,25 @@ const AnalysisContent = memo(function AnalysisContent({
   const platformDesc = getPlatformDescriptor(platform)
   const showJobs = viewMode === "all" || viewMode === "jobs"
   const showCharts = viewMode === "all" || viewMode === "charts"
+  const [hrCapability, setHrCapability] = useState<{ platform: PlatformId; enabled: boolean } | null>(null)
+  const hasHrActiveStatus = hrCapability?.platform === platform
+    ? hrCapability.enabled
+    : platformDesc.hasHrActiveStatus
+
+  useEffect(() => {
+    if (!showJobs) return
+    const controller = new AbortController()
+    fetch(API_BASE + "/api/scoring/platforms", { signal: controller.signal })
+      .then((res) => res.ok ? res.json() : null)
+      .then((data) => {
+        const enabled = data?.byPlatform?.[platform]?.hasHrActiveStatus
+        if (!controller.signal.aborted && typeof enabled === "boolean") {
+          setHrCapability({ platform, enabled })
+        }
+      })
+      .catch(() => {})
+    return () => controller.abort()
+  }, [platform, showJobs])
 
   const [items, setItems] = useState<BossJob[]>([])
   const [total, setTotal] = useState(0)
@@ -329,7 +348,8 @@ const AnalysisContent = memo(function AnalysisContent({
   const appliedIntentSeqRef = useRef<number>(externalGradesIntent?.seq ?? 0)
   const [observationFilter, setObservationFilter] = useState<"DEFAULT" | "ACTIVE_ONLY" | "UNSEEN_ONLY" | "IGNORED_ONLY" | "ALL">(externalGradesIntent?.observationFilter ?? "DEFAULT")
   const [hideVetoed, setHideVetoed] = useState(false)
-  const [activeHrOnly, setActiveHrOnly] = useState(false)
+  const [activeHrFilterRequested, setActiveHrOnly] = useState(false)
+  const activeHrOnly = hasHrActiveStatus && activeHrFilterRequested
   const [freshOnly, setFreshOnly] = useState(false)
   const [changedOnly, setChangedOnly] = useState(false)
   const [trackerFilter, setTrackerFilter] = useState<"" | "TRACKED" | "INTERVIEW" | "OFFER">("")
@@ -1937,7 +1957,7 @@ const AnalysisContent = memo(function AnalysisContent({
                       {trackerFilter === "OFFER" ? "✓ " : ""}Offer ({offerCount})
                     </button>
                   )}
-                  {platformDesc.hasHrActiveStatus && (
+                  {hasHrActiveStatus && (
                     <button
                       type="button"
                       onClick={() => setActiveHrOnly((v) => !v)}

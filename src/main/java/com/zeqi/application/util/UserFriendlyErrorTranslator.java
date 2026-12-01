@@ -38,12 +38,20 @@ public final class UserFriendlyErrorTranslator {
         return isBrowserClosureMessage(collectMessagesLower(throwable));
     }
 
+    public static boolean isBrowserFatalError(Throwable throwable) {
+        String message = collectMessagesLower(throwable);
+        return isBrowserClosureMessage(message) || isBrowserCrashMessage(message);
+    }
+
+    private static boolean isBrowserCrashMessage(String message) {
+        return BROWSER_CRASH_PATTERN.matcher(message).find() || NONZERO_BROWSER_EXIT.matcher(message).find();
+    }
+
     private static boolean isBrowserClosureMessage(String combined) {
-        if (BROWSER_CRASH_PATTERN.matcher(combined).find()
+        if (isBrowserCrashMessage(combined)
                 || combined.contains("failed to launch")
                 || combined.contains("executable doesn't exist")
-                || combined.contains("exit code")
-                || NONZERO_BROWSER_EXIT.matcher(combined).find()) {
+                || combined.contains("exit code")) {
             return false;
         }
         return combined.contains("targetclosederror")
@@ -83,7 +91,7 @@ public final class UserFriendlyErrorTranslator {
         if (isBrowserClosureMessage(combinedLower)) {
             return "采集浏览器窗口已关闭，当前操作已中断；如需继续请重新点击启动。";
         }
-        if (BROWSER_CRASH_PATTERN.matcher(combinedLower).find()) {
+        if (isBrowserCrashMessage(combinedLower)) {
             return "采集浏览器异常崩溃，请稍后重试。";
         }
 

@@ -7,9 +7,12 @@ import com.baomidou.mybatisplus.core.config.GlobalConfig;
 import com.baomidou.mybatisplus.core.toolkit.GlobalConfigUtils;
 import com.zeqi.application.entity.Job51Entity;
 import com.zeqi.application.mapper.Job51Mapper;
+import com.zeqi.application.mapper.Job51OptionMapper;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.platform.Job51PlatformJobAdapter;
+import com.zeqi.application.scoring.service.BossRecommendationService;
 import com.zeqi.application.scoring.service.JobChangeLogService;
+import com.zeqi.application.scoring.service.MarketInsightService;
 import com.zeqi.application.scoring.service.PreScreenScoringService;
 import com.zeqi.application.scoring.service.ScoringSchemaInitializer;
 import com.zeqi.application.service.Job51Service;
@@ -28,6 +31,7 @@ import java.nio.file.Path;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -56,6 +60,7 @@ class Job51WorkbenchP5B3Test {
         globalConfig.setDbConfig(dbConfig);
         GlobalConfigUtils.setGlobalConfig(configuration, globalConfig);
         configuration.addMapper(Job51Mapper.class);
+        configuration.addMapper(Job51OptionMapper.class);
         sql = new SqlSessionTemplate(new MybatisSqlSessionFactoryBuilder().build(configuration));
         jdbc = new JdbcTemplate(dataSource);
         service().ensureJob51DataTable();
@@ -342,6 +347,26 @@ class Job51WorkbenchP5B3Test {
         String originalUpdateTime = saved.getUpdateTime();
         assertNotNull(originalUpdateTime);
 
+        var scoringJob = Job51PlatformJobAdapter.toCanonical(saved).toScoringView();
+        LocalDateTime now = saved.getHrStatusObservedAt().plusMinutes(1);
+        var profile = ScoringModels.PreferenceProfileDto.builder()
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .hardVetoRules(ScoringModels.HardVetoRules.builder().build())
+                .build();
+        var eval = new PreScreenScoringService(null, null).evaluateSingleJob(
+                ScoringModels.PLATFORM_JOB51, scoringJob, profile,
+                Set.of(), Set.of(), Set.of(), null, List.of(), now);
+        var freshness = PreScreenScoringService.parseDimensions(eval.getDimensionScoresJson())
+                .get(ScoringModels.DIM_JOB_FRESHNESS);
+        assertEquals(98.0, freshness.getScore(), 0.01, "当前活跃应计入岗位新鲜度");
+        assertEquals("HOT", BossRecommendationService.evaluateResponseHeat(scoringJob, 1L, now).code());
+        var market = new MarketInsightService(null, null).analyzeJobs(
+                ScoringModels.PLATFORM_JOB51, List.of(scoringJob), null,
+                null, null, null, null, null, null, null, false, 7, false, now,
+                Map.of(), Map.of(), null, null, false);
+        assertEquals(1, market.getKpi().getActiveHrJobCount());
+        assertEquals(4, JobChangeLogService.hrHeatRank("5分钟前活跃"));
+
         // 复扫命中老岗位绝不能篡改 update_time
         Job51Entity rescan = new Job51Entity();
         rescan.setJobId(171234567L);
@@ -354,11 +379,27 @@ class Job51WorkbenchP5B3Test {
         assertEquals(originalUpdateTime, afterRescan.getUpdateTime(), "51job 复扫绝不能篡改 update_time");
     }
 
+    @Test
+    void cityOptionsDoNotDuplicateExistingNanningAlias() {
+        Job51Service svc = service();
+        svc.ensureJob51OptionTableAndData();
+        jdbc.update("UPDATE job51_option SET name = '南宁市' WHERE type = 'jobArea' AND code = '140200'");
+
+        svc.ensureJob51CityOptions();
+
+        assertEquals(1, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM job51_option WHERE type = 'jobArea' AND code = '140200'", Integer.class));
+        assertEquals("140200", svc.normalizeOptionCode("jobArea", "南宁市"));
+
+        jdbc.update("INSERT INTO job51_option (type, name, code) VALUES ('jobArea', '南宁', '140200')");
+        assertEquals("140200", svc.normalizeOptionCode("jobArea", "140200"));
+    }
+
     private void migrate() {
         new ScoringSchemaInitializer(dataSource).ensureSchema();
     }
 
     private Job51Service service() {
-        return new Job51Service(null, null, sql.getMapper(Job51Mapper.class), dataSource);
+        return new Job51Service(null, sql.getMapper(Job51OptionMapper.class), sql.getMapper(Job51Mapper.class), dataSource);
     }
 }

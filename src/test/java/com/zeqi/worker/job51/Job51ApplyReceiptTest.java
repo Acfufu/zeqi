@@ -2,12 +2,18 @@ package com.zeqi.worker.job51;
 
 import com.zeqi.application.entity.Job51Entity;
 import com.zeqi.application.service.Job51Service;
+import com.zeqi.worker.utils.PlaywrightUtil;
 import com.microsoft.playwright.ElementHandle;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
+import com.microsoft.playwright.Response;
+import com.microsoft.playwright.TimeoutError;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentMatchers;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -36,6 +42,64 @@ class Job51ApplyReceiptTest {
         when(loc.textContent()).thenReturn(text);
         when(loc.getAttribute("class")).thenReturn(cssClass);
         return loc;
+    }
+
+    @Test
+    void ignoresHiddenPreferredCardFamilyWhenLegacyCardsAreVisible() {
+        Page page = mock(Page.class);
+        Locator hidden = mock(Locator.class);
+        Locator empty = emptyLocator();
+        Locator legacy = visibleLocator("测试岗位", "e");
+        when(legacy.getAttribute("data-jobid")).thenReturn("702");
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.locator("div.joblist-item")).thenReturn(hidden);
+        when(page.locator("div.j_joblist > div.e:visible")).thenReturn(legacy);
+
+        Job51 worker = new Job51(mock(Job51Service.class));
+        worker.setPage(page);
+        assertSame(legacy, worker.resolveCardLocator());
+    }
+
+    @Test
+    void requiresEvidenceThatTheRequestedPageActuallyLoaded() {
+        assertFalse(Job51.isConfirmedPageChange(2, 1, 101L, 101L, false));
+        assertFalse(Job51.isConfirmedPageChange(2, 2, 101L, 101L, false));
+        assertFalse(Job51.isConfirmedPageChange(2, 3, 101L, 301L, true));
+        assertTrue(Job51.isConfirmedPageChange(2, 2, 101L, 201L, false));
+        assertTrue(Job51.isConfirmedPageChange(2, null, 101L, 201L, false));
+        assertTrue(Job51.isConfirmedPageChange(2, 2, 101L, 101L, true));
+    }
+
+    @Test
+    void retriesClickTimeoutAndAcceptsMissingApiResponseAfterCardsChange() {
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        Locator jumpInput = visibleLocator("", "");
+        Locator card = visibleLocator("测试岗位", "joblist-item");
+        when(page.url()).thenReturn("https://we.51job.com/pc/search");
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.locator("#jump_page")).thenReturn(jumpInput);
+        when(page.locator("div.joblist-item:visible")).thenReturn(card);
+        when(card.getAttribute("data-jobid")).thenReturn("101");
+        doThrow(new TimeoutError("click timed out")).doNothing().when(jumpInput).click();
+        doAnswer(inv -> {
+            when(card.getAttribute("data-jobid")).thenReturn("201");
+            return null;
+        }).when(jumpInput).press("Enter");
+        when(page.waitForResponse(ArgumentMatchers.<Predicate<Response>>any(),
+                any(Page.WaitForResponseOptions.class), any(Runnable.class)))
+                .thenAnswer(inv -> {
+                    inv.getArgument(2, Runnable.class).run();
+                    throw new TimeoutError("response timed out");
+                });
+
+        Job51 worker = new Job51(mock(Job51Service.class));
+        worker.setPage(page);
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            assertTrue(Boolean.TRUE.equals(ReflectionTestUtils.invokeMethod(worker, "jumpToPage", 2)));
+        }
+        verify(jumpInput, times(2)).click();
+        verify(jumpInput).press("Enter");
     }
 
     @Test
