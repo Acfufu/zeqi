@@ -702,21 +702,33 @@ public class AiAdvisorService {
                         .or(pre -> pre.eq("eval_stage", ScoringModels.STAGE_PRE_SCREEN).in("grade", "S", "A")));
 
         Set<String> favored = new HashSet<>();
+        Set<String> aiEvaluatedTrackKeys = new HashSet<>();
+        List<JobEvaluationEntity> preScreenCandidates = new ArrayList<>();
         for (JobEvaluationEntity evaluation : evaluationMapper.selectList(query)) {
             String jobKey = evaluation.getJobKey();
-            if (trackOrDefault(evaluation.getTrackId(), defaultTrackId) == selectedTrackId
-                    || !poolKeys.contains(jobKey) || favored.contains(jobKey)) continue;
+            long evalTrackId = trackOrDefault(evaluation.getTrackId(), defaultTrackId);
+            if (evalTrackId == selectedTrackId || !poolKeys.contains(jobKey)) continue;
             if (ScoringModels.STAGE_PRE_SCREEN.equals(evaluation.getEvalStage())) {
-                favored.add(jobKey);
+                if (!Integer.valueOf(1).equals(evaluation.getVetoTriggered())) {
+                    preScreenCandidates.add(evaluation);
+                }
                 continue;
             }
 
+            aiEvaluatedTrackKeys.add(jobKey + "#" + evalTrackId);
+            if (favored.contains(jobKey)) continue;
             AiSignalsDto signals = AiDeepAnalysisService.parseSignals(evaluation.getSignalsJson());
             // 高危证据会将 GO 调整为 VERIFY，这两种结论都应保留。
             String verdict = AiDeepAnalysisService.resolveActionVerdict(
                     signals != null ? signals.getActionVerdict() : null, evaluation.getTotalScore(),
                     Integer.valueOf(1).equals(evaluation.getVetoTriggered()), false);
             if (!Phase3Models.VERDICT_SKIP.equals(verdict)) favored.add(jobKey);
+        }
+        for (JobEvaluationEntity pre : preScreenCandidates) {
+            String jobKey = pre.getJobKey();
+            long evalTrackId = trackOrDefault(pre.getTrackId(), defaultTrackId);
+            if (favored.contains(jobKey) || aiEvaluatedTrackKeys.contains(jobKey + "#" + evalTrackId)) continue;
+            favored.add(jobKey);
         }
         return favored;
     }

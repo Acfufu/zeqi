@@ -129,7 +129,10 @@ export function ConfirmDialog({
   const resolvedConfirmLabel = confirmLabel ?? (isNoticeOnly ? '知道了' : '确认')
   const toneStyle = TONE_STYLES[tone]
   const dialogOptions = useRef({ isNoticeOnly, loading, onClose, tone })
-  dialogOptions.current = { isNoticeOnly, loading, onClose, tone }
+
+  useLayoutEffect(() => {
+    dialogOptions.current = { isNoticeOnly, loading, onClose, tone }
+  }, [isNoticeOnly, loading, onClose, tone])
 
   useLayoutEffect(() => {
     const dialog = dialogRef.current

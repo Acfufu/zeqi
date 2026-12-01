@@ -1532,6 +1532,8 @@ class AiDeepAnalysisPhase3Test {
         }
         insertAdvisorEvaluation(h.evaluationMapper, aiFavored, 2L, ScoringModels.STAGE_AI_DEEP, "B", "GO", false);
         insertAdvisorEvaluation(h.evaluationMapper, ruleFavored, 2L, ScoringModels.STAGE_PRE_SCREEN, "A", null, false);
+        // 方向 B 的旧高分初筛（S）若已被方向 B 的 AI 研判否决/打成 SKIP，不得误判为其他方向潜力岗
+        insertAdvisorEvaluation(h.evaluationMapper, skip, 2L, ScoringModels.STAGE_PRE_SCREEN, "S", null, false);
         insertAdvisorEvaluation(h.evaluationMapper, skip, 2L, ScoringModels.STAGE_AI_DEEP, "D", "GO", true);
         insertAdvisorEvaluation(h.evaluationMapper, skip, 1L, ScoringModels.STAGE_PRE_SCREEN, "S", null, false);
 
