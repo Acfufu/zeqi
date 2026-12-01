@@ -740,12 +740,19 @@ public class Liepin {
                 entity.setHrTitle(readText(recruiter.path("recruiterTitle")));
                 entity.setHrImId(readText(recruiter.path("imId")));
                 String activeText = firstNonBlank(
+                        readText(recruiter.path("imShowText")),
                         readText(recruiter.path("activeText")),
                         readText(recruiter.path("activeStatus")),
                         readText(recruiter.path("recruiterActiveText"))
                 );
+                if (activeText == null && recruiter.path("imStatus").asBoolean(false)) {
+                    activeText = "在线";
+                }
                 if (activeText != null) {
                     entity.setHrActiveStatus(activeText);
+                }
+                if (recruiter.path("chatted").asBoolean(false)) {
+                    entity.setDeliveryStatus("已投递");
                 }
 
                 results.add(entity);
@@ -811,7 +818,7 @@ public class Liepin {
                         ? Integer.MAX_VALUE
                         : Math.max(0, maxScanForKeyword - scannedForKeyword);
                 int processed = collectCurrentPage(cleanKeyword, remainingBudget, effectiveAutoDeliver);
-                if (processed < 0 || hitSecurityVerify || stoppedByUser) {
+                if (processed <= 0 || hitSecurityVerify || stoppedByUser) {
                     break;
                 }
                 scannedForKeyword += processed;
@@ -1144,6 +1151,11 @@ public class Liepin {
             if (job.getJobId() == null || isBlank(link)) continue;
 
             if (!liepinService.reserveDetailAttempt(dailyCap)) break;
+            if (detailClickedCount > 0) {
+                // 详情页补抓保留拟人间隔（2.5~4.0s），避免连续高频新开标签页触发猎聘滑块验证
+                PlaywrightUtil.sleepMs(2500L + java.util.concurrent.ThreadLocalRandom.current().nextInt(1500));
+                if (shouldStop() || hitSecurityVerify) break;
+            }
             detailClickedCount++;
             boolean updated = false;
             Page detailPage = null;
@@ -1152,7 +1164,13 @@ public class Liepin {
                 detailPage.navigate(link, new Page.NavigateOptions()
                         .setTimeout(20_000)
                         .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-                PlaywrightUtil.sleep(2);
+                try {
+                    detailPage.waitForSelector(
+                            "dd[data-selector='job-intro-content'], .job-intro-container dd, section.job-intro-container",
+                            new Page.WaitForSelectorOptions().setTimeout(5_000));
+                } catch (Exception ignored) {
+                    PlaywrightUtil.sleep(1);
+                }
 
                 if (isSecurityOrLoginPage(detailPage)) {
                     log.warn("猎聘详情页触发验证/登录重定向，停止本轮详情补抓与自动沟通");
@@ -1161,11 +1179,16 @@ public class Liepin {
                 }
 
                 updated = enrichDetailFromCurrentPage(detailPage, job.getJobId());
+                if (!updated) {
+                    log.warn("猎聘详情页已打开但未提取到有效 JD/简介 (jobId={}, url={})", job.getJobId(), safeUrl(detailPage));
+                }
             } catch (Exception e) {
-                log.debug("补抓猎聘岗位详情失败 (jobId={}): {}", job.getJobId(), e.getMessage());
+                log.warn("补抓猎聘岗位详情失败 (jobId={}): {}", job.getJobId(), e.getMessage());
             } finally {
                 if (!updated && !hitSecurityVerify) {
-                    try { liepinService.touchDetailAttempted(job.getJobId()); } catch (Exception ignored) {}
+                    try { liepinService.touchDetailAttempted(job.getJobId()); } catch (Exception ex) {
+                        log.warn("标记猎聘详情补抓尝试时间失败 (jobId={}): {}", job.getJobId(), ex.getMessage());
+                    }
                 }
                 if (detailPage != null) {
                     try { detailPage.close(); } catch (Exception ignored) {}
@@ -1187,17 +1210,59 @@ public class Liepin {
                 "[class*='company-address']",
                 "[class*='work-addr']",
                 "section.company-info-container [class*='address']",
-                ".job-apply-container-desc");
-        String introduce = extractFirstText(detailPage,
+                "section.company-info-container [class*='location']");
+        String introduce = cleanCompanyIntroduce(extractFirstText(detailPage,
                 "section.company-intro-container .inner-box",
                 "[class*='company-intro'] [class*='desc']",
-                ".company-introduction");
+                ".company-introduction",
+                "section.company-intro-container"));
+        String welfareLabelsJson = extractWelfareLabelsJson(detailPage);
 
-        if (isBlank(jd) && isBlank(address) && isBlank(introduce)) {
+        if (isBlank(jd) && isBlank(address) && isBlank(introduce) && isBlank(welfareLabelsJson)) {
             return false;
         }
-        liepinService.updateDetailFields(jobId, jd, address, introduce, null);
+        liepinService.updateDetailFields(jobId, jd, address, introduce, welfareLabelsJson);
         return true;
+    }
+
+    public static String cleanCompanyIntroduce(String raw) {
+        if (isBlank(raw)) return null;
+        String cleaned = raw.trim()
+                .replaceFirst("^公司简介\\s*", "")
+                .replaceFirst("\\s*(查看全部|收起)\\s*$", "")
+                .trim();
+        return cleaned.isEmpty() ? null : cleaned;
+    }
+
+    private String extractWelfareLabelsJson(Page detailPage) {
+        LinkedHashSet<String> tags = new LinkedHashSet<>();
+        try {
+            Locator items = detailPage.locator("section.job-apply-container-desc span, section.job-apply-container-desc li, .job-apply-container-desc span");
+            int count = Math.min(items.count(), 20);
+            for (int i = 0; i < count; i++) {
+                String t = items.nth(i).textContent();
+                if (!isBlank(t) && t.trim().length() <= 20) {
+                    tags.add(t.trim());
+                }
+            }
+            if (tags.isEmpty()) {
+                String raw = extractFirstText(detailPage, "section.job-apply-container-desc", ".job-apply-container-desc");
+                if (!isBlank(raw)) {
+                    for (String part : raw.split("[\\s,，、/|]+")) {
+                        String trimmed = part.trim();
+                        if (!trimmed.isEmpty() && trimmed.length() <= 20) {
+                            tags.add(trimmed);
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        if (tags.isEmpty()) return null;
+        try {
+            return OBJECT_MAPPER.writeValueAsString(new ArrayList<>(tags));
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     private String extractFirstText(Page targetPage, String... selectors) {

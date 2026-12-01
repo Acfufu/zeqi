@@ -866,9 +866,17 @@ public class JobTrackService {
         List<String> kws = resolveTrackKeywords(track, profile);
         copy.setKeywords(!kws.isEmpty() ? kws : base.getKeywords());
 
-        // 城市编码（按 liepin_option 映射为真实城市码；“全国/不限”映射为 ""）
-        String lpCity = resolveLiepinCityCode(profile != null ? profile.getHomeCity() : null);
-        copy.setCityCode(lpCity != null ? lpCity : base.getCityCode());
+        // 城市编码（按 liepin_option 映射为真实城市码；“全国/不限”映射为 ""；若显式配置了城市但字典未命中则退回全国并告警，绝不静默误采默认“上海”）
+        String rawLpCity = profile != null ? profile.getHomeCity() : null;
+        String lpCity = resolveLiepinCityCode(rawLpCity);
+        if (lpCity != null) {
+            copy.setCityCode(lpCity);
+        } else if (rawLpCity != null && !rawLpCity.isBlank()) {
+            log.warn("猎聘城市字典未命中「{}」，运行时将按全国搜索以避免误采平台默认城市", rawLpCity.trim());
+            copy.setCityCode("");
+        } else {
+            copy.setCityCode(base.getCityCode());
+        }
 
         // 薪资码（格式 minK$maxK，例如 15$25）
         String lpSalary = resolveLiepinSalaryCode(profile);
@@ -893,9 +901,17 @@ public class JobTrackService {
         List<String> kws = resolveTrackKeywords(track, profile);
         copy.setKeywords(!kws.isEmpty() ? kws : base.getKeywords());
 
-        // 城市编码（按 zhilian_option 映射为真实城市码；“全国/不限”映射为 "0"）
-        String zlCity = resolveZhilianCityCode(profile != null ? profile.getHomeCity() : null);
-        copy.setCityCode(zlCity != null ? zlCity : base.getCityCode());
+        // 城市编码（按 zhilian_option 映射为真实城市码；“全国/不限”映射为 "0"；若显式配置了城市但字典未命中则退回全国并告警）
+        String rawZlCity = profile != null ? profile.getHomeCity() : null;
+        String zlCity = resolveZhilianCityCode(rawZlCity);
+        if (zlCity != null) {
+            copy.setCityCode(zlCity);
+        } else if (rawZlCity != null && !rawZlCity.isBlank()) {
+            log.warn("智联城市字典未命中「{}」，运行时将按全国搜索以避免误采平台默认城市", rawZlCity.trim());
+            copy.setCityCode("0");
+        } else {
+            copy.setCityCode(base.getCityCode());
+        }
 
         // 薪资范围（月薪元逗号分隔，例如 15000,25000）
         String zlSalary = resolveZhilianSalaryRange(profile);
@@ -920,9 +936,17 @@ public class JobTrackService {
         List<String> kws = resolveTrackKeywords(track, profile);
         copy.setKeywords(!kws.isEmpty() ? kws : base.getKeywords());
 
-        // 地区编码列表（按 job51_option 映射为真实地区码；“全国/不限”映射为空列表）
-        List<String> j51Areas = resolveJob51AreaCodes(profile != null ? profile.getHomeCity() : null);
-        copy.setJobArea(j51Areas != null ? j51Areas : base.getJobArea());
+        // 地区编码列表（按 job51_option 映射为真实地区码；“全国/不限”映射为空列表；若显式配置了城市但字典未命中则退回全国并告警）
+        String rawJ51City = profile != null ? profile.getHomeCity() : null;
+        List<String> j51Areas = resolveJob51AreaCodes(rawJ51City);
+        if (j51Areas != null) {
+            copy.setJobArea(j51Areas);
+        } else if (rawJ51City != null && !rawJ51City.isBlank()) {
+            log.warn("51job 地区字典未命中「{}」，运行时将按全国搜索以避免误采平台默认城市", rawJ51City.trim());
+            copy.setJobArea(Collections.emptyList());
+        } else {
+            copy.setJobArea(base.getJobArea());
+        }
 
         // 薪资档位编码列表（按期望区间重叠筛选最多 5 档编码）
         List<String> j51Salaries = resolveJob51SalaryCodes(profile);

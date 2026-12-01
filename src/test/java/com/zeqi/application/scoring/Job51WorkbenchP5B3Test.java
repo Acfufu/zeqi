@@ -1,7 +1,10 @@
 package com.zeqi.application.scoring;
 
+import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
+import com.baomidou.mybatisplus.core.config.GlobalConfig;
+import com.baomidou.mybatisplus.core.toolkit.GlobalConfigUtils;
 import com.zeqi.application.entity.Job51Entity;
 import com.zeqi.application.mapper.Job51Mapper;
 import com.zeqi.application.scoring.dto.ScoringModels;
@@ -47,6 +50,11 @@ class Job51WorkbenchP5B3Test {
         dataSource.setUrl("jdbc:sqlite:" + tempDir.resolve("job51_p5b3.db").toAbsolutePath());
         MybatisConfiguration configuration = new MybatisConfiguration(
                 new Environment("test", new SpringManagedTransactionFactory(), dataSource));
+        GlobalConfig globalConfig = new GlobalConfig();
+        GlobalConfig.DbConfig dbConfig = new GlobalConfig.DbConfig();
+        dbConfig.setIdType(IdType.AUTO);
+        globalConfig.setDbConfig(dbConfig);
+        GlobalConfigUtils.setGlobalConfig(configuration, globalConfig);
         configuration.addMapper(Job51Mapper.class);
         sql = new SqlSessionTemplate(new MybatisSqlSessionFactoryBuilder().build(configuration));
         jdbc = new JdbcTemplate(dataSource);
@@ -130,6 +138,8 @@ class Job51WorkbenchP5B3Test {
         assertTrue(cap.isSupportsMonitor());
         assertTrue(cap.isSupportsSingleDeliver());
         assertTrue(cap.isSupportsDetailFetch());
+        assertTrue(cap.isHasHrActiveStatus());
+        assertTrue(cap.isHasNativeGeoCoords());
         assertFalse(cap.isSupportsImageResume());
 
         Job51Config cfg = new Job51Config();
@@ -272,6 +282,76 @@ class Job51WorkbenchP5B3Test {
         assertNotNull(updated.getFirstSeenAt());
         assertTrue(updated.getFirstSeenAt().isBefore(LocalDateTime.now().minusDays(25)),
                 "复扫旧岗补齐 first_seen_at 时必须沿用原 create_time，不得重置为今天: " + updated.getFirstSeenAt());
+    }
+
+    @Test
+    void parse2026FieldsPreservesExplicitJobIdUnderAutoIdTypePreservesUpdateTimeAndSeedsNanningArea() {
+        String sampleJson = """
+                {
+                  "status": "1",
+                  "resultbody": {
+                    "job": {
+                      "items": [
+                        {
+                          "jobId": "171234567",
+                          "jobName": "AI视频剪辑与电商运营",
+                          "jobHref": "//jobs.51job.com/nanning-qxq/171234567.html",
+                          "provideSalaryString": "8千-1.2万",
+                          "jobAreaString": "南宁-青秀区",
+                          "jobAreaLevelDetail": {
+                            "cityString": "南宁",
+                            "districtString": "青秀区",
+                            "landMarkString": "万象城"
+                          },
+                          "fullCompanyName": "绿城数智科技有限公司",
+                          "hrActiveStatusGreen": "当前活跃",
+                          "hrIsOnline": true,
+                          "isApply": true,
+                          "jobDescribe": "负责AIGC短视频制作与抖音投流运营",
+                          "jobTags": ["五险一金", "周末双休"]
+                        }
+                      ]
+                    }
+                  }
+                }
+                """;
+        List<Job51Entity> parsed = Job51.parseSearchApiJson(sampleJson);
+        assertEquals(1, parsed.size());
+        Job51Entity job = parsed.get(0);
+        assertEquals(171234567L, job.getJobId());
+        assertEquals("当前活跃", job.getHrActiveStatus());
+        assertEquals("南宁-青秀区-万象城", job.getCompanyAddress());
+        assertEquals("已投递", job.getDeliveryStatus());
+
+        Job51Service svc = service();
+        svc.ensureJob51OptionTableAndData();
+        String nanningCode = jdbc.queryForObject(
+                "SELECT code FROM job51_option WHERE type = 'jobArea' AND name = '南宁'", String.class);
+        assertEquals("140200", nanningCode);
+
+        // 全局 IdType.AUTO 下 SQLite BIGINT PRIMARY KEY 绝不能被 rowid(1) 覆写 jobId
+        var insertRes = svc.upsertObservedJob(job, "ai视频", false);
+        assertTrue(insertRes.isNew());
+        assertEquals(171234567L, insertRes.entity().getJobId());
+        Job51Entity saved = svc.getJob51ById(171234567L);
+        assertNotNull(saved);
+        assertEquals("南宁-青秀区-万象城", saved.getCompanyAddress());
+        assertEquals(1, saved.getDelivered());
+        assertEquals(1, saved.getDeliveredAtUnknown());
+        assertNull(saved.getDeliveredAt());
+        String originalUpdateTime = saved.getUpdateTime();
+        assertNotNull(originalUpdateTime);
+
+        // 复扫命中老岗位绝不能篡改 update_time
+        Job51Entity rescan = new Job51Entity();
+        rescan.setJobId(171234567L);
+        rescan.setJobTitle("AI视频剪辑与电商运营");
+        rescan.setHrActiveStatus("刚刚活跃");
+        svc.upsertObservedJob(rescan, "ai", false);
+        Job51Entity afterRescan = svc.getJob51ById(171234567L);
+        assertEquals(2, afterRescan.getSeenCount());
+        assertEquals("刚刚活跃", afterRescan.getHrActiveStatus());
+        assertEquals(originalUpdateTime, afterRescan.getUpdateTime(), "51job 复扫绝不能篡改 update_time");
     }
 
     private void migrate() {

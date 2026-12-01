@@ -225,7 +225,64 @@ public class Job51Service {
     @PostConstruct
     public void ensureJob51OptionTableAndData() {
         ensureJob51OptionTable();
+        ensureJob51CityOptions();
         ensureJob51DataTable();
+    }
+
+    /**
+     * 启动时幂等补全 51job 官方城市地区编码字典（源自官方 area_array_c.js，共 64 城，绝不覆盖已有记录）。
+     */
+    public void ensureJob51CityOptions() {
+        if (dataSource == null) return;
+        String[][] officialAreas = {
+                {"不限", "0"}, {"北京", "010000"}, {"上海", "020000"}, {"广州", "030200"}, {"深圳", "040000"},
+                {"武汉", "180200"}, {"西安", "200200"}, {"杭州", "080200"}, {"南京", "070200"}, {"成都", "090200"},
+                {"重庆", "060000"}, {"东莞", "030800"}, {"大连", "230300"}, {"沈阳", "230200"}, {"苏州", "070300"},
+                {"昆明", "250200"}, {"长沙", "190200"}, {"合肥", "150200"}, {"宁波", "080300"}, {"郑州", "170200"},
+                {"天津", "050000"}, {"青岛", "120300"}, {"济南", "120200"}, {"哈尔滨", "220200"}, {"长春", "240200"},
+                {"南宁", "140200"}, {"桂林", "140300"}, {"柳州", "140400"},
+                {"福州", "110200"}, {"厦门", "110300"}, {"南昌", "130200"}, {"太原", "210200"}, {"石家庄", "160200"},
+                {"贵阳", "260200"}, {"海口", "100200"}, {"三亚", "100300"}, {"兰州", "270200"}, {"乌鲁木齐", "310200"},
+                {"呼和浩特", "280200"}, {"银川", "290200"}, {"西宁", "320200"}, {"拉萨", "300200"},
+                {"佛山", "030600"}, {"无锡", "070400"}, {"珠海", "030500"}, {"常州", "070500"}, {"温州", "080400"},
+                {"泉州", "110400"}, {"烟台", "120400"}, {"南通", "070900"}, {"徐州", "071100"}, {"惠州", "030300"},
+                {"中山", "030700"}, {"嘉兴", "080700"}, {"绍兴", "080500"}, {"金华", "080600"}, {"洛阳", "170300"},
+                {"保定", "160400"}, {"廊坊", "160300"}, {"唐山", "160500"}, {"芜湖", "150300"},
+                {"香港", "330000"}, {"澳门", "340000"}, {"台湾", "350000"}
+        };
+        try (Connection conn = dataSource.getConnection(); Statement stmt = conn.createStatement()) {
+            Set<String> existingNames = new HashSet<>();
+            try (var rs = stmt.executeQuery("SELECT name FROM job51_option WHERE type = 'jobArea'")) {
+                while (rs.next()) {
+                    String n = rs.getString(1);
+                    if (n != null && !n.isBlank()) existingNames.add(n.trim());
+                }
+            }
+            int added = 0;
+            String nowStr = LocalDateTime.now().toString();
+            try (var ps = conn.prepareStatement(
+                    "INSERT INTO job51_option (type, name, code, sort_order, created_at, updated_at) VALUES ('jobArea', ?, ?, ?, ?, ?)")) {
+                for (int i = 0; i < officialAreas.length; i++) {
+                    String name = officialAreas[i][0];
+                    String code = officialAreas[i][1];
+                    if (existingNames.contains(name)) continue;
+                    ps.setString(1, name);
+                    ps.setString(2, code);
+                    ps.setInt(3, i + 1);
+                    ps.setString(4, nowStr);
+                    ps.setString(5, nowStr);
+                    ps.addBatch();
+                    existingNames.add(name);
+                    added++;
+                }
+                if (added > 0) {
+                    ps.executeBatch();
+                    log.info("已幂等补全 51job 地区字典 {} 条（现覆盖主要省会与二三线城市）", added);
+                }
+            }
+        } catch (Exception e) {
+            log.debug("补全 51job 地区字典跳过: {}", e.getMessage());
+        }
     }
 
     private void ensureJob51OptionTable() {
@@ -412,6 +469,7 @@ public class Job51Service {
         Job51Entity existing = job51Mapper.selectById(incoming.getJobId());
 
         if (existing == null) {
+            Long originalJobId = incoming.getJobId();
             incoming.setFirstSeenAt(now);
             incoming.setLastSeenAt(now);
             incoming.setSeenCount(1);
@@ -419,6 +477,15 @@ public class Job51Service {
             incoming.setUserIgnored(0);
             incoming.setUserArchived(0);
             incoming.setIsBaseline(markBaseline ? 1 : 0);
+            if (nonBlank(incoming.getHrActiveStatus()) && incoming.getHrStatusObservedAt() == null) {
+                incoming.setHrStatusObservedAt(now);
+            }
+            if ("已投递".equals(incoming.getDeliveryStatus())) {
+                incoming.setDelivered(1);
+                if (incoming.getDeliveredAt() == null) {
+                    incoming.setDeliveredAtUnknown(1);
+                }
+            }
             if (incoming.getDelivered() == null) incoming.setDelivered(0);
             if (incoming.getDeliveryStatus() == null || incoming.getDeliveryStatus().isBlank()) {
                 incoming.setDeliveryStatus(Integer.valueOf(1).equals(incoming.getDelivered()) ? "已投递" : "未投递");
@@ -432,6 +499,7 @@ public class Job51Service {
             }
             incoming.setUpdateTime(nowIso);
             job51Mapper.insert(incoming);
+            incoming.setJobId(originalJobId);
             return new UpsertObservationResult(incoming, true, false);
         }
 
@@ -489,10 +557,22 @@ public class Job51Service {
                 && (!nonBlank(existing.getJobLabels()) || incoming.getJobLabels().length() > existing.getJobLabels().length())) {
             update.setJobLabels(incoming.getJobLabels().trim());
         }
+        if (nonBlank(incoming.getCompanyAddress()) && !nonBlank(existing.getCompanyAddress())) {
+            update.setCompanyAddress(incoming.getCompanyAddress().trim());
+        }
         if (nonBlank(incoming.getJobDescription()) && !nonBlank(existing.getJobDescription())) {
             update.setJobDescription(incoming.getJobDescription().trim());
         }
-        update.setUpdateTime(nowIso);
+        if ("已投递".equals(incoming.getDeliveryStatus())
+                && !"已投递".equals(existing.getDeliveryStatus())
+                && !Integer.valueOf(1).equals(existing.getDelivered())) {
+            update.setDelivered(1);
+            update.setDeliveryStatus("已投递");
+            if (existing.getDeliveredAt() == null) {
+                update.setDeliveredAtUnknown(1);
+            }
+        }
+        // 监控复扫仅刷新观测字段与缺失补全，严禁修改 update_time
         job51Mapper.updateById(update);
 
         Job51Entity refreshed = job51Mapper.selectById(existing.getJobId());
@@ -511,6 +591,9 @@ public class Job51Service {
         return new UpsertObservationResult(effectiveAfter, false, anyChanged);
     }
 
+    private static final com.fasterxml.jackson.databind.ObjectMapper LABEL_MAPPER =
+            new com.fasterxml.jackson.databind.ObjectMapper();
+
     public void updateDetailFields(
             Long jobId,
             String jobDescription,
@@ -520,14 +603,18 @@ public class Job51Service {
     ) {
         if (jobId == null || job51Mapper == null) return;
         LocalDateTime now = LocalDateTime.now();
+        Job51Entity existing = job51Mapper.selectById(jobId);
         Job51Entity upd = new Job51Entity();
         upd.setJobId(jobId);
         if (nonBlank(jobDescription)) upd.setJobDescription(jobDescription.trim());
         if (nonBlank(companyAddress)) upd.setCompanyAddress(companyAddress.trim());
         if (nonBlank(introduce)) upd.setIntroduce(introduce.trim());
-        if (nonBlank(jobLabels)) upd.setJobLabels(jobLabels.trim());
+        if (nonBlank(jobLabels)) {
+            String merged = mergeLabelsJson(existing != null ? existing.getJobLabels() : null, jobLabels);
+            if (nonBlank(merged)) upd.setJobLabels(merged);
+        }
         upd.setLastDetailFetchedAt(now);
-        upd.setUpdateTime(now.toString());
+        // 详情补抓仅更新内容与观测时间，不修改 update_time
         job51Mapper.updateById(upd);
     }
 
@@ -537,8 +624,23 @@ public class Job51Service {
         Job51Entity upd = new Job51Entity();
         upd.setJobId(jobId);
         upd.setLastDetailFetchedAt(now);
-        upd.setUpdateTime(now.toString());
         job51Mapper.updateById(upd);
+    }
+
+    private static String mergeLabelsJson(String existingRaw, String incomingRaw) {
+        LinkedHashSet<String> merged = new LinkedHashSet<>();
+        if (nonBlank(existingRaw)) {
+            merged.addAll(com.zeqi.application.scoring.service.PreScreenScoringService.parseStringList(existingRaw));
+        }
+        if (nonBlank(incomingRaw)) {
+            merged.addAll(com.zeqi.application.scoring.service.PreScreenScoringService.parseStringList(incomingRaw));
+        }
+        if (merged.isEmpty()) return null;
+        try {
+            return LABEL_MAPPER.writeValueAsString(new ArrayList<>(merged));
+        } catch (Exception ignored) {
+            return incomingRaw.trim();
+        }
     }
 
     private static String mergeSearchKeywords(String existing, String keyword) {

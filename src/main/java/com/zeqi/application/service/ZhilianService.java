@@ -455,8 +455,17 @@ public class ZhilianService {
                 incoming.setSearchKeywords(mergeSearchKeywords(null, sourceKeyword));
             }
             // 注意：列表摘要入库不写入 last_detail_fetched_at，避免列表 JSON 摘要误占「每日详情页点击额度」
+            if (nonBlank(incoming.getHrActiveStatus()) && incoming.getHrStatusObservedAt() == null) {
+                incoming.setHrStatusObservedAt(now);
+            }
+            if (incoming.getLongitude() != null && incoming.getLatitude() != null && !nonBlank(incoming.getGeoSource())) {
+                incoming.setGeoSource("NATIVE");
+            }
             if (incoming.getDeliveryStatus() == null || incoming.getDeliveryStatus().isBlank()) {
                 incoming.setDeliveryStatus("未投递");
+            } else if ("已投递".equals(incoming.getDeliveryStatus()) && incoming.getDeliveredAt() == null) {
+                // 列表接口识别到的历史已投递状态：仅同步状态并标 delivered_at_unknown=1，不写入今日 delivered_at
+                incoming.setDeliveredAtUnknown(1);
             }
             incoming.setCreateTime(now);
             incoming.setUpdateTime(now);
@@ -519,7 +528,19 @@ public class ZhilianService {
         if (nonBlank(incoming.getBusinessDistrict()) && !nonBlank(existing.getBusinessDistrict())) {
             update.setBusinessDistrict(incoming.getBusinessDistrict().trim());
         }
-        update.setUpdateTime(now);
+        if (incoming.getLongitude() != null && incoming.getLatitude() != null
+                && (existing.getLongitude() == null || existing.getLatitude() == null)) {
+            update.setLongitude(incoming.getLongitude());
+            update.setLatitude(incoming.getLatitude());
+            update.setGeoSource(nonBlank(incoming.getGeoSource()) ? incoming.getGeoSource().trim() : "NATIVE");
+        }
+        if ("已投递".equals(incoming.getDeliveryStatus()) && !"已投递".equals(existing.getDeliveryStatus())) {
+            update.setDeliveryStatus("已投递");
+            if (existing.getDeliveredAt() == null) {
+                update.setDeliveredAtUnknown(1);
+            }
+        }
+        // 监控复扫仅刷新观测字段与缺失补全，严禁修改 update_time
         zhilianJobDataMapper.updateById(update);
 
         ZhilianJobDataEntity refreshed = zhilianJobDataMapper.selectById(existing.getId());

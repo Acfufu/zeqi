@@ -92,6 +92,71 @@ public class LiepinService {
         } catch (Exception e) {
             log.warn("创建 liepin_data 表失败: {}", e.getMessage());
         }
+        ensureLiepinCityOptions();
+    }
+
+    /**
+     * 启动时幂等补全猎聘官方城市编码字典（覆盖直辖市、全部省会及重点二三线城市，共 64 城，绝不覆盖已有记录）。
+     */
+    public void ensureLiepinCityOptions() {
+        if (dataSource == null) return;
+        String[][] officialCities = {
+                {"全国", "410"}, {"北京", "010"}, {"上海", "020"}, {"天津", "030"}, {"重庆", "040"},
+                {"广州", "050020"}, {"深圳", "050090"}, {"苏州", "060080"}, {"南京", "060020"}, {"杭州", "070020"},
+                {"大连", "210040"}, {"成都", "280020"}, {"武汉", "170020"}, {"西安", "270020"},
+                {"南宁", "110020"}, {"桂林", "110040"}, {"柳州", "110050"},
+                {"长沙", "180020"}, {"郑州", "150020"}, {"合肥", "080020"}, {"福州", "090020"}, {"厦门", "090040"},
+                {"青岛", "250070"}, {"济南", "250020"}, {"昆明", "310020"}, {"贵阳", "120020"}, {"南昌", "200020"},
+                {"沈阳", "210020"}, {"哈尔滨", "160020"}, {"长春", "190020"}, {"石家庄", "140020"}, {"太原", "260020"},
+                {"海口", "130020"}, {"三亚", "130030"}, {"兰州", "100020"}, {"乌鲁木齐", "300020"}, {"呼和浩特", "220020"},
+                {"银川", "230020"}, {"西宁", "240020"}, {"拉萨", "290020"},
+                {"宁波", "070030"}, {"无锡", "060100"}, {"东莞", "050040"}, {"佛山", "050050"}, {"珠海", "050140"},
+                {"常州", "060040"}, {"温州", "070040"}, {"泉州", "090030"}, {"烟台", "250120"}, {"南通", "060070"},
+                {"徐州", "060110"}, {"惠州", "050060"}, {"中山", "050130"}, {"嘉兴", "070090"}, {"绍兴", "070050"},
+                {"金华", "070060"}, {"洛阳", "150040"}, {"保定", "140030"}, {"廊坊", "140060"}, {"唐山", "140080"},
+                {"芜湖", "080050"}, {"香港", "320"}, {"澳门", "330"}, {"台湾", "340"}
+        };
+        try (Connection conn = dataSource.getConnection(); Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE IF NOT EXISTS liepin_option (" +
+                    " id INTEGER PRIMARY KEY AUTOINCREMENT," +
+                    " type VARCHAR(50)," +
+                    " name VARCHAR(100)," +
+                    " code VARCHAR(100)," +
+                    " created_at DATETIME," +
+                    " updated_at DATETIME," +
+                    " sort_order INTEGER)");
+            Set<String> existingNames = new HashSet<>();
+            try (var rs = stmt.executeQuery("SELECT name FROM liepin_option WHERE type = 'city'")) {
+                while (rs.next()) {
+                    String n = rs.getString(1);
+                    if (n != null && !n.isBlank()) existingNames.add(n.trim());
+                }
+            }
+            int added = 0;
+            String nowStr = LocalDateTime.now().toString();
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO liepin_option (type, name, code, created_at, updated_at, sort_order) VALUES ('city', ?, ?, ?, ?, ?)")) {
+                for (int i = 0; i < officialCities.length; i++) {
+                    String name = officialCities[i][0];
+                    String code = officialCities[i][1];
+                    if (existingNames.contains(name)) continue;
+                    ps.setString(1, name);
+                    ps.setString(2, code);
+                    ps.setString(3, nowStr);
+                    ps.setString(4, nowStr);
+                    ps.setInt(5, i + 1);
+                    ps.addBatch();
+                    existingNames.add(name);
+                    added++;
+                }
+                if (added > 0) {
+                    ps.executeBatch();
+                    log.info("已幂等补全猎聘城市字典 {} 条（现覆盖主要省会与二三线城市）", added);
+                }
+            }
+        } catch (Exception e) {
+            log.debug("补全猎聘城市字典跳过: {}", e.getMessage());
+        }
     }
 
     /**
@@ -221,6 +286,7 @@ public class LiepinService {
         LiepinEntity existing = liepinMapper.selectById(incoming.getJobId());
 
         if (existing == null) {
+            Long originalJobId = incoming.getJobId();
             incoming.setFirstSeenAt(now);
             incoming.setLastSeenAt(now);
             incoming.setSeenCount(1);
@@ -228,6 +294,15 @@ public class LiepinService {
             incoming.setUserIgnored(0);
             incoming.setUserArchived(0);
             incoming.setIsBaseline(markBaseline ? 1 : 0);
+            if (nonBlank(incoming.getHrActiveStatus()) && incoming.getHrStatusObservedAt() == null) {
+                incoming.setHrStatusObservedAt(now);
+            }
+            if ("已投递".equals(incoming.getDeliveryStatus())) {
+                incoming.setDelivered(1);
+                if (incoming.getDeliveredAt() == null) {
+                    incoming.setDeliveredAtUnknown(1);
+                }
+            }
             if (incoming.getDelivered() == null) incoming.setDelivered(0);
             if (incoming.getDeliveryStatus() == null || incoming.getDeliveryStatus().isBlank()) {
                 incoming.setDeliveryStatus(Integer.valueOf(1).equals(incoming.getDelivered()) ? "已投递" : "未投递");
@@ -238,6 +313,7 @@ public class LiepinService {
             incoming.setCreateTime(now);
             incoming.setUpdateTime(now);
             liepinMapper.insert(incoming);
+            incoming.setJobId(originalJobId);
             return new UpsertObservationResult(incoming, true, false);
         }
 
@@ -288,7 +364,16 @@ public class LiepinService {
         if (nonBlank(incoming.getJobLabels()) && (!nonBlank(existing.getJobLabels()) || incoming.getJobLabels().length() > existing.getJobLabels().length())) {
             update.setJobLabels(incoming.getJobLabels().trim());
         }
-        update.setUpdateTime(now);
+        if ("已投递".equals(incoming.getDeliveryStatus())
+                && !"已投递".equals(existing.getDeliveryStatus())
+                && !Integer.valueOf(1).equals(existing.getDelivered())) {
+            update.setDelivered(1);
+            update.setDeliveryStatus("已投递");
+            if (existing.getDeliveredAt() == null) {
+                update.setDeliveredAtUnknown(1);
+            }
+        }
+        // 监控复扫仅刷新观测字段与缺失补全，严禁修改 update_time
         liepinMapper.updateById(update);
 
         LiepinEntity refreshed = liepinMapper.selectById(existing.getJobId());
@@ -307,6 +392,9 @@ public class LiepinService {
         return new UpsertObservationResult(effectiveAfter, false, anyChanged);
     }
 
+    private static final com.fasterxml.jackson.databind.ObjectMapper LABEL_MAPPER =
+            new com.fasterxml.jackson.databind.ObjectMapper();
+
     public void updateDetailFields(
             Long jobId,
             String jobDescription,
@@ -316,14 +404,18 @@ public class LiepinService {
     ) {
         if (jobId == null || liepinMapper == null) return;
         LocalDateTime now = LocalDateTime.now();
+        LiepinEntity existing = liepinMapper.selectById(jobId);
         LiepinEntity upd = new LiepinEntity();
         upd.setJobId(jobId);
         if (nonBlank(jobDescription)) upd.setJobDescription(jobDescription.trim());
         if (nonBlank(companyAddress)) upd.setCompanyAddress(companyAddress.trim());
         if (nonBlank(introduce)) upd.setIntroduce(introduce.trim());
-        if (nonBlank(jobLabels)) upd.setJobLabels(jobLabels.trim());
+        if (nonBlank(jobLabels)) {
+            String merged = mergeLabelsJson(existing != null ? existing.getJobLabels() : null, jobLabels);
+            if (nonBlank(merged)) upd.setJobLabels(merged);
+        }
         upd.setLastDetailFetchedAt(now);
-        upd.setUpdateTime(now);
+        // 详情补抓仅更新内容与观测时间，不修改 update_time
         liepinMapper.updateById(upd);
     }
 
@@ -333,8 +425,23 @@ public class LiepinService {
         LiepinEntity upd = new LiepinEntity();
         upd.setJobId(jobId);
         upd.setLastDetailFetchedAt(now);
-        upd.setUpdateTime(now);
         liepinMapper.updateById(upd);
+    }
+
+    private static String mergeLabelsJson(String existingRaw, String incomingRaw) {
+        LinkedHashSet<String> merged = new LinkedHashSet<>();
+        if (nonBlank(existingRaw)) {
+            merged.addAll(com.zeqi.application.scoring.service.PreScreenScoringService.parseStringList(existingRaw));
+        }
+        if (nonBlank(incomingRaw)) {
+            merged.addAll(com.zeqi.application.scoring.service.PreScreenScoringService.parseStringList(incomingRaw));
+        }
+        if (merged.isEmpty()) return null;
+        try {
+            return LABEL_MAPPER.writeValueAsString(new ArrayList<>(merged));
+        } catch (Exception ignored) {
+            return incomingRaw.trim();
+        }
     }
 
     /**

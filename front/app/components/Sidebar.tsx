@@ -301,6 +301,13 @@ export default function Sidebar({
       indicatorColor: 'bg-[#00BEBD]',
     },
     {
+      code: 'zhilian',
+      href: '/zhilian',
+      label: '智联招聘',
+      activeStyle: 'bg-blue-500/12 text-blue-700 dark:bg-blue-500/18 dark:text-blue-300',
+      indicatorColor: 'bg-blue-600',
+    },
+    {
       code: 'liepin',
       href: '/liepin',
       label: '猎聘',
@@ -313,13 +320,6 @@ export default function Sidebar({
       label: '51job',
       activeStyle: 'bg-rose-500/12 text-rose-700 dark:bg-rose-500/18 dark:text-rose-300',
       indicatorColor: 'bg-rose-500',
-    },
-    {
-      code: 'zhilian',
-      href: '/zhilian',
-      label: '智联招聘',
-      activeStyle: 'bg-blue-500/12 text-blue-700 dark:bg-blue-500/18 dark:text-blue-300',
-      indicatorColor: 'bg-blue-600',
     },
   ]
 

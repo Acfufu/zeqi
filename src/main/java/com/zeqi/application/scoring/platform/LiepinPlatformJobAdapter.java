@@ -32,7 +32,7 @@ public class LiepinPlatformJobAdapter implements PlatformJobAdapter {
             .displayName("猎聘")
             .shortLabel("猎聘")
             .deliveryMode(PlatformCapabilities.DELIVERY_QUICK_CHAT)
-            .hasHrActiveStatus(false)
+            .hasHrActiveStatus(true)
             .hasNativeGeoCoords(false)
             .supportsDetailFetch(true)
             .supportsImageResume(false)

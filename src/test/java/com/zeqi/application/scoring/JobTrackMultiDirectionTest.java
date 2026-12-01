@@ -766,6 +766,11 @@ class JobTrackMultiDirectionTest {
         Job51Config rtJ51 = env.trackService.buildRuntimeJob51Config(baseJ51, track, profile);
         assertEquals(List.of("040000"), rtJ51.getJobArea());
         assertEquals(List.of("08", "09"), rtJ51.getSalary());
+
+        // 5. 猎聘 / 智联 / 51job 在显式配置了未命中字典的城市时退回全国，绝不静默误采平台旧默认城市（如上海）
+        assertEquals("", env.trackService.buildRuntimeLiepinConfig(baseLp, track, unknownCityProf).getCityCode());
+        assertEquals("0", env.trackService.buildRuntimeZhilianConfig(baseZl, track, unknownCityProf).getCityCode());
+        assertEquals(List.of(), env.trackService.buildRuntimeJob51Config(baseJ51, track, unknownCityProf).getJobArea());
     }
 
     @Test

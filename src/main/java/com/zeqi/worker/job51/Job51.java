@@ -140,6 +140,11 @@ public class Job51 {
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
     private static final String BASE_URL = "https://we.51job.com/pc/search?";
     private static final String CARD_SELECTORS = "div.joblist-item, div.j_joblist > div.e, div.sensors_exposure";
+    private static final String[] CARD_SELECTOR_PRIORITY = {
+            "div.joblist-item",
+            "div.j_joblist > div.e",
+            "div.sensors_exposure"
+    };
     private static final Pattern JOB_ID_PARAM_PATTERN = Pattern.compile("[?&]jobId=(\\d+)");
     private static final Pattern JOB_ID_HTML_PATTERN = Pattern.compile("/(\\d+)\\.html");
     private static final String APPLY_SUCCESS_TEXT = "(?<!未)(?<!不)(?<!没有)(?<!未能)(?<!无法)(?:投递成功|申请成功)";
@@ -787,8 +792,23 @@ public class Job51 {
                 e.setHrId(readText(item, "hrUid", "recruiterId"));
                 e.setHrName(readText(item, "hrName", "recruiterName"));
                 e.setHrTitle(readText(item, "hrPosition", "recruiterTitle"));
-                e.setHrActiveStatus(readText(item, "hrActiveStatus", "hrActiveText", "activeStatus"));
+                String hrActive = firstNonBlank(
+                        readText(item, "hrActiveStatusGreen", "hrActiveStatus", "hrActiveText", "activeStatus"),
+                        readFirstArrayText(item.path("hrLabels"))
+                );
+                if (hrActive == null && item.path("hrIsOnline").asBoolean(false)) {
+                    hrActive = "在线";
+                }
+                e.setHrActiveStatus(hrActive);
                 e.setJobDescription(readText(item, "jobDescribe", "jobDescription"));
+
+                String detailAddr = composeAddressFromAreaDetail(item);
+                if (detailAddr != null) {
+                    e.setCompanyAddress(detailAddr);
+                }
+                if (item.path("isApply").asBoolean(false) || "1".equals(readText(item, "isApply"))) {
+                    e.setDeliveryStatus("已投递");
+                }
 
                 // 岗位标签统一序列化为 JSON 数组供 10 维评分直接消费
                 LinkedHashSet<String> labels = new LinkedHashSet<>();
@@ -828,6 +848,31 @@ public class Job51 {
             String t = safeNodeText(n);
             if (t != null && !t.isBlank()) sink.add(t.trim());
         }
+    }
+
+    private static String readFirstArrayText(JsonNode arr) {
+        if (arr == null || !arr.isArray()) return null;
+        for (JsonNode n : arr) {
+            String t = safeNodeText(n);
+            if (t != null && !t.isBlank()) return t.trim();
+        }
+        return null;
+    }
+
+    private static String composeAddressFromAreaDetail(JsonNode item) {
+        if (item == null || item.isMissingNode() || item.isNull()) return null;
+        String direct = readText(item, "workAddress", "companyAddress", "address");
+        if (direct != null) return direct;
+        JsonNode detail = item.path("jobAreaLevelDetail");
+        LinkedHashSet<String> parts = new LinkedHashSet<>();
+        String city = readText(detail, "cityString");
+        String district = readText(detail, "districtString");
+        String landmark = firstNonBlank(readText(detail, "landMarkString"), readText(item, "landmarkString"));
+        if (city != null) parts.add(city);
+        if (district != null) parts.add(district);
+        if (landmark != null) parts.add(landmark);
+        if (parts.isEmpty()) return null;
+        return String.join("-", parts);
     }
 
     private void collectByKeyword(String keyword, ExecutionMode mode, boolean effectiveAutoDeliver) {
@@ -969,7 +1014,7 @@ public class Job51 {
             List<Job51Entity> detailCandidates = new ArrayList<>();
             int processedCount = 0;
 
-            Locator cards = page.locator(CARD_SELECTORS);
+            Locator cards = cardsMounted ? resolveCardLocator() : page.locator(CARD_SELECTORS);
             int cardCount = cardsMounted ? cards.count() : 0;
             List<Job51Entity> apiSnapshot = new ArrayList<>(lastPageApiEntities);
 
@@ -1379,10 +1424,22 @@ public class Job51 {
         return e;
     }
 
+    private Locator resolveCardLocator() {
+        for (String sel : CARD_SELECTOR_PRIORITY) {
+            try {
+                Locator loc = page.locator(sel);
+                if (loc.count() > 0) {
+                    return loc;
+                }
+            } catch (Exception ignored) {}
+        }
+        return page.locator(CARD_SELECTORS);
+    }
+
     Locator resolveVerifiedCardForJob(int expectedIndex, Long expectedJobId) {
         if (page == null || expectedJobId == null) return null;
         try {
-            Locator cards = page.locator(CARD_SELECTORS);
+            Locator cards = resolveCardLocator();
             int total = cards.count();
             if (expectedIndex >= 0 && expectedIndex < total) {
                 Locator direct = cards.nth(expectedIndex);
@@ -1437,16 +1494,68 @@ public class Job51 {
             try {
                 if (shouldStop()) return false;
                 closeAnyModalOverlays();
-                Locator pageInput = page.locator("#jump_page").first();
-                if (pageInput.count() == 0) return false;
-                pageInput.click();
-                pageInput.fill("");
-                pageInput.fill(String.valueOf(pageNum));
-                Locator jumpBtn = page.locator("span.jumpPage").first();
-                if (jumpBtn.count() > 0) {
-                    jumpBtn.click();
+                Runnable clickAction = null;
+
+                // 优先适配新版 Element-UI 分页组件（.el-pagination）
+                Locator elPager = page.locator(".el-pagination");
+                if (elPager.count() > 0) {
+                    try { elPager.first().scrollIntoViewIfNeeded(); } catch (Exception ignored) {}
+                    String targetText = String.valueOf(pageNum);
+                    Locator pageNums = elPager.first().locator(".el-pager li.number");
+                    int numCount = Math.min(pageNums.count(), 15);
+                    for (int i = 0; i < numCount; i++) {
+                        Locator li = pageNums.nth(i);
+                        String txt = safeStr(li.textContent()).trim();
+                        if (targetText.equals(txt)) {
+                            String cls = safeStr(li.getAttribute("class"));
+                            if (!cls.contains("active")) {
+                                final Locator targetLi = li;
+                                clickAction = targetLi::click;
+                            }
+                            break;
+                        }
+                    }
+                    if (clickAction == null) {
+                        Locator nextBtn = elPager.first().locator("button.btn-next").first();
+                        if (nextBtn.count() > 0
+                                && nextBtn.getAttribute("disabled") == null
+                                && !safeStr(nextBtn.getAttribute("class")).contains("disabled")
+                                && nextBtn.isEnabled()) {
+                            clickAction = nextBtn::click;
+                        }
+                    }
+                    if (clickAction == null) {
+                        return false;
+                    }
                 } else {
-                    pageInput.press("Enter");
+                    // 兼容旧版 #jump_page 输入框跳转
+                    Locator pageInput = page.locator("#jump_page").first();
+                    if (pageInput.count() == 0) return false;
+                    clickAction = () -> {
+                        pageInput.click();
+                        pageInput.fill("");
+                        pageInput.fill(String.valueOf(pageNum));
+                        Locator jumpBtn = page.locator("span.jumpPage").first();
+                        if (jumpBtn.count() > 0) {
+                            jumpBtn.click();
+                        } else {
+                            pageInput.press("Enter");
+                        }
+                    };
+                }
+
+                final Runnable trigger = clickAction;
+                try {
+                    page.waitForResponse(r -> {
+                        try {
+                            String u = r.url();
+                            return u != null && u.contains("/api/job/search-pc") && r.status() == 200;
+                        } catch (Exception ignored) { return false; }
+                    }, new Page.WaitForResponseOptions().setTimeout(6_000), trigger);
+                } catch (Exception waitEx) {
+                    if (lastPageApiEntities.isEmpty()) {
+                        PlaywrightUtil.sleepMs(1200);
+                    }
                 }
                 page.evaluate("window.scrollTo(0, 0)");
                 return true;

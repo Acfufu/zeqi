@@ -1,5 +1,6 @@
 package com.zeqi.application.entity;
 
+import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
 import lombok.Data;
@@ -14,7 +15,8 @@ import java.time.LocalDateTime;
 @TableName("liepin_data")
 public class LiepinEntity {
     // ========== 岗位字段 ==========
-    @TableId
+    // 平台原生 job_id 为手动赋值的主键（SQLite BIGINT PRIMARY KEY 另有隐藏 rowid），必须声明 INPUT 防止插入后被回写为 rowid 导致后续详情更新失配
+    @TableId(type = IdType.INPUT)
     private Long jobId;           // job.jobId
     private String jobTitle;      // job.title
     private String jobLink;       // job.link

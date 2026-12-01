@@ -1,5 +1,6 @@
 package com.zeqi.application.entity;
 
+import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
 import lombok.Data;
@@ -13,8 +14,8 @@ import java.time.LocalDateTime;
 @Data
 @TableName("job51_data")
 public class Job51Entity {
-    // 岗位字段
-    @TableId
+    // 岗位字段（平台原生 job_id 手动赋值，必须声明 INPUT 防止插入后被 SQLite rowid 覆写）
+    @TableId(type = IdType.INPUT)
     private Long jobId;
     private String jobTitle;
     private String jobLink;

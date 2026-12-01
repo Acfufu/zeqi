@@ -111,7 +111,99 @@ class ZhilianWorkbenchP5B1Test {
         assertTrue(cap.isSupportsMonitor());
         assertTrue(cap.isSupportsSingleDeliver());
         assertTrue(cap.isSupportsDetailFetch());
+        assertTrue(cap.isHasHrActiveStatus());
+        assertTrue(cap.isHasNativeGeoCoords());
         assertEquals("ONE_CLICK_APPLY", cap.getDeliveryMode());
+    }
+
+    @Test
+    void parseModern2026SearchJsonExtractsEmbeddedJobDetailGeoAndBuildSearchUrl() {
+        String modernJson = """
+                {
+                  "code": 200,
+                  "data": {
+                    "count": 205,
+                    "isEndPage": 0,
+                    "list": [
+                      {
+                        "number": "CCL1527265810J40874366701",
+                        "name": "AI短剧导演",
+                        "positionURL": "http://jobs.zhaopin.com/CCL1527265810J40874366701.htm",
+                        "salary60": "7000-13000元·13薪",
+                        "workCity": "南宁",
+                        "cityDistrict": "江南",
+                        "streetName": "沙井",
+                        "workingExp": "1-3年",
+                        "education": "本科",
+                        "companyName": "广西飞创未来科技有限责任公司",
+                        "companySize": "20-99人",
+                        "property": "民营",
+                        "industryName": "软件/IT服务",
+                        "jobSummary": "",
+                        "hasAppliedPosition": true,
+                        "isNewPosition": 1,
+                        "skillLabel": [{"state": 0, "value": "分镜导演"}],
+                        "staffCard": {
+                          "staffName": "李先生",
+                          "hrJob": "创始人",
+                          "hrOnlineState": "",
+                          "hrStateInfo": "高回复率"
+                        },
+                        "jobDetailData": {
+                          "position": {
+                            "desc": {
+                              "description": "负责 AIGC 短剧分镜设计与 AI 视频成片把控，提供完整培训与创作预算。",
+                              "labels": ["AIGC", "短剧编导"],
+                              "welfareTags": ["周末双休", "五险一金"]
+                            },
+                            "workLocation": {
+                              "workAddress": "南宁市-江南区-智兴路9号8栋",
+                              "longitude": "108.2326937516682",
+                              "latitude": "22.780625745661485"
+                            }
+                          },
+                          "staff": {
+                            "activityLevel": ["高回复率"],
+                            "staffName": "李先生",
+                            "hrJob": "创始人"
+                          },
+                          "customAttributeInfo": {
+                            "welfareItems": ["定期体检"],
+                            "workTimeItems": ["弹性打卡"]
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+                """;
+
+        Map<String, ZhilianJobDataEntity> parsed = ZhiLian.parseSearchApiJson(modernJson);
+        assertEquals(1, parsed.size());
+        ZhilianJobDataEntity job = parsed.get("CCL1527265810J40874366701");
+        assertNotNull(job);
+        assertEquals("https://jobs.zhaopin.com/CCL1527265810J40874366701.htm", job.getJobLink());
+        assertEquals("7000-13000元·13薪", job.getSalary());
+        assertTrue(job.getJobDescription().contains("AIGC 短剧分镜设计"), "应直接从内嵌 jobDetailData 提取完整 JD");
+        assertEquals("南宁市-江南区-智兴路9号8栋", job.getCompanyAddress());
+        assertEquals(108.2326937516682, job.getLongitude(), 1e-6);
+        assertEquals(22.780625745661485, job.getLatitude(), 1e-6);
+        assertEquals("NATIVE", job.getGeoSource());
+        assertEquals("高回复率", job.getHrActiveStatus());
+        assertEquals("最新", job.getRecruitmentStatus());
+        assertEquals("已投递", job.getDeliveryStatus());
+
+        List<String> labels = PreScreenScoringService.parseStringList(job.getJobLabels());
+        assertTrue(labels.contains("分镜导演"));
+        assertTrue(labels.contains("AIGC"));
+        assertTrue(labels.contains("周末双休"));
+        assertTrue(labels.contains("弹性打卡"));
+
+        // 验证 2026 新版分栏搜索直达 URL 构造
+        assertEquals("https://www.zhaopin.com/jobs/?jl=785&sl=4000%2C15000&kw=ai",
+                ZhiLian.buildSearchUrl("785", "4000,15000", "ai"));
+        assertEquals("https://www.zhaopin.com/jobs/?kw=AI%E8%BF%90%E8%90%A5",
+                ZhiLian.buildSearchUrl("0", "0", "AI运营"));
     }
 
     @Test

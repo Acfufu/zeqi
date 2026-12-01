@@ -17,9 +17,12 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.annotation.Scope;
 import org.springframework.stereotype.Component;
 
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -95,6 +98,9 @@ public class ZhiLian {
 
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
     private static final String HOME_URL = "https://www.zhaopin.com/sou/";
+    private static final String JOBS_SPLIT_URL = "https://www.zhaopin.com/jobs/";
+    private static final String MODERN_CARD_SELECTOR = ".job-list-panel > .job-card";
+    private static final String LEGACY_CARD_SELECTOR = "div.joblist-box__item";
 
     @Setter
     private Page page;
@@ -128,6 +134,9 @@ public class ZhiLian {
     private boolean initialBaselineRun = false;
     private final List<Long> newJobIds = new ArrayList<>();
     private final Map<String, ZhilianJobDataEntity> interceptedJobsById = new ConcurrentHashMap<>();
+    private final List<ZhilianJobDataEntity> keywordApiBatch = new CopyOnWriteArrayList<>();
+    private volatile boolean keywordApiEndPage = false;
+    private volatile int keywordApiTotalCount = -1;
 
     private record PageJob(
             int index,
@@ -157,6 +166,9 @@ public class ZhiLian {
         changeDetectedCount = 0;
         newJobIds.clear();
         interceptedJobsById.clear();
+        keywordApiBatch.clear();
+        keywordApiEndPage = false;
+        keywordApiTotalCount = -1;
         try {
             initialBaselineRun = zhilianService.countAllJobs() == 0;
             log.info("智联今日已投={}，投递尝试={}，详情尝试={}", zhilianService.countTodayDeliveredJobs(),
@@ -226,8 +238,8 @@ public class ZhiLian {
 
                 sendProgress(String.format("正在%s关键词 [%d/%d]：%s", modeLabel, kwIdx, keywords.size(), keyword),
                         kwIdx, keywords.size());
-                String baseUrl = buildBaseUrl(1);
-                collectByKeyword(keyword, baseUrl, effectiveMode, effectiveAutoDeliver);
+                String searchUrl = buildSearchUrl(keyword);
+                collectByKeyword(keyword, searchUrl, effectiveMode, effectiveAutoDeliver);
             }
 
             long duration = System.currentTimeMillis() - startTime;
@@ -291,6 +303,7 @@ public class ZhiLian {
             if (isSecurityOrLoginPage(page)) {
                 return new SingleDeliverResult(false, "未投递", "检测到智联登录跳转或安全验证，请在浏览器完成登录后重试");
             }
+            dismissOverlayGuides(page);
 
             // 顺手补抓一次详情 JD
             try {
@@ -441,6 +454,8 @@ public class ZhiLian {
     private boolean isAlreadyAppliedButtonVisible(Page targetPage) {
         try {
             Locator appliedBtn = targetPage.locator(
+                    "button.job-detail-summary__apply:has-text('已申请'), button.job-detail-summary__apply:has-text('已投递'), " +
+                    ".job-detail-summary__apply--applied, " +
                     "button.summary-plane__action:has-text('已申请'), button.summary-plane__action:has-text('已投递'), " +
                     "a.a-job-apply-button:has-text('已申请'), a.a-job-apply-button:has-text('已投递'), " +
                     "button.collect-and-apply__btn:has-text('已申请'), button.collect-and-apply__btn:has-text('已投递'), " +
@@ -532,16 +547,21 @@ public class ZhiLian {
         return null;
     }
 
-    private void collectByKeyword(String keyword, String baseUrl, ExecutionMode mode, boolean effectiveAutoDeliver) {
+    private void collectByKeyword(String keyword, String searchUrl, ExecutionMode mode, boolean effectiveAutoDeliver) {
         int maxScanForKeyword = mode == ExecutionMode.MONITOR_SCAN
                 ? Math.max(0, config.getMonitorMaxScan() != null ? config.getMonitorMaxScan() : ZhilianConfig.DEFAULT_MONITOR_MAX_SCAN)
                 : Integer.MAX_VALUE;
         int maxPages = mode == ExecutionMode.MONITOR_SCAN ? 5 : 30;
         int scannedForKeyword = 0;
 
+        keywordApiBatch.clear();
+        keywordApiEndPage = false;
+        keywordApiTotalCount = -1;
+
         try {
-            log.info("开始采集智联关键词: {} (mode={}, maxScan={}, autoDeliver={})", keyword, mode, maxScanForKeyword, effectiveAutoDeliver);
-            page.navigate(baseUrl, new Page.NavigateOptions()
+            log.info("开始采集智联关键词: {} (mode={}, maxScan={}, autoDeliver={}, url={})",
+                    keyword, mode, maxScanForKeyword, effectiveAutoDeliver, searchUrl);
+            page.navigate(searchUrl, new Page.NavigateOptions()
                     .setTimeout(30_000)
                     .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
             PlaywrightUtil.sleep(2);
@@ -552,38 +572,60 @@ public class ZhiLian {
                 return;
             }
 
-            Locator keywordInput = findKeywordInput();
-            if (keywordInput == null || keywordInput.count() == 0) {
-                log.warn("未找到智联搜索输入框，跳过关键词: {}", keyword);
-                sendProgress("未找到智联搜索框，跳过关键词：" + keyword, null, null);
-                return;
-            }
-            keywordInput.fill("");
-            keywordInput.fill(keyword);
-            try {
-                keywordInput.press("Enter");
-            } catch (Exception ignored) {}
-            PlaywrightUtil.sleep(2);
+            // 清理智联新版首次访问遮罩（im-message-entry-guide__mask），避免拦截点击/滚动
+            dismissOverlayGuides(page);
 
+            // 若重定向或落在旧版 /sou/ 且未带 kw 参数，则回退输入框提交
+            String landedUrl = safeUrl(page);
+            boolean landedOnModernSplit = landedUrl.contains("/jobs/");
+            if (!landedOnModernSplit && !landedUrl.contains("kw=")) {
+                Locator keywordInput = findKeywordInput();
+                if (keywordInput != null && keywordInput.count() > 0) {
+                    keywordInput.fill("");
+                    keywordInput.fill(keyword);
+                    try {
+                        keywordInput.press("Enter");
+                    } catch (Exception ignored) {}
+                    PlaywrightUtil.sleep(2);
+                    if (isSecurityOrLoginPage(page)) {
+                        hitSecurityVerify = true;
+                        log.warn("智联关键词搜索命中安全验证: {}", safeUrl(page));
+                        return;
+                    }
+                    landedOnModernSplit = safeUrl(page).contains("/jobs/");
+                }
+            }
+
+            // 等待新版左右分栏卡片（.job-list-panel > .job-card）或旧版卡片（div.joblist-box__item）或空结果态
+            String layoutKind = waitForSearchLayoutOrEmpty(12_000);
             if (isSecurityOrLoginPage(page)) {
                 hitSecurityVerify = true;
-                log.warn("智联关键词搜索命中安全验证: {}", safeUrl(page));
+                log.warn("智联等待岗位列表期间命中登录或安全验证: {}", safeUrl(page));
                 return;
             }
-
-            try {
-                page.waitForSelector("div.joblist-box__item",
-                        new Page.WaitForSelectorOptions().setTimeout(12_000));
-            } catch (Exception e) {
-                if (isSecurityOrLoginPage(page)) {
-                    hitSecurityVerify = true;
-                    return;
-                }
-                log.warn("等待智联岗位列表超时，跳过关键词: {}", keyword);
+            if ("EMPTY".equals(layoutKind)) {
+                log.info("智联关键词【{}】暂无匹配在招岗位", keyword);
+                sendProgress("关键词「" + keyword + "」当前无在招岗位", null, null);
+                return;
+            }
+            if ("TIMEOUT".equals(layoutKind)) {
+                log.warn("等待智联岗位列表超时（url={}），跳过关键词: {}", safeUrl(page), keyword);
                 sendProgress("关键词「" + keyword + "」无岗位列表或加载超时", null, null);
                 return;
             }
 
+            if ("MODERN".equals(layoutKind) || landedOnModernSplit) {
+                if (isGuestMaskedSearchPage(page)) {
+                    hitSecurityVerify = true;
+                    log.warn("检测到智联搜索页处于未登录脱敏态（薪资隐藏为 **-** 或出现登录门禁），暂停采集以防写入脱敏脏数据");
+                    sendProgress("检测到智联登录态已失效，请重新扫码登录后再采集", null, null);
+                    return;
+                }
+                collectModernSplitKeyword(keyword, mode, maxScanForKeyword, effectiveAutoDeliver);
+                return;
+            }
+
+            // 兼容旧版 /sou/ 翻页布局
             int pageNum = 1;
             while (pageNum <= maxPages && scannedForKeyword < maxScanForKeyword) {
                 if (shouldStop()) {
@@ -638,6 +680,412 @@ public class ZhiLian {
             }
         } catch (Exception e) {
             log.error("采集智联关键词【{}】出现异常", keyword, e);
+        }
+    }
+
+    /**
+     * 采集智联 2026 新版左右分栏搜索页（/jobs/）：
+     * - 第 1 页优先提取 SSR 注入的 window.__INITIAL_STATE__.positionList（天然内嵌完整 jobDetailData，零点击拿全 JD 与经纬度）；
+     * - 后续页通过窗口平滑滚动触发 POST /c/i/search/positions 拦截流式增量入库；
+     * - 仅对少数缺失内嵌 JD 的记录按预算轻量回补详情页。
+     */
+    private void collectModernSplitKeyword(
+            String keyword,
+            ExecutionMode mode,
+            int maxScanForKeyword,
+            boolean effectiveAutoDeliver
+    ) {
+        int maxScrollRounds = mode == ExecutionMode.MONITOR_SCAN ? 5 : 25;
+        int cooldownHours = config.getMonitorDetailCooldownHours() != null
+                ? config.getMonitorDetailCooldownHours() : ZhilianConfig.DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS;
+        LocalDateTime cooldownCutoff = LocalDateTime.now().minusHours(Math.max(1, cooldownHours));
+
+        // 1. 提取第 1 页 SSR 完整岗位列表（内嵌 jobDetailData）
+        List<ZhilianJobDataEntity> ssrBatch = extractSsrPositionList(page);
+        if (!ssrBatch.isEmpty()) {
+            log.info("智联新版搜索页 SSR 提取到 {} 条岗位元数据（关键词={}）", ssrBatch.size(), keyword);
+            for (ZhilianJobDataEntity item : ssrBatch) {
+                if (item.getJobId() != null && !item.getJobId().isBlank()) {
+                    interceptedJobsById.put(item.getJobId(), item);
+                }
+            }
+        }
+
+        Set<String> processedKeys = new LinkedHashSet<>();
+        List<ZhilianJobDataEntity> detailCandidates = new ArrayList<>();
+        int scannedForKeyword = 0;
+        int scrollRound = 0;
+        int noGrowthStreak = 0;
+
+        while (scannedForKeyword < maxScanForKeyword) {
+            if (shouldStop()) {
+                stoppedByUser = true;
+                return;
+            }
+            if (hitSecurityVerify || isSecurityOrLoginPage(page)) {
+                hitSecurityVerify = true;
+                return;
+            }
+
+            // 汇总当前可用候选（SSR 首屏 + 滚动拦截的 search/positions；若两者都为空则兜底读 DOM .job-card）
+            List<ZhilianJobDataEntity> pool = new ArrayList<>();
+            if (!ssrBatch.isEmpty()) {
+                pool.addAll(ssrBatch);
+            }
+            if (!keywordApiBatch.isEmpty()) {
+                pool.addAll(keywordApiBatch);
+            }
+            if (pool.isEmpty()) {
+                pool.addAll(extractModernCardEntitiesFromDom(page));
+            }
+
+            int newlyProcessedInPass = 0;
+            for (int idx = 0; idx < pool.size() && scannedForKeyword < maxScanForKeyword; idx++) {
+                if (shouldStop()) {
+                    stoppedByUser = true;
+                    return;
+                }
+                ZhilianJobDataEntity entity = pool.get(idx);
+                if (entity == null) continue;
+                String dedupeKey = !isBlank(entity.getJobId())
+                        ? entity.getJobId().trim()
+                        : (safeStr(entity.getCompanyName()) + "|" + safeStr(entity.getJobTitle()));
+                if (dedupeKey.isBlank() || !processedKeys.add(dedupeKey)) {
+                    continue;
+                }
+
+                if (entity.getJobId() != null) {
+                    ZhilianJobDataEntity apiInfo = interceptedJobsById.get(entity.getJobId());
+                    if (apiInfo != null && apiInfo != entity) {
+                        mergeEnrichedFields(entity, apiInfo);
+                    }
+                }
+                if (activeTrackId != null && activeTrackId > 0) {
+                    entity.setTrackIdsJson(com.zeqi.application.scoring.service.JobTrackService.mergeTrackIdsJson(
+                            entity.getTrackIdsJson(), activeTrackId));
+                }
+
+                ZhilianService.UpsertObservationResult res =
+                        zhilianService.upsertObservedJob(entity, keyword, initialBaselineRun);
+                if (res == null || res.entity() == null) continue;
+
+                scannedCount++;
+                scannedForKeyword++;
+                newlyProcessedInPass++;
+
+                ZhilianJobDataEntity saved = res.entity();
+                boolean ignoredOrClosed = Integer.valueOf(1).equals(saved.getUserIgnored())
+                        || Integer.valueOf(1).equals(saved.getUserArchived())
+                        || "CLOSED_CONFIRMED".equalsIgnoreCase(saved.getObservationStatus());
+
+                if (res.isNew()) {
+                    newJobCount++;
+                    if (saved.getId() != null) {
+                        newJobIds.add(saved.getId());
+                    }
+                } else {
+                    listRefreshedCount++;
+                    if (res.salaryChanged()) {
+                        changeDetectedCount++;
+                    }
+                }
+
+                // 仅当内嵌 jobDetailData 未提供 JD 时才加入独立详情页回补队列
+                boolean missingJd = isBlank(saved.getJobDescription()) && !isBlank(saved.getJobLink());
+                boolean eligibleForDetail = missingJd && !ignoredOrClosed
+                        && (res.isNew() || saved.getLastDetailFetchedAt() == null || saved.getLastDetailFetchedAt().isBefore(cooldownCutoff));
+                if (eligibleForDetail) {
+                    detailCandidates.add(saved);
+                }
+
+                // 仅当双保险明确允许自动投递时，才在右侧详情面板执行投递
+                if (effectiveAutoDeliver && !ignoredOrClosed && !"已投递".equals(saved.getDeliveryStatus()) && !isLimit) {
+                    tryDeliverOnModernSplitPane(saved, idx);
+                    if (hitSecurityVerify || stoppedByUser || isLimit) {
+                        return;
+                    }
+                }
+            }
+
+            sendProgress(String.format("正在采集「%s」第 %d 批（本词 %d/%d，总扫 %d 岗）",
+                    keyword, scrollRound + 1, scannedForKeyword,
+                    maxScanForKeyword == Integer.MAX_VALUE ? Math.max(scannedForKeyword, pool.size()) : maxScanForKeyword,
+                    scannedCount),
+                    scrollRound + 1, Math.max(1, maxScrollRounds));
+
+            if (scannedForKeyword >= maxScanForKeyword) {
+                log.info("智联关键词【{}】已达本轮上限 {} 岗，结束滚动", keyword, maxScanForKeyword);
+                break;
+            }
+            if (keywordApiEndPage) {
+                log.info("智联关键词【{}】已到达末页（isEndPage=1），共扫 {} 岗", keyword, scannedForKeyword);
+                break;
+            }
+            if (scrollRound >= maxScrollRounds) {
+                log.info("智联关键词【{}】已达最大滚动轮次 {}，结束本词采集", keyword, maxScrollRounds);
+                break;
+            }
+
+            // 触发下一批无限滚动加载
+            int prevApiSize = keywordApiBatch.size();
+            int prevCardCount = safeLocatorCount(page, MODERN_CARD_SELECTOR);
+            dismissOverlayGuides(page);
+            try {
+                page.evaluate("() => window.scrollTo(0, document.documentElement.scrollHeight)");
+            } catch (Exception ignored) {}
+
+            boolean grew = false;
+            for (int w = 0; w < 9; w++) {
+                if (shouldStop()) {
+                    stoppedByUser = true;
+                    return;
+                }
+                PlaywrightUtil.sleepMs(500);
+                if (keywordApiBatch.size() > prevApiSize
+                        || safeLocatorCount(page, MODERN_CARD_SELECTOR) > prevCardCount
+                        || keywordApiEndPage) {
+                    grew = true;
+                    break;
+                }
+            }
+            scrollRound++;
+
+            if (isSecurityOrLoginPage(page) || isGuestMaskedSearchPage(page)) {
+                hitSecurityVerify = true;
+                log.warn("智联滚动加载期间触发验证或登录态失效: {}", safeUrl(page));
+                return;
+            }
+            if (!grew && newlyProcessedInPass == 0) {
+                noGrowthStreak++;
+                if (noGrowthStreak >= 2) {
+                    log.info("智联关键词【{}】连续 {} 轮滚动无新增岗位，判定已加载完毕（本词共扫 {} 岗）",
+                            keyword, noGrowthStreak, scannedForKeyword);
+                    break;
+                }
+            } else {
+                noGrowthStreak = 0;
+            }
+        }
+
+        // 仅回补少数缺失内嵌 JD 的记录
+        if (!detailCandidates.isEmpty() && !hitSecurityVerify && !stoppedByUser) {
+            fetchDetailsWithinBudget(detailCandidates);
+        }
+    }
+
+    private void tryDeliverOnModernSplitPane(ZhilianJobDataEntity saved, int cardIdx) {
+        if (saved == null || page == null) return;
+        int dailyCap = config.getDailyDeliverLimit() != null
+                ? config.getDailyDeliverLimit()
+                : ZhilianConfig.DEFAULT_DAILY_DELIVER_LIMIT;
+        try {
+            dismissOverlayGuides(page);
+            Locator cards = page.locator(MODERN_CARD_SELECTOR);
+            if (cardIdx < 0 || cardIdx >= cards.count()) return;
+            cards.nth(cardIdx).scrollIntoViewIfNeeded();
+            cards.nth(cardIdx).click(new Locator.ClickOptions().setTimeout(8_000));
+            PlaywrightUtil.sleep(1);
+
+            if (shouldStop()) { stoppedByUser = true; return; }
+            if (isSecurityOrLoginPage(page)) { hitSecurityVerify = true; return; }
+            if (isAlreadyAppliedButtonVisible(page)) {
+                if (saved.getId() != null) zhilianService.syncAlreadyDeliveredById(saved.getId());
+                return;
+            }
+            Locator applyBtn = findDetailApplyButton(page);
+            if (applyBtn == null) return;
+
+            ElementHandle clickedHandle = safeElementHandle(applyBtn);
+            AtomicBoolean popupSawSuccess = new AtomicBoolean(false);
+            AtomicReference<String> popupFailureReason = new AtomicReference<>(null);
+            Consumer<Page> closer = createApplyPopupHandler(popupSawSuccess, popupFailureReason);
+            page.context().onPage(closer);
+            try {
+                applyBtn.scrollIntoViewIfNeeded();
+                if (shouldStop()) { stoppedByUser = true; return; }
+                if (!zhilianService.reserveDeliverAttempt(dailyCap)) {
+                    isLimit = true;
+                    log.info("智联自动投递尝试已达今日自定义上限 {}", dailyCap);
+                    return;
+                }
+                if (shouldStop()) { stoppedByUser = true; return; }
+                applyBtn.click(new Locator.ClickOptions().setTimeout(10_000));
+                PlaywrightUtil.sleep(1);
+            } finally {
+                try { page.context().offPage(closer); } catch (Exception ignored) {}
+            }
+
+            ApplyOutcome outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle, popupSawSuccess.get(), popupFailureReason.get());
+            if (hitSecurityVerify || isLimit) return;
+            if (outcome.state() == ApplyState.CONFIRMED_SUCCESS) {
+                if (saved.getId() != null) zhilianService.markDeliveredById(saved.getId());
+                else if (!isBlank(saved.getJobId())) zhilianService.markDeliveredByJobId(saved.getJobId());
+                deliveredCount++;
+            } else {
+                log.info("智联新版分栏自动投递未确认成功（state={}，跳过标记已投）：{} - {}，原因：{}",
+                        outcome.state(), saved.getCompanyName(), saved.getJobTitle(), outcome.message());
+            }
+        } catch (Exception e) {
+            log.warn("智联新版分栏自动投递点击失败，跳过岗位 {}: {}", saved.getJobTitle(), e.getMessage());
+        }
+    }
+
+    private String waitForSearchLayoutOrEmpty(long timeoutMs) {
+        long deadline = System.currentTimeMillis() + Math.max(2_000L, timeoutMs);
+        while (System.currentTimeMillis() < deadline) {
+            if (shouldStop()) {
+                stoppedByUser = true;
+                return "EMPTY";
+            }
+            if (isSecurityOrLoginPage(page)) {
+                return "TIMEOUT";
+            }
+            if (safeLocatorCount(page, MODERN_CARD_SELECTOR) > 0) {
+                return "MODERN";
+            }
+            if (safeLocatorCount(page, LEGACY_CARD_SELECTOR) > 0) {
+                return "LEGACY";
+            }
+            // 检查新版 SSR 状态是否明确返回空列表
+            try {
+                Object state = page.evaluate("""
+                    () => {
+                      const st = window.__INITIAL_STATE__;
+                      if (st && Array.isArray(st.positionList)) {
+                        if (st.positionList.length > 0) return 'SSR_HAS_ITEMS';
+                        if (st.loadingStatus === 'loaded' || st.loadingStatus === 'empty' || st.listEmptyReason) return 'SSR_EMPTY';
+                      }
+                      const body = document.body?.innerText || '';
+                      if (body.includes('暂未找到符合你要求的职位') || body.includes('换个关键词试试')) return 'DOM_EMPTY';
+                      return '';
+                    }
+                """);
+                String s = state != null ? String.valueOf(state) : "";
+                if ("SSR_HAS_ITEMS".equals(s)) return "MODERN";
+                if ("SSR_EMPTY".equals(s) || "DOM_EMPTY".equals(s)) return "EMPTY";
+            } catch (Exception ignored) {}
+            PlaywrightUtil.sleepMs(400);
+        }
+        return "TIMEOUT";
+    }
+
+    private List<ZhilianJobDataEntity> extractSsrPositionList(Page targetPage) {
+        if (targetPage == null) return Collections.emptyList();
+        try {
+            Object raw = targetPage.evaluate("""
+                () => {
+                  try {
+                    const st = window.__INITIAL_STATE__;
+                    if (!st || !Array.isArray(st.positionList) || st.positionList.length === 0) return '';
+                    return JSON.stringify({
+                      data: {
+                        list: st.positionList,
+                        count: st.positionCount || st.positionList.length,
+                        isEndPage: st.hasMore === false ? 1 : 0
+                      }
+                    });
+                  } catch (e) {
+                    return '';
+                  }
+                }
+            """);
+            String json = raw != null ? String.valueOf(raw) : "";
+            if (json.isBlank()) return Collections.emptyList();
+            JsonNode root = OBJECT_MAPPER.readTree(json);
+            JsonNode data = root.path("data");
+            if (data.path("isEndPage").asInt(0) == 1) {
+                keywordApiEndPage = true;
+            }
+            if (data.path("count").isNumber()) {
+                keywordApiTotalCount = data.path("count").asInt(-1);
+            }
+            return new ArrayList<>(parseSearchApiJson(json).values());
+        } catch (Exception e) {
+            log.debug("读取智联 SSR __INITIAL_STATE__ 失败: {}", e.getMessage());
+            return Collections.emptyList();
+        }
+    }
+
+    private List<ZhilianJobDataEntity> extractModernCardEntitiesFromDom(Page targetPage) {
+        List<ZhilianJobDataEntity> out = new ArrayList<>();
+        if (targetPage == null) return out;
+        try {
+            Locator cards = targetPage.locator(MODERN_CARD_SELECTOR);
+            int n = cards.count();
+            for (int i = 0; i < n; i++) {
+                Locator card = cards.nth(i);
+                String title = safeGetText(card, ".job-card__title-clamp, .job-card__title-main").trim();
+                if (title.isEmpty()) continue;
+                String salary = safeGetText(card, ".job-card__salary").trim();
+                String location = safeGetText(card, ".job-card__location").trim().replaceAll("\\s+", "·");
+                String companyName = safeGetText(card, "a.job-card__company-name, .job-card__company-name").trim();
+                List<String> tags = collectTexts(card, ".job-card__skill-tags .job-card__skill-tag");
+                String degree = null;
+                String experience = null;
+                List<String> skillLabels = new ArrayList<>();
+                for (String t : tags) {
+                    if (degree == null && (t.contains("学历") || t.contains("本科") || t.contains("大专")
+                            || t.contains("硕士") || t.contains("博士") || t.contains("高中") || t.contains("中专"))) {
+                        degree = t;
+                    } else if (experience == null && (t.contains("经验") || t.contains("年") || t.contains("应届") || t.contains("在校"))) {
+                        experience = t;
+                    } else {
+                        skillLabels.add(t);
+                    }
+                }
+                ZhilianJobDataEntity entity = new ZhilianJobDataEntity();
+                entity.setJobTitle(title);
+                entity.setSalary(salary);
+                entity.setLocation(location);
+                entity.setBusinessDistrict(extractDistrictFromLocation(location));
+                entity.setCompanyName(companyName);
+                entity.setDegree(degree);
+                entity.setExperience(experience);
+                String labelsJson = toJsonArray(skillLabels);
+                if (!isBlank(labelsJson)) entity.setJobLabels(labelsJson);
+                entity.setDeliveryStatus("未投递");
+                out.add(entity);
+            }
+        } catch (Exception e) {
+            log.debug("DOM 兜底提取智联新版卡片失败: {}", e.getMessage());
+        }
+        return out;
+    }
+
+    private void dismissOverlayGuides(Page targetPage) {
+        if (targetPage == null) return;
+        try {
+            targetPage.evaluate("""
+                () => {
+                  document.querySelectorAll('.im-message-entry-guide, .im-message-entry-guide__mask').forEach(el => {
+                    try { el.remove(); } catch (e) {}
+                  });
+                }
+            """);
+        } catch (Exception ignored) {}
+    }
+
+    private boolean isGuestMaskedSearchPage(Page targetPage) {
+        if (targetPage == null) return false;
+        try {
+            Object res = targetPage.evaluate("""
+                () => {
+                  if (document.querySelector('.job-list-login-gate__card, .job-detail-login-gate')) return true;
+                  const salaries = [...document.querySelectorAll('.job-card__salary')].slice(0, 5).map(e => (e.textContent || '').trim());
+                  return salaries.length > 0 && salaries.every(s => s.includes('**'));
+                }
+            """);
+            return Boolean.TRUE.equals(res);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private int safeLocatorCount(Page targetPage, String selector) {
+        try {
+            return targetPage != null ? targetPage.locator(selector).count() : 0;
+        } catch (Exception ignored) {
+            return 0;
         }
     }
 
@@ -875,27 +1323,36 @@ public class ZhiLian {
     private boolean enrichDetailFromCurrentPage(Page targetPage, Long rowId) {
         if (targetPage == null || rowId == null) return false;
         String jd = firstNonBlankText(targetPage,
+                ".describtion-card__detail-content",
+                ".job-detail-panel .job-detail-desc__content",
                 "div.describtion__detail-content",
                 "div.job-detail__content",
                 "div.pos-ul",
                 "div[class*='describtion']");
         String addr = firstNonBlankText(targetPage,
+                ".address-info__bubble",
+                ".address-info__content",
                 "span.job-address__content-text",
                 "div.job-address__content",
                 "p.work-addres");
         String intro = firstNonBlankText(targetPage,
+                ".company-info__intro",
                 "div.company__description",
                 "div.company-desc",
                 "div[class*='company__intro']");
         String hrName = firstNonBlankText(targetPage,
+                ".publisher-seo__name",
+                ".job-detail-publisher__name",
                 "h3.manager__detail-name",
                 "div.manager__detail-name",
                 "span.manager-name");
         String hrTitle = firstNonBlankText(targetPage,
+                ".publisher-seo__job-title",
+                ".job-detail-publisher__job-title",
                 "div.manager__detail-info",
                 "span.manager-title");
         List<String> labelList = collectPageTexts(targetPage,
-                "div.describtion__skills-item, span.describtion__skills-item, div.highlights__content-item");
+                ".describtion-card__skills-item, div.describtion__skills-item, span.describtion__skills-item, div.highlights__content-item");
         String labelsJson = toJsonArray(labelList);
 
         if (isBlank(jd) && isBlank(addr) && isBlank(intro) && isBlank(hrName) && isBlank(labelsJson)) {
@@ -972,7 +1429,7 @@ public class ZhiLian {
             if (url == null) return;
             String lower = url.toLowerCase(Locale.ROOT);
             if (!lower.contains("zhaopin.com")) return;
-            if (!lower.contains("search") && !lower.contains("position")) return;
+            if (!lower.contains("search/positions") && !lower.contains("search") && !lower.contains("position")) return;
             if (response.status() != 200) return;
 
             String contentType = response.headers().getOrDefault("content-type", "");
@@ -982,7 +1439,20 @@ public class ZhiLian {
             Map<String, ZhilianJobDataEntity> parsed = parseSearchApiJson(body);
             if (!parsed.isEmpty()) {
                 interceptedJobsById.putAll(parsed);
-                log.debug("拦截到智联搜索 JSON：解析 {} 条岗位元数据", parsed.size());
+                if (lower.contains("search/positions") || lower.contains("search")) {
+                    keywordApiBatch.addAll(parsed.values());
+                    try {
+                        JsonNode root = OBJECT_MAPPER.readTree(body);
+                        JsonNode data = root.path("data");
+                        if (data.path("isEndPage").asInt(0) == 1) {
+                            keywordApiEndPage = true;
+                        }
+                        if (data.path("count").isNumber()) {
+                            keywordApiTotalCount = data.path("count").asInt(-1);
+                        }
+                    } catch (Exception ignored) {}
+                }
+                log.debug("拦截到智联搜索 JSON：解析 {} 条岗位元数据（isEndPage={}）", parsed.size(), keywordApiEndPage);
             }
         } catch (Exception e) {
             log.debug("忽略非目标智联响应: {}", e.getMessage());
@@ -990,7 +1460,8 @@ public class ZhiLian {
     }
 
     /**
-     * 解析智联搜索接口返回的 JSON 岗位列表（标签以 JSON 数组格式存储，直接供 10 维评分使用）。
+     * 解析智联搜索接口（含 2026 新版 /c/i/search/positions 与 SSR __INITIAL_STATE__.positionList）返回的 JSON 岗位列表，
+     * 提取内嵌完整 jobDetailData（JD、工作地址、原生经纬度、福利与作息标签、HR 活跃度、历史已投态），供 10 维评分直接消费。
      */
     public static Map<String, ZhilianJobDataEntity> parseSearchApiJson(String json) {
         Map<String, ZhilianJobDataEntity> out = new LinkedHashMap<>();
@@ -1001,25 +1472,58 @@ public class ZhiLian {
             JsonNode list = data.path("list");
             if (!list.isArray()) list = data.path("positions");
             if (!list.isArray()) list = root.path("list");
+            if (!list.isArray()) list = root.path("positionList");
+            if (!list.isArray() && root.isArray()) list = root;
             if (!list.isArray()) return out;
 
             for (JsonNode item : list) {
                 if (item == null || !item.isObject()) continue;
+                JsonNode detailData = item.path("jobDetailData");
+                JsonNode detailPos = detailData.path("position");
+                JsonNode detailBase = detailPos.path("base");
+                JsonNode detailDesc = detailPos.path("desc");
+                JsonNode detailLoc = detailPos.path("workLocation");
+                JsonNode detailStaff = detailData.path("staff");
+                JsonNode detailCustom = detailData.path("customAttributeInfo");
+                JsonNode detailCompanyProxy = detailData.path("companyProxy");
+
                 String jobId = firstText(item, "number", "positionNumber", "jobId");
+                if (isBlank(jobId) && detailBase.isObject()) {
+                    jobId = firstText(detailBase, "positionNumber", "positionId");
+                }
                 String jobLink = firstText(item, "positionURL", "positionUrl", "url");
+                if (isBlank(jobLink) && detailBase.isObject()) {
+                    jobLink = firstText(detailBase, "positionUrl");
+                }
                 if (isBlank(jobId) && !isBlank(jobLink)) {
                     jobId = extractJobIdFromLinkStatic(jobLink);
                 }
                 String title = firstText(item, "name", "jobTitle", "positionName");
+                if (isBlank(title) && detailBase.isObject()) {
+                    title = firstText(detailBase, "positionName");
+                }
                 if (isBlank(jobId) || isBlank(title)) continue;
 
                 ZhilianJobDataEntity e = new ZhilianJobDataEntity();
                 e.setJobId(jobId.trim());
                 e.setJobTitle(title.trim());
                 if (!isBlank(jobLink)) {
-                    e.setJobLink(jobLink.startsWith("//") ? "https:" + jobLink : jobLink.trim());
+                    String normalizedLink = jobLink.trim();
+                    if (normalizedLink.startsWith("//")) {
+                        normalizedLink = "https:" + normalizedLink;
+                    } else if (normalizedLink.startsWith("http://")) {
+                        normalizedLink = "https://" + normalizedLink.substring("http://".length());
+                    }
+                    e.setJobLink(normalizedLink);
+                } else {
+                    e.setJobLink("https://www.zhaopin.com/jobdetail/" + jobId.trim() + ".htm");
                 }
-                e.setSalary(firstText(item, "salary60", "salaryReal", "salary"));
+
+                String salary = firstText(item, "salary60", "salaryReal", "salary");
+                if (isBlank(salary) && detailBase.isObject()) {
+                    salary = firstText(detailBase, "salary", "salaryReal");
+                }
+                e.setSalary(salary);
 
                 String workCity = firstText(item, "workCity", "cityName");
                 String district = firstText(item, "cityDistrict", "districtName");
@@ -1033,23 +1537,89 @@ public class ZhiLian {
                 e.setCompanyName(firstText(item, "companyName", "company.name"));
                 e.setIndustry(firstText(item, "industryName", "industry"));
                 e.setCompanyScale(extractNamedOrText(item, "companySize", "companyScale"));
-                e.setFinancingStage(extractNamedOrText(item, "property", "financingStage"));
-                e.setJobDescription(firstText(item, "jobSummary", "positionDesc", "jobDescription"));
+                String financing = extractNamedOrText(item, "financingStage", "property", "propertyName");
+                e.setFinancingStage(financing);
+
+                // 优先取 2026 新版内嵌完整 JD（jobDetailData.position.desc.description），回退顶层 jobSummary
+                String fullDesc = detailDesc.isObject() ? firstText(detailDesc, "description") : null;
+                String summaryDesc = firstText(item, "jobSummary", "positionDesc", "jobDescription");
+                if (!isBlank(fullDesc) && (isBlank(summaryDesc) || fullDesc.length() >= summaryDesc.length())) {
+                    e.setJobDescription(fullDesc);
+                } else if (!isBlank(summaryDesc)) {
+                    e.setJobDescription(summaryDesc);
+                }
+
+                // 2026 新版内嵌详细办公地址与原生经纬度
+                if (detailLoc.isObject()) {
+                    String workAddr = firstText(detailLoc, "workAddress", "address");
+                    if (!isBlank(workAddr)) {
+                        e.setCompanyAddress(workAddr.replaceFirst("^工作地点[：:]\\s*", "").trim());
+                    }
+                    Double lng = parseCoord(detailLoc.path("longitude"));
+                    Double lat = parseCoord(detailLoc.path("latitude"));
+                    if (lng != null && lat != null) {
+                        e.setLongitude(lng);
+                        e.setLatitude(lat);
+                        e.setGeoSource("NATIVE");
+                    }
+                }
+                if (isBlank(e.getCompanyAddress()) && detailCompanyProxy.isObject()) {
+                    String proxyAddr = firstText(detailCompanyProxy, "companyAddress");
+                    if (!isBlank(proxyAddr)) e.setCompanyAddress(proxyAddr);
+                }
 
                 LinkedHashSet<String> labels = new LinkedHashSet<>();
                 collectStringArray(item.path("welfareTagList"), labels);
+                collectStringArray(item.path("welfareLabel"), labels);
                 collectStringArray(item.path("jobSkillTags"), labels);
                 collectStringArray(item.path("skillLabel"), labels);
+                collectStringArray(item.path("searchTagList"), labels);
+                if (detailDesc.isObject()) {
+                    collectStringArray(detailDesc.path("labels"), labels);
+                    collectStringArray(detailDesc.path("welfareTags"), labels);
+                    collectStringArray(detailDesc.path("welfareLabel"), labels);
+                }
+                if (detailCustom.isObject()) {
+                    collectStringArray(detailCustom.path("welfareItems"), labels);
+                    collectStringArray(detailCustom.path("workTimeItems"), labels);
+                }
+                String workType = firstText(item, "workType");
+                if (!isBlank(workType) && !workType.contains("全职")) {
+                    labels.add(workType);
+                }
                 if (!labels.isEmpty()) {
                     e.setJobLabels(toJsonArray(labels));
                 }
 
+                // HR 姓名、职级与活跃/回复率状态（合并 staffCard 与 jobDetailData.staff）
                 JsonNode staff = item.path("staffCard");
                 if (staff.isObject()) {
                     e.setHrName(firstText(staff, "staffName", "name"));
                     e.setHrTitle(firstText(staff, "hrJob", "title"));
-                    String online = firstText(staff, "hrOnlineState", "activeStatus");
-                    if (!isBlank(online)) e.setHrActiveStatus(online);
+                    String active = firstText(staff, "hrOnlineState", "lastOnlineTimeText", "hrStateInfo", "activeStatus");
+                    if (!isBlank(active)) e.setHrActiveStatus(active);
+                }
+                if (detailStaff.isObject()) {
+                    if (isBlank(e.getHrName())) e.setHrName(firstText(detailStaff, "staffName", "name"));
+                    if (isBlank(e.getHrTitle())) e.setHrTitle(firstText(detailStaff, "hrJob", "title"));
+                    if (isBlank(e.getHrActiveStatus())) {
+                        String active = firstText(detailStaff, "hrOnlineState", "lastOnlineTimeText", "hrStateInfo");
+                        if (isBlank(active)) {
+                            LinkedHashSet<String> actLevels = new LinkedHashSet<>();
+                            collectStringArray(detailStaff.path("activityLevel"), actLevels);
+                            if (!actLevels.isEmpty()) active = actLevels.iterator().next();
+                        }
+                        if (!isBlank(active)) e.setHrActiveStatus(active);
+                    }
+                }
+
+                if (item.path("isNewPosition").asInt(0) == 1) {
+                    e.setRecruitmentStatus("最新");
+                }
+                if (item.path("hasAppliedPosition").asBoolean(false)) {
+                    e.setDeliveryStatus("已投递");
+                } else {
+                    e.setDeliveryStatus("未投递");
                 }
 
                 out.put(e.getJobId(), e);
@@ -1060,19 +1630,31 @@ public class ZhiLian {
         return out;
     }
 
+    private static Double parseCoord(JsonNode node) {
+        if (node == null || node.isNull() || node.isMissingNode()) return null;
+        try {
+            double v = node.isNumber() ? node.asDouble() : Double.parseDouble(node.asText("").trim());
+            return (Double.isFinite(v) && Math.abs(v) > 0.0001) ? v : null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     private static void mergeEnrichedFields(ZhilianJobDataEntity target, ZhilianJobDataEntity source) {
         if (target == null || source == null) return;
         if (isBlank(target.getSalary()) && !isBlank(source.getSalary())) target.setSalary(source.getSalary());
         if (isBlank(target.getJobLink()) && !isBlank(source.getJobLink())) target.setJobLink(source.getJobLink());
         if (isBlank(target.getLocation()) && !isBlank(source.getLocation())) target.setLocation(source.getLocation());
         if (isBlank(target.getBusinessDistrict()) && !isBlank(source.getBusinessDistrict())) target.setBusinessDistrict(source.getBusinessDistrict());
+        if (isBlank(target.getCompanyAddress()) && !isBlank(source.getCompanyAddress())) target.setCompanyAddress(source.getCompanyAddress());
         if (isBlank(target.getExperience()) && !isBlank(source.getExperience())) target.setExperience(source.getExperience());
         if (isBlank(target.getDegree()) && !isBlank(source.getDegree())) target.setDegree(source.getDegree());
         if (isBlank(target.getCompanyName()) && !isBlank(source.getCompanyName())) target.setCompanyName(source.getCompanyName());
         if (!isBlank(source.getIndustry())) target.setIndustry(source.getIndustry());
         if (!isBlank(source.getCompanyScale())) target.setCompanyScale(source.getCompanyScale());
         if (!isBlank(source.getFinancingStage())) target.setFinancingStage(source.getFinancingStage());
-        if (!isBlank(source.getJobDescription()) && isBlank(target.getJobDescription())) {
+        if (!isBlank(source.getJobDescription()) && (isBlank(target.getJobDescription())
+                || source.getJobDescription().length() > target.getJobDescription().length())) {
             target.setJobDescription(source.getJobDescription());
         }
         if (!isBlank(source.getJobLabels())) {
@@ -1086,6 +1668,18 @@ public class ZhiLian {
         if (!isBlank(source.getHrName())) target.setHrName(source.getHrName());
         if (!isBlank(source.getHrTitle())) target.setHrTitle(source.getHrTitle());
         if (!isBlank(source.getHrActiveStatus())) target.setHrActiveStatus(source.getHrActiveStatus());
+        if (!isBlank(source.getRecruitmentStatus()) && isBlank(target.getRecruitmentStatus())) {
+            target.setRecruitmentStatus(source.getRecruitmentStatus());
+        }
+        if (source.getLongitude() != null && source.getLatitude() != null
+                && (target.getLongitude() == null || target.getLatitude() == null)) {
+            target.setLongitude(source.getLongitude());
+            target.setLatitude(source.getLatitude());
+            target.setGeoSource(source.getGeoSource() != null ? source.getGeoSource() : "NATIVE");
+        }
+        if ("已投递".equals(source.getDeliveryStatus()) && !"已投递".equals(target.getDeliveryStatus())) {
+            target.setDeliveryStatus("已投递");
+        }
     }
 
     public static String toJsonArray(Collection<String> items) {
@@ -1104,13 +1698,14 @@ public class ZhiLian {
 
     private Locator findDetailApplyButton(Page targetPage) {
         String[] selectors = new String[] {
+                "button.job-detail-summary__apply",
                 "button.summary-plane__action",
                 "a.a-job-apply-button",
                 "button.collect-and-apply__btn",
-                "button:has-text('申请职位')",
                 "button:has-text('立即投递')",
-                "a:has-text('申请职位')",
-                "a:has-text('立即投递')"
+                "button:has-text('申请职位')",
+                "a:has-text('立即投递')",
+                "a:has-text('申请职位')"
         };
         for (String sel : selectors) {
             try {
@@ -1157,6 +1752,29 @@ public class ZhiLian {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    private String buildSearchUrl(String keyword) {
+        String cityCode = (config != null && !isBlank(config.getCityCode())) ? config.getCityCode().trim() : "0";
+        String salary = (config != null && !isBlank(config.getSalary())) ? config.getSalary().trim() : "0";
+        return buildSearchUrl(cityCode, salary, keyword);
+    }
+
+    /**
+     * 构造智联 2026 新版左右分栏搜索直达链接（跳过旧版 /sou/ 重定向与脆弱输入框回车）。
+     */
+    public static String buildSearchUrl(String cityCode, String salary, String keyword) {
+        List<String> params = new ArrayList<>();
+        if (!isBlank(cityCode) && !"0".equals(cityCode.trim())) {
+            params.add("jl=" + URLEncoder.encode(cityCode.trim(), StandardCharsets.UTF_8));
+        }
+        if (!isBlank(salary) && !"0".equals(salary.trim())) {
+            params.add("sl=" + URLEncoder.encode(salary.trim(), StandardCharsets.UTF_8));
+        }
+        if (!isBlank(keyword)) {
+            params.add("kw=" + URLEncoder.encode(keyword.trim(), StandardCharsets.UTF_8));
+        }
+        return params.isEmpty() ? JOBS_SPLIT_URL : JOBS_SPLIT_URL + "?" + String.join("&", params);
     }
 
     private String buildBaseUrl(int pageNum) {
