@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useId, useRef, type ReactNode } from 'react'
+import { useId, useLayoutEffect, useRef, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
   AlertTriangle,
@@ -89,6 +89,15 @@ function renderDefaultIcon(tone: ConfirmDialogTone) {
   }
 }
 
+const openDialogs: HTMLDivElement[] = []
+const tabStopSelector = 'a[href], button, input, select, textarea, [tabindex], [contenteditable="true"]'
+
+function getTabStops(dialog: HTMLDivElement) {
+  return [...dialog.querySelectorAll<HTMLElement>(tabStopSelector)].filter((element) =>
+    element.tabIndex >= 0 && !element.matches(':disabled') && element.getClientRects().length > 0
+  )
+}
+
 export function ConfirmDialog({
   open,
   onClose,
@@ -112,42 +121,81 @@ export function ConfirmDialog({
 }: ConfirmDialogProps) {
   const titleId = useId()
   const descId = useId()
+  const dialogRef = useRef<HTMLDivElement | null>(null)
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null)
   const confirmBtnRef = useRef<HTMLButtonElement | null>(null)
 
   const isNoticeOnly = hideCancel ?? !onConfirm
   const resolvedConfirmLabel = confirmLabel ?? (isNoticeOnly ? '知道了' : '确认')
   const toneStyle = TONE_STYLES[tone]
+  const dialogOptions = useRef({ isNoticeOnly, loading, onClose, tone })
+  dialogOptions.current = { isNoticeOnly, loading, onClose, tone }
 
-  // Capture 阶段优先拦截 Esc，确保在抽屉/二级弹窗上方打开时只关闭当前确认框
-  useEffect(() => {
-    if (!open) return
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current
+    if (!open || !dialog) return
+
+    const previousFocus = document.activeElement
+    openDialogs.push(dialog)
+    const isTopmost = () => openDialogs.at(-1) === dialog
+    const focusDefault = () => {
+      const { isNoticeOnly, tone } = dialogOptions.current
+      const preferCancel = !isNoticeOnly && (tone === 'danger' || tone === 'warning')
+      const preferred = preferCancel ? cancelBtnRef.current : confirmBtnRef.current
+      const tabStops = getTabStops(dialog)
+      const next = preferred && tabStops.includes(preferred) ? preferred : tabStops[0] ?? dialog
+      next.focus()
+    }
+
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      event.preventDefault()
-      event.stopImmediatePropagation()
-      if (!loading) {
-        onClose()
+      if (!isTopmost()) return
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        if (!dialogOptions.current.loading) dialogOptions.current.onClose()
+      } else if (event.key === 'Tab' && !event.altKey && !event.ctrlKey && !event.metaKey) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        const tabStops = getTabStops(dialog)
+        const index = tabStops.findIndex((element) => element === document.activeElement)
+        let nextIndex = index + (event.shiftKey ? -1 : 1)
+        if (nextIndex < 0) nextIndex = tabStops.length - 1
+        if (nextIndex >= tabStops.length) nextIndex = 0
+        const next = tabStops[nextIndex] ?? dialog
+        next.focus()
+      } else if (event.key.startsWith('Arrow')) {
+        event.stopImmediatePropagation()
+        const activeElement = document.activeElement
+        const isEditing = activeElement instanceof HTMLElement && dialog.contains(activeElement)
+          && (activeElement.matches('input, textarea, select') || activeElement.isContentEditable)
+        if (!isEditing) event.preventDefault()
       }
     }
-    window.addEventListener('keydown', handleKeyDown, true)
-    return () => window.removeEventListener('keydown', handleKeyDown, true)
-  }, [open, loading, onClose])
 
-  // 打开时将焦点落到安全按钮（危险/警告默认聚焦取消，单按钮提示聚焦主按钮）
-  useEffect(() => {
-    if (!open) return
-    const timer = window.setTimeout(() => {
-      if (isNoticeOnly) {
-        confirmBtnRef.current?.focus()
-      } else if (tone === 'danger' || tone === 'warning') {
-        cancelBtnRef.current?.focus()
+    const handleFocusIn = (event: FocusEvent) => {
+      if (isTopmost() && event.target instanceof Node && !dialog.contains(event.target)) focusDefault()
+    }
+
+    window.addEventListener('keydown', handleKeyDown, true)
+    document.addEventListener('focusin', handleFocusIn)
+    focusDefault()
+
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, true)
+      document.removeEventListener('focusin', handleFocusIn)
+      const wasTopmost = isTopmost()
+      openDialogs.splice(openDialogs.lastIndexOf(dialog), 1)
+      if (!wasTopmost) return
+
+      const remainingDialog = openDialogs.at(-1)
+      if (previousFocus instanceof HTMLElement && previousFocus.isConnected
+          && !previousFocus.matches(':disabled') && (!remainingDialog || remainingDialog.contains(previousFocus))) {
+        previousFocus.focus({ preventScroll: true })
       } else {
-        confirmBtnRef.current?.focus()
+        remainingDialog?.focus({ preventScroll: true })
       }
-    }, 10)
-    return () => window.clearTimeout(timer)
-  }, [open, isNoticeOnly, tone])
+    }
+  }, [open])
 
   if (!open || typeof document === 'undefined') return null
 
@@ -162,6 +210,9 @@ export function ConfirmDialog({
 
   return createPortal(
     <div
+      ref={dialogRef}
+      data-confirm-dialog=""
+      tabIndex={-1}
       className="fixed inset-0 z-[10000] flex items-center justify-center bg-slate-950/45 dark:bg-black/65 backdrop-blur-[2px] p-4 animate-in fade-in duration-150"
       role="dialog"
       aria-modal="true"

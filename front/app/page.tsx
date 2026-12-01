@@ -17,6 +17,7 @@ import BossGreetingConfirmModal, {
   type GreetingTargetJob,
 } from '@/app/boss/components/BossGreetingConfirmModal'
 import PlatformSingleDeliverModal, {
+  type SingleDeliverFailure,
   type SingleDeliverTargetJob,
 } from '@/app/components/workbench/PlatformSingleDeliverModal'
 import BossJobDetailDrawer, {
@@ -569,7 +570,7 @@ export default function HomeOverviewPage() {
     platform: PlatformId
     job: SingleDeliverTargetJob
   } | null>(null)
-  const [singleDeliverError, setSingleDeliverError] = useState<string | null>(null)
+  const [singleDeliverError, setSingleDeliverError] = useState<SingleDeliverFailure | null>(null)
 
   const executeDeliverSingle = async (
     job: GreetingTargetJob,
@@ -629,12 +630,12 @@ export default function HomeOverviewPage() {
         setSingleDeliverTarget(null)
         setSingleDeliverError(null)
       } else {
-        setSingleDeliverError(text)
+        setSingleDeliverError({ text, unconfirmed: Boolean(body.unconfirmed) })
       }
       await fetchOverview(true)
     } catch {
       const text = `请求 ${desc.displayName} ${desc.deliverActionLabel}接口失败`
-      setSingleDeliverError(text)
+      setSingleDeliverError({ text, unconfirmed: false })
       setActionNotice({ success: false, text })
     } finally {
       setDeliveringKey(null)
@@ -1668,7 +1669,8 @@ export default function HomeOverviewPage() {
           singleDeliverTarget != null &&
           deliveringKey === `${singleDeliverTarget.platform}:${singleDeliverTarget.job.id}`
         }
-        errorText={singleDeliverError}
+        errorText={singleDeliverError?.text}
+        unconfirmed={singleDeliverError?.unconfirmed}
         onClose={() => {
           setSingleDeliverTarget(null)
           setSingleDeliverError(null)

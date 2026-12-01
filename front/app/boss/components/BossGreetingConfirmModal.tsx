@@ -172,10 +172,10 @@ export default function BossGreetingConfirmModal({
       e.stopImmediatePropagation()
       if (!sending) onClose()
     }
-    window.addEventListener("keydown", handleEsc, true)
+    document.addEventListener("keydown", handleEsc, true)
     return () => {
       document.body.style.overflow = prevOverflow
-      window.removeEventListener("keydown", handleEsc, true)
+      document.removeEventListener("keydown", handleEsc, true)
     }
   }, [job, sending, onClose])
 

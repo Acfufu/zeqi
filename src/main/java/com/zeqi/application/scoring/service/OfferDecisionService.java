@@ -341,15 +341,14 @@ public class OfferDecisionService {
         List<Map<String, Object>> candidates = new ArrayList<>();
         for (String p : platforms) {
             for (BossJobDataEntity job : MarketInsightService.deduplicateByJobKey(loadPlatformJobs(p))) {
-                if (job == null || job.getId() == null || BossService.isUserIgnored(job)) continue;
+                if (job == null || job.getId() == null) continue;
                 String jk = BossService.buildBossJobKey(job);
                 String compKey = p + ":" + jk;
                 Boolean joined = joinedByKey.get(compKey);
                 String trackingStatus = joined == null ? null : joined ? "ACTIVE" : "REMOVED";
-                if ("REMOVED".equals(trackingStatus)) {
-                    removedCount++;
-                }
-                if (onlyRemoved && !"REMOVED".equals(trackingStatus)) continue;
+                boolean removed = "REMOVED".equals(trackingStatus);
+                if (!removed && (onlyRemoved || BossService.isUserIgnored(job))) continue;
+                if (removed) removedCount++;
                 if (!kw.isEmpty()) {
                     String hay = (safe(job.getCompanyName()) + " " + safe(job.getJobName()) + " " + safe(job.getLocation()))
                             .toLowerCase(Locale.ROOT);

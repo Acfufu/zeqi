@@ -16,11 +16,17 @@ export interface SingleDeliverTargetJob {
   deliveryStatus?: string
 }
 
+export interface SingleDeliverFailure {
+  text: string
+  unconfirmed: boolean
+}
+
 export default function PlatformSingleDeliverModal({
   platform,
   job,
   submitting,
   errorText,
+  unconfirmed,
   onClose,
   onConfirm,
 }: {
@@ -28,6 +34,7 @@ export default function PlatformSingleDeliverModal({
   job: SingleDeliverTargetJob | null
   submitting: boolean
   errorText?: string | null
+  unconfirmed?: boolean
   onClose: () => void
   onConfirm: (job: SingleDeliverTargetJob) => void
 }) {
@@ -39,14 +46,14 @@ export default function PlatformSingleDeliverModal({
       event.stopImmediatePropagation()
       if (!submitting) onClose()
     }
-    window.addEventListener('keydown', handleEsc, true)
-    return () => window.removeEventListener('keydown', handleEsc, true)
+    document.addEventListener('keydown', handleEsc, true)
+    return () => document.removeEventListener('keydown', handleEsc, true)
   }, [job, submitting, onClose])
 
   if (!job || typeof document === 'undefined') return null
   const desc = getPlatformDescriptor(platform)
   const isQuickChat = desc.deliveryMode === 'QUICK_CHAT'
-  const isUnconfirmedHint = Boolean(errorText && (errorText.includes('未检测到') || errorText.includes('待核对') || errorText.includes('原页确认') || errorText.includes('原页核对')))
+  const isUnconfirmedHint = Boolean(unconfirmed)
 
   // 使用 Portal + z-[9999] 确保高于岗位详情抽屉（z-[9990]），从抽屉内发起投递不会被遮挡
   return createPortal(

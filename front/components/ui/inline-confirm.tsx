@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { Loader2, Trash2 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
@@ -42,7 +42,20 @@ export function InlineConfirm({
   const [armed, setArmed] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const rootRef = useRef<HTMLDivElement | null>(null)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const cancelRef = useRef<HTMLButtonElement | null>(null)
+  const restoreTriggerFocus = useRef(false)
   const busy = loading || submitting
+
+  useLayoutEffect(() => {
+    if (armed) {
+      const next = cancelRef.current?.disabled ? rootRef.current : cancelRef.current
+      next?.focus()
+    } else if (restoreTriggerFocus.current) {
+      restoreTriggerFocus.current = false
+      triggerRef.current?.focus({ preventScroll: true })
+    }
+  }, [armed])
 
   useEffect(() => {
     if (!armed) return
@@ -53,10 +66,13 @@ export function InlineConfirm({
       }
     }
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
+      if (event.key !== 'Escape' || !rootRef.current?.contains(document.activeElement)) return
       event.preventDefault()
       event.stopImmediatePropagation()
-      if (!busy) setArmed(false)
+      if (!busy) {
+        restoreTriggerFocus.current = true
+        setArmed(false)
+      }
     }
     document.addEventListener('mousedown', handlePointerDown)
     window.addEventListener('keydown', handleKeyDown, true)
@@ -68,9 +84,13 @@ export function InlineConfirm({
 
   const handleConfirm = async () => {
     if (busy || disabled) return
+    const focusWasInside = rootRef.current?.contains(document.activeElement)
     try {
       setSubmitting(true)
       await onConfirm()
+      restoreTriggerFocus.current = Boolean(focusWasInside && (
+        document.activeElement === document.body || rootRef.current?.contains(document.activeElement)
+      ))
       setArmed(false)
     } finally {
       setSubmitting(false)
@@ -80,6 +100,7 @@ export function InlineConfirm({
   return (
     <div
       ref={rootRef}
+      tabIndex={-1}
       className={cn('inline-flex items-center', className)}
       onClick={(e) => {
         if (stopPropagation) e.stopPropagation()
@@ -107,9 +128,13 @@ export function InlineConfirm({
             <span>{busy ? '删除中' : confirmLabel}</span>
           </button>
           <button
+            ref={cancelRef}
             type="button"
             disabled={busy}
-            onClick={() => setArmed(false)}
+            onClick={() => {
+              restoreTriggerFocus.current = true
+              setArmed(false)
+            }}
             className={cn(
               'rounded-md text-muted-foreground hover:text-foreground hover:bg-black/5 dark:hover:bg-white/10 transition-colors disabled:opacity-40',
               compact ? 'px-1 py-0.5' : 'px-1.5 py-0.5'
@@ -120,10 +145,11 @@ export function InlineConfirm({
         </div>
       ) : (
         <button
+          ref={triggerRef}
           type="button"
           disabled={busy || disabled}
           aria-label={triggerAriaLabel}
-          title={triggerTitle ?? triggerAriaLabel}
+          title={triggerTitle}
           onClick={() => setArmed(true)}
           className={cn(
             'inline-flex items-center gap-0.5 rounded-md text-muted-foreground hover:text-destructive dark:hover:text-rose-400 transition-colors disabled:opacity-40',

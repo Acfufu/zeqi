@@ -20,6 +20,8 @@ import javax.net.ssl.SSLHandshakeException;
 public final class UserFriendlyErrorTranslator {
 
     private static final Pattern HAN_PATTERN = Pattern.compile("\\p{IsHan}");
+    private static final Pattern BROWSER_CRASH_PATTERN = Pattern.compile("\\b(?:crash|crashed|oom|sigkill|sigsegv)\\b");
+    private static final Pattern NONZERO_BROWSER_EXIT = Pattern.compile("\\bexitcode=-?[1-9]\\d*\\b");
     private static final Pattern TECHNICAL_LEAK_PATTERN = Pattern.compile(
             "(?i)(Error\\s*\\{|stack\\s*=|name\\s*=\\s*'|TargetClosedError|PlaywrightException|"
                     + "DispatcherConnection|coreBundle\\.js|node:internal|java\\.|org\\.|com\\.|"
@@ -33,7 +35,17 @@ public final class UserFriendlyErrorTranslator {
      * 判断异常链是否由用户手动关闭采集浏览器窗口或标签页触发。
      */
     public static boolean isBrowserClosed(Throwable throwable) {
-        String combined = collectMessagesLower(throwable);
+        return isBrowserClosureMessage(collectMessagesLower(throwable));
+    }
+
+    private static boolean isBrowserClosureMessage(String combined) {
+        if (BROWSER_CRASH_PATTERN.matcher(combined).find()
+                || combined.contains("failed to launch")
+                || combined.contains("executable doesn't exist")
+                || combined.contains("exit code")
+                || NONZERO_BROWSER_EXIT.matcher(combined).find()) {
+            return false;
+        }
         return combined.contains("targetclosederror")
                 || combined.contains("target page, context or browser has been closed")
                 || combined.contains("browser has been closed")
@@ -67,15 +79,17 @@ public final class UserFriendlyErrorTranslator {
             return prefix + "，请稍后重试。";
         }
 
-        if (isBrowserClosed(throwable)) {
+        String combinedLower = collectMessagesLower(throwable);
+        if (isBrowserClosureMessage(combinedLower)) {
             return "采集浏览器窗口已关闭，当前操作已中断；如需继续请重新点击启动。";
         }
-
-        String combinedLower = collectMessagesLower(throwable);
+        if (BROWSER_CRASH_PATTERN.matcher(combinedLower).find()) {
+            return "采集浏览器异常崩溃，请稍后重试。";
+        }
 
         if (combinedLower.contains("executable doesn't exist")
                 || combinedLower.contains("未找到可用的浏览器")) {
-            return "未检测到可用的 Chrome / Edge 浏览器，请确认本机已安装浏览器，或在「设置」中指定浏览器路径。";
+            return "未检测到可用的 Chrome 或 Edge 浏览器，请安装其中一款后重试。也可通过环境变量指定浏览器路径。";
         }
         if (combinedLower.contains("user data directory is already in use")
                 || combinedLower.contains("processsingleton")

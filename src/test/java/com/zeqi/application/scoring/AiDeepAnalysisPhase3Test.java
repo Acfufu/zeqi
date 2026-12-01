@@ -19,10 +19,12 @@ import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.dto.ScoringModels.PreferenceProfileDto;
 import com.zeqi.application.scoring.entity.JobAnalysisTaskEntity;
 import com.zeqi.application.scoring.entity.JobEvaluationEntity;
+import com.zeqi.application.scoring.entity.JobTrackEntity;
 import com.zeqi.application.scoring.mapper.CompanyResearchCacheMapper;
 import com.zeqi.application.scoring.mapper.JobAnalysisTaskMapper;
 import com.zeqi.application.scoring.mapper.JobApplicationTrackerMapper;
 import com.zeqi.application.scoring.mapper.JobEvaluationMapper;
+import com.zeqi.application.scoring.mapper.JobTrackMapper;
 import com.zeqi.application.scoring.mapper.UserResumeMapper;
 import com.zeqi.application.scoring.service.AiAdvisorService;
 import com.zeqi.application.scoring.service.AiDeepAnalysisService;
@@ -30,6 +32,7 @@ import com.zeqi.application.scoring.service.ApplicationTrackerService;
 import com.zeqi.application.scoring.service.BossRecommendationService;
 import com.zeqi.application.scoring.service.CompanyResearchService;
 import com.zeqi.application.scoring.service.JobAnalysisQueueService;
+import com.zeqi.application.scoring.service.JobTrackService;
 import com.zeqi.application.scoring.service.PreScreenScoringService;
 import com.zeqi.application.scoring.service.PreferenceProfileService;
 import com.zeqi.application.scoring.service.ResumeDocumentExtractor;
@@ -1502,6 +1505,66 @@ class AiDeepAnalysisPhase3Test {
         List<AiAdvisorPoolItemDto> restoredActive = (List<AiAdvisorPoolItemDto>) restoredPool.get("items");
         assertEquals(2, restoredActive.size());
         assertTrue(restoredActive.stream().anyMatch(it -> Long.valueOf(502L).equals(it.getJobId()) && it.isEvaluated()));
+    }
+
+    @Test
+    void advisorPoolProtectsSkipsFavoredInOtherTracks() throws Exception {
+        TestHarness h = createHarness("advisor_other_track.db", WebSearchService.PROVIDER_NONE, "");
+        var aiFavored = sampleJob(501L, "e501", "u501", "甲公司", "应用工程师", "20-30K");
+        var ruleFavored = sampleJob(502L, "e502", "u502", "乙公司", "应用工程师", "20-30K");
+        var skip = sampleJob(503L, "e503", "u503", "丙公司", "应用工程师", "20-30K");
+        var jobs = List.of(aiFavored, ruleFavored, skip);
+        var primary = new JobTrackEntity();
+        primary.setId(1L);
+        primary.setName("方向 A");
+        primary.setIsDefault(1);
+        var other = new JobTrackEntity();
+        other.setId(2L);
+        other.setName("方向 B");
+        JobTrackMapper trackMapper = mock(JobTrackMapper.class);
+        when(trackMapper.selectList(any())).thenReturn(List.of(primary, other));
+        when(trackMapper.selectById(1L)).thenReturn(primary);
+        when(h.bossService.listAllBossJobs()).thenReturn(jobs);
+
+        for (var job : jobs) {
+            job.setTrackIdsJson("[1,2]");
+            insertAdvisorEvaluation(h.evaluationMapper, job, 1L, ScoringModels.STAGE_AI_DEEP, "D", "SKIP", false);
+        }
+        insertAdvisorEvaluation(h.evaluationMapper, aiFavored, 2L, ScoringModels.STAGE_AI_DEEP, "B", "GO", false);
+        insertAdvisorEvaluation(h.evaluationMapper, ruleFavored, 2L, ScoringModels.STAGE_PRE_SCREEN, "A", null, false);
+        insertAdvisorEvaluation(h.evaluationMapper, skip, 2L, ScoringModels.STAGE_AI_DEEP, "D", "GO", true);
+        insertAdvisorEvaluation(h.evaluationMapper, skip, 1L, ScoringModels.STAGE_PRE_SCREEN, "S", null, false);
+
+        var advisor = new AiAdvisorService(
+                h.configService, h.bossService, h.evaluationMapper, h.queueService, h.aiDeepService, h.webSearchService
+        );
+        ReflectionTestUtils.setField(advisor, "jobTrackService", new JobTrackService(trackMapper, h.profileService));
+
+        @SuppressWarnings("unchecked")
+        List<AiAdvisorPoolItemDto> scoped = (List<AiAdvisorPoolItemDto>) advisor
+                .getAdvisorPool(ScoringModels.PLATFORM_BOSS, 1L).get("items");
+        assertEquals(jobs.size(), scoped.size());
+        assertTrue(scoped.stream().allMatch(item -> Phase3Models.VERDICT_SKIP.equals(item.getActionVerdict())));
+        assertEquals(Set.of(aiFavored.getId(), ruleFavored.getId()), scoped.stream()
+                .filter(AiAdvisorPoolItemDto::isFavoredInOtherTrack)
+                .map(AiAdvisorPoolItemDto::getJobId)
+                .collect(java.util.stream.Collectors.toSet()));
+    }
+
+    private static void insertAdvisorEvaluation(JobEvaluationMapper mapper, BossJobDataEntity job, long trackId,
+                                                String stage, String grade, String verdict, boolean veto) {
+        var evaluation = new JobEvaluationEntity();
+        evaluation.setPlatform(ScoringModels.PLATFORM_BOSS);
+        evaluation.setJobKey(BossService.buildBossJobKey(job));
+        evaluation.setSourceRowId(job.getId());
+        evaluation.setTrackId(trackId);
+        evaluation.setEvalStage(stage);
+        evaluation.setTotalScore(70.0);
+        evaluation.setGrade(grade);
+        evaluation.setVetoTriggered(veto ? 1 : 0);
+        if (verdict != null) evaluation.setSignalsJson(new JSONObject().put("actionVerdict", verdict).toString());
+        evaluation.setAnalyzedAt(LocalDateTime.now());
+        mapper.insert(evaluation);
     }
 
     @Test

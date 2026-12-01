@@ -25,6 +25,7 @@ const Select = React.forwardRef<HTMLDivElement, SelectProps>(
       top: number
       left: number
       width: number
+      maxHeight: number
       placeAbove: boolean
     } | null>(null)
 
@@ -46,13 +47,18 @@ const Select = React.forwardRef<HTMLDivElement, SelectProps>(
     const updatePosition = React.useCallback(() => {
       if (buttonRef.current) {
         const rect = buttonRef.current.getBoundingClientRect()
-        const spaceBelow = window.innerHeight - rect.bottom
-        const placeAbove = spaceBelow < 220 && rect.top > spaceBelow
-        const safeLeft = Math.max(12, Math.min(window.innerWidth - Math.max(rect.width, 160) - 12, rect.left))
+        const viewportPadding = 12
+        const gap = 6
+        const maxMenuHeight = 240
+        const spaceAbove = rect.top - gap - viewportPadding
+        const spaceBelow = window.innerHeight - rect.bottom - gap - viewportPadding
+        const placeAbove = spaceBelow < maxMenuHeight && spaceAbove > spaceBelow
+        const safeLeft = Math.max(viewportPadding, Math.min(window.innerWidth - Math.max(rect.width, 160) - viewportPadding, rect.left))
         setDropdownPosition({
-          top: placeAbove ? Math.max(12, rect.top - 6) : rect.bottom + 6,
+          top: placeAbove ? rect.top - gap : rect.bottom + gap,
           left: safeLeft,
           width: rect.width,
+          maxHeight: Math.max(0, Math.min(maxMenuHeight, placeAbove ? spaceAbove : spaceBelow)),
           placeAbove,
         })
       }
@@ -74,6 +80,7 @@ const Select = React.forwardRef<HTMLDivElement, SelectProps>(
     }, [open, updatePosition])
 
     React.useEffect(() => {
+      if (!open) return
       const handleClickOutside = (event: MouseEvent) => {
         const target = event.target as Node
         const clickedButton = wrapperRef.current?.contains(target)
@@ -85,21 +92,20 @@ const Select = React.forwardRef<HTMLDivElement, SelectProps>(
       }
 
       const handleEscape = (event: KeyboardEvent) => {
-        if (event.key === 'Escape') {
-          setOpen(false)
-        }
+        if (event.key !== 'Escape') return
+        const confirmation = document.activeElement?.closest('[data-confirm-dialog]')
+        if (confirmation && !confirmation.contains(buttonRef.current)) return
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        setOpen(false)
+        buttonRef.current?.focus({ preventScroll: true })
       }
 
-      if (open) {
-        setTimeout(() => {
-          document.addEventListener('mousedown', handleClickOutside)
-          document.addEventListener('keydown', handleEscape)
-        }, 0)
-      }
-
+      document.addEventListener('mousedown', handleClickOutside)
+      window.addEventListener('keydown', handleEscape, true)
       return () => {
         document.removeEventListener('mousedown', handleClickOutside)
-        document.removeEventListener('keydown', handleEscape)
+        window.removeEventListener('keydown', handleEscape, true)
       }
     }, [open])
 
@@ -145,6 +151,7 @@ const Select = React.forwardRef<HTMLDivElement, SelectProps>(
                 minWidth: `${dropdownPosition.width}px`,
                 width: 'max-content',
                 maxWidth: 'min(360px, calc(100vw - 24px))',
+                maxHeight: dropdownPosition.maxHeight,
                 transform: dropdownPosition.placeAbove ? 'translateY(-100%)' : undefined,
               }}
             >

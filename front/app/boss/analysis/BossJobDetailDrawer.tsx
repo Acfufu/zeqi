@@ -331,6 +331,7 @@ export default function BossJobDetailDrawer({
   deliveringId,
   updatingObsId,
   blacklistingCompany,
+  ignoreDisabledReason,
   onDeliver,
   onToggleIgnore,
   onMarkClosed,
@@ -356,6 +357,7 @@ export default function BossJobDetailDrawer({
   deliveringId: number | null
   updatingObsId: number | null
   blacklistingCompany: string | null
+  ignoreDisabledReason?: string
   onDeliver: (job: BossJob, customGreeting?: string, explicitTrackId?: number | null) => void
   onToggleIgnore: (job: BossJob) => void
   onMarkClosed?: (job: BossJob) => void
@@ -1258,9 +1260,10 @@ export default function BossJobDetailDrawer({
               type="button"
               size="sm"
               variant="outline"
-              disabled={updatingObsId != null || isClosed}
+              disabled={updatingObsId != null || isClosed || (!isIgnored && Boolean(ignoreDisabledReason))}
               onClick={() => onToggleIgnore(job)}
-              className="h-8 px-2.5 text-xs"
+              title={!isIgnored ? ignoreDisabledReason : undefined}
+              className="h-8 px-2.5 text-xs disabled:pointer-events-auto"
             >
               {isClosed ? "已关闭" : updatingObsId === job.id ? "..." : isIgnored ? "恢复" : "忽略"}
             </Button>

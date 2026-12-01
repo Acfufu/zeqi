@@ -15,6 +15,7 @@ import BossGreetingConfirmModal, {
   type GreetingTargetJob,
 } from "@/app/boss/components/BossGreetingConfirmModal"
 import PlatformSingleDeliverModal, {
+  type SingleDeliverFailure,
   type SingleDeliverTargetJob,
 } from "@/app/components/workbench/PlatformSingleDeliverModal"
 import {
@@ -976,7 +977,7 @@ const AnalysisContent = memo(function AnalysisContent({
   const [greetingModalTrackId, setGreetingModalTrackId] = useState<number | null>(null)
   const [greetingModalDraft, setGreetingModalDraft] = useState("")
   const [singleDeliverModalJob, setSingleDeliverModalJob] = useState<SingleDeliverTargetJob | null>(null)
-  const [singleDeliverError, setSingleDeliverError] = useState<string | null>(null)
+  const [singleDeliverError, setSingleDeliverError] = useState<SingleDeliverFailure | null>(null)
 
   const executeDeliverSingle = async (
     job: GreetingTargetJob,
@@ -1039,7 +1040,7 @@ const AnalysisContent = memo(function AnalysisContent({
       if (ok) {
         setSingleDeliverModalJob(null)
       } else {
-        setSingleDeliverError(text)
+        setSingleDeliverError({ text, unconfirmed: Boolean(data.unconfirmed) })
       }
       if (showJobs) await loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
       if (showCharts) triggerChartsRefresh(latestViewRef.current.filters)
@@ -1049,7 +1050,7 @@ const AnalysisContent = memo(function AnalysisContent({
       onDataMutated?.()
     } catch {
       const text = "提交投递请求失败，请检查后端连接"
-      setSingleDeliverError(text)
+      setSingleDeliverError({ text, unconfirmed: false })
       setActionNotice({ success: false, text })
     } finally {
       setDeliveringId(null)
@@ -3319,7 +3320,8 @@ const AnalysisContent = memo(function AnalysisContent({
         platform={platform}
         job={singleDeliverModalJob}
         submitting={singleDeliverModalJob != null && deliveringId === singleDeliverModalJob.id}
-        errorText={singleDeliverError}
+        errorText={singleDeliverError?.text}
+        unconfirmed={singleDeliverError?.unconfirmed}
         onClose={() => {
           setSingleDeliverModalJob(null)
           setSingleDeliverError(null)

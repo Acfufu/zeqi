@@ -40,6 +40,7 @@ import BossGreetingConfirmModal, {
   type GreetingTargetJob,
 } from "@/app/boss/components/BossGreetingConfirmModal"
 import PlatformSingleDeliverModal, {
+  type SingleDeliverFailure,
   type SingleDeliverTargetJob,
 } from "@/app/components/workbench/PlatformSingleDeliverModal"
 import {
@@ -112,6 +113,7 @@ export type AiAdvisorPoolItem = {
   userIgnored?: boolean
   userArchived?: boolean
   restorable?: boolean
+  favoredInOtherTrack?: boolean
   evaluated: boolean
   aiScore?: number | null
   aiGrade?: string | null
@@ -162,6 +164,48 @@ type VerdictFilter =
 
 function isItemActiveTracked(it?: AiAdvisorPoolItem | null): boolean {
   return Boolean(it?.tracker) && it?.tracker?.stage !== "REJECTED" && it?.tracker?.stage !== "WITHDRAWN"
+}
+
+function filterAdvisorItems(
+  items: AiAdvisorPoolItem[],
+  inactiveItems: AiAdvisorPoolItem[],
+  filter: VerdictFilter,
+) {
+  if (filter === "INACTIVE") return inactiveItems
+  if (filter === "ALL") return items
+  return items.filter((item) => {
+    switch (filter) {
+      case "ACTIVE": return Boolean(item.activeTask || (item.lastFailedTask && !item.evaluated))
+      case "PREP": return Boolean(item.hasInterviewPrep)
+      case "TRACKED": return isItemActiveTracked(item)
+      case "INTERVIEW": return item.tracker?.stage === "INTERVIEW_SCHEDULED" || item.tracker?.stage === "INTERVIEWING"
+      default: return item.actionVerdict === filter
+    }
+  })
+}
+
+function advisorFocusFilter(
+  jobId: number,
+  items: AiAdvisorPoolItem[],
+  inactiveItems: AiAdvisorPoolItem[],
+  currentFilter: VerdictFilter,
+): VerdictFilter | null {
+  if (inactiveItems.some((item) => item.jobId === jobId)) return "INACTIVE"
+  if (!items.some((item) => item.jobId === jobId)) return null
+  return filterAdvisorItems(items, inactiveItems, currentFilter).some((item) => item.jobId === jobId)
+    ? currentFilter
+    : "ALL"
+}
+
+const IGNORE_POOL_LABEL = "忽略并移出决策池"
+const IGNORE_RUNNING_HINT = "任务运行中，请先停止或等待完成"
+
+function isAwaitingFirstReport(item?: AiAdvisorPoolItem | null) {
+  return !item?.evaluated && Boolean(item?.activeTask)
+}
+
+function isFailedOnlyPoolItem(item?: AiAdvisorPoolItem) {
+  return !item?.evaluated && !item?.tracker && Boolean(item?.lastFailedTask)
 }
 
 function gradePillClass(grade?: string | null) {
@@ -319,6 +363,7 @@ export default function AiAdvisorPanel({
   const [verdictFilter, setVerdictFilter] = useState<VerdictFilter>("ALL")
   const verdictFilterRef = useRef<VerdictFilter>("ALL")
   verdictFilterRef.current = verdictFilter
+  const pendingFocusJobRef = useRef<{ poolViewKey: string; jobId: number } | null>(null)
   const [selectedJobId, setSelectedJobId] = useState<number | null>(focusJobId ?? null)
   const [activeStageTab, setActiveStageTab] = useState<"stage1" | "stage2" | "stage3">("stage1")
   const [ignoreTrackedTarget, setIgnoreTrackedTarget] = useState<AiAdvisorPoolItem | null>(null)
@@ -329,6 +374,7 @@ export default function AiAdvisorPanel({
     items.find((it) => it.jobId === selectedJobId) ??
     inactiveItems.find((it) => it.jobId === selectedJobId) ??
     null
+  const selectedIgnoreBlocked = isAwaitingFirstReport(selectedPoolItem)
   const effectiveTrackId = selectedTrackId ?? selectedPoolItem?.trackId ?? null
   const reportScope = useMemo(
     () => ({ jobId: selectedJobId, trackId: effectiveTrackId, key: `${platform}:${selectedJobId}:${effectiveTrackId}` }),
@@ -428,7 +474,7 @@ export default function AiAdvisorPanel({
   const [greetingModalTrackId, setGreetingModalTrackId] = useState<number | null>(null)
   const [greetingModalDraft, setGreetingModalDraft] = useState<string>("")
   const [singleDeliverModalJob, setSingleDeliverModalJob] = useState<SingleDeliverTargetJob | null>(null)
-  const [singleDeliverError, setSingleDeliverError] = useState<string | null>(null)
+  const [singleDeliverError, setSingleDeliverError] = useState<SingleDeliverFailure | null>(null)
   const [deliveringId, setDeliveringId] = useState<number | null>(null)
 
   const reportSeqRef = useRef(0)
@@ -472,22 +518,27 @@ export default function AiAdvisorPanel({
         total: Number(data.counts?.total ?? nextItems.length),
         active: Number(data.queueSummary?.activeTotal ?? data.counts?.active ?? 0),
       })
-      const viewingInactive = verdictFilterRef.current === "INACTIVE"
-      if (viewingInactive && nextInactiveItems.length === 0) {
-        setVerdictFilter("ALL")
+      const currentFilter = verdictFilterRef.current
+      const pendingFocus = pendingFocusJobRef.current
+      if (pendingFocus?.poolViewKey === poolViewKey) {
+        pendingFocusJobRef.current = null
+        const focusFilter = advisorFocusFilter(pendingFocus.jobId, nextItems, nextInactiveItems, currentFilter)
+        if (focusFilter) {
+          setVerdictFilter(focusFilter)
+          setSelectedJobId(pendingFocus.jobId)
+          setActiveStageTab("stage1")
+          return
+        }
       }
-      setSelectedJobId((prev) => {
-        if (viewingInactive) {
-          if (prev && nextInactiveItems.some((it) => it.jobId === prev)) return prev
-          if (nextInactiveItems.length > 0) return nextInactiveItems[0].jobId
-          return nextItems.length > 0 ? nextItems[0].jobId : null
-        }
-        if (prev && nextItems.some((it) => it.jobId === prev)) return prev
-        if (prev && nextInactiveItems.some((it) => it.jobId === prev)) {
-          return nextItems.length > 0 ? nextItems[0].jobId : null
-        }
-        return nextItems.length > 0 ? nextItems[0].jobId : null
-      })
+
+      let nextList = filterAdvisorItems(nextItems, nextInactiveItems, currentFilter)
+      if (nextList.length === 0 && currentFilter !== "ALL") {
+        setVerdictFilter("ALL")
+        nextList = nextItems
+      }
+      setSelectedJobId((prev) => nextList.some((item) => item.jobId === prev)
+        ? prev
+        : nextList[0]?.jobId ?? null)
     } catch (e) {
       if (!silent && isCurrent()) {
         setNotice({ success: false, text: e instanceof Error ? `加载 AI 参谋池失败：${e.message}` : "加载 AI 参谋池失败" })
@@ -526,12 +577,15 @@ export default function AiAdvisorPanel({
   }, [selectedTrackId])
 
   useEffect(() => {
-    if (focusJobId) {
-      setSelectedJobId(focusJobId)
-      setActiveStageTab("stage1")
-      onFocusConsumed?.()
-    }
-  }, [focusJobId, onFocusConsumed])
+    if (!focusJobId) return
+    const focusFilter = advisorFocusFilter(focusJobId, items, inactiveItems, verdictFilterRef.current)
+    pendingFocusJobRef.current = focusFilter ? null : { poolViewKey, jobId: focusJobId }
+    if (focusFilter) setVerdictFilter(focusFilter)
+    else if (loadedPoolKey === poolViewKey) void loadPool(true)
+    setSelectedJobId(focusJobId)
+    setActiveStageTab("stage1")
+    onFocusConsumed?.()
+  }, [focusJobId, inactiveItems, items, loadedPoolKey, loadPool, onFocusConsumed, poolViewKey])
 
   const loadSelectedReport = useCallback(async (jobId: number, background = false) => {
     const scope = reportScopeRef.current
@@ -655,48 +709,27 @@ export default function AiAdvisorPanel({
     void loadSelectedReport(selectedJobId)
   }, [reportScope, selectedJobId, loadSelectedReport])
 
-  const filteredItems = useMemo(() => {
-    if (verdictFilter === "INACTIVE") return inactiveItems
-    return items.filter((it) => {
-      if (verdictFilter === "ALL") return true
-      if (verdictFilter === "ACTIVE") return Boolean(it.activeTask) || Boolean(it.lastFailedTask && !it.evaluated)
-      if (verdictFilter === "PREP") return Boolean(it.hasInterviewPrep)
-      if (verdictFilter === "TRACKED") {
-        return isItemActiveTracked(it)
-      }
-      if (verdictFilter === "INTERVIEW") {
-        return it.tracker?.stage === "INTERVIEW_SCHEDULED" || it.tracker?.stage === "INTERVIEWING"
-      }
-      return it.actionVerdict === verdictFilter
-    })
-  }, [items, inactiveItems, verdictFilter])
+  const filteredItems = useMemo(
+    () => filterAdvisorItems(items, inactiveItems, verdictFilter),
+    [items, inactiveItems, verdictFilter],
+  )
 
-  const skippableSkipItems = useMemo(
-    () => items.filter((it) => it.actionVerdict === "SKIP" && !isItemActiveTracked(it)),
-    [items]
-  )
-  const trackedSkipCount = useMemo(
-    () => items.filter((it) => it.actionVerdict === "SKIP" && isItemActiveTracked(it)).length,
-    [items]
-  )
+  const { skippableSkipItems, trackedSkipCount, otherTrackSkipCount } = useMemo(() => {
+    const skipItems = items.filter((item) => item.actionVerdict === "SKIP")
+    const untracked = skipItems.filter((item) => !isItemActiveTracked(item))
+    const skippable = untracked.filter((item) => !item.favoredInOtherTrack)
+    return {
+      skippableSkipItems: skippable,
+      trackedSkipCount: skipItems.length - untracked.length,
+      otherTrackSkipCount: untracked.length - skippable.length,
+    }
+  }, [items])
 
   const handleSelectVerdictFilter = (next: VerdictFilter) => {
     setVerdictFilter(next)
-    const nextList =
-      next === "INACTIVE"
-        ? inactiveItems
-        : items.filter((it) => {
-            if (next === "ALL") return true
-            if (next === "ACTIVE") return Boolean(it.activeTask) || Boolean(it.lastFailedTask && !it.evaluated)
-            if (next === "PREP") return Boolean(it.hasInterviewPrep)
-            if (next === "TRACKED") return isItemActiveTracked(it)
-            if (next === "INTERVIEW") {
-              return it.tracker?.stage === "INTERVIEW_SCHEDULED" || it.tracker?.stage === "INTERVIEWING"
-            }
-            return it.actionVerdict === next
-          })
-    if (nextList.length > 0 && !nextList.some((it) => it.jobId === selectedJobId)) {
-      setSelectedJobId(nextList[0].jobId)
+    const nextList = filterAdvisorItems(items, inactiveItems, next)
+    if (!nextList.some((item) => item.jobId === selectedJobId)) {
+      setSelectedJobId(nextList[0]?.jobId ?? null)
       setActiveStageTab("stage1")
     }
   }
@@ -1093,11 +1126,11 @@ export default function AiAdvisorPanel({
         await loadPool(true)
         onDataMutated?.()
       } else {
-        setSingleDeliverError(text)
+        setSingleDeliverError({ text, unconfirmed: Boolean(data.unconfirmed) })
       }
     } catch {
       const text = "提交投递请求失败，请检查后端连接"
-      setSingleDeliverError(text)
+      setSingleDeliverError({ text, unconfirmed: false })
       setNotice({ success: false, text })
     } finally {
       setDeliveringId(null)
@@ -1106,6 +1139,8 @@ export default function AiAdvisorPanel({
 
   const handleSetPoolItemStatus = async (target: AiAdvisorPoolItem, nextStatus: "IGNORED" | "ACTIVE") => {
     if (updatingObsId != null || batchIgnoringSkip) return
+    const current = items.find((item) => item.jobId === target.jobId) ?? target
+    if (nextStatus === "IGNORED" && isAwaitingFirstReport(current)) return
     try {
       setUpdatingObsId(target.jobId)
       const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/${target.jobId}/observation-status`, {
@@ -1116,15 +1151,16 @@ export default function AiAdvisorPanel({
       const data = await res.json().catch(() => ({}))
       if (res.ok && data.success) {
         setIgnoreTrackedTarget(null)
+        const recovery = isFailedOnlyPoolItem(current) ? "岗位列表 → 已忽略/关闭" : "已忽略/停招"
         setNotice({
           success: true,
           text:
             nextStatus === "IGNORED"
-              ? `已忽略「${target.jobName || "该岗位"}」，可在「已忽略/停招」随时恢复`
+              ? `已忽略「${target.jobName || "该岗位"}」，可在「${recovery}」随时恢复`
               : `已将「${target.jobName || "该岗位"}」恢复到决策池`,
           privacyText:
             nextStatus === "IGNORED"
-              ? "已忽略该岗位，可在「已忽略/停招」随时恢复"
+              ? `已忽略该岗位，可在「${recovery}」随时恢复`
               : "已将该岗位恢复到决策池",
         })
         await loadPool(true)
@@ -1180,6 +1216,9 @@ export default function AiAdvisorPanel({
 
   const handleToggleIgnoreJob = async (target: BossJob) => {
     const nextStatus = target.userIgnored || target.observationStatus === "IGNORED" ? "ACTIVE" : "IGNORED"
+    const poolItem = items.find((item) => item.jobId === target.id)
+    if (updatingObsId != null || batchIgnoringSkip) return
+    if (nextStatus === "IGNORED" && isAwaitingFirstReport(poolItem)) return
     try {
       setUpdatingObsId(target.id)
       const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/${target.id}/observation-status`, {
@@ -1188,7 +1227,12 @@ export default function AiAdvisorPanel({
         body: JSON.stringify({ status: nextStatus }),
       })
       const data = await res.json().catch(() => ({}))
-      setNotice({ success: Boolean(data.success), text: data.message || "岗位状态已更新" })
+      setNotice({
+        success: Boolean(data.success),
+        text: res.ok && data.success && nextStatus === "IGNORED" && isFailedOnlyPoolItem(poolItem)
+          ? "已忽略，可在「岗位列表 → 已忽略/关闭」随时恢复"
+          : data.message || "岗位状态已更新",
+      })
       if (data.success) {
         await loadSelectedReport(target.id)
         await loadPool(true)
@@ -1549,6 +1593,7 @@ export default function AiAdvisorPanel({
                   const vm = verdictMeta(it.actionVerdict)
                   const isViewingInactive = verdictFilter === "INACTIVE"
                   const itemTracked = isItemActiveTracked(it)
+                  const ignoreBlocked = isAwaitingFirstReport(it)
                   return (
                     <div
                       key={it.jobId}
@@ -1559,7 +1604,8 @@ export default function AiAdvisorPanel({
                         setActiveStageTab("stage1")
                       }}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
+                        if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                          e.preventDefault()
                           setSelectedJobId(it.jobId)
                           setActiveStageTab("stage1")
                         }
@@ -1672,10 +1718,10 @@ export default function AiAdvisorPanel({
                           ) : itemTracked ? (
                             <button
                               type="button"
-                              disabled={updatingObsId === it.jobId || batchIgnoringSkip}
+                              disabled={ignoreBlocked || updatingObsId != null || batchIgnoringSkip}
                               onClick={() => setIgnoreTrackedTarget(it)}
-                              aria-label={`忽略 ${it.jobName || "该岗位"}`}
-                              title="忽略并移出决策池（不删报告，可随时恢复）"
+                              aria-label={IGNORE_POOL_LABEL}
+                              title={ignoreBlocked ? IGNORE_RUNNING_HINT : IGNORE_POOL_LABEL}
                               className="rounded-md p-1 text-muted-foreground opacity-55 group-hover:opacity-100 hover:bg-destructive/10 hover:text-destructive dark:hover:bg-rose-500/10 dark:hover:text-rose-400 transition-all disabled:opacity-40"
                             >
                               <EyeOff className="h-3 w-3" />
@@ -1683,11 +1729,11 @@ export default function AiAdvisorPanel({
                           ) : (
                             <InlineConfirm
                               compact
-                              disabled={updatingObsId != null || batchIgnoringSkip}
+                              disabled={ignoreBlocked || updatingObsId != null || batchIgnoringSkip}
                               loading={updatingObsId === it.jobId}
                               triggerIcon={<EyeOff className="h-3 w-3" />}
-                              triggerAriaLabel={`忽略 ${it.jobName || "该岗位"}`}
-                              triggerTitle="忽略并移出决策池（不删报告，可随时恢复）"
+                              triggerAriaLabel={IGNORE_POOL_LABEL}
+                              triggerTitle={ignoreBlocked ? IGNORE_RUNNING_HINT : IGNORE_POOL_LABEL}
                               confirmLabel="忽略"
                               onConfirm={() => handleSetPoolItemStatus(it, "IGNORED")}
                               triggerClassName={active ? "opacity-80 hover:opacity-100" : "opacity-50 group-hover:opacity-100"}
@@ -1843,21 +1889,23 @@ export default function AiAdvisorPanel({
                           type="button"
                           size="sm"
                           variant="outline"
-                          disabled={updatingObsId === selectedPoolItem.jobId || batchIgnoringSkip}
+                          disabled={selectedIgnoreBlocked || updatingObsId != null || batchIgnoringSkip}
                           onClick={() => setIgnoreTrackedTarget(selectedPoolItem)}
-                          className="h-7 px-2.5 text-[11.5px] text-muted-foreground hover:border-rose-300 hover:text-rose-600 dark:hover:text-rose-400"
+                          title={selectedIgnoreBlocked ? IGNORE_RUNNING_HINT : IGNORE_POOL_LABEL}
+                          className="h-7 px-2.5 text-[11.5px] text-muted-foreground hover:border-rose-300 hover:text-rose-600 dark:hover:text-rose-400 disabled:pointer-events-auto"
                         >
                           <EyeOff className="mr-1 h-3 w-3" />
                           忽略
                         </Button>
                       ) : (
                         <InlineConfirm
-                          disabled={updatingObsId != null || batchIgnoringSkip}
+                          key={`${platform}:${selectedPoolItem.jobId}`}
+                          disabled={selectedIgnoreBlocked || updatingObsId != null || batchIgnoringSkip}
                           loading={updatingObsId === selectedPoolItem.jobId}
                           triggerIcon={<EyeOff className="h-3 w-3" />}
                           triggerLabel="忽略"
-                          triggerAriaLabel="忽略并移出决策池"
-                          triggerTitle="忽略并移出决策池（不删报告，可随时恢复）"
+                          triggerAriaLabel={IGNORE_POOL_LABEL}
+                          triggerTitle={selectedIgnoreBlocked ? IGNORE_RUNNING_HINT : IGNORE_POOL_LABEL}
                           confirmLabel="确认忽略"
                           onConfirm={() => handleSetPoolItemStatus(selectedPoolItem, "IGNORED")}
                           triggerClassName="h-7 rounded-md border border-slate-200 dark:border-white/15 px-2.5 text-[11.5px] font-medium hover:border-rose-300 dark:hover:border-rose-500/40"
@@ -3323,6 +3371,7 @@ export default function AiAdvisorPanel({
         deliveringId={deliveringId}
         updatingObsId={updatingObsId}
         blacklistingCompany={blacklistingCompany}
+        ignoreDisabledReason={selectedIgnoreBlocked ? IGNORE_RUNNING_HINT : undefined}
         onDeliver={(targetJob, customGreeting, trackId) => handleOpenGreetingConfirm(targetJob, customGreeting, trackId)}
         onToggleIgnore={handleToggleIgnoreJob}
         onMarkClosed={handleMarkJobClosed}
@@ -3363,7 +3412,8 @@ export default function AiAdvisorPanel({
         platform={platform}
         job={singleDeliverModalJob}
         submitting={singleDeliverModalJob != null && deliveringId === singleDeliverModalJob.id}
-        errorText={singleDeliverError}
+        errorText={singleDeliverError?.text}
+        unconfirmed={singleDeliverError?.unconfirmed}
         onClose={() => {
           setSingleDeliverModalJob(null)
           setSingleDeliverError(null)
@@ -3394,6 +3444,7 @@ export default function AiAdvisorPanel({
         }
         description="该岗位仍在跟进中，忽略后将从决策池与岗位列表隐藏，可随时恢复。"
         confirmLabel="确认忽略"
+        confirmDisabled={isAwaitingFirstReport(items.find((item) => item.jobId === ignoreTrackedTarget?.jobId))}
         loading={Boolean(ignoreTrackedTarget && updatingObsId === ignoreTrackedTarget.jobId)}
         loadingLabel="处理中..."
       />
@@ -3406,12 +3457,13 @@ export default function AiAdvisorPanel({
         tone="warning"
         icon={<EyeOff className="h-[18px] w-[18px]" />}
         title={`忽略全部 ${skippableSkipItems.length} 个跳过岗？`}
-        description={
-          trackedSkipCount > 0
-            ? `将从决策池与岗位列表隐藏（已保留 ${trackedSkipCount} 个跟进中岗位），报告留底防重复研判，随时可恢复。`
-            : "将从决策池与岗位列表隐藏，保留历史报告避免重复研判，随时可恢复。"
-        }
+        description={[
+          "将从决策池与岗位列表隐藏，保留历史报告，可随时恢复。",
+          trackedSkipCount > 0 ? `已保留 ${trackedSkipCount} 个跟进中岗位。` : "",
+          otherTrackSkipCount > 0 ? `已自动保留 ${otherTrackSkipCount} 个其他方向较匹配岗位。` : "",
+        ].filter(Boolean).join("")}
         confirmLabel="确认忽略"
+        confirmDisabled={skippableSkipItems.length === 0 || updatingObsId != null}
         loading={batchIgnoringSkip}
         loadingLabel="处理中..."
       />

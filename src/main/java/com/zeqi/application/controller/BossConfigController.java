@@ -374,6 +374,7 @@ public class BossConfigController {
                     "message", e.getMessage()
             ));
         } catch (Exception e) {
+            log.error("图片简历保存失败", e);
             return ResponseEntity.internalServerError().body(Map.of(
                     "success", false,
                     "message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "图片简历保存失败")

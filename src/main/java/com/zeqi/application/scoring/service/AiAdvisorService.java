@@ -318,6 +318,10 @@ public class AiAdvisorService {
             }
         }
 
+        Set<String> favoredInOtherTracks = trackFilter != null
+                ? loadFavoredInOtherTracks(normPlatform, trackFilter, defaultTrackId, poolKeys)
+                : Set.of();
+
         List<AiAdvisorPoolItemDto> items = new ArrayList<>();
         List<AiAdvisorPoolItemDto> inactiveItems = new ArrayList<>();
         int countEvaluated = 0;
@@ -408,6 +412,7 @@ public class AiAdvisorService {
                     .userIgnored(userIgnored)
                     .userArchived(userArchived)
                     .restorable(restorable)
+                    .favoredInOtherTrack(favoredInOtherTracks.contains(jk))
                     .evaluated(evaluated)
                     .aiScore(aiScore)
                     .aiGrade(aiGrade)
@@ -684,6 +689,36 @@ public class AiAdvisorService {
             }
         }
         return grouped;
+    }
+
+    private Set<String> loadFavoredInOtherTracks(String platform, long selectedTrackId, long defaultTrackId,
+                                                Set<String> poolKeys) {
+        if (evaluationMapper == null || poolKeys.isEmpty()) return Set.of();
+        var query = new QueryWrapper<JobEvaluationEntity>()
+                .select("job_key", "track_id", "eval_stage", "total_score", "veto_triggered", "signals_json")
+                .eq("platform", platform)
+                .and(track -> track.ne("track_id", selectedTrackId).or().isNull("track_id"))
+                .and(stage -> stage.eq("eval_stage", ScoringModels.STAGE_AI_DEEP)
+                        .or(pre -> pre.eq("eval_stage", ScoringModels.STAGE_PRE_SCREEN).in("grade", "S", "A")));
+
+        Set<String> favored = new HashSet<>();
+        for (JobEvaluationEntity evaluation : evaluationMapper.selectList(query)) {
+            String jobKey = evaluation.getJobKey();
+            if (trackOrDefault(evaluation.getTrackId(), defaultTrackId) == selectedTrackId
+                    || !poolKeys.contains(jobKey) || favored.contains(jobKey)) continue;
+            if (ScoringModels.STAGE_PRE_SCREEN.equals(evaluation.getEvalStage())) {
+                favored.add(jobKey);
+                continue;
+            }
+
+            AiSignalsDto signals = AiDeepAnalysisService.parseSignals(evaluation.getSignalsJson());
+            // 高危证据会将 GO 调整为 VERIFY，这两种结论都应保留。
+            String verdict = AiDeepAnalysisService.resolveActionVerdict(
+                    signals != null ? signals.getActionVerdict() : null, evaluation.getTotalScore(),
+                    Integer.valueOf(1).equals(evaluation.getVetoTriggered()), false);
+            if (!Phase3Models.VERDICT_SKIP.equals(verdict)) favored.add(jobKey);
+        }
+        return favored;
     }
 
     private static JobEvaluationEntity bestEvaluation(List<JobEvaluationEntity> evaluations) {

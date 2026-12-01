@@ -350,6 +350,33 @@ class M3DecisionSystemTest {
     }
 
     @Test
+    void ignoredJobRemainsSearchableAfterRemovingFollowup(@TempDir Path tempDir) {
+        var sql = m3Database(tempDir);
+        var job = sampleJob(301L, "合成企业", "工程师", "20-25K", "上海");
+        job.setUserIgnored(1);
+        var registry = new PlatformJobAdapterRegistry(List.of(mockBossAdapter(job)));
+        var mapper = sql.getMapper(JobApplicationTrackerMapper.class);
+        var tracker = new ApplicationTrackerService(mapper, null, null);
+        tracker.setAdapterRegistry(registry);
+        var offer = new OfferDecisionService(null, mapper, null, null);
+        offer.setAdapterRegistry(registry);
+
+        var joined = tracker.joinJobTracker("boss", job.getId());
+        assertTrue(offer.searchCandidateJobs("合成企业", 5).isEmpty());
+
+        offer.removeFromWorkspace("boss", job.getId(), false);
+        var result = offer.searchCandidateJobsWithMeta("合成企业", 5, true);
+        assertEquals(1, result.removedCount());
+        assertEquals(1, result.items().size());
+        assertEquals(job.getId(), result.items().getFirst().get("jobId"));
+        assertEquals("REMOVED", result.items().getFirst().get("trackingStatus"));
+        assertEquals(result.items(), offer.searchCandidateJobs("合成企业", 5));
+
+        assertEquals(joined.getId(), tracker.joinJobTracker("boss", job.getId()).getId());
+        assertEquals(0, offer.searchCandidateJobsWithMeta("", 5, true).removedCount());
+    }
+
+    @Test
     void negotiationKeepsEstimatesApartFromConfirmedTermsAndParsesSalaryMonths(@TempDir Path tempDir) {
         var sql = m3Database(tempDir);
         var job = sampleJob(301L, "合成企业", "分析师", "15K·14个月", "上海");

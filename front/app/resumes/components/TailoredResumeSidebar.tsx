@@ -484,7 +484,8 @@ export default function TailoredResumeSidebar({
                                 compact
                                 disabled={busy}
                                 triggerLabel="删除"
-                                triggerAriaLabel={`删除优化稿 ${r.title || ''}`}
+                                triggerAriaLabel="删除此优化稿"
+                                triggerTitle="删除此优化稿"
                                 confirmLabel="确认"
                                 onConfirm={() => onDeleteOne(r)}
                               />

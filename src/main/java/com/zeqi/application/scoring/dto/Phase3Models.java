@@ -367,6 +367,7 @@ public final class Phase3Models {
         private boolean userIgnored;
         private boolean userArchived;
         private boolean restorable;
+        private boolean favoredInOtherTrack;
         private boolean evaluated;
         private Double aiScore;
         private String aiGrade;

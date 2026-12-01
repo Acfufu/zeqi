@@ -237,6 +237,14 @@ function OffersWorkbenchInner() {
   const [removeTarget, setRemoveTarget] = useState<WorkspaceItem | null>(null)
   const [purgeOnRemove, setPurgeOnRemove] = useState(false)
   const [removing, setRemoving] = useState(false)
+  const purgeFields = [
+    (removeTarget?.interviewRound?.trim() || removeTarget?.nextActionAt?.trim()) && '面试排期',
+    (removeTarget?.userNotes?.trim() || removeTarget?.salaryNotes?.trim()) && '笔记',
+    removeTarget && removeTarget.intelCount > 0 && `${removeTarget.intelCount} 条情报`,
+  ].filter(Boolean)
+  const purgeSummary = purgeFields.length > 1
+    ? `${purgeFields.slice(0, -1).join('、')}与${purgeFields.at(-1)}`
+    : purgeFields[0] || ''
 
   // 成功提示条 3.5 秒自动收起
   useEffect(() => {
@@ -1614,52 +1622,41 @@ function OffersWorkbenchInner() {
           document.body
         )}
 
-      {/* ==================== 统一移出跟进确认弹窗（方案 A） ==================== */}
-      {(() => {
-        const hasExtraRecords = Boolean(
-          removeTarget &&
-          (removeTarget.intelCount > 0 ||
-            removeTarget.userNotes?.trim() ||
-            removeTarget.salaryNotes?.trim())
-        )
-        return (
-          <ConfirmDialog
-            open={Boolean(removeTarget)}
-            onClose={() => {
-              setRemoveTarget(null)
-              setPurgeOnRemove(false)
-            }}
-            onConfirm={handleConfirmRemoveFromWorkspace}
-            tone={purgeOnRemove ? 'danger' : 'warning'}
-            title={removeTarget ? `移出「${removeTarget.jobName}」？` : ''}
-            subtitle={removeTarget?.companyName}
-            description={
-              purgeOnRemove
-                ? `移出并永久清空笔记${removeTarget && removeTarget.intelCount > 0 ? `及 ${removeTarget.intelCount} 条情报` : ''}，原岗位库不受影响。`
-                : '原岗位与记录均会保留，可在「+ 添加跟进 → 曾移出」随时恢复。'
-            }
-            confirmLabel={purgeOnRemove ? '清空并移出' : '确认移出'}
-            loading={removing}
-            loadingLabel={purgeOnRemove ? '清空中...' : '移出中...'}
-          >
-            {hasExtraRecords && (
-              <label className="flex items-center gap-2 rounded-lg border border-destructive/20 dark:border-rose-500/25 bg-destructive/[0.04] dark:bg-rose-500/[0.08] px-2.5 py-1.5 text-[11.5px] cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={purgeOnRemove}
-                  disabled={removing}
-                  onChange={(e) => setPurgeOnRemove(e.target.checked)}
-                  className="h-3.5 w-3.5 shrink-0 rounded accent-rose-600 cursor-pointer"
-                />
-                <span className="text-foreground">
-                  同时清空笔记{removeTarget && removeTarget.intelCount > 0 ? `与 ${removeTarget.intelCount} 条情报` : ''}
-                  <span className="text-destructive dark:text-rose-400">（不可恢复）</span>
-                </span>
-              </label>
-            )}
-          </ConfirmDialog>
-        )
-      })()}
+      <ConfirmDialog
+        open={Boolean(removeTarget)}
+        onClose={() => {
+          setRemoveTarget(null)
+          setPurgeOnRemove(false)
+        }}
+        onConfirm={handleConfirmRemoveFromWorkspace}
+        tone={purgeOnRemove ? 'danger' : 'warning'}
+        title={removeTarget ? `移出「${removeTarget.jobName}」？` : ''}
+        subtitle={removeTarget?.companyName}
+        description={
+          purgeOnRemove
+            ? `移出并永久清空${purgeSummary}。`
+            : '原岗位与记录均会保留，可在「+ 添加跟进 → 曾移出」随时恢复。'
+        }
+        confirmLabel={purgeOnRemove ? '清空并移出' : '确认移出'}
+        loading={removing}
+        loadingLabel={purgeOnRemove ? '清空中...' : '移出中...'}
+      >
+        {purgeSummary && (
+          <label className="flex items-center gap-2 rounded-lg border border-destructive/20 dark:border-rose-500/25 bg-destructive/[0.04] dark:bg-rose-500/[0.08] px-2.5 py-1.5 text-[11.5px] cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={purgeOnRemove}
+              disabled={removing}
+              onChange={(e) => setPurgeOnRemove(e.target.checked)}
+              className="h-3.5 w-3.5 shrink-0 rounded accent-rose-600 cursor-pointer"
+            />
+            <span className="text-foreground">
+              同时清空{purgeSummary}
+              <span className="text-destructive dark:text-rose-400">（不可恢复）</span>
+            </span>
+          </label>
+        )}
+      </ConfirmDialog>
     </div>
   )
 }
