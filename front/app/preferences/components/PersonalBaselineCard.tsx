@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import Link from 'next/link'
 import { createPortal } from 'react-dom'
 import { ArrowRight, Check, ChevronDown, Loader2, MapPin, ShieldAlert, SlidersHorizontal, UserRound, X } from 'lucide-react'
@@ -103,6 +103,18 @@ export default function PersonalBaselineCard({
     if (externalOpenSignal > 0) openModal()
   }
 
+  useEffect(() => {
+    if (!open) return
+    const handleEsc = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !saving) {
+        event.preventDefault()
+        setOpen(false)
+      }
+    }
+    window.addEventListener('keydown', handleEsc)
+    return () => window.removeEventListener('keydown', handleEsc)
+  }, [open, saving])
+
   const summaryParts = [
     baseline.userDegree || null,
     baseline.homeCity || null,
@@ -154,7 +166,7 @@ export default function PersonalBaselineCard({
 
       {open && typeof document !== 'undefined' && createPortal(
         <div
-          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px]"
+          className="fixed inset-0 z-[9990] flex items-center justify-center bg-slate-950/45 dark:bg-black/65 p-4 backdrop-blur-[2px] animate-in fade-in duration-150"
           role="dialog"
           aria-modal="true"
           aria-label="通用个人设置"
@@ -162,7 +174,7 @@ export default function PersonalBaselineCard({
             if (e.target === e.currentTarget && !saving) setOpen(false)
           }}
         >
-          <div className="w-full max-w-lg max-h-[88vh] overflow-y-auto rounded-2xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#161c28] shadow-2xl">
+          <div className="celadon-corners w-full max-w-lg max-h-[88vh] overflow-y-auto rounded-2xl border border-[#d7e0ec] dark:border-white/[0.12] bg-white dark:bg-[#171d29] shadow-2xl animate-in zoom-in-95 duration-150">
             <div className="sticky top-0 z-10 flex items-center justify-between gap-3 border-b border-slate-100 dark:border-white/10 bg-white/95 dark:bg-[#161c28]/95 backdrop-blur px-5 py-3.5">
               <div>
                 <h2 className="text-base font-bold text-foreground flex items-center gap-2">

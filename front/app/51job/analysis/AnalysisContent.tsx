@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { InfoTip, Tooltip } from "@/components/ui/tooltip"
+import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import PageHeader from "@/app/components/PageHeader"
 import { BiRefresh, BiDownload, BiBarChart, BiLineChart, BiPieChart, BiBriefcase } from "react-icons/bi"
 
@@ -83,6 +84,7 @@ export default function AnalysisContent({ showHeader = false }:{ showHeader?: bo
   const [loadingList,setLoadingList]=useState(false)
   const [reloading,setReloading]=useState(false)
   const [exporting,setExporting]=useState(false)
+  const [exportError,setExportError]=useState<string | null>(null)
 
   const statusOptions = ["未投递","已投递"]
 
@@ -144,7 +146,7 @@ export default function AnalysisContent({ showHeader = false }:{ showHeader?: bo
       ])
       const csv = [header,...rows].map(r=>r.map(v=> (String(v).includes(",")?`"${String(v).replace(/"/g,'""')}"`:String(v))).join(",")).join("\n")
       const blob = new Blob([csv],{ type:"text/csv;charset=utf-8;" }); const url=URL.createObjectURL(blob); const a=document.createElement("a"); a.href=url; a.download=`job51_jobs_${new Date().toISOString().slice(0,10)}.csv`; a.click(); URL.revokeObjectURL(url)
-    }catch(e){ console.error("export CSV failed",e); alert("导出失败，请稍后重试") } finally { setExporting(false) }
+    }catch(e){ console.error("export CSV failed",e); setExportError("导出 CSV 失败，请稍后重试") } finally { setExporting(false) }
   }
 
   const kpiCards = useMemo(()=>{ const k=stats?.kpi; return [ { title:"总岗位数", value:k?.total??0 }, { title:"已投递", value:k?.delivered??0 }, { title:"未投递", value:k?.pending??0 }, { title:"平均月薪(K)", value:k?.avgMonthlyK??0 } ] },[stats])
@@ -283,6 +285,15 @@ export default function AnalysisContent({ showHeader = false }:{ showHeader?: bo
           </div>
         </CardContent>
       </Card>
+      <ConfirmDialog
+        open={Boolean(exportError)}
+        onClose={() => setExportError(null)}
+        tone="danger"
+        title="导出失败"
+        description={exportError}
+        hideCancel
+        confirmLabel="知道了"
+      />
     </div>
   )
 }

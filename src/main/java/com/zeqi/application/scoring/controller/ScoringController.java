@@ -827,7 +827,7 @@ public class ScoringController {
         } catch (Exception e) {
             log.error("加入 AI 深度分析队列失败", e);
             resp.put("success", false);
-            resp.put("message", "提交 AI 深度分析失败: " + e.getMessage());
+            resp.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "提交 AI 深度分析失败"));
             return ResponseEntity.internalServerError().body(resp);
         }
     }
@@ -956,7 +956,7 @@ public class ScoringController {
         } catch (Exception e) {
             log.error("生成 Stage 2 面试攻略与 STAR 腹稿失败 (platform={}, jobId={})", platform, id, e);
             resp.put("success", false);
-            resp.put("message", "生成面试攻略失败: " + e.getMessage());
+            resp.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "生成面试攻略失败"));
             return ResponseEntity.internalServerError().body(resp);
         }
     }
@@ -987,7 +987,7 @@ public class ScoringController {
         } catch (Exception e) {
             log.error("生成 Stage 3 简历微调方案失败 (platform={}, jobId={})", platform, id, e);
             resp.put("success", false);
-            resp.put("message", "生成简历微调方案失败: " + e.getMessage());
+            resp.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "生成岗位优化建议失败"));
             return ResponseEntity.internalServerError().body(resp);
         }
     }
@@ -1102,7 +1102,7 @@ public class ScoringController {
         } catch (Exception e) {
             log.error("刷新公司背调缓存失败", e);
             resp.put("success", false);
-            resp.put("message", "刷新公司背调失败: " + e.getMessage());
+            resp.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "刷新公司背调失败"));
             return ResponseEntity.internalServerError().body(resp);
         }
     }
@@ -1140,7 +1140,7 @@ public class ScoringController {
         } catch (Exception e) {
             log.error("保存公司人工背调备注失败", e);
             resp.put("success", false);
-            resp.put("message", "保存人工背调备注失败: " + e.getMessage());
+            resp.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "保存人工背调备注失败"));
             return ResponseEntity.internalServerError().body(resp);
         }
     }
@@ -1188,7 +1188,7 @@ public class ScoringController {
         } catch (Exception e) {
             log.error("更新岗位投后追踪失败 (platform={}, jobId={})", platform, id, e);
             resp.put("success", false);
-            resp.put("message", "更新跟进状态失败: " + e.getMessage());
+            resp.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "更新跟进状态失败"));
             return ResponseEntity.internalServerError().body(resp);
         }
     }

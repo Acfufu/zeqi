@@ -265,7 +265,7 @@ export default function HomeOverviewPage() {
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [actionNotice, setActionNotice] = useState<{ success: boolean; text: string; privacyText?: string } | null>(null)
+  const [actionNotice, setActionNotice] = useState<{ success: boolean; tone?: 'success' | 'info' | 'error'; text: string; privacyText?: string } | null>(null)
 
   const [platformFilter, setPlatformFilter] = useState<string>('ALL')
   const [selectedTrackId, setSelectedTrackId] = useState<number | null>(null)
@@ -489,8 +489,11 @@ export default function HomeOverviewPage() {
         body: sendAutoDeliverBody ? JSON.stringify({ autoDeliver: Boolean(platform.autoGreet) }) : undefined,
       })
       const body = await res.json().catch(() => ({}))
+      const isCancelled = Boolean(body.cancelled)
+      const isOk = Boolean(body.success ?? res.ok)
       setActionNotice({
-        success: Boolean(body.success ?? res.ok),
+        success: isOk,
+        tone: isCancelled ? 'info' : isOk ? 'success' : 'error',
         text:
           body.message ||
           (action === 'login'
@@ -916,7 +919,9 @@ export default function HomeOverviewPage() {
         {actionNotice && (
           <div
             className={`mt-2.5 flex items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-xs ${
-              actionNotice.success
+              actionNotice.tone === 'info'
+                ? 'border-amber-500/35 bg-amber-500/10 text-amber-900 dark:text-amber-200'
+                : actionNotice.success
                 ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
                 : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
             }`}

@@ -303,7 +303,7 @@ public class Job51 {
             sendProgress(message, null, null);
         } catch (Exception e) {
             log.error("51job 任务执行异常", e);
-            sendProgress("51job 任务异常: " + e.getMessage(), null, null);
+            sendProgress(com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "51job 任务执行失败"), null, null);
         } finally {
             try {
                 page.offResponse(responseListener);
@@ -437,7 +437,8 @@ public class Job51 {
             return new SingleDeliverResult(false, "待核对", outcome.message());
         } catch (Exception e) {
             log.error("51job 单岗投递失败 (jobId={}): {}", entity.getJobId(), e.getMessage());
-            return new SingleDeliverResult(false, "投递失败", "单岗申请异常：" + e.getMessage());
+            return new SingleDeliverResult(false, "投递失败",
+                    com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "51job 单岗申请失败"));
         } finally {
             if (clickedHandle != null) {
                 try { clickedHandle.dispose(); } catch (Exception ignored) {}

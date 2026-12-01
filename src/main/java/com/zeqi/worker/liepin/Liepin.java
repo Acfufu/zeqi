@@ -262,7 +262,7 @@ public class Liepin {
             info(message);
         } catch (Exception e) {
             log.error("猎聘任务执行异常", e);
-            info("猎聘任务异常: " + e.getMessage());
+            info(com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "猎聘任务执行失败"));
         } finally {
             try {
                 page.offResponse(responseListener);
@@ -378,7 +378,8 @@ public class Liepin {
             return new SingleDeliverResult(false, "待核对", outcome.message());
         } catch (Exception e) {
             log.error("猎聘单岗聊一聊失败 (jobId={}): {}", entity.getJobId(), e.getMessage());
-            return new SingleDeliverResult(false, "投递失败", "单岗沟通异常：" + e.getMessage());
+            return new SingleDeliverResult(false, "投递失败",
+                    com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "猎聘单岗沟通失败"));
         }
     }
 

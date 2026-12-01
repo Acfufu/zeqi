@@ -7,6 +7,7 @@ import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.service.PreferenceProfileService;
 import com.zeqi.application.service.CookieService;
 import com.zeqi.application.service.ZhilianService;
+import com.zeqi.application.util.UserFriendlyErrorTranslator;
 import com.zeqi.worker.dto.JobProgressMessage;
 import com.zeqi.worker.manager.PlaywrightManager;
 import com.zeqi.worker.scheduler.PlatformMonitorCoordinator;
@@ -290,7 +291,7 @@ public class ZhilianController {
         } catch (Exception e) {
             log.error("检查智联登录状态失败", e);
             response.put("success", false);
-            response.put("message", "检查登录状态失败: " + e.getMessage());
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "检查智联招聘登录状态失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -308,9 +309,16 @@ public class ZhilianController {
                     : "已在受控浏览器打开智联二维码登录入口，请前往扫码登录（完成后自动同步状态）。");
             return ResponseEntity.ok(response);
         } catch (Exception e) {
+            if (UserFriendlyErrorTranslator.isBrowserClosed(e)) {
+                log.info("用户关闭了采集浏览器窗口，已取消智联招聘登录");
+                response.put("success", false);
+                response.put("cancelled", true);
+                response.put("message", UserFriendlyErrorTranslator.translateLoginError(e, "智联招聘"));
+                return ResponseEntity.ok(response);
+            }
             log.error("触发智联登录失败", e);
             response.put("success", false);
-            response.put("message", "触发登录失败: " + e.getMessage());
+            response.put("message", UserFriendlyErrorTranslator.translateLoginError(e, "智联招聘"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -333,7 +341,7 @@ public class ZhilianController {
         } catch (Exception e) {
             log.error("退出登录失败", e);
             response.put("success", false);
-            response.put("message", "退出登录失败: " + e.getMessage());
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "退出登录失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -361,8 +369,9 @@ public class ZhilianController {
             response.put("data", data);
             return ResponseEntity.ok(response);
         } catch (Exception e) {
+            log.error("读取智联招聘 Cookie 记录失败", e);
             response.put("success", false);
-            response.put("message", "读取Cookie记录失败: " + e.getMessage());
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "读取 Cookie 记录失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -376,8 +385,9 @@ public class ZhilianController {
             response.put("message", "已主动保存智联招聘Cookie到数据库");
             return ResponseEntity.ok(response);
         } catch (Exception e) {
+            log.error("保存智联招聘 Cookie 失败", e);
             response.put("success", false);
-            response.put("message", "保存智联招聘Cookie失败: " + e.getMessage());
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "保存智联招聘 Cookie 失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -474,8 +484,7 @@ public class ZhilianController {
         } catch (Exception e) {
             log.error("启动智联招聘任务失败", e);
             response.put("success", false);
-            response.put("message", "启动智联招聘任务失败: " + e.getMessage());
-            response.put("error", e.getClass().getSimpleName());
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "启动智联招聘任务失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -516,7 +525,7 @@ public class ZhilianController {
         } catch (Exception e) {
             log.error("停止智联招聘任务失败", e);
             response.put("success", false);
-            response.put("message", "停止智联招聘任务失败: " + e.getMessage());
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "停止智联招聘任务失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -532,7 +541,7 @@ public class ZhilianController {
         } catch (Exception e) {
             log.error("获取智联状态失败", e);
             response.put("success", false);
-            response.put("message", "获取状态失败: " + e.getMessage());
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "获取智联招聘状态失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }

@@ -6,6 +6,7 @@ import Link from 'next/link'
 import { useSearchParams } from 'next/navigation'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Input } from '@/components/ui/input'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { API_BASE } from '@/lib/api'
@@ -18,7 +19,6 @@ import type { DimensionScore } from '@/app/boss/analysis/BossJobDetailDrawer'
 import type { RedFlagItem } from '@/app/boss/analysis/AiDeepReportPanel'
 import {
   AlertTriangle,
-  Archive,
   CalendarClock,
   Check,
   ExternalLink,
@@ -94,6 +94,7 @@ type CandidateItem = {
   grade?: string | null
   trackId?: number | null
   trackingStatus?: 'ACTIVE' | 'REMOVED' | null
+  removedAt?: string | null
 }
 
 type OfferRef = Pick<WorkspaceItem, 'platform' | 'jobId' | 'jobKey' | 'trackId'>
@@ -217,6 +218,8 @@ function OffersWorkbenchInner() {
   // 从岗位库添加跟进 / 对比弹窗
   const [pickerOpen, setPickerOpen] = useState(false)
   const [pickerPurpose, setPickerPurpose] = useState<'follow' | 'compare'>('follow')
+  const [pickerFilter, setPickerFilter] = useState<'all' | 'removed'>('all')
+  const [removedCandidateCount, setRemovedCandidateCount] = useState(0)
   const [pickerQuery, setPickerQuery] = useState('')
   const [pickerLoading, setPickerLoading] = useState(false)
   const [candidates, setCandidates] = useState<CandidateItem[]>([])
@@ -230,9 +233,10 @@ function OffersWorkbenchInner() {
   const [draftRound, setDraftRound] = useState('')
   const [draftNextAction, setDraftNextAction] = useState('')
 
-  // 归档 / 移出 / 永久清除确认弹窗
+  // 移出跟进确认弹窗（支持可选清空笔记与情报）
   const [removeTarget, setRemoveTarget] = useState<WorkspaceItem | null>(null)
-  const [removeBusy, setRemoveBusy] = useState<null | 'archive_rejected' | 'archive_withdrawn' | 'soft' | 'purge'>(null)
+  const [purgeOnRemove, setPurgeOnRemove] = useState(false)
+  const [removing, setRemoving] = useState(false)
 
   // 成功提示条 3.5 秒自动收起
   useEffect(() => {
@@ -341,26 +345,17 @@ function OffersWorkbenchInner() {
     }
   }
 
-  const handleArchiveFromDialog = async (stage: 'REJECTED' | 'WITHDRAWN') => {
-    if (!removeTarget || removeBusy || stageUpdating) return
-    setRemoveBusy(stage === 'REJECTED' ? 'archive_rejected' : 'archive_withdrawn')
-    try {
-      const ok = await updateJobStageOrSchedule(
-        removeTarget,
-        { stage },
-        `已将「${removeTarget.companyName} · ${removeTarget.jobName}」归档为「${stage === 'REJECTED' ? '未通过' : '已放弃'}」（可在「已结束」中随时复盘）`
-      )
-      if (ok) setRemoveTarget(null)
-    } finally {
-      setRemoveBusy(null)
-    }
+  const openRemoveDialog = (item: WorkspaceItem) => {
+    setPurgeOnRemove(false)
+    setRemoveTarget(item)
   }
 
-  const handleRemoveFromWorkspace = async (purgeIntel: boolean) => {
-    if (!removeTarget || removeBusy || stageUpdating) return
+  const handleConfirmRemoveFromWorkspace = async () => {
+    if (!removeTarget || removing || stageUpdating) return
     const target = removeTarget
+    const purgeIntel = purgeOnRemove
     const key = compositeKey(target.platform, target.jobId)
-    setRemoveBusy(purgeIntel ? 'purge' : 'soft')
+    setRemoving(true)
     try {
       const res = await fetch(
         `${API_BASE}/api/scoring/offers/workspace/${target.platform}/${target.jobId}?purgeIntel=${purgeIntel ? 'true' : 'false'}`,
@@ -374,12 +369,13 @@ function OffersWorkbenchInner() {
       setCompareRefs((prev) => prev.filter((r) => offerKey(r) !== offerKey(target)))
       setSelectedKey((prev) => prev === key ? null : prev)
       setRemoveTarget(null)
-      setNotice({ ok: true, text: data.message || (purgeIntel ? '已永久清除跟进与情报' : '已移出跟进列表') })
+      setPurgeOnRemove(false)
+      setNotice({ ok: true, text: data.message || (purgeIntel ? '已清空笔记与情报并移出跟进' : '已移出跟进列表') })
       await loadWorkspace()
     } catch {
       setNotice({ ok: false, text: '移出跟进请求失败，请检查后端连接' })
     } finally {
-      setRemoveBusy(null)
+      setRemoving(false)
     }
   }
 
@@ -439,20 +435,28 @@ function OffersWorkbenchInner() {
     return () => { compareReqSeq.current++ }
   }, [mainTab, compareRefs, focusMode, runCompare])
 
-  const loadCandidates = useCallback(async (keyword: string) => {
+  const loadCandidates = useCallback(async (keyword: string, onlyRemoved = false) => {
     const seq = ++candidateReqSeq.current
     setCandidates([])
     setPickerError('')
     try {
       setPickerLoading(true)
+      const params = new URLSearchParams({
+        keyword: keyword.trim(),
+        limit: '24',
+        onlyRemoved: onlyRemoved ? 'true' : 'false',
+      })
       const res = await fetch(
-        `${API_BASE}/api/scoring/offers/candidates?keyword=${encodeURIComponent(keyword.trim())}&limit=24`,
+        `${API_BASE}/api/scoring/offers/candidates?${params.toString()}`,
         { cache: 'no-store' }
       )
       const data = await res.json().catch(() => ({}))
       if (seq !== candidateReqSeq.current) return
       if (res.ok && data.success && Array.isArray(data.items)) {
         setCandidates(data.items)
+        if (typeof data.removedCount === 'number') {
+          setRemovedCandidateCount(data.removedCount)
+        }
       } else {
         setPickerError(data.message || '搜索失败，请重试')
       }
@@ -465,15 +469,28 @@ function OffersWorkbenchInner() {
 
   const openPicker = (purpose: 'follow' | 'compare') => {
     setPickerPurpose(purpose)
+    setPickerFilter('all')
     setPickerQuery('')
     setPickerOpen(true)
-    void loadCandidates('')
+    void loadCandidates('', false)
   }
 
-  const closePicker = () => {
+  const closePicker = useCallback(() => {
     candidateReqSeq.current++
     setPickerOpen(false)
-  }
+  }, [])
+
+  useEffect(() => {
+    if (!pickerOpen) return
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !addingCandidateKey) {
+        event.preventDefault()
+        closePicker()
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [pickerOpen, addingCandidateKey, closePicker])
 
   const handlePickCandidate = async (c: CandidateItem) => {
     const key = compositeKey(c.platform, c.jobId)
@@ -754,9 +771,9 @@ function OffersWorkbenchInner() {
                             </button>
                             <button
                               type="button"
-                              onClick={() => setRemoveTarget(item)}
-                              title="归档 / 移出或删除跟进"
-                              aria-label="归档、移出或删除跟进"
+                              onClick={() => openRemoveDialog(item)}
+                              title="移出跟进列表"
+                              aria-label="移出跟进列表"
                               className="rounded-md p-1 text-muted-foreground/70 hover:text-rose-600 hover:bg-rose-500/10 transition-colors"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
@@ -851,12 +868,12 @@ function OffersWorkbenchInner() {
                           </Link>
                           <button
                             type="button"
-                            onClick={() => setRemoveTarget(selectedItem)}
+                            onClick={() => openRemoveDialog(selectedItem)}
                             className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/15 px-2.5 py-1 text-xs text-muted-foreground hover:border-rose-300 hover:text-rose-600 dark:hover:text-rose-400 transition-colors"
-                            title="归档至已结束、移出列表或永久清除"
+                            title="移出跟进列表"
                           >
                             <Trash2 className="h-3 w-3" />
-                            管理 / 移除
+                            移出
                           </button>
                         </div>
                       </div>
@@ -1437,10 +1454,20 @@ function OffersWorkbenchInner() {
       {pickerOpen &&
         typeof document !== 'undefined' &&
         createPortal(
-          <div className="fixed inset-0 z-[9990] flex items-center justify-center bg-black/45 p-4" role="dialog" aria-modal="true">
-            <div className="w-full max-w-xl max-h-[82vh] flex flex-col rounded-2xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] shadow-2xl overflow-hidden">
+          <div
+            className="fixed inset-0 z-[9990] flex items-center justify-center bg-slate-950/45 dark:bg-black/65 backdrop-blur-[2px] p-4 animate-in fade-in duration-150"
+            role="dialog"
+            aria-modal="true"
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget && !addingCandidateKey) closePicker()
+            }}
+          >
+            <div
+              className="celadon-corners w-full max-w-xl max-h-[82vh] flex flex-col rounded-2xl border border-[#d7e0ec] dark:border-white/[0.12] bg-white dark:bg-[#171d29] shadow-2xl overflow-hidden animate-in zoom-in-95 duration-150"
+              onClick={(e) => e.stopPropagation()}
+            >
               <div className="flex items-center justify-between gap-2 border-b border-slate-200/80 dark:border-white/10 px-5 py-3.5 shrink-0">
-                <div className="text-sm font-semibold text-foreground">
+                <div className="celadon-serif text-sm font-semibold text-foreground">
                   {pickerPurpose === 'compare' ? '选择岗位加入多 Offer 横向对比' : '从 4 平台岗位库添加跟进'}
                 </div>
                 <button
@@ -1453,22 +1480,74 @@ function OffersWorkbenchInner() {
                 </button>
               </div>
 
-              <div className="p-4 border-b border-slate-100 dark:border-white/[0.07] flex items-center gap-2">
-                <div className="relative flex-1">
-                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
-                  <Input
-                    value={pickerQuery}
-                    onChange={(e) => setPickerQuery(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') void loadCandidates(pickerQuery)
-                    }}
-                    placeholder="搜公司名、岗位名或城市..."
-                    className="h-8 pl-8 text-xs"
-                  />
+              <div className="p-4 border-b border-slate-100 dark:border-white/[0.07] space-y-2.5">
+                {pickerPurpose === 'follow' && (
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="inline-flex items-center rounded-lg border border-slate-200/85 dark:border-white/10 bg-slate-100/75 dark:bg-white/[0.04] p-0.5 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (pickerFilter === 'all') return
+                          setPickerFilter('all')
+                          void loadCandidates(pickerQuery, false)
+                        }}
+                        className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                          pickerFilter === 'all'
+                            ? 'bg-white dark:bg-[#171d29] text-foreground shadow-xs'
+                            : 'text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        全部岗位
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (pickerFilter === 'removed') return
+                          setPickerFilter('removed')
+                          void loadCandidates(pickerQuery, true)
+                        }}
+                        className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                          pickerFilter === 'removed'
+                            ? 'bg-white dark:bg-[#171d29] text-foreground shadow-xs'
+                            : 'text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        <span>曾移出</span>
+                        {removedCandidateCount > 0 && (
+                          <span className="rounded-full bg-amber-500/15 px-1.5 py-0 text-[10px] font-semibold text-amber-700 dark:text-amber-300 tabular-nums">
+                            {removedCandidateCount}
+                          </span>
+                        )}
+                      </button>
+                    </div>
+                    {pickerFilter === 'removed' && (
+                      <span className="text-[11px] text-muted-foreground">按最近移出排序，点右侧一键恢复</span>
+                    )}
+                  </div>
+                )}
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1">
+                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
+                    <Input
+                      value={pickerQuery}
+                      onChange={(e) => setPickerQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') void loadCandidates(pickerQuery, pickerFilter === 'removed')
+                      }}
+                      placeholder={pickerFilter === 'removed' ? '在曾移出岗位中搜公司名或岗位名...' : '搜公司名、岗位名或城市...'}
+                      className="h-8 pl-8 text-xs"
+                    />
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => void loadCandidates(pickerQuery, pickerFilter === 'removed')}
+                    className="h-8 text-xs"
+                  >
+                    搜索
+                  </Button>
                 </div>
-                <Button type="button" size="sm" variant="outline" onClick={() => void loadCandidates(pickerQuery)} className="h-8 text-xs">
-                  搜索
-                </Button>
               </div>
 
               <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-white/[0.07]">
@@ -1477,7 +1556,9 @@ function OffersWorkbenchInner() {
                 ) : pickerError ? (
                   <div role="alert" className="py-10 text-center text-xs text-rose-600 dark:text-rose-400">{pickerError}</div>
                 ) : candidates.length === 0 ? (
-                  <div className="py-10 text-center text-xs text-muted-foreground">未找到匹配岗位</div>
+                  <div className="py-10 text-center text-xs text-muted-foreground">
+                    {pickerFilter === 'removed' ? '暂无曾移出的跟进岗位' : '未找到匹配岗位'}
+                  </div>
                 ) : (
                   candidates.map((c) => {
                     const key = compositeKey(c.platform, c.jobId)
@@ -1494,7 +1575,7 @@ function OffersWorkbenchInner() {
                             )}
                             {c.trackingStatus && (
                               <span className="text-[10.5px] text-muted-foreground shrink-0">
-                                {c.trackingStatus === 'ACTIVE' ? '已在跟进' : '曾跟进'}
+                                {c.trackingStatus === 'ACTIVE' ? '已在跟进' : '曾移出'}
                               </span>
                             )}
                           </div>
@@ -1502,6 +1583,7 @@ function OffersWorkbenchInner() {
                             {c.companyName} · {c.platformLabel}
                             {c.salary ? ` · ${privacyMode ? '***' : c.salary}` : ''}
                             {c.location ? ` · ${c.location}` : ''}
+                            {pickerFilter === 'removed' && c.removedAt ? ` · ${c.removedAt} 移出` : ''}
                           </div>
                         </div>
                         <Button
@@ -1531,115 +1613,53 @@ function OffersWorkbenchInner() {
           </div>,
           document.body
         )}
-      {/* ==================== 极简归档 / 移出 / 永久删除弹窗 ==================== */}
-      {removeTarget &&
-        typeof document !== 'undefined' &&
-        createPortal(
-          <div
-            className="fixed inset-0 z-[9995] flex items-center justify-center bg-black/40 p-4"
-            role="dialog"
-            aria-modal="true"
-            onClick={() => {
-              if (!removeBusy) setRemoveTarget(null)
+
+      {/* ==================== 统一移出跟进确认弹窗（方案 A） ==================== */}
+      {(() => {
+        const hasExtraRecords = Boolean(
+          removeTarget &&
+          (removeTarget.intelCount > 0 ||
+            removeTarget.userNotes?.trim() ||
+            removeTarget.salaryNotes?.trim())
+        )
+        return (
+          <ConfirmDialog
+            open={Boolean(removeTarget)}
+            onClose={() => {
+              setRemoveTarget(null)
+              setPurgeOnRemove(false)
             }}
+            onConfirm={handleConfirmRemoveFromWorkspace}
+            tone={purgeOnRemove ? 'danger' : 'warning'}
+            title={removeTarget ? `移出「${removeTarget.jobName}」？` : ''}
+            subtitle={removeTarget?.companyName}
+            description={
+              purgeOnRemove
+                ? `移出并永久清空笔记${removeTarget && removeTarget.intelCount > 0 ? `及 ${removeTarget.intelCount} 条情报` : ''}，原岗位库不受影响。`
+                : '原岗位与记录均会保留，可在「+ 添加跟进 → 曾移出」随时恢复。'
+            }
+            confirmLabel={purgeOnRemove ? '清空并移出' : '确认移出'}
+            loading={removing}
+            loadingLabel={purgeOnRemove ? '清空中...' : '移出中...'}
           >
-            <div
-              className="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] shadow-xl overflow-hidden"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-slate-100 dark:border-white/[0.08]">
-                <div className="min-w-0">
-                  <div className="text-[13.5px] font-semibold text-foreground truncate">
-                    移除「{removeTarget.jobName}」
-                  </div>
-                  <div className="text-[11px] text-muted-foreground truncate">{removeTarget.companyName}</div>
-                </div>
-                <button
-                  type="button"
-                  disabled={removeBusy !== null}
-                  onClick={() => setRemoveTarget(null)}
-                  aria-label="关闭弹窗"
-                  className="rounded-md p-1 text-muted-foreground hover:bg-slate-100 dark:hover:bg-white/10"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-
-              <div className="divide-y divide-slate-100 dark:divide-white/[0.07] px-4 text-xs">
-                {/* 1. 归档到已结束 */}
-                <div className="py-3 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <Archive className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                    <span className="font-medium text-foreground">归档到「已结束」</span>
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      disabled={removeBusy !== null}
-                      onClick={() => void handleArchiveFromDialog('REJECTED')}
-                      className="rounded-md border border-slate-200 dark:border-white/15 px-2.5 py-1 text-[11px] font-medium text-foreground hover:bg-slate-50 dark:hover:bg-white/10 disabled:opacity-50"
-                    >
-                      {removeBusy === 'archive_rejected' ? '处理中...' : '未通过'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={removeBusy !== null}
-                      onClick={() => void handleArchiveFromDialog('WITHDRAWN')}
-                      className="rounded-md border border-slate-200 dark:border-white/15 px-2.5 py-1 text-[11px] font-medium text-foreground hover:bg-slate-50 dark:hover:bg-white/10 disabled:opacity-50"
-                    >
-                      {removeBusy === 'archive_withdrawn' ? '处理中...' : '已放弃'}
-                    </button>
-                  </div>
-                </div>
-
-                {/* 2. 仅移出列表 */}
-                <div className="py-3 flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="font-medium text-foreground">移出列表</div>
-                    <div className="text-[11px] text-muted-foreground">保留情报，日后可重新加入</div>
-                  </div>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={removeBusy !== null}
-                    onClick={() => void handleRemoveFromWorkspace(false)}
-                    className="h-7 px-3 text-[11.5px] shrink-0"
-                  >
-                    {removeBusy === 'soft' && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}
-                    移出
-                  </Button>
-                </div>
-
-                {/* 3. 永久删除 */}
-                <div className="py-3 flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="font-medium text-rose-600 dark:text-rose-400">永久删除</div>
-                    <div className="text-[11px] text-muted-foreground">
-                      清空笔记{removeTarget.intelCount > 0 ? `及 ${removeTarget.intelCount} 条情报` : ''}，不可恢复
-                    </div>
-                  </div>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={removeBusy !== null}
-                    onClick={() => void handleRemoveFromWorkspace(true)}
-                    className="h-7 px-3 text-[11.5px] shrink-0 border-rose-500/35 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10"
-                  >
-                    {removeBusy === 'purge' && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}
-                    删除
-                  </Button>
-                </div>
-              </div>
-
-              <div className="bg-slate-50/75 dark:bg-white/[0.02] px-4 py-2 text-[10.5px] text-muted-foreground border-t border-slate-100 dark:border-white/[0.06]">
-                以上操作均不影响原平台岗位库数据
-              </div>
-            </div>
-          </div>,
-          document.body
-        )}
+            {hasExtraRecords && (
+              <label className="flex items-center gap-2 rounded-lg border border-destructive/20 dark:border-rose-500/25 bg-destructive/[0.04] dark:bg-rose-500/[0.08] px-2.5 py-1.5 text-[11.5px] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={purgeOnRemove}
+                  disabled={removing}
+                  onChange={(e) => setPurgeOnRemove(e.target.checked)}
+                  className="h-3.5 w-3.5 shrink-0 rounded accent-rose-600 cursor-pointer"
+                />
+                <span className="text-foreground">
+                  同时清空笔记{removeTarget && removeTarget.intelCount > 0 ? `与 ${removeTarget.intelCount} 条情报` : ''}
+                  <span className="text-destructive dark:text-rose-400">（不可恢复）</span>
+                </span>
+              </label>
+            )}
+          </ConfirmDialog>
+        )
+      })()}
     </div>
   )
 }

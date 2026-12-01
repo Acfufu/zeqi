@@ -1422,6 +1422,89 @@ class AiDeepAnalysisPhase3Test {
     }
 
     @Test
+    void aiAdvisorPoolHidesIgnoredAndClosedJobsWithoutDeletingReport() throws Exception {
+        TestHarness h = createHarness("advisor_pool_inactive.db", WebSearchService.PROVIDER_NONE, "");
+        h.queueService.setAutoDispatchForTesting(false);
+
+        BossJobDataEntity jActive = sampleJob(501L, "e501", "u501", "星河研发", "AI工程架构师", "20-30K");
+        BossJobDataEntity jIgnoredSkip = sampleJob(502L, "e502", "u502", "漫剧工坊", "AI漫剧编剧", "15-20K");
+        jIgnoredSkip.setUserIgnored(1);
+        jIgnoredSkip.setObservationStatus(BossService.OBS_ACTIVE);
+        BossJobDataEntity jClosed = sampleJob(503L, "e503", "u503", "已停招公司", "算法工程师", "18-25K");
+        jClosed.setObservationStatus(BossService.OBS_CLOSED_CONFIRMED);
+        when(h.bossService.listAllBossJobs()).thenReturn(List.of(jActive, jIgnoredSkip, jClosed));
+
+        for (Object[] row : new Object[][]{
+                {jActive, "GO", 85.0, "S"},
+                {jIgnoredSkip, "SKIP", 40.5, "D"},
+                {jClosed, "VERIFY", 74.0, "A"}
+        }) {
+            BossJobDataEntity job = (BossJobDataEntity) row[0];
+            JobEvaluationEntity eval = new JobEvaluationEntity();
+            eval.setPlatform(ScoringModels.PLATFORM_BOSS);
+            eval.setSourceRowId(job.getId());
+            eval.setJobKey(BossService.buildBossJobKey(job));
+            eval.setCompanyName(job.getCompanyName());
+            eval.setEvalStage(ScoringModels.STAGE_AI_DEEP);
+            eval.setTotalScore((Double) row[2]);
+            eval.setGrade((String) row[3]);
+            eval.setVetoTriggered(0);
+            eval.setSignalsJson("{\"actionVerdict\":\"" + row[1] + "\"}");
+            eval.setAnalyzedAt(LocalDateTime.now());
+            h.evaluationMapper.insert(eval);
+        }
+
+        // 同时给 jIgnoredSkip 挂高分规则初筛，验证忽略后绝不会被自动入队重烧 Token
+        JobEvaluationEntity preHigh = new JobEvaluationEntity();
+        preHigh.setPlatform(ScoringModels.PLATFORM_BOSS);
+        preHigh.setSourceRowId(502L);
+        preHigh.setJobKey(BossService.buildBossJobKey(jIgnoredSkip));
+        preHigh.setEvalStage(ScoringModels.STAGE_PRE_SCREEN);
+        preHigh.setTotalScore(86.7);
+        preHigh.setGrade("S");
+        preHigh.setVetoTriggered(0);
+        h.evaluationMapper.insert(preHigh);
+
+        AiAdvisorService advisorService = new AiAdvisorService(
+                h.configService, h.bossService, h.evaluationMapper, h.queueService, h.aiDeepService, h.webSearchService
+        );
+
+        Map<String, Object> pool = advisorService.getAdvisorPool();
+        @SuppressWarnings("unchecked")
+        List<AiAdvisorPoolItemDto> activeItems = (List<AiAdvisorPoolItemDto>) pool.get("items");
+        @SuppressWarnings("unchecked")
+        List<AiAdvisorPoolItemDto> inactiveItems = (List<AiAdvisorPoolItemDto>) pool.get("inactiveItems");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> counts = (Map<String, Object>) pool.get("counts");
+
+        assertEquals(1, activeItems.size());
+        assertEquals(501L, activeItems.getFirst().getJobId());
+        assertEquals(2, inactiveItems.size());
+        assertEquals(1, counts.get("total"));
+        assertEquals(1, counts.get("evaluated"));
+        assertEquals(0, counts.get("SKIP"));
+        assertEquals(2, counts.get("inactive"));
+
+        AiAdvisorPoolItemDto ignoredDto = inactiveItems.stream()
+                .filter(it -> Long.valueOf(502L).equals(it.getJobId())).findFirst().orElseThrow();
+        AiAdvisorPoolItemDto closedDto = inactiveItems.stream()
+                .filter(it -> Long.valueOf(503L).equals(it.getJobId())).findFirst().orElseThrow();
+        assertTrue(ignoredDto.isUserIgnored());
+        assertTrue(ignoredDto.isRestorable(), "手动忽略的岗位必须允许恢复");
+        assertTrue(closedDto.isPlatformClosed());
+        assertFalse(closedDto.isRestorable(), "平台已确认停招的岗位不可假复活");
+        assertTrue(advisorService.getPolicy().getEligibleJobIds().isEmpty(), "已忽略岗位不得重新进入未分析入队");
+
+        // 恢复手动忽略后，原 AI 报告原样回到活跃池
+        jIgnoredSkip.setUserIgnored(0);
+        Map<String, Object> restoredPool = advisorService.getAdvisorPool();
+        @SuppressWarnings("unchecked")
+        List<AiAdvisorPoolItemDto> restoredActive = (List<AiAdvisorPoolItemDto>) restoredPool.get("items");
+        assertEquals(2, restoredActive.size());
+        assertTrue(restoredActive.stream().anyMatch(it -> Long.valueOf(502L).equals(it.getJobId()) && it.isEvaluated()));
+    }
+
+    @Test
     void customAdvisorPromptsInjectIntoStage1AndStage2WhilePreservingProtectedSchema() throws Exception {
         TestHarness h = createHarness("custom_prompts.db", WebSearchService.PROVIDER_NONE, "");
         BossJobDataEntity job = sampleJob(501L, "e501", "u501", "智远数科", "AI 架构师", "15-22K");

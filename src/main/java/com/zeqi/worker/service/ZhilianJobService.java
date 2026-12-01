@@ -389,7 +389,7 @@ public class ZhilianJobService implements JobPlatformService {
             return summary;
         } catch (Exception e) {
             log.error("智联招聘任务执行失败 (mode={})", mode, e);
-            String errMsg = "智联任务失败: " + e.getMessage();
+            String errMsg = com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "智联招聘任务执行失败");
             cb.accept(JobProgressMessage.error(PLATFORM, errMsg));
             if (enteredTaskBody && startedAt != null) {
                 LocalDateTime finishedAt = LocalDateTime.now();
@@ -515,7 +515,7 @@ public class ZhilianJobService implements JobPlatformService {
         } catch (Exception e) {
             log.error("智联单岗申请异常 (jobId={})", jobId, e);
             result.put("success", false);
-            result.put("message", "智联申请异常: " + e.getMessage());
+            result.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "智联申请失败"));
             return result;
         } finally {
             runningSince = 0L;

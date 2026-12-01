@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useMemo, useRef } from 'react'
+import { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import Link from 'next/link'
 import {
@@ -26,6 +26,7 @@ import { Select } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { InfoTip, Tooltip } from '@/components/ui/tooltip'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import PageHeader from '@/app/components/PageHeader'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { AiAdvisorPromptSettingsCard } from '@/app/boss/analysis/AiAdvisorPromptSettings'
@@ -182,9 +183,12 @@ export default function EnvConfig() {
     })
   }
 
-  // 点击外部、按 Esc 自动收起；滚动或窗口缩放时实时同步 Portal 坐标
-  useEffect(() => {
-    if (!modelDropdownOpen) return
+  // 点击外部、按 Esc 自动收起；滚动或窗口缩放时实时同步 Portal 坐标（useLayoutEffect 确保首帧不闪烁/不飞出）
+  useLayoutEffect(() => {
+    if (!modelDropdownOpen) {
+      setModelMenuPos(null)
+      return
+    }
     updateModelDropdownPos()
     const handleMouseDown = (e: MouseEvent) => {
       const target = e.target as Node
@@ -1383,35 +1387,15 @@ export default function EnvConfig() {
         )}
 
       {/* 操作结果弹框 */}
-      {showSaveDialog && saveResult && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30" role="dialog" aria-modal="true">
-          <div className="bg-white dark:bg-neutral-900 rounded-2xl shadow-2xl w-[92%] max-w-sm border border-gray-200 dark:border-neutral-800 animate-in fade-in zoom-in-95">
-            <Card className="border-0">
-              <CardHeader className="pb-2">
-                <CardTitle className="text-lg flex items-center gap-2">
-                  <BiSave className={saveResult.success ? 'text-green-500' : 'text-red-500'} />
-                  {saveResult.title || (saveResult.success ? '操作成功' : '操作失败')}
-                </CardTitle>
-              </CardHeader>
-              <CardContent className="pt-0">
-                <p className="text-sm text-muted-foreground mb-4 break-words">{saveResult.message}</p>
-                <div className="flex justify-end gap-2">
-                  <Button
-                    onClick={() => setShowSaveDialog(false)}
-                    className={`rounded-full px-4 ${
-                      saveResult.success
-                        ? 'bg-gradient-to-r from-green-500 to-emerald-600 hover:from-green-600 hover:to-emerald-700 text-white'
-                        : 'bg-gradient-to-r from-red-500 to-rose-600 hover:from-red-600 hover:to-rose-700 text-white'
-                    }`}
-                  >
-                    知道了
-                  </Button>
-                </div>
-              </CardContent>
-            </Card>
-          </div>
-        </div>
-      )}
+      <ConfirmDialog
+        open={Boolean(showSaveDialog && saveResult)}
+        onClose={() => setShowSaveDialog(false)}
+        tone={saveResult?.success ? 'success' : 'danger'}
+        title={saveResult?.title || (saveResult?.success ? '操作成功' : '操作失败')}
+        description={saveResult?.message}
+        hideCancel
+        confirmLabel="知道了"
+      />
     </div>
   )
 }

@@ -3,6 +3,7 @@ package com.zeqi.application.controller;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zeqi.application.scoring.service.ResumeResolutionService.PreviewSelection;
 import com.zeqi.application.service.CookieService;
+import com.zeqi.application.util.UserFriendlyErrorTranslator;
 import com.zeqi.worker.dto.JobProgressMessage;
 import com.zeqi.worker.manager.PlaywrightManager;
 import com.zeqi.worker.scheduler.BossMonitorScheduler;
@@ -139,8 +140,7 @@ public class BossController {
         } catch (Exception e) {
             log.error("启动Boss任务失败", e);
             response.put("success", false);
-            response.put("message", "启动Boss任务失败: " + e.getMessage());
-            response.put("error", e.getClass().getSimpleName());
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "启动 Boss 任务失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -163,7 +163,7 @@ public class BossController {
         } catch (Exception e) {
             log.error("停止Boss任务失败", e);
             response.put("success", false);
-            response.put("message", "停止Boss任务失败: " + e.getMessage());
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "停止 Boss 任务失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -181,9 +181,16 @@ public class BossController {
                     : "已在独立受控 Chrome 窗口打开 Boss 登录页，请前往该窗口扫码登录（完成后 3 秒内自动识别）。");
             return ResponseEntity.ok(response);
         } catch (Exception e) {
+            if (UserFriendlyErrorTranslator.isBrowserClosed(e)) {
+                log.info("用户关闭了采集浏览器窗口，已取消 Boss 登录");
+                response.put("success", false);
+                response.put("cancelled", true);
+                response.put("message", UserFriendlyErrorTranslator.translateLoginError(e, "Boss 直聘"));
+                return ResponseEntity.ok(response);
+            }
             log.error("打开Boss登录页失败", e);
             response.put("success", false);
-            response.put("message", "打开Boss登录页失败: " + e.getMessage());
+            response.put("message", UserFriendlyErrorTranslator.translateLoginError(e, "Boss 直聘"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -206,7 +213,7 @@ public class BossController {
         } catch (Exception e) {
             log.error("退出登录失败", e);
             response.put("success", false);
-            response.put("message", "退出登录失败: " + e.getMessage());
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "退出登录失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }

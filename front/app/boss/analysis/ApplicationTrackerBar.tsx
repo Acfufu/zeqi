@@ -2,6 +2,7 @@
 
 import { useEffect, useState, useSyncExternalStore } from "react"
 import { CalendarClock, ChevronDown, ChevronUp, Loader2, Mic, Save, Trash2 } from "lucide-react"
+import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import { usePrivacy } from "@/app/components/PrivacyProvider"
 import { API_BASE } from "@/lib/api"
 import { type PlatformId } from "@/lib/platforms"
@@ -140,6 +141,7 @@ export default function ApplicationTrackerBar({
   const { privacyMode } = usePrivacy()
   const [expanded, setExpanded] = useState(false)
   const [pickingStage, setPickingStage] = useState(false)
+  const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false)
   const [stage, setStage] = useState<ApplicationStage>((tracker?.stage as ApplicationStage) || "APPLIED")
   const [interviewRound, setInterviewRound] = useState(tracker?.interviewRound || "")
   const [nextActionAt, setNextActionAt] = useState(tracker?.nextActionAt || "")
@@ -208,12 +210,15 @@ export default function ApplicationTrackerBar({
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok || !data.success) {
+        setConfirmRemoveOpen(false)
         setErrorText(data.message || "移出跟进失败")
         return
       }
+      setConfirmRemoveOpen(false)
       setExpanded(false)
       onChanged?.(targetJobId, null, data.message || "已移出投后跟进")
     } catch {
+      setConfirmRemoveOpen(false)
       setErrorText("移出跟进失败，请检查后端连接")
     } finally {
       setTrackerWritePending(targetPlatform, targetJobId, false)
@@ -429,7 +434,7 @@ export default function ApplicationTrackerBar({
               <button
                 type="button"
                 disabled={saving}
-                onClick={() => void handleRemove()}
+                onClick={() => setConfirmRemoveOpen(true)}
                 className="inline-flex items-center gap-1 text-[11px] text-rose-600 dark:text-rose-400 hover:underline disabled:opacity-50"
               >
                 <Trash2 className="h-3 w-3" /> 移出投后跟进
@@ -459,6 +464,19 @@ export default function ApplicationTrackerBar({
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={confirmRemoveOpen}
+        onClose={() => setConfirmRemoveOpen(false)}
+        onConfirm={handleRemove}
+        tone="warning"
+        title="移出投后跟进？"
+        subtitle={tracker?.jobName ? [tracker.jobName, tracker.companyName].filter(Boolean).join(" · ") : undefined}
+        description="原岗位与笔记均会保留，可在「面试与 Offer → 曾移出」随时恢复。"
+        confirmLabel="确认移出"
+        loading={saving}
+        loadingLabel="移出中..."
+      />
     </div>
   )
 }

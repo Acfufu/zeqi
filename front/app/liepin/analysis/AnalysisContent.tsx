@@ -8,6 +8,7 @@ import { Input } from "@/components/ui/input"
 import { Select } from "@/components/ui/select"
 import { Label } from "@/components/ui/label"
 import { InfoTip, Tooltip } from "@/components/ui/tooltip"
+import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import PageHeader from "@/app/components/PageHeader"
 import { BiRefresh, BiDownload, BiBarChart, BiLineChart, BiPieChart, BiBriefcase } from "react-icons/bi"
 import { parseSalary } from "@/lib/salary"
@@ -100,6 +101,7 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
   const [keyword, setKeyword] = useState<string>("")
   const [loadingList, setLoadingList] = useState(false)
   const [exporting, setExporting] = useState(false)
+  const [exportError, setExportError] = useState<string | null>(null)
   const [detailJob, setDetailJob] = useState<LiepinJob | null>(null)
   const [computedSalaryBuckets, setComputedSalaryBuckets] = useState<BucketValue[]>([])
 
@@ -241,7 +243,7 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
       URL.revokeObjectURL(url)
     } catch (e) {
       console.error("export CSV failed", e)
-      alert("导出失败，请稍后重试")
+      setExportError("导出 CSV 失败，请稍后重试")
     } finally {
       setExporting(false)
     }
@@ -731,6 +733,15 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
           </div>
         </CardContent>
       </Card>
+      <ConfirmDialog
+        open={Boolean(exportError)}
+        onClose={() => setExportError(null)}
+        tone="danger"
+        title="导出失败"
+        description={exportError}
+        hideCancel
+        confirmLabel="知道了"
+      />
     </div>
   )
 }

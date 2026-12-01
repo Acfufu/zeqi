@@ -21,7 +21,12 @@ const Select = React.forwardRef<HTMLDivElement, SelectProps>(
     const wrapperRef = React.useRef<HTMLDivElement>(null)
     const buttonRef = React.useRef<HTMLButtonElement>(null)
     const dropdownRef = React.useRef<HTMLDivElement>(null)
-    const [dropdownPosition, setDropdownPosition] = React.useState({ top: 0, left: 0, width: 0 })
+    const [dropdownPosition, setDropdownPosition] = React.useState<{
+      top: number
+      left: number
+      width: number
+      placeAbove: boolean
+    } | null>(null)
 
     React.useEffect(() => {
       setMounted(true)
@@ -41,24 +46,30 @@ const Select = React.forwardRef<HTMLDivElement, SelectProps>(
     const updatePosition = React.useCallback(() => {
       if (buttonRef.current) {
         const rect = buttonRef.current.getBoundingClientRect()
+        const spaceBelow = window.innerHeight - rect.bottom
+        const placeAbove = spaceBelow < 220 && rect.top > spaceBelow
+        const safeLeft = Math.max(12, Math.min(window.innerWidth - Math.max(rect.width, 160) - 12, rect.left))
         setDropdownPosition({
-          top: rect.bottom + 6,
-          left: rect.left,
+          top: placeAbove ? Math.max(12, rect.top - 6) : rect.bottom + 6,
+          left: safeLeft,
           width: rect.width,
+          placeAbove,
         })
       }
     }, [])
 
-    React.useEffect(() => {
-      if (open) {
-        updatePosition()
-        const handleUpdate = () => updatePosition()
-        window.addEventListener('scroll', handleUpdate, true)
-        window.addEventListener('resize', handleUpdate)
-        return () => {
-          window.removeEventListener('scroll', handleUpdate, true)
-          window.removeEventListener('resize', handleUpdate)
-        }
+    React.useLayoutEffect(() => {
+      if (!open) {
+        setDropdownPosition(null)
+        return
+      }
+      updatePosition()
+      const handleUpdate = () => updatePosition()
+      window.addEventListener('scroll', handleUpdate, true)
+      window.addEventListener('resize', handleUpdate)
+      return () => {
+        window.removeEventListener('scroll', handleUpdate, true)
+        window.removeEventListener('resize', handleUpdate)
       }
     }, [open, updatePosition])
 
@@ -100,7 +111,10 @@ const Select = React.forwardRef<HTMLDivElement, SelectProps>(
             id={id as string}
             type="button"
             disabled={disabled}
-            onClick={() => setOpen((v) => !v)}
+            onClick={() => {
+              if (!open) updatePosition()
+              setOpen((v) => !v)
+            }}
             className={cn(
               "flex h-10 w-full items-center rounded-xl px-3.5 pr-9 text-sm text-left",
               "border border-[#cbd5e1] dark:border-white/[0.16]",
@@ -118,16 +132,20 @@ const Select = React.forwardRef<HTMLDivElement, SelectProps>(
             <span className="truncate leading-none">{selected ? selected.label : (placeholder ?? '')}</span>
           </button>
 
-          {open && mounted && createPortal(
+          {open && mounted && dropdownPosition && createPortal(
             <div
               ref={dropdownRef}
-              className="dropdown-panel !z-[9999] p-1"
+              className={cn(
+                "dropdown-panel !z-[9999] p-1",
+                dropdownPosition.placeAbove ? "origin-bottom-left" : "origin-top-left"
+              )}
               style={{
                 top: `${dropdownPosition.top}px`,
                 left: `${dropdownPosition.left}px`,
                 minWidth: `${dropdownPosition.width}px`,
                 width: 'max-content',
                 maxWidth: 'min(360px, calc(100vw - 24px))',
+                transform: dropdownPosition.placeAbove ? 'translateY(-100%)' : undefined,
               }}
             >
               <ul className="space-y-0.5">

@@ -306,7 +306,17 @@ public class OfferDecisionService {
                 .build();
     }
 
+    public record CandidateSearchResult(List<Map<String, Object>> items, int removedCount) {}
+
     public List<Map<String, Object>> searchCandidateJobs(String keyword, int limit) {
+        return searchCandidateJobsWithMeta(keyword, limit, false).items();
+    }
+
+    public List<Map<String, Object>> searchCandidateJobs(String keyword, int limit, boolean onlyRemoved) {
+        return searchCandidateJobsWithMeta(keyword, limit, onlyRemoved).items();
+    }
+
+    public CandidateSearchResult searchCandidateJobsWithMeta(String keyword, int limit, boolean onlyRemoved) {
         int safeLimit = Math.max(5, Math.min(40, limit));
         String kw = keyword != null ? keyword.trim().toLowerCase(Locale.ROOT) : "";
         List<String> platforms = adapterRegistry != null
@@ -314,23 +324,38 @@ public class OfferDecisionService {
                 : List.of(ScoringModels.PLATFORM_BOSS);
         Map<String, JobEvaluationEntity> bestEvals = loadBestEvaluationsByCompKey(new LinkedHashSet<>(platforms));
         Map<String, Boolean> joinedByKey = new HashMap<>();
+        Map<String, LocalDateTime> removedAtByKey = new HashMap<>();
         if (trackerMapper != null) {
             for (JobApplicationTrackerEntity row : trackerMapper.selectList(new QueryWrapper<>())) {
-                joinedByKey.put(ScoringModels.normalizePlatform(row.getPlatform()) + ":" + row.getJobKey(), row.getRemovedAt() == null);
+                String compKey = ScoringModels.normalizePlatform(row.getPlatform()) + ":" + row.getJobKey();
+                boolean active = row.getRemovedAt() == null;
+                joinedByKey.put(compKey, active);
+                if (!active) {
+                    removedAtByKey.merge(compKey, row.getRemovedAt(),
+                            (a, b) -> a.isAfter(b) ? a : b);
+                }
             }
         }
 
+        int removedCount = 0;
         List<Map<String, Object>> candidates = new ArrayList<>();
         for (String p : platforms) {
             for (BossJobDataEntity job : MarketInsightService.deduplicateByJobKey(loadPlatformJobs(p))) {
                 if (job == null || job.getId() == null || BossService.isUserIgnored(job)) continue;
+                String jk = BossService.buildBossJobKey(job);
+                String compKey = p + ":" + jk;
+                Boolean joined = joinedByKey.get(compKey);
+                String trackingStatus = joined == null ? null : joined ? "ACTIVE" : "REMOVED";
+                if ("REMOVED".equals(trackingStatus)) {
+                    removedCount++;
+                }
+                if (onlyRemoved && !"REMOVED".equals(trackingStatus)) continue;
                 if (!kw.isEmpty()) {
                     String hay = (safe(job.getCompanyName()) + " " + safe(job.getJobName()) + " " + safe(job.getLocation()))
                             .toLowerCase(Locale.ROOT);
                     if (!hay.contains(kw)) continue;
                 }
-                String jk = BossService.buildBossJobKey(job);
-                JobEvaluationEntity eval = bestEvals.get(p + ":" + jk);
+                JobEvaluationEntity eval = bestEvals.get(compKey);
                 Map<String, Object> item = new LinkedHashMap<>();
                 item.put("platform", p);
                 item.put("platformLabel", ScoringModels.platformLabel(p));
@@ -344,20 +369,35 @@ public class OfferDecisionService {
                 item.put("totalScore", eval != null ? eval.getTotalScore() : null);
                 item.put("grade", eval != null ? eval.getGrade() : null);
                 item.put("trackId", eval != null ? eval.getTrackId() : resolveTrackId(null));
-                Boolean joined = joinedByKey.get(p + ":" + jk);
-                item.put("trackingStatus", joined == null ? null : joined ? "ACTIVE" : "REMOVED");
+                item.put("trackingStatus", trackingStatus);
+                LocalDateTime removedAt = removedAtByKey.get(compKey);
+                if (removedAt != null && "REMOVED".equals(trackingStatus)) {
+                    item.put("removedAt", removedAt.format(INTEL_TS_FMT));
+                }
                 candidates.add(item);
             }
         }
-        candidates.sort((a, b) -> {
-            Double sa = (Double) a.get("totalScore");
-            Double sb = (Double) b.get("totalScore");
-            if (sa == null && sb == null) return 0;
-            if (sa == null) return 1;
-            if (sb == null) return -1;
-            return Double.compare(sb, sa);
-        });
-        return candidates.size() > safeLimit ? candidates.subList(0, safeLimit) : candidates;
+        if (onlyRemoved) {
+            candidates.sort((a, b) -> {
+                String ra = (String) a.get("removedAt");
+                String rb = (String) b.get("removedAt");
+                if (ra == null && rb == null) return 0;
+                if (ra == null) return 1;
+                if (rb == null) return -1;
+                return rb.compareTo(ra);
+            });
+        } else {
+            candidates.sort((a, b) -> {
+                Double sa = (Double) a.get("totalScore");
+                Double sb = (Double) b.get("totalScore");
+                if (sa == null && sb == null) return 0;
+                if (sa == null) return 1;
+                if (sb == null) return -1;
+                return Double.compare(sb, sa);
+            });
+        }
+        List<Map<String, Object>> page = candidates.size() > safeLimit ? candidates.subList(0, safeLimit) : candidates;
+        return new CandidateSearchResult(page, removedCount);
     }
 
     /**

@@ -5,6 +5,7 @@ import { createPortal } from "react-dom"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Select } from "@/components/ui/select"
+import { InlineConfirm } from "@/components/ui/inline-confirm"
 import { usePrivacy } from "@/app/components/PrivacyProvider"
 import { API_BASE } from "@/lib/api"
 import { type PlatformId } from "@/lib/platforms"
@@ -24,7 +25,6 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
-  Trash2,
   X,
 } from "lucide-react"
 
@@ -1124,15 +1124,14 @@ export default function JobIntelPanel({
                     </span>
                     <span className="text-[11px] text-muted-foreground tabular-nums">{item.createdAt}</span>
                   </div>
-                  <button
-                    type="button"
-                    disabled={deletingId === item.id}
-                    onClick={() => void handleDeleteLog(item.id)}
-                    aria-label="删除情报"
-                    className="rounded p-1 text-muted-foreground hover:text-rose-600 hover:bg-rose-500/10"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                  <InlineConfirm
+                    disabled={deletingId != null && deletingId !== item.id}
+                    loading={deletingId === item.id}
+                    triggerAriaLabel="删除情报"
+                    triggerTitle="删除该条情报"
+                    confirmLabel="确认删除"
+                    onConfirm={() => handleDeleteLog(item.id)}
+                  />
                 </div>
 
                 {item.structuredFacts && (

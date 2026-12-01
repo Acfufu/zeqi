@@ -239,7 +239,7 @@ public class ZhiLian {
             sendProgress(message, null, null);
         } catch (Exception e) {
             log.error("智联招聘任务执行异常", e);
-            sendProgress("智联任务异常: " + e.getMessage(), null, null);
+            sendProgress(com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "智联招聘任务执行失败"), null, null);
         } finally {
             if (page != null) {
                 try {
@@ -353,7 +353,8 @@ public class ZhiLian {
             return new SingleDeliverResult(false, "待核对", outcome.message());
         } catch (Exception e) {
             log.error("智联单岗投递失败 (id={}): {}", entity.getId(), e.getMessage());
-            return new SingleDeliverResult(false, "投递失败", "单岗申请异常：" + e.getMessage());
+            return new SingleDeliverResult(false, "投递失败",
+                    com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "智联单岗申请失败"));
         }
     }
 

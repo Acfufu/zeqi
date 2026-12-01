@@ -389,7 +389,7 @@ public class LiepinJobService implements JobPlatformService {
             return summary;
         } catch (Exception e) {
             log.error("猎聘任务执行失败 (mode={})", mode, e);
-            String errMsg = "猎聘任务失败: " + e.getMessage();
+            String errMsg = com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "猎聘任务执行失败");
             cb.accept(JobProgressMessage.error(PLATFORM, errMsg));
             if (enteredTaskBody && startedAt != null) {
                 LocalDateTime finishedAt = LocalDateTime.now();
@@ -515,7 +515,7 @@ public class LiepinJobService implements JobPlatformService {
         } catch (Exception e) {
             log.error("猎聘单岗沟通异常 (jobId={})", jobId, e);
             result.put("success", false);
-            result.put("message", "猎聘沟通异常: " + e.getMessage());
+            result.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "猎聘沟通失败"));
             return result;
         } finally {
             runningSince = 0L;

@@ -995,8 +995,12 @@ public class Boss {
                 throw e;
             } catch (Exception e) {
                 log.error("【{}】处理失败，跳过该关键词继续下一个：{}", keyword, e.getMessage(), e);
+                String friendly = com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "关键词[" + keyword + "]抓取失败");
                 if (progressCallback != null) {
-                    progressCallback.accept("关键词[" + keyword + "]失败已跳过：" + e.getMessage(), 0, 0);
+                    progressCallback.accept("关键词[" + keyword + "]失败已跳过：" + friendly, 0, 0);
+                }
+                if (com.zeqi.application.util.UserFriendlyErrorTranslator.isBrowserClosed(e)) {
+                    break;
                 }
             } finally {
                 try {

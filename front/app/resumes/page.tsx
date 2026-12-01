@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import Link from 'next/link'
 import {
   AlertTriangle,
@@ -38,6 +39,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { InfoTip, Tooltip } from '@/components/ui/tooltip'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { API_BASE } from '@/lib/api'
 import { printTailoredResumeMarkdown } from '@/app/boss/analysis/tailored-resume-print'
 import ResumeParseReviewModal, {
@@ -136,8 +138,10 @@ export default function ResumesCenterPage() {
   const [newBlankTitle, setNewBlankTitle] = useState('')
   const [creatingBlank, setCreatingBlank] = useState(false)
 
-  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null)
-  const [confirmReparseId, setConfirmReparseId] = useState<number | null>(null)
+  const [deleteResumeTarget, setDeleteResumeTarget] = useState<ResumeSummary | null>(null)
+  const [deletingResume, setDeletingResume] = useState(false)
+  const [reparseDialogOpen, setReparseDialogOpen] = useState(false)
+  const [deleteImageDialogOpen, setDeleteImageDialogOpen] = useState(false)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
 
   // 回填到求职偏好 Diff 弹窗
@@ -366,7 +370,8 @@ export default function ResumesCenterPage() {
   }, [])
 
   useEffect(() => {
-    setConfirmReparseId(null)
+    setReparseDialogOpen(false)
+    setDeleteImageDialogOpen(false)
     if (activeInspectId != null) {
       void loadDetail(activeInspectId)
     } else {
@@ -374,6 +379,22 @@ export default function ResumesCenterPage() {
       setLoadingDetail(false)
     }
   }, [activeInspectId])
+
+  useEffect(() => {
+    if (!createModalOpen && !zoomImageOpen) return
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      if (zoomImageOpen) {
+        event.preventDefault()
+        setZoomImageOpen(false)
+      } else if (createModalOpen && !creatingBlank) {
+        event.preventDefault()
+        setCreateModalOpen(false)
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [createModalOpen, creatingBlank, zoomImageOpen])
 
   const selectedResume = useMemo(
     () =>
@@ -621,8 +642,8 @@ export default function ResumesCenterPage() {
   }
 
   const handleReparse = async () => {
-    if (!selectedResume || confirmReparseId !== selectedResume.id) return
-    setConfirmReparseId(null)
+    if (!selectedResume) return
+    setReparseDialogOpen(false)
     setBusyStage(
       useAi && aiConfigured
         ? '正在重新用 AI 结构化识别该简历...'
@@ -651,16 +672,18 @@ export default function ResumesCenterPage() {
   }
 
   const handleDelete = async (target: ResumeSummary) => {
+    setDeletingResume(true)
     setBusyStage('正在删除简历版本...')
     setNotice(null)
     try {
       const res = await fetch(`${API_BASE}/api/resumes/${target.id}`, { method: 'DELETE' })
       const data = await res.json().catch(() => ({}))
       if (!res.ok || !data.success) {
+        setDeleteResumeTarget(null)
         setNotice({ type: 'error', text: data.message || '删除失败' })
         return
       }
-      setConfirmDeleteId(null)
+      setDeleteResumeTarget(null)
       if (target.resumeKind === 'TAILORED') {
         const remainingTailored = tailoredResumes.filter((r) => r.id !== target.id)
         const nextTailoredId = selectedTailoredId === target.id ? remainingTailored[0]?.id ?? null : selectedTailoredId
@@ -672,8 +695,10 @@ export default function ResumesCenterPage() {
       }
       setNotice({ type: 'info', text: data.message || '已删除简历版本及磁盘原件。' })
     } catch {
+      setDeleteResumeTarget(null)
       setNotice({ type: 'error', text: '删除失败，请检查后端服务。' })
     } finally {
+      setDeletingResume(false)
       setBusyStage(null)
     }
   }
@@ -1208,7 +1233,7 @@ export default function ResumesCenterPage() {
                   size="sm"
                   variant="outline"
                   disabled={imageBusy}
-                  onClick={() => void handleDeleteVersionImage()}
+                  onClick={() => setDeleteImageDialogOpen(true)}
                   className="rounded-lg text-xs h-8 text-rose-600 hover:text-rose-700"
                 >
                   <Trash2 className="mr-1 h-3.5 w-3.5" />
@@ -1822,33 +1847,14 @@ export default function ResumesCenterPage() {
                           </button>
                         </div>
 
-                        {confirmDeleteId === r.id ? (
-                          <div className="inline-flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => void handleDelete(r)}
-                              className="rounded bg-rose-600 px-1.5 py-0.5 text-white font-medium"
-                            >
-                              确认
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(null)}
-                              className="text-muted-foreground hover:text-foreground"
-                            >
-                              取消
-                            </button>
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteId(r.id)}
-                            className="text-muted-foreground hover:text-rose-600 inline-flex items-center gap-0.5"
-                          >
-                            <Trash2 className="h-2.5 w-2.5" />
-                            删除
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() => setDeleteResumeTarget(r)}
+                          className="text-muted-foreground hover:text-rose-600 inline-flex items-center gap-0.5"
+                        >
+                          <Trash2 className="h-2.5 w-2.5" />
+                          删除
+                        </button>
                       </div>
                     </div>
                   )
@@ -1999,7 +2005,7 @@ export default function ResumesCenterPage() {
                               size="sm"
                               variant="outline"
                               disabled={Boolean(busyStage)}
-                              onClick={() => setConfirmReparseId(selectedResume.id)}
+                              onClick={() => setReparseDialogOpen(true)}
                               className="h-8 rounded-lg text-xs"
                             >
                               <RefreshCw className="mr-1 h-3.5 w-3.5" />
@@ -2008,16 +2014,6 @@ export default function ResumesCenterPage() {
                           )}
                         </div>
                       </div>
-
-                      {confirmReparseId === selectedResume.id && (
-                        <div role="group" aria-label="确认重新识别" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 p-2.5 text-xs">
-                          <p>重新识别会根据原件生成简历画像和正文，可能覆盖已保存的编辑。</p>
-                          <div className="flex items-center gap-2">
-                            <Button type="button" size="sm" variant="outline" onClick={() => setConfirmReparseId(null)}>取消</Button>
-                            <Button type="button" size="sm" onClick={() => void handleReparse()}>确认重新识别</Button>
-                          </div>
-                        </div>
-                      )}
 
                       {/* 适用方向标签 */}
                       <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-border/60">
@@ -2261,98 +2257,170 @@ export default function ResumesCenterPage() {
       />
 
       {/* 新建空白简历模板弹窗 */}
-      {createModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[2px] p-4"
-          onClick={() => !creatingBlank && setCreateModalOpen(false)}
-        >
+      {createModalOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
           <div
-            className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] p-5 shadow-2xl space-y-4"
-            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 z-[9990] flex items-center justify-center bg-slate-950/45 dark:bg-black/65 backdrop-blur-[2px] p-4 animate-in fade-in duration-150"
+            role="dialog"
+            aria-modal="true"
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget && !creatingBlank) setCreateModalOpen(false)
+            }}
           >
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2 font-bold text-sm text-foreground">
-                <FilePlus2 className="h-4 w-4 text-teal-600" />
-                <span>新建空白 Markdown 简历原版</span>
+            <div
+              className="celadon-corners w-full max-w-md rounded-2xl border border-[#d7e0ec] dark:border-white/[0.12] bg-white dark:bg-[#171d29] p-5 shadow-2xl space-y-4 animate-in zoom-in-95 duration-150"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2 font-bold text-sm text-foreground">
+                  <FilePlus2 className="h-4 w-4 text-teal-600" />
+                  <span className="celadon-serif">新建空白 Markdown 简历原版</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={creatingBlank}
+                  onClick={() => setCreateModalOpen(false)}
+                  aria-label="关闭弹窗"
+                  className="rounded-md p-1 text-muted-foreground hover:text-foreground disabled:opacity-40"
+                >
+                  <X className="h-4 w-4" />
+                </button>
               </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-foreground">模板名称</label>
+                <Input
+                  value={newBlankTitle}
+                  onChange={(e) => setNewBlankTitle(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleCreateBlankResume()
+                  }}
+                  maxLength={60}
+                  autoFocus
+                  placeholder="如：2026 电商运营主模板 / Java 后端架构版"
+                  className="h-9 text-xs"
+                />
+                <p className="text-[11px] text-muted-foreground">
+                  创建后自带标准简历结构骨架，支持自由编辑正文、画像与项目块，并可直接导出 PDF 或渲染为 Boss 图片简历。
+                </p>
+              </div>
+              <div className="flex justify-end gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={creatingBlank}
+                  onClick={() => setCreateModalOpen(false)}
+                  className="h-8 rounded-lg text-xs"
+                >
+                  取消
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={creatingBlank}
+                  onClick={() => void handleCreateBlankResume()}
+                  className="h-8 rounded-lg bg-teal-600 hover:bg-teal-700 text-white px-4 text-xs"
+                >
+                  {creatingBlank ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : null}
+                  立即创建
+                </Button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* 图片大图预览弹层 */}
+      {zoomImageOpen &&
+        currentImageUrl &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[9995] flex items-center justify-center bg-black/75 p-4 backdrop-blur-[2px] animate-in fade-in duration-150"
+            role="dialog"
+            aria-modal="true"
+            aria-label="图片简历大图预览"
+            onClick={() => setZoomImageOpen(false)}
+          >
+            <div
+              className="relative max-h-[92vh] max-w-[92vw] overflow-auto rounded-2xl bg-white dark:bg-[#111622] p-3 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
               <button
                 type="button"
-                onClick={() => setCreateModalOpen(false)}
-                className="rounded-md p-1 text-muted-foreground hover:text-foreground"
+                onClick={() => setZoomImageOpen(false)}
+                className="sticky top-2 float-right z-10 rounded-full bg-black/60 text-white p-1.5 hover:bg-black/80"
+                aria-label="关闭大图预览"
               >
                 <X className="h-4 w-4" />
               </button>
-            </div>
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-foreground">模板名称</label>
-              <Input
-                value={newBlankTitle}
-                onChange={(e) => setNewBlankTitle(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') void handleCreateBlankResume()
-                }}
-                maxLength={60}
-                autoFocus
-                placeholder="如：2026 电商运营主模板 / Java 后端架构版"
-                className="h-9 text-xs"
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={currentImageUrl}
+                alt="图片简历大图"
+                className="max-w-full h-auto rounded-lg privacy-mask-strong"
               />
-              <p className="text-[11px] text-muted-foreground">
-                创建后自带标准简历结构骨架，支持自由编辑正文、画像与项目块，并可直接导出 PDF 或渲染为 Boss 图片简历。
-              </p>
             </div>
-            <div className="flex justify-end gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={creatingBlank}
-                onClick={() => setCreateModalOpen(false)}
-                className="h-8 rounded-lg text-xs"
-              >
-                取消
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                disabled={creatingBlank}
-                onClick={() => void handleCreateBlankResume()}
-                className="h-8 rounded-lg bg-teal-600 hover:bg-teal-700 text-white px-4 text-xs"
-              >
-                {creatingBlank ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : null}
-                立即创建
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
 
-      {/* 图片大图预览弹层 */}
-      {zoomImageOpen && currentImageUrl && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
-          onClick={() => setZoomImageOpen(false)}
-        >
-          <div
-            className="relative max-h-[92vh] max-w-[92vw] overflow-auto rounded-2xl bg-white dark:bg-[#111622] p-3 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <button
-              type="button"
-              onClick={() => setZoomImageOpen(false)}
-              className="sticky top-2 float-right z-10 rounded-full bg-black/60 text-white p-1.5 hover:bg-black/80"
-              aria-label="关闭大图预览"
-            >
-              <X className="h-4 w-4" />
-            </button>
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={currentImageUrl}
-              alt="图片简历大图"
-              className="max-w-full h-auto rounded-lg privacy-mask-strong"
-            />
-          </div>
-        </div>
-      )}
+      {/* 删除简历原版确认框 */}
+      <ConfirmDialog
+        open={Boolean(deleteResumeTarget)}
+        onClose={() => setDeleteResumeTarget(null)}
+        onConfirm={() => {
+          if (deleteResumeTarget) return handleDelete(deleteResumeTarget)
+        }}
+        tone="danger"
+        title={deleteResumeTarget ? `删除简历「${deleteResumeTarget.title || deleteResumeTarget.fileName}」？` : ''}
+        subtitle={
+          deleteResumeTarget && deleteResumeTarget.title && deleteResumeTarget.fileName !== deleteResumeTarget.title
+            ? deleteResumeTarget.fileName
+            : undefined
+        }
+        privacyMaskTitle
+        privacyMaskSubtitle
+        description="永久删除档案、配套图片及本地磁盘原件，不可恢复。"
+        confirmLabel="确认删除"
+        loading={deletingResume}
+        loadingLabel="删除中..."
+      />
+
+      {/* 重新识别简历确认框 */}
+      <ConfirmDialog
+        open={reparseDialogOpen}
+        onClose={() => setReparseDialogOpen(false)}
+        onConfirm={handleReparse}
+        tone="warning"
+        icon={<RefreshCw className="h-[18px] w-[18px]" />}
+        title="重新识别这份简历？"
+        subtitle={selectedResume ? selectedResume.title || selectedResume.fileName : undefined}
+        privacyMaskSubtitle
+        description="将按原件重新提取正文与画像，会覆盖已手动修改的内容。"
+        confirmLabel="重新识别"
+        loading={Boolean(busyStage)}
+        loadingLabel="识别中..."
+      />
+
+      {/* 移除配套图片简历确认框 */}
+      <ConfirmDialog
+        open={deleteImageDialogOpen}
+        onClose={() => setDeleteImageDialogOpen(false)}
+        onConfirm={async () => {
+          await handleDeleteVersionImage()
+          setDeleteImageDialogOpen(false)
+        }}
+        tone="danger"
+        title="移除配套图片简历？"
+        subtitle={selectedResume ? selectedResume.title || selectedResume.fileName : undefined}
+        privacyMaskSubtitle
+        description="仅移除图片版本，不影响原版简历内容，可随时重新生成。"
+        confirmLabel="确认移除"
+        loading={imageBusy}
+        loadingLabel="移除中..."
+      />
 
       {/* 核对并同步回填至求职偏好弹窗 */}
       {reviewPayload && profileSnapshot && (

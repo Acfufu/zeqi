@@ -506,7 +506,7 @@ public class BossJobService implements JobPlatformService {
             return summary;
         } catch (Exception e) {
             log.error("Boss任务执行失败 (mode={})", mode, e);
-            String errMsg = "任务执行失败: " + e.getMessage();
+            String errMsg = com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "Boss 任务执行失败");
             cb.accept(JobProgressMessage.error(PLATFORM, errMsg));
             if (enteredRunning && startedAt != null) {
                 LocalDateTime finishedAt = LocalDateTime.now();
@@ -674,7 +674,7 @@ public class BossJobService implements JobPlatformService {
         } catch (Exception e) {
             log.error("单条一键打招呼失败 (jobId={})", jobId, e);
             result.put("success", false);
-            result.put("message", "打招呼异常: " + e.getMessage());
+            result.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "Boss 打招呼失败"));
             return result;
         } finally {
             runningSince = 0L;

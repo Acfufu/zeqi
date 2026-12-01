@@ -8,6 +8,7 @@ import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.service.PreferenceProfileService;
 import com.zeqi.application.service.CookieService;
 import com.zeqi.application.service.LiepinService;
+import com.zeqi.application.util.UserFriendlyErrorTranslator;
 import com.zeqi.worker.dto.JobProgressMessage;
 import com.zeqi.worker.liepin.LiepinConfig;
 import com.zeqi.worker.manager.PlaywrightManager;
@@ -159,7 +160,7 @@ public class LiepinController {
         } catch (Exception e) {
             log.error("检查猎聘登录状态失败", e);
             response.put("success", false);
-            response.put("message", "检查登录状态失败: " + e.getMessage());
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "检查猎聘登录状态失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -176,9 +177,16 @@ public class LiepinController {
                     : "已在独立受控浏览器打开猎聘二维码登录页，请前往扫码登录（完成后自动同步状态）。");
             return ResponseEntity.ok(response);
         } catch (Exception e) {
+            if (UserFriendlyErrorTranslator.isBrowserClosed(e)) {
+                log.info("用户关闭了采集浏览器窗口，已取消猎聘登录");
+                response.put("success", false);
+                response.put("cancelled", true);
+                response.put("message", UserFriendlyErrorTranslator.translateLoginError(e, "猎聘"));
+                return ResponseEntity.ok(response);
+            }
             log.error("打开猎聘登录页失败", e);
             response.put("success", false);
-            response.put("message", "打开猎聘登录页失败: " + e.getMessage());
+            response.put("message", UserFriendlyErrorTranslator.translateLoginError(e, "猎聘"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -231,8 +239,7 @@ public class LiepinController {
         } catch (Exception e) {
             log.error("启动猎聘任务失败", e);
             response.put("success", false);
-            response.put("message", "启动猎聘任务失败: " + e.getMessage());
-            response.put("error", e.getClass().getSimpleName());
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "启动猎聘任务失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -273,7 +280,7 @@ public class LiepinController {
         } catch (Exception e) {
             log.error("停止猎聘任务失败", e);
             response.put("success", false);
-            response.put("message", "停止猎聘任务失败: " + e.getMessage());
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "停止猎聘任务失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -289,7 +296,7 @@ public class LiepinController {
         } catch (Exception e) {
             log.error("获取猎聘当前状态失败", e);
             response.put("success", false);
-            response.put("message", "获取状态失败: " + e.getMessage());
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "获取猎聘状态失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -544,8 +551,9 @@ public class LiepinController {
             response.put("data", data);
             return ResponseEntity.ok(response);
         } catch (Exception e) {
+            log.error("读取猎聘 Cookie 记录失败", e);
             response.put("success", false);
-            response.put("message", "读取Cookie记录失败: " + e.getMessage());
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "读取 Cookie 记录失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -568,7 +576,7 @@ public class LiepinController {
         } catch (Exception e) {
             log.error("猎聘退出登录失败", e);
             response.put("success", false);
-            response.put("message", "退出登录失败: " + e.getMessage());
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "退出登录失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -582,8 +590,9 @@ public class LiepinController {
             response.put("message", "已主动保存猎聘Cookie到数据库");
             return ResponseEntity.ok(response);
         } catch (Exception e) {
+            log.error("保存猎聘 Cookie 失败", e);
             response.put("success", false);
-            response.put("message", "保存猎聘Cookie失败: " + e.getMessage());
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "保存猎聘 Cookie 失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }

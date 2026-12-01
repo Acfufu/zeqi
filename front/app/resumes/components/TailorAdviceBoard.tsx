@@ -26,6 +26,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { InfoTip } from '@/components/ui/tooltip'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { API_BASE } from '@/lib/api'
 import { useLocalStorageValue } from '@/lib/useLocalStorageValue'
 import {
@@ -135,6 +136,7 @@ export default function TailorAdviceBoard({
   const [greetingDraft, setGreetingDraft] = useState(savedGreeting)
   const [greetingSource, setGreetingSource] = useState({ resumeId: resume.id, savedGreeting })
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
+  const [confirmDeleteImageOpen, setConfirmDeleteImageOpen] = useState(false)
 
   const legacyKey = `zeqi_advice_checked_${resume.id}`
   const reportVersion = tailorReport?.generatedAt ?? JSON.stringify(tailorReport?.rewriteSuggestions ?? [])
@@ -800,7 +802,7 @@ export default function TailorAdviceBoard({
                 size="sm"
                 variant="outline"
                 disabled={imageBusy}
-                onClick={() => void onDeleteImage()}
+                onClick={() => setConfirmDeleteImageOpen(true)}
                 className="h-7.5 rounded-lg text-xs text-rose-600 hover:text-rose-700"
               >
                 <Trash2 className="mr-1 h-3 w-3" />
@@ -827,6 +829,23 @@ export default function TailorAdviceBoard({
           )}
         </div>
       </details>
+
+      <ConfirmDialog
+        open={confirmDeleteImageOpen}
+        onClose={() => setConfirmDeleteImageOpen(false)}
+        onConfirm={async () => {
+          await onDeleteImage()
+          setConfirmDeleteImageOpen(false)
+        }}
+        tone="danger"
+        title="移除专属定稿图片？"
+        subtitle={resume.title || resume.targetJobTitle || undefined}
+        privacyMaskSubtitle
+        description="将恢复沿用原版图片简历，不影响已生成的改写建议。"
+        confirmLabel="确认移除"
+        loading={imageBusy}
+        loadingLabel="移除中..."
+      />
     </div>
   )
 }

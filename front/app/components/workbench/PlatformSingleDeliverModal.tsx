@@ -1,5 +1,6 @@
 'use client'
 
+import { useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { ExternalLink, Loader2, Send } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -30,6 +31,18 @@ export default function PlatformSingleDeliverModal({
   onClose: () => void
   onConfirm: (job: SingleDeliverTargetJob) => void
 }) {
+  useEffect(() => {
+    if (!job) return
+    const handleEsc = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      if (!submitting) onClose()
+    }
+    window.addEventListener('keydown', handleEsc, true)
+    return () => window.removeEventListener('keydown', handleEsc, true)
+  }, [job, submitting, onClose])
+
   if (!job || typeof document === 'undefined') return null
   const desc = getPlatformDescriptor(platform)
   const isQuickChat = desc.deliveryMode === 'QUICK_CHAT'
@@ -38,16 +51,16 @@ export default function PlatformSingleDeliverModal({
   // 使用 Portal + z-[9999] 确保高于岗位详情抽屉（z-[9990]），从抽屉内发起投递不会被遮挡
   return createPortal(
     <div
-      className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50 backdrop-blur-[1px] p-4"
+      className="fixed inset-0 z-[9999] flex items-center justify-center bg-slate-950/45 dark:bg-black/65 backdrop-blur-[2px] p-4 animate-in fade-in duration-150"
       role="dialog"
       aria-modal="true"
       aria-label={`确认${desc.deliverActionLabel}`}
-      onClick={() => {
-        if (!submitting) onClose()
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !submitting) onClose()
       }}
     >
       <div
-        className="w-full max-w-md rounded-2xl border border-[#d7e0ec] dark:border-white/[0.14] bg-white dark:bg-[#171d29] shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+        className="celadon-corners w-full max-w-md rounded-2xl border border-[#d7e0ec] dark:border-white/[0.14] bg-white dark:bg-[#171d29] shadow-2xl overflow-hidden animate-in zoom-in-95 duration-150"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-5 py-4 border-b border-slate-100 dark:border-white/10 flex items-center justify-between gap-2">

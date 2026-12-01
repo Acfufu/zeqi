@@ -7,6 +7,8 @@ import { Select } from "@/components/ui/select"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { InfoTip, Tooltip } from "@/components/ui/tooltip"
+import { ConfirmDialog } from "@/components/ui/confirm-dialog"
+import { InlineConfirm } from "@/components/ui/inline-confirm"
 import { API_BASE } from "@/lib/api"
 import { usePrivacy } from "@/app/components/PrivacyProvider"
 import { getPlatformDescriptor, type PlatformId } from "@/lib/platforms"
@@ -53,6 +55,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  EyeOff,
   FileCheck2,
   FileText,
   Flame,
@@ -106,6 +109,9 @@ export type AiAdvisorPoolItem = {
   deliveryStatus?: string
   observationStatus?: string
   platformClosed?: boolean
+  userIgnored?: boolean
+  userArchived?: boolean
+  restorable?: boolean
   evaluated: boolean
   aiScore?: number | null
   aiGrade?: string | null
@@ -139,9 +145,24 @@ type PoolCounts = {
   resumeTailor?: number
   tracked?: number
   interviewing?: number
+  inactive?: number
 }
 
-type VerdictFilter = "ALL" | "GO" | "VERIFY" | "BACKUP" | "SKIP" | "ACTIVE" | "PREP" | "TRACKED" | "INTERVIEW"
+type VerdictFilter =
+  | "ALL"
+  | "GO"
+  | "VERIFY"
+  | "BACKUP"
+  | "SKIP"
+  | "ACTIVE"
+  | "PREP"
+  | "TRACKED"
+  | "INTERVIEW"
+  | "INACTIVE"
+
+function isItemActiveTracked(it?: AiAdvisorPoolItem | null): boolean {
+  return Boolean(it?.tracker) && it?.tracker?.stage !== "REJECTED" && it?.tracker?.stage !== "WITHDRAWN"
+}
 
 function gradePillClass(grade?: string | null) {
   switch (grade) {
@@ -256,11 +277,13 @@ export default function AiAdvisorPanel({
   const { privacyMode } = usePrivacy()
   const [loadingPool, setLoadingPool] = useState(true)
   const [loadedItems, setItems] = useState<AiAdvisorPoolItem[]>([])
+  const [loadedInactiveItems, setInactiveItems] = useState<AiAdvisorPoolItem[]>([])
   const poolViewKey = `${platform}:${selectedTrackId ?? "all"}`
   const poolViewRef = useRef(poolViewKey)
   poolViewRef.current = poolViewKey
   const [loadedPoolKey, setLoadedPoolKey] = useState<string | null>(null)
   const items = loadedPoolKey === poolViewKey ? loadedItems : []
+  const inactiveItems = loadedPoolKey === poolViewKey ? loadedInactiveItems : []
   const [counts, setCounts] = useState<PoolCounts>({
     total: 0,
     evaluated: 0,
@@ -272,6 +295,7 @@ export default function AiAdvisorPanel({
     interviewPrep: 0,
     tracked: 0,
     interviewing: 0,
+    inactive: 0,
   })
   const [policy, setPolicy] = useState<AiAdvisorPolicy>({
     autoEnabled: false,
@@ -293,10 +317,18 @@ export default function AiAdvisorPanel({
   const [webSearchProvider, setWebSearchProvider] = useState<string>("NONE")
 
   const [verdictFilter, setVerdictFilter] = useState<VerdictFilter>("ALL")
+  const verdictFilterRef = useRef<VerdictFilter>("ALL")
+  verdictFilterRef.current = verdictFilter
   const [selectedJobId, setSelectedJobId] = useState<number | null>(focusJobId ?? null)
   const [activeStageTab, setActiveStageTab] = useState<"stage1" | "stage2" | "stage3">("stage1")
+  const [ignoreTrackedTarget, setIgnoreTrackedTarget] = useState<AiAdvisorPoolItem | null>(null)
+  const [confirmIgnoreAllSkipOpen, setConfirmIgnoreAllSkipOpen] = useState(false)
+  const [batchIgnoringSkip, setBatchIgnoringSkip] = useState(false)
 
-  const selectedPoolItem = items.find((it) => it.jobId === selectedJobId) ?? null
+  const selectedPoolItem =
+    items.find((it) => it.jobId === selectedJobId) ??
+    inactiveItems.find((it) => it.jobId === selectedJobId) ??
+    null
   const effectiveTrackId = selectedTrackId ?? selectedPoolItem?.trackId ?? null
   const reportScope = useMemo(
     () => ({ jobId: selectedJobId, trackId: effectiveTrackId, key: `${platform}:${selectedJobId}:${effectiveTrackId}` }),
@@ -425,7 +457,9 @@ export default function AiAdvisorPanel({
       const data = await res.json()
       if (!isCurrent()) return
       const nextItems: AiAdvisorPoolItem[] = Array.isArray(data.items) ? data.items : []
+      const nextInactiveItems: AiAdvisorPoolItem[] = Array.isArray(data.inactiveItems) ? data.inactiveItems : []
       setItems(nextItems)
+      setInactiveItems(nextInactiveItems)
       setLoadedPoolKey(poolViewKey)
       if (data.counts) setCounts(data.counts)
       if (data.policy && policyVersion === policyVersionRef.current && !policyPendingRef.current) {
@@ -438,8 +472,20 @@ export default function AiAdvisorPanel({
         total: Number(data.counts?.total ?? nextItems.length),
         active: Number(data.queueSummary?.activeTotal ?? data.counts?.active ?? 0),
       })
+      const viewingInactive = verdictFilterRef.current === "INACTIVE"
+      if (viewingInactive && nextInactiveItems.length === 0) {
+        setVerdictFilter("ALL")
+      }
       setSelectedJobId((prev) => {
+        if (viewingInactive) {
+          if (prev && nextInactiveItems.some((it) => it.jobId === prev)) return prev
+          if (nextInactiveItems.length > 0) return nextInactiveItems[0].jobId
+          return nextItems.length > 0 ? nextItems[0].jobId : null
+        }
         if (prev && nextItems.some((it) => it.jobId === prev)) return prev
+        if (prev && nextInactiveItems.some((it) => it.jobId === prev)) {
+          return nextItems.length > 0 ? nextItems[0].jobId : null
+        }
         return nextItems.length > 0 ? nextItems[0].jobId : null
       })
     } catch (e) {
@@ -610,19 +656,50 @@ export default function AiAdvisorPanel({
   }, [reportScope, selectedJobId, loadSelectedReport])
 
   const filteredItems = useMemo(() => {
+    if (verdictFilter === "INACTIVE") return inactiveItems
     return items.filter((it) => {
       if (verdictFilter === "ALL") return true
       if (verdictFilter === "ACTIVE") return Boolean(it.activeTask) || Boolean(it.lastFailedTask && !it.evaluated)
       if (verdictFilter === "PREP") return Boolean(it.hasInterviewPrep)
       if (verdictFilter === "TRACKED") {
-        return Boolean(it.tracker) && it.tracker?.stage !== "REJECTED" && it.tracker?.stage !== "WITHDRAWN"
+        return isItemActiveTracked(it)
       }
       if (verdictFilter === "INTERVIEW") {
         return it.tracker?.stage === "INTERVIEW_SCHEDULED" || it.tracker?.stage === "INTERVIEWING"
       }
       return it.actionVerdict === verdictFilter
     })
-  }, [items, verdictFilter])
+  }, [items, inactiveItems, verdictFilter])
+
+  const skippableSkipItems = useMemo(
+    () => items.filter((it) => it.actionVerdict === "SKIP" && !isItemActiveTracked(it)),
+    [items]
+  )
+  const trackedSkipCount = useMemo(
+    () => items.filter((it) => it.actionVerdict === "SKIP" && isItemActiveTracked(it)).length,
+    [items]
+  )
+
+  const handleSelectVerdictFilter = (next: VerdictFilter) => {
+    setVerdictFilter(next)
+    const nextList =
+      next === "INACTIVE"
+        ? inactiveItems
+        : items.filter((it) => {
+            if (next === "ALL") return true
+            if (next === "ACTIVE") return Boolean(it.activeTask) || Boolean(it.lastFailedTask && !it.evaluated)
+            if (next === "PREP") return Boolean(it.hasInterviewPrep)
+            if (next === "TRACKED") return isItemActiveTracked(it)
+            if (next === "INTERVIEW") {
+              return it.tracker?.stage === "INTERVIEW_SCHEDULED" || it.tracker?.stage === "INTERVIEWING"
+            }
+            return it.actionVerdict === next
+          })
+    if (nextList.length > 0 && !nextList.some((it) => it.jobId === selectedJobId)) {
+      setSelectedJobId(nextList[0].jobId)
+      setActiveStageTab("stage1")
+    }
+  }
 
   const copyText = async (key: string, text: string) => {
     if (!text) return
@@ -1027,6 +1104,80 @@ export default function AiAdvisorPanel({
     }
   }
 
+  const handleSetPoolItemStatus = async (target: AiAdvisorPoolItem, nextStatus: "IGNORED" | "ACTIVE") => {
+    if (updatingObsId != null || batchIgnoringSkip) return
+    try {
+      setUpdatingObsId(target.jobId)
+      const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/${target.jobId}/observation-status`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: nextStatus }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success) {
+        setIgnoreTrackedTarget(null)
+        setNotice({
+          success: true,
+          text:
+            nextStatus === "IGNORED"
+              ? `已忽略「${target.jobName || "该岗位"}」，可在「已忽略/停招」随时恢复`
+              : `已将「${target.jobName || "该岗位"}」恢复到决策池`,
+          privacyText:
+            nextStatus === "IGNORED"
+              ? "已忽略该岗位，可在「已忽略/停招」随时恢复"
+              : "已将该岗位恢复到决策池",
+        })
+        await loadPool(true)
+        onDataMutated?.()
+      } else {
+        setIgnoreTrackedTarget(null)
+        setNotice({ success: false, text: data.message || "更新岗位状态失败" })
+      }
+    } catch {
+      setIgnoreTrackedTarget(null)
+      setNotice({ success: false, text: "更新岗位状态失败，请检查后端连接" })
+    } finally {
+      setUpdatingObsId(null)
+    }
+  }
+
+  const handleBatchIgnoreSkip = async () => {
+    if (batchIgnoringSkip || skippableSkipItems.length === 0) return
+    setBatchIgnoringSkip(true)
+    let succeeded = 0
+    let failed = 0
+    try {
+      for (const item of skippableSkipItems) {
+        try {
+          const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/${item.jobId}/observation-status`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ status: "IGNORED" }),
+          })
+          const data = await res.json().catch(() => ({}))
+          if (res.ok && data.success) succeeded++
+          else failed++
+        } catch {
+          failed++
+        }
+      }
+      setConfirmIgnoreAllSkipOpen(false)
+      setNotice({
+        success: failed === 0,
+        text:
+          failed === 0
+            ? `已忽略 ${succeeded} 个建议跳过岗，可在「已忽略/停招」随时恢复`
+            : `已忽略 ${succeeded} 个跳过岗，${failed} 个更新失败`,
+      })
+      if (succeeded > 0) {
+        await loadPool(true)
+        onDataMutated?.()
+      }
+    } finally {
+      setBatchIgnoringSkip(false)
+    }
+  }
+
   const handleToggleIgnoreJob = async (target: BossJob) => {
     const nextStatus = target.userIgnored || target.observationStatus === "IGNORED" ? "ACTIVE" : "IGNORED"
     try {
@@ -1276,12 +1427,12 @@ export default function AiAdvisorPanel({
       </div>
 
       {/* 2. 主副双栏工作台（左决策清单 + 右全宽攻防作战档案） */}
-      {loadingPool && items.length === 0 ? (
+      {loadingPool && items.length === 0 && inactiveItems.length === 0 ? (
         <div className="rounded-2xl border border-[#d7e0ec] dark:border-white/[0.11] bg-white dark:bg-[#171d29] py-20 flex flex-col items-center justify-center gap-2 text-xs text-muted-foreground">
           <Loader2 className="h-5 w-5 animate-spin text-violet-500" />
           <span>加载 AI 参谋决策池...</span>
         </div>
-      ) : items.length === 0 ? (
+      ) : items.length === 0 && verdictFilter !== "INACTIVE" ? (
         <div className="rounded-2xl border border-dashed border-violet-400/50 bg-white dark:bg-[#171d29] p-10 text-center space-y-4">
           <div className="celadon-hide mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-violet-600/12 text-violet-600 dark:text-violet-400">
             <Brain className="h-6 w-6" />
@@ -1294,7 +1445,9 @@ export default function AiAdvisorPanel({
             />
           </div>
           <div className="space-y-1.5 max-w-xl mx-auto">
-            <h3 className="celadon-serif text-base font-bold text-foreground">AI 参谋决策池还是空的</h3>
+            <h3 className="celadon-serif text-base font-bold text-foreground">
+              {inactiveItems.length > 0 ? "当前活跃决策池已清空" : "AI 参谋决策池还是空的"}
+            </h3>
             <p className="text-xs text-muted-foreground leading-6">
               开启上方「自动研判入池」后，增量快扫发现的 S/A 级优质岗位会自动进入这里深度研判；你也可以现在一键把库里未分析的{" "}
               <strong className="text-foreground">{policy.eligibleUnanalyzedCount}</strong> 个{" "}
@@ -1312,6 +1465,18 @@ export default function AiAdvisorPanel({
               <Sparkles className="mr-1.5 h-3.5 w-3.5" />
               立即研判未分析 {policy.autoGrades.join("/")} 级岗位 ({policy.eligibleUnanalyzedCount})
             </Button>
+            {inactiveItems.length > 0 && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => handleSelectVerdictFilter("INACTIVE")}
+                className="h-9 px-4 text-xs"
+              >
+                <EyeOff className="mr-1.5 h-3.5 w-3.5" />
+                查看已忽略/停招 ({inactiveItems.length})
+              </Button>
+            )}
             {onNavigateToJobs && (
               <Button type="button" size="sm" variant="outline" onClick={onNavigateToJobs} className="h-9 px-4 text-xs">
                 去岗位列表挑岗 →
@@ -1339,11 +1504,14 @@ export default function AiAdvisorPanel({
                   ...((counts.tracked ?? 0) > 0 ? [{ key: "TRACKED", label: `跟进中 ${counts.tracked}` }] : []),
                   ...((counts.interviewing ?? 0) > 0 ? [{ key: "INTERVIEW", label: `面试中 ${counts.interviewing}` }] : []),
                   ...(counts.interviewPrep > 0 ? [{ key: "PREP", label: `已备腹稿 ${counts.interviewPrep}` }] : []),
+                  ...((counts.inactive ?? inactiveItems.length) > 0 || verdictFilter === "INACTIVE"
+                    ? [{ key: "INACTIVE", label: `已忽略/停招 ${counts.inactive ?? inactiveItems.length}` }]
+                    : []),
                 ] as Array<{ key: VerdictFilter; label: string }>).map((chip) => (
                   <button
                     key={chip.key}
                     type="button"
-                    onClick={() => setVerdictFilter(chip.key)}
+                    onClick={() => handleSelectVerdictFilter(chip.key)}
                     className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
                       verdictFilter === chip.key
                         ? "border-slate-900 bg-slate-900 text-white dark:border-violet-500 dark:bg-violet-600"
@@ -1354,6 +1522,22 @@ export default function AiAdvisorPanel({
                   </button>
                 ))}
               </div>
+
+              {verdictFilter === "SKIP" && skippableSkipItems.length > 0 && (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/80 dark:border-white/10 bg-slate-50/80 dark:bg-white/[0.03] px-2.5 py-1.5 text-[11px]">
+                  <span className="text-muted-foreground truncate">
+                    可清理 {skippableSkipItems.length} 个建议跳过岗
+                  </span>
+                  <button
+                    type="button"
+                    disabled={batchIgnoringSkip || updatingObsId != null}
+                    onClick={() => setConfirmIgnoreAllSkipOpen(true)}
+                    className="shrink-0 font-medium text-rose-600 dark:text-rose-400 hover:underline disabled:opacity-40"
+                  >
+                    一键忽略全部
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="divide-y divide-slate-100 dark:divide-white/[0.06] max-h-[calc(100vh-230px)] overflow-y-auto">
@@ -1363,6 +1547,8 @@ export default function AiAdvisorPanel({
                 filteredItems.map((it) => {
                   const active = it.jobId === selectedJobId
                   const vm = verdictMeta(it.actionVerdict)
+                  const isViewingInactive = verdictFilter === "INACTIVE"
+                  const itemTracked = isItemActiveTracked(it)
                   return (
                     <div
                       key={it.jobId}
@@ -1378,7 +1564,7 @@ export default function AiAdvisorPanel({
                           setActiveStageTab("stage1")
                         }
                       }}
-                      className={`px-3.5 py-3 cursor-pointer transition-colors border-l-[3px] space-y-1.5 ${
+                      className={`group px-3.5 py-3 cursor-pointer transition-colors border-l-[3px] space-y-1.5 ${
                         active
                           ? "bg-violet-500/[0.07] dark:bg-violet-500/15 border-l-violet-600"
                           : "border-l-transparent hover:bg-slate-50/90 dark:hover:bg-white/[0.03]"
@@ -1412,47 +1598,102 @@ export default function AiAdvisorPanel({
                         )}
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
-                        {it.evaluated && (
-                          <span className={`rounded border px-1.5 py-0.2 font-semibold ${vm.chipCls}`}>
-                            {it.actionVerdictLabel || vm.label}
-                          </span>
-                        )}
-                        {it.tracker && (
-                          <span className={`rounded border px-1.5 py-0.2 font-semibold ${trackerStageMeta(it.tracker.stage).chipCls}`}>
-                            {it.tracker.stageLabel || trackerStageMeta(it.tracker.stage).label}
-                            {it.tracker.interviewRound ? ` · ${it.tracker.interviewRound}` : ""}
-                          </span>
-                        )}
-                        {it.scoreDelta != null && Math.abs(it.scoreDelta) >= 0.5 && (
-                          <span
-                            className={`font-bold tabular-nums ${
-                              it.scoreDelta >= 0 ? "text-emerald-600 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400"
-                            }`}
-                          >
-                            较初筛 {it.scoreDelta > 0 ? `↑+${it.scoreDelta.toFixed(1)}` : `↓${it.scoreDelta.toFixed(1)}`}
-                          </span>
-                        )}
-                        {it.hasInterviewPrep && (
-                          <span className="rounded bg-violet-500/15 text-violet-700 dark:text-violet-300 px-1.5 py-0.2 font-semibold">
-                            已备腹稿
-                          </span>
-                        )}
-                        {it.hasResumeTailor && (
-                          <span className="rounded bg-teal-500/15 text-teal-700 dark:text-teal-300 px-1.5 py-0.2 font-semibold">
-                            已调简历
-                          </span>
-                        )}
-                        {!it.tracker && it.deliveryStatus === "已投递" && (
-                          <span className="rounded bg-teal-500/12 text-teal-700 dark:text-teal-300 px-1.5 py-0.2 font-medium">
-                            已打招呼
-                          </span>
-                        )}
-                        {(it.highRedFlagCount ?? 0) > 0 && (
-                          <span className="rounded bg-rose-500/12 text-rose-700 dark:text-rose-300 px-1.5 py-0.2 font-medium">
-                            有来源高危线索 {it.highRedFlagCount}
-                          </span>
-                        )}
+                      <div className="flex items-center justify-between gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] min-w-0">
+                          {isViewingInactive && (
+                            <span className="rounded border border-slate-300/80 dark:border-white/15 bg-slate-100 dark:bg-white/10 px-1.5 py-0.2 font-medium text-slate-600 dark:text-slate-300">
+                              {it.platformClosed && !it.userArchived
+                                ? "平台已停招"
+                                : it.userArchived
+                                ? "手动停招"
+                                : "已忽略"}
+                            </span>
+                          )}
+                          {it.evaluated && (
+                            <span className={`rounded border px-1.5 py-0.2 font-semibold ${vm.chipCls}`}>
+                              {it.actionVerdictLabel || vm.label}
+                            </span>
+                          )}
+                          {it.tracker && (
+                            <span className={`rounded border px-1.5 py-0.2 font-semibold ${trackerStageMeta(it.tracker.stage).chipCls}`}>
+                              {it.tracker.stageLabel || trackerStageMeta(it.tracker.stage).label}
+                              {it.tracker.interviewRound ? ` · ${it.tracker.interviewRound}` : ""}
+                            </span>
+                          )}
+                          {it.scoreDelta != null && Math.abs(it.scoreDelta) >= 0.5 && (
+                            <span
+                              className={`font-bold tabular-nums ${
+                                it.scoreDelta >= 0 ? "text-emerald-600 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400"
+                              }`}
+                            >
+                              较初筛 {it.scoreDelta > 0 ? `↑+${it.scoreDelta.toFixed(1)}` : `↓${it.scoreDelta.toFixed(1)}`}
+                            </span>
+                          )}
+                          {it.hasInterviewPrep && (
+                            <span className="rounded bg-violet-500/15 text-violet-700 dark:text-violet-300 px-1.5 py-0.2 font-semibold">
+                              已备腹稿
+                            </span>
+                          )}
+                          {it.hasResumeTailor && (
+                            <span className="rounded bg-teal-500/15 text-teal-700 dark:text-teal-300 px-1.5 py-0.2 font-semibold">
+                              已调简历
+                            </span>
+                          )}
+                          {!it.tracker && it.deliveryStatus === "已投递" && (
+                            <span className="rounded bg-teal-500/12 text-teal-700 dark:text-teal-300 px-1.5 py-0.2 font-medium">
+                              已打招呼
+                            </span>
+                          )}
+                          {(it.highRedFlagCount ?? 0) > 0 && (
+                            <span className="rounded bg-rose-500/12 text-rose-700 dark:text-rose-300 px-1.5 py-0.2 font-medium">
+                              有来源高危线索 {it.highRedFlagCount}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
+                          {isViewingInactive ? (
+                            it.restorable && (
+                              <button
+                                type="button"
+                                disabled={updatingObsId === it.jobId}
+                                onClick={() => void handleSetPoolItemStatus(it, "ACTIVE")}
+                                className="inline-flex items-center gap-0.5 rounded-md border border-teal-500/35 bg-teal-500/10 px-1.5 py-0.5 text-[10.5px] font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-500/20 disabled:opacity-40 transition-colors"
+                                title="恢复到 AI 参谋决策池"
+                              >
+                                {updatingObsId === it.jobId ? (
+                                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                ) : (
+                                  <RotateCcw className="h-2.5 w-2.5" />
+                                )}
+                                <span>恢复</span>
+                              </button>
+                            )
+                          ) : itemTracked ? (
+                            <button
+                              type="button"
+                              disabled={updatingObsId === it.jobId || batchIgnoringSkip}
+                              onClick={() => setIgnoreTrackedTarget(it)}
+                              aria-label={`忽略 ${it.jobName || "该岗位"}`}
+                              title="忽略并移出决策池（不删报告，可随时恢复）"
+                              className="rounded-md p-1 text-muted-foreground opacity-55 group-hover:opacity-100 hover:bg-destructive/10 hover:text-destructive dark:hover:bg-rose-500/10 dark:hover:text-rose-400 transition-all disabled:opacity-40"
+                            >
+                              <EyeOff className="h-3 w-3" />
+                            </button>
+                          ) : (
+                            <InlineConfirm
+                              compact
+                              disabled={updatingObsId != null || batchIgnoringSkip}
+                              loading={updatingObsId === it.jobId}
+                              triggerIcon={<EyeOff className="h-3 w-3" />}
+                              triggerAriaLabel={`忽略 ${it.jobName || "该岗位"}`}
+                              triggerTitle="忽略并移出决策池（不删报告，可随时恢复）"
+                              confirmLabel="忽略"
+                              onConfirm={() => handleSetPoolItemStatus(it, "IGNORED")}
+                              triggerClassName={active ? "opacity-80 hover:opacity-100" : "opacity-50 group-hover:opacity-100"}
+                            />
+                          )}
+                        </div>
                       </div>
 
                       {it.jobArchetype && (
@@ -1578,6 +1819,49 @@ export default function AiAdvisorPanel({
                         >
                           {platformDesc.shortLabel} 原页 <ExternalLink className="h-3 w-3" />
                         </a>
+                      )}
+                      {selectedPoolItem.userIgnored || selectedPoolItem.platformClosed ? (
+                        selectedPoolItem.restorable ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={updatingObsId === selectedPoolItem.jobId}
+                            onClick={() => void handleSetPoolItemStatus(selectedPoolItem, "ACTIVE")}
+                            className="h-7 px-2.5 text-[11.5px] border-teal-500/40 text-teal-700 dark:text-teal-300 hover:bg-teal-500/10"
+                          >
+                            {updatingObsId === selectedPoolItem.jobId ? (
+                              <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                            ) : (
+                              <RotateCcw className="mr-1 h-3 w-3" />
+                            )}
+                            恢复到决策池
+                          </Button>
+                        ) : null
+                      ) : isItemActiveTracked(selectedPoolItem) ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={updatingObsId === selectedPoolItem.jobId || batchIgnoringSkip}
+                          onClick={() => setIgnoreTrackedTarget(selectedPoolItem)}
+                          className="h-7 px-2.5 text-[11.5px] text-muted-foreground hover:border-rose-300 hover:text-rose-600 dark:hover:text-rose-400"
+                        >
+                          <EyeOff className="mr-1 h-3 w-3" />
+                          忽略
+                        </Button>
+                      ) : (
+                        <InlineConfirm
+                          disabled={updatingObsId != null || batchIgnoringSkip}
+                          loading={updatingObsId === selectedPoolItem.jobId}
+                          triggerIcon={<EyeOff className="h-3 w-3" />}
+                          triggerLabel="忽略"
+                          triggerAriaLabel="忽略并移出决策池"
+                          triggerTitle="忽略并移出决策池（不删报告，可随时恢复）"
+                          confirmLabel="确认忽略"
+                          onConfirm={() => handleSetPoolItemStatus(selectedPoolItem, "IGNORED")}
+                          triggerClassName="h-7 rounded-md border border-slate-200 dark:border-white/15 px-2.5 text-[11.5px] font-medium hover:border-rose-300 dark:hover:border-rose-500/40"
+                        />
                       )}
                     </div>
                   </div>
@@ -3085,6 +3369,51 @@ export default function AiAdvisorPanel({
           setSingleDeliverError(null)
         }}
         onConfirm={(target) => void handleConfirmSingleDeliver(target)}
+      />
+
+      {/* 跟进中岗位忽略保护确认框 */}
+      <ConfirmDialog
+        open={Boolean(ignoreTrackedTarget)}
+        onClose={() => setIgnoreTrackedTarget(null)}
+        onConfirm={() => {
+          if (ignoreTrackedTarget) return handleSetPoolItemStatus(ignoreTrackedTarget, "IGNORED")
+        }}
+        tone="warning"
+        icon={<EyeOff className="h-[18px] w-[18px]" />}
+        title={ignoreTrackedTarget ? `忽略「${ignoreTrackedTarget.jobName || "该岗位"}」？` : ""}
+        subtitle={
+          ignoreTrackedTarget
+            ? [
+                ignoreTrackedTarget.companyName,
+                ignoreTrackedTarget.tracker?.stageLabel ||
+                  (ignoreTrackedTarget.tracker ? trackerStageMeta(ignoreTrackedTarget.tracker.stage).label : null),
+              ]
+                .filter(Boolean)
+                .join(" · ")
+            : undefined
+        }
+        description="该岗位仍在跟进中，忽略后将从决策池与岗位列表隐藏，可随时恢复。"
+        confirmLabel="确认忽略"
+        loading={Boolean(ignoreTrackedTarget && updatingObsId === ignoreTrackedTarget.jobId)}
+        loadingLabel="处理中..."
+      />
+
+      {/* 一键忽略全部建议跳过岗确认框 */}
+      <ConfirmDialog
+        open={confirmIgnoreAllSkipOpen}
+        onClose={() => setConfirmIgnoreAllSkipOpen(false)}
+        onConfirm={handleBatchIgnoreSkip}
+        tone="warning"
+        icon={<EyeOff className="h-[18px] w-[18px]" />}
+        title={`忽略全部 ${skippableSkipItems.length} 个跳过岗？`}
+        description={
+          trackedSkipCount > 0
+            ? `将从决策池与岗位列表隐藏（已保留 ${trackedSkipCount} 个跟进中岗位），报告留底防重复研判，随时可恢复。`
+            : "将从决策池与岗位列表隐藏，保留历史报告避免重复研判，随时可恢复。"
+        }
+        confirmLabel="确认忽略"
+        loading={batchIgnoringSkip}
+        loadingLabel="处理中..."
       />
     </div>
   )

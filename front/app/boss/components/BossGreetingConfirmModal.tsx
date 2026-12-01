@@ -161,18 +161,21 @@ export default function BossGreetingConfirmModal({
     }
   }, [job, initialGreeting, trackId])
 
-  // Esc 关闭 & 锁滚
+  // Esc 关闭 & 锁滚（capture 优先拦截，避免穿透关闭底层岗位详情抽屉）
   useEffect(() => {
     if (!job) return
     const prevOverflow = document.body.style.overflow
     document.body.style.overflow = "hidden"
     const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !sending) onClose()
+      if (e.key !== "Escape") return
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      if (!sending) onClose()
     }
-    document.addEventListener("keydown", handleEsc)
+    window.addEventListener("keydown", handleEsc, true)
     return () => {
       document.body.style.overflow = prevOverflow
-      document.removeEventListener("keydown", handleEsc)
+      window.removeEventListener("keydown", handleEsc, true)
     }
   }, [job, sending, onClose])
 
@@ -297,7 +300,7 @@ export default function BossGreetingConfirmModal({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[95] flex items-center justify-center bg-slate-950/45 dark:bg-black/65 backdrop-blur-[2px] p-4 animate-in fade-in duration-150"
+      className="fixed inset-0 z-[9999] flex items-center justify-center bg-slate-950/45 dark:bg-black/65 backdrop-blur-[2px] p-4 animate-in fade-in duration-150"
       role="dialog"
       aria-modal="true"
       aria-label="发送打招呼前确认"
@@ -305,7 +308,7 @@ export default function BossGreetingConfirmModal({
         if (e.target === e.currentTarget && !sending) onClose()
       }}
     >
-      <div className="w-full max-w-xl rounded-2xl border border-[#d7e0ec] dark:border-white/[0.12] bg-white dark:bg-[#171d29] shadow-2xl overflow-hidden animate-in zoom-in-95 duration-150">
+      <div className="celadon-corners w-full max-w-xl rounded-2xl border border-[#d7e0ec] dark:border-white/[0.12] bg-white dark:bg-[#171d29] shadow-2xl overflow-hidden animate-in zoom-in-95 duration-150">
         {/* 顶栏 */}
         <div className="flex items-start justify-between gap-3 border-b border-[#d7e0ec]/80 dark:border-white/10 px-5 py-4">
           <div className="min-w-0">

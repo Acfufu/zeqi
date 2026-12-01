@@ -74,7 +74,7 @@ public class AiConfigController {
         } catch (Exception e) {
             log.error("获取AI配置失败", e);
             response.put("success", false);
-            response.put("message", "获取AI配置失败: " + e.getMessage());
+            response.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "读取 AI 配置失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -124,7 +124,7 @@ public class AiConfigController {
         } catch (Exception e) {
             log.error("保存AI配置失败", e);
             response.put("success", false);
-            response.put("message", "保存AI配置失败: " + e.getMessage());
+            response.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "保存 AI 配置失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -288,7 +288,7 @@ public class AiConfigController {
         } catch (Exception e) {
             log.warn("自动打招呼模板试跑失败: {}", e.getMessage());
             resp.put("success", false);
-            resp.put("message", "试跑失败：" + e.getMessage());
+            resp.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "自动打招呼试跑失败"));
             return ResponseEntity.badRequest().body(resp);
         }
     }

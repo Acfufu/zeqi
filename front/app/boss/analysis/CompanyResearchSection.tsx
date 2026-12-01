@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react"
 import { Building2, ExternalLink, Loader2, PencilLine, Save, Trash2 } from "lucide-react"
 import { InfoTip, Tooltip } from "@/components/ui/tooltip"
+import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import { API_BASE } from "@/lib/api"
 import type { CompanySnapshot, EvidenceItem } from "./AiDeepReportPanel"
 
@@ -78,6 +79,7 @@ export default function CompanyResearchSection({
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(effectiveNotes)
   const [saving, setSaving] = useState(false)
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false)
   const [errorText, setErrorText] = useState<string | null>(null)
   const activeScopeRef = useRef(scopeKey)
   activeScopeRef.current = scopeKey
@@ -348,7 +350,7 @@ export default function CompanyResearchSection({
               <button
                 type="button"
                 disabled={saving}
-                onClick={() => void handleSaveNotes("")}
+                onClick={() => setConfirmClearOpen(true)}
                 className="inline-flex items-center gap-1 text-[11px] text-rose-600 dark:text-rose-400 hover:underline disabled:opacity-50"
               >
                 <Trash2 className="h-3 w-3" /> 清空备注
@@ -382,6 +384,22 @@ export default function CompanyResearchSection({
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={confirmClearOpen}
+        onClose={() => setConfirmClearOpen(false)}
+        onConfirm={async () => {
+          await handleSaveNotes("")
+          setConfirmClearOpen(false)
+        }}
+        tone="danger"
+        title="清空人工背调备注？"
+        subtitle={effectiveCompany || undefined}
+        description="永久清空该公司的人工笔记，不影响公开联网背调缓存。"
+        confirmLabel="确认清空"
+        loading={saving}
+        loadingLabel="清空中..."
+      />
     </div>
   )
 }

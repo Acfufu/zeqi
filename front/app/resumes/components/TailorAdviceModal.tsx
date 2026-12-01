@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import Link from 'next/link'
 import {
   AlertTriangle,
@@ -127,6 +128,18 @@ export default function TailorAdviceModal({
     if (!selectedJobKey) return null
     return jobs.find((j) => `${j.platform}:${j.jobId}` === selectedJobKey) ?? null
   }, [jobs, selectedJobKey])
+
+  useEffect(() => {
+    if (inlineMode || !open) return
+    const handleEsc = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !generating) {
+        event.preventDefault()
+        onClose?.()
+      }
+    }
+    window.addEventListener('keydown', handleEsc)
+    return () => window.removeEventListener('keydown', handleEsc)
+  }, [inlineMode, open, generating, onClose])
 
   if (!inlineMode && !open) return null
 
@@ -453,14 +466,17 @@ export default function TailorAdviceModal({
   )
 
   if (inlineMode) return content
+  if (typeof document === 'undefined') return null
 
-  return (
+  return createPortal(
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[2px] p-4"
-      onClick={() => !generating && onClose?.()}
+      className="fixed inset-0 z-[9990] flex items-center justify-center bg-slate-950/45 dark:bg-black/65 backdrop-blur-[2px] p-4 animate-in fade-in duration-150"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !generating) onClose?.()
+      }}
     >
       <div
-        className="w-full max-w-3xl max-h-[90vh] overflow-y-auto rounded-2xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] shadow-2xl"
+        className="celadon-corners w-full max-w-3xl max-h-[90vh] overflow-y-auto rounded-2xl border border-[#d7e0ec] dark:border-white/[0.12] bg-white dark:bg-[#171d29] shadow-2xl animate-in zoom-in-95 duration-150"
         role="dialog"
         aria-modal="true"
         aria-label="生成 AI 简历优化方案"
@@ -468,6 +484,7 @@ export default function TailorAdviceModal({
       >
         {content}
       </div>
-    </div>
+    </div>,
+    document.body
   )
 }

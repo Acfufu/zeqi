@@ -13,10 +13,11 @@ import {
   Search,
   Sparkles,
   Target,
-  Trash2,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { InlineConfirm } from '@/components/ui/inline-confirm'
 import { Input } from '@/components/ui/input'
 import { ResumeSummary } from '@/app/preferences/components/resume-types'
 
@@ -83,8 +84,9 @@ export default function TailoredResumeSidebar({
   const [platformFilter, setPlatformFilter] = useState<string>('all')
   const [imageFilter, setImageFilter] = useState<'all' | 'with' | 'without'>('all')
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
-  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null)
-  const [confirmCleanClosed, setConfirmCleanClosed] = useState(false)
+  const [confirmBatchOpen, setConfirmBatchOpen] = useState(false)
+  const [confirmCleanClosedOpen, setConfirmCleanClosedOpen] = useState(false)
+  const [batchDeleting, setBatchDeleting] = useState(false)
 
   // 批量清理多选态
   const [batchMode, setBatchMode] = useState(false)
@@ -183,16 +185,27 @@ export default function TailoredResumeSidebar({
   }
 
   const handleConfirmBatchDelete = async () => {
-    if (checkedIds.length === 0) return
-    await onBatchDelete(checkedIds)
-    setCheckedIds([])
-    setBatchMode(false)
+    if (checkedIds.length === 0 || batchDeleting) return
+    setBatchDeleting(true)
+    try {
+      await onBatchDelete(checkedIds)
+      setCheckedIds([])
+      setBatchMode(false)
+      setConfirmBatchOpen(false)
+    } finally {
+      setBatchDeleting(false)
+    }
   }
 
   const handleConfirmCleanClosed = async () => {
-    if (closedResumes.length === 0) return
-    await onBatchDelete(closedResumes.map((r) => r.id))
-    setConfirmCleanClosed(false)
+    if (closedResumes.length === 0 || batchDeleting) return
+    setBatchDeleting(true)
+    try {
+      await onBatchDelete(closedResumes.map((r) => r.id))
+      setConfirmCleanClosedOpen(false)
+    } finally {
+      setBatchDeleting(false)
+    }
   }
 
   return (
@@ -314,8 +327,8 @@ export default function TailoredResumeSidebar({
               <button
                 type="button"
                 disabled={busy || checkedIds.length === 0}
-                onClick={() => void handleConfirmBatchDelete()}
-                className="rounded bg-rose-600 px-2 py-0.5 font-medium text-white disabled:opacity-40"
+                onClick={() => setConfirmBatchOpen(true)}
+                className="rounded bg-destructive hover:bg-destructive/90 dark:bg-rose-600 dark:hover:bg-rose-500 px-2 py-0.5 font-medium text-white disabled:opacity-40 transition-colors"
               >
                 删除选中 ({checkedIds.length})
               </button>
@@ -328,33 +341,14 @@ export default function TailoredResumeSidebar({
                 <Archive className="h-3 w-3 shrink-0" />
                 <span>{closedResumes.length} 份对应岗位已停招/淘汰</span>
               </span>
-              {confirmCleanClosed ? (
-                <div className="inline-flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void handleConfirmCleanClosed()}
-                    className="rounded bg-rose-600 px-1.5 py-0.5 text-white font-medium"
-                  >
-                    确认清理
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmCleanClosed(false)}
-                    className="text-muted-foreground hover:text-foreground"
-                  >
-                    取消
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setConfirmCleanClosed(true)}
-                  className="font-medium text-rose-600 dark:text-rose-400 hover:underline shrink-0"
-                >
-                  一键清理
-                </button>
-              )}
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setConfirmCleanClosedOpen(true)}
+                className="font-medium text-rose-600 dark:text-rose-400 hover:underline shrink-0 disabled:opacity-40"
+              >
+                一键清理
+              </button>
             </div>
           )
         )}
@@ -486,33 +480,14 @@ export default function TailoredResumeSidebar({
                                 改名
                               </button>
 
-                              {confirmDeleteId === r.id ? (
-                                <div className="inline-flex items-center gap-1">
-                                  <button
-                                    type="button"
-                                    onClick={() => void onDeleteOne(r)}
-                                    className="rounded bg-rose-600 px-1.5 py-0.5 text-white font-medium"
-                                  >
-                                    确认
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setConfirmDeleteId(null)}
-                                    className="text-muted-foreground hover:text-foreground"
-                                  >
-                                    取消
-                                  </button>
-                                </div>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmDeleteId(r.id)}
-                                  className="text-muted-foreground hover:text-rose-600 inline-flex items-center gap-0.5"
-                                >
-                                  <Trash2 className="h-2.5 w-2.5" />
-                                  删除
-                                </button>
-                              )}
+                              <InlineConfirm
+                                compact
+                                disabled={busy}
+                                triggerLabel="删除"
+                                triggerAriaLabel={`删除优化稿 ${r.title || ''}`}
+                                confirmLabel="确认"
+                                onConfirm={() => onDeleteOne(r)}
+                              />
                             </div>
                           )}
                         </div>
@@ -530,6 +505,30 @@ export default function TailoredResumeSidebar({
           <span>AI 参谋生成的简历优化也会自动归档到这里</span>
         </div>
       </CardContent>
+
+      <ConfirmDialog
+        open={confirmBatchOpen}
+        onClose={() => setConfirmBatchOpen(false)}
+        onConfirm={handleConfirmBatchDelete}
+        tone="danger"
+        title={`删除选中的 ${checkedIds.length} 份优化稿？`}
+        description="永久移除改写建议、开场白与定稿图，不影响原版简历。"
+        confirmLabel="确认删除"
+        loading={batchDeleting || busy}
+        loadingLabel="删除中..."
+      />
+
+      <ConfirmDialog
+        open={confirmCleanClosedOpen}
+        onClose={() => setConfirmCleanClosedOpen(false)}
+        onConfirm={handleConfirmCleanClosed}
+        tone="danger"
+        title={`清理 ${closedResumes.length} 份已停招优化稿？`}
+        description="永久清理这些已结束岗位的优化方案，不影响原版简历。"
+        confirmLabel="确认清理"
+        loading={batchDeleting || busy}
+        loadingLabel="清理中..."
+      />
     </Card>
   )
 }

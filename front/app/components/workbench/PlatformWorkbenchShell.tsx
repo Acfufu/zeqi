@@ -1,6 +1,6 @@
 'use client'
 
-import { ReactNode, useCallback, useEffect, useRef, useState } from 'react'
+import { ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   BiBarChart,
@@ -14,10 +14,10 @@ import {
   BiRadar,
   BiStop,
 } from 'react-icons/bi'
-import { Loader2 } from 'lucide-react'
+import { ExternalLink, Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Tooltip } from '@/components/ui/tooltip'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { API_BASE } from '@/lib/api'
 import { getPlatformDescriptor, type PlatformId } from '@/lib/platforms'
 import { createSSEWithBackoff } from '@/lib/sse'
@@ -119,15 +119,16 @@ export default function PlatformWorkbenchShell({
   const [boundTracks, setBoundTracks] = useState<JobTrack[]>([])
   const [selectedTrackId, setSelectedTrackId] = useState<number | null>(null)
 
-  const [notice, setNotice] = useState<{ success: boolean; text: string } | null>(null)
+  const [notice, setNotice] = useState<{ success: boolean; tone?: 'success' | 'info' | 'error'; text: string } | null>(null)
   const [showLogoutDialog, setShowLogoutDialog] = useState(false)
+  const [loggingOut, setLoggingOut] = useState(false)
   const [showAccountMenu, setShowAccountMenu] = useState(false)
-  const [accountMenuPos, setAccountMenuPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 })
+  const [accountMenuPos, setAccountMenuPos] = useState<{ top: number; left: number } | null>(null)
   const accountMenuRef = useRef<HTMLDivElement>(null)
   const accountDropdownRef = useRef<HTMLDivElement>(null)
 
   const [showRunMenu, setShowRunMenu] = useState(false)
-  const [runMenuPos, setRunMenuPos] = useState<{ top: number; right: number }>({ top: 0, right: 0 })
+  const [runMenuPos, setRunMenuPos] = useState<{ top: number; right: number } | null>(null)
   const runMenuRef = useRef<HTMLDivElement>(null)
   const runDropdownRef = useRef<HTMLDivElement>(null)
 
@@ -304,48 +305,78 @@ export default function PlatformWorkbenchShell({
     return () => client.close()
   }, [desc.apiPrefix, desc.sseKey, platform, triggerMonitorRefresh])
 
+  const syncAccountMenuPos = useCallback(() => {
+    const rect = accountMenuRef.current?.getBoundingClientRect()
+    if (!rect) return
+    setAccountMenuPos({
+      top: rect.bottom + 8,
+      left: Math.max(12, Math.min(window.innerWidth - 252, rect.left)),
+    })
+  }, [])
+
+  const syncRunMenuPos = useCallback(() => {
+    const rect = runMenuRef.current?.getBoundingClientRect()
+    if (!rect) return
+    setRunMenuPos({
+      top: rect.bottom + 8,
+      right: Math.max(12, window.innerWidth - rect.right),
+    })
+  }, [])
+
   // 下拉菜单位置与外部点击关闭
-  useEffect(() => {
-    if (!showAccountMenu) return
-    const updatePos = () => {
-      const rect = accountMenuRef.current?.getBoundingClientRect()
-      if (rect) setAccountMenuPos({ top: rect.bottom + 8, left: Math.max(12, rect.left) })
+  useLayoutEffect(() => {
+    if (!showAccountMenu) {
+      setAccountMenuPos(null)
+      return
     }
-    updatePos()
+    syncAccountMenuPos()
     const handleOutside = (e: MouseEvent) => {
       const target = e.target as Node
       if (!accountMenuRef.current?.contains(target) && !accountDropdownRef.current?.contains(target)) {
         setShowAccountMenu(false)
       }
     }
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowAccountMenu(false)
+    }
     document.addEventListener('mousedown', handleOutside)
-    window.addEventListener('resize', updatePos)
+    document.addEventListener('keydown', handleEsc)
+    window.addEventListener('resize', syncAccountMenuPos)
+    window.addEventListener('scroll', syncAccountMenuPos, true)
     return () => {
       document.removeEventListener('mousedown', handleOutside)
-      window.removeEventListener('resize', updatePos)
+      document.removeEventListener('keydown', handleEsc)
+      window.removeEventListener('resize', syncAccountMenuPos)
+      window.removeEventListener('scroll', syncAccountMenuPos, true)
     }
-  }, [showAccountMenu])
+  }, [showAccountMenu, syncAccountMenuPos])
 
-  useEffect(() => {
-    if (!showRunMenu) return
-    const updatePos = () => {
-      const rect = runMenuRef.current?.getBoundingClientRect()
-      if (rect) setRunMenuPos({ top: rect.bottom + 8, right: Math.max(12, window.innerWidth - rect.right) })
+  useLayoutEffect(() => {
+    if (!showRunMenu) {
+      setRunMenuPos(null)
+      return
     }
-    updatePos()
+    syncRunMenuPos()
     const handleOutside = (e: MouseEvent) => {
       const target = e.target as Node
       if (!runMenuRef.current?.contains(target) && !runDropdownRef.current?.contains(target)) {
         setShowRunMenu(false)
       }
     }
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowRunMenu(false)
+    }
     document.addEventListener('mousedown', handleOutside)
-    window.addEventListener('resize', updatePos)
+    document.addEventListener('keydown', handleEsc)
+    window.addEventListener('resize', syncRunMenuPos)
+    window.addEventListener('scroll', syncRunMenuPos, true)
     return () => {
       document.removeEventListener('mousedown', handleOutside)
-      window.removeEventListener('resize', updatePos)
+      document.removeEventListener('keydown', handleEsc)
+      window.removeEventListener('resize', syncRunMenuPos)
+      window.removeEventListener('scroll', syncRunMenuPos, true)
     }
-  }, [showRunMenu])
+  }, [showRunMenu, syncRunMenuPos])
 
   const syncMonitorStatus = useCallback(
     (status: MonitorStatus, requestStartedAt: number, snapshotChanged: boolean) => {
@@ -392,9 +423,11 @@ export default function PlatformWorkbenchShell({
       setNotice(null)
       const res = await fetch(`${API_BASE}/api/${desc.apiPrefix}/login`, { method: 'POST' })
       const data = await res.json().catch(() => ({}))
+      const isCancelled = Boolean(data.cancelled)
       setNotice({
         success: Boolean(res.ok && data.success),
-        text: data.message || (res.ok ? `已打开 ${desc.displayName} 登录页，请在受控浏览器完成扫码` : '触发登录失败'),
+        tone: isCancelled ? 'info' : res.ok && data.success ? 'success' : 'error',
+        text: data.message || (res.ok ? `已打开 ${desc.displayName} 登录页，请在受控浏览器完成扫码` : '打开登录页失败，请稍后重试'),
       })
       if (data.alreadyLoggedIn) {
         setIsLoggedIn(true)
@@ -409,6 +442,8 @@ export default function PlatformWorkbenchShell({
   }
 
   const handleLogout = async () => {
+    if (loggingOut) return
+    setLoggingOut(true)
     try {
       const res = await fetch(`${API_BASE}/api/${desc.apiPrefix}/logout`, { method: 'POST' })
       const data = await res.json().catch(() => ({}))
@@ -423,6 +458,8 @@ export default function PlatformWorkbenchShell({
     } catch {
       setShowLogoutDialog(false)
       setNotice({ success: false, text: '退出登录失败，请检查网络连接' })
+    } finally {
+      setLoggingOut(false)
     }
   }
 
@@ -599,40 +636,86 @@ export default function PlatformWorkbenchShell({
                 {desc.displayName}
               </h1>
               {checkingLogin ? (
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 dark:bg-white/10 px-2 py-0.5 text-[11px] text-muted-foreground">
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 dark:border-white/10 bg-slate-100/80 dark:bg-white/10 px-2.5 py-0.5 text-[11px] text-muted-foreground">
                   <span className="h-1.5 w-1.5 rounded-full bg-slate-400 animate-pulse" />
                   检查登录
                 </span>
-              ) : isLoggedIn ? (
+              ) : isLoggedIn || hasSavedSession ? (
                 <div ref={accountMenuRef} className="relative inline-flex">
-                  <Tooltip content="点击查看账号状态或退出登录">
+                  <Tooltip
+                    content={
+                      isLoggedIn
+                        ? '点击打开采集页、核对登录状态或退出登录'
+                        : `已检测到本地缓存的 ${desc.displayName} 登录凭证，点击可唤醒采集页校验或清空 Cookie`
+                    }
+                  >
                     <button
                       type="button"
-                      onClick={() => setShowAccountMenu((v) => !v)}
-                      className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer"
+                      aria-expanded={showAccountMenu}
+                      onClick={() => {
+                        if (!showAccountMenu) syncAccountMenuPos()
+                        setShowAccountMenu((v) => !v)
+                      }}
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-all cursor-pointer ${
+                        isLoggedIn
+                          ? 'border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/18 hover:border-emerald-500/55 text-emerald-700 dark:text-emerald-300 shadow-[0_1px_2px_rgba(16,185,129,0.08)]'
+                          : 'border-teal-500/35 bg-teal-500/10 hover:bg-teal-500/18 hover:border-teal-500/55 text-teal-700 dark:text-teal-300 shadow-[0_1px_2px_rgba(20,184,166,0.08)]'
+                      }`}
                     >
-                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                      已登录
-                      <BiChevronDown className={`text-xs transition-transform ${showAccountMenu ? 'rotate-180' : ''}`} />
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          isLoggedIn ? 'bg-emerald-500' : 'bg-teal-500'
+                        }`}
+                      />
+                      {openingLogin
+                        ? '唤醒浏览器中…'
+                        : isLoggedIn
+                        ? '已登录'
+                        : '已存凭证'}
+                      <BiChevronDown className={`text-xs opacity-80 transition-transform ${showAccountMenu ? 'rotate-180' : ''}`} />
                     </button>
                   </Tooltip>
-                  {showAccountMenu && typeof document !== 'undefined' && createPortal(
+                  {showAccountMenu && accountMenuPos && typeof document !== 'undefined' && createPortal(
                     <div
                       ref={accountDropdownRef}
                       style={{ top: `${accountMenuPos.top}px`, left: `${accountMenuPos.left}px` }}
-                      className="fixed z-[9999] w-56 rounded-xl border border-[#d7e0ec] dark:border-white/[0.14] bg-white dark:bg-[#1a2130] shadow-xl p-1.5 space-y-1 animate-in fade-in zoom-in-95 duration-150"
+                      className="fixed z-[9999] w-60 origin-top-left rounded-xl border border-[#d7e0ec] dark:border-white/[0.14] bg-white dark:bg-[#1a2130] shadow-xl p-1.5 space-y-1 animate-in fade-in zoom-in-95 duration-150"
                     >
                       <div className="px-2.5 py-1.5 border-b border-slate-100 dark:border-white/10">
                         <div className="text-xs font-semibold text-foreground flex items-center gap-1.5">
-                          <span className="h-2 w-2 rounded-full bg-emerald-500" />
-                          {desc.shortLabel} 账号在线
+                          <span className={`h-2 w-2 rounded-full ${isLoggedIn ? 'bg-emerald-500' : 'bg-teal-500'}`} />
+                          {isLoggedIn ? `${desc.shortLabel} 账号在线` : '本地凭证待命（休眠中）'}
                         </div>
                         <div className="text-[11px] text-muted-foreground mt-0.5">
-                          {effectiveAutoDeliver
-                            ? `自动投递 · 上限 ${effectiveDailyLimit}/日`
-                            : '纯采集模式（不自动投递简历）'}
+                          {isLoggedIn
+                            ? effectiveAutoDeliver
+                              ? `自动投递 · 上限 ${effectiveDailyLimit}/日`
+                              : '纯采集模式（不自动投递简历）'
+                            : '采集时自动唤醒，或点击下方打开查验'}
                         </div>
                       </div>
+                      <button
+                        type="button"
+                        disabled={openingLogin || isDelivering}
+                        onClick={() => {
+                          setShowAccountMenu(false)
+                          void handleOpenLogin()
+                        }}
+                        className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/40 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                      >
+                        {openingLogin ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                        ) : (
+                          <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                        )}
+                        <span className="truncate">
+                          {isDelivering
+                            ? '采集运行中（请切至浏览器）'
+                            : isLoggedIn
+                            ? '打开 / 切回采集页'
+                            : '唤醒浏览器并校验登录'}
+                        </span>
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
@@ -641,31 +724,19 @@ export default function PlatformWorkbenchShell({
                         }}
                         className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors"
                       >
-                        <BiLogOut className="text-sm" />
+                        <BiLogOut className="text-sm shrink-0" />
                         退出登录并清空 Cookie
                       </button>
                     </div>,
                     document.body
                   )}
                 </div>
-              ) : hasSavedSession ? (
-                <Tooltip content={`已检测到本地缓存的 ${desc.displayName} 登录凭证，抓岗浏览器按需休眠中；点右侧「增量快扫」会自动唤醒，或点此立即打开校验`}>
-                  <button
-                    type="button"
-                    onClick={handleOpenLogin}
-                    disabled={openingLogin}
-                    className="inline-flex items-center gap-1 rounded-full bg-blue-500/12 hover:bg-blue-500/20 text-blue-700 dark:text-blue-300 px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer"
-                  >
-                    <span className="h-1.5 w-1.5 rounded-full bg-blue-500" />
-                    {openingLogin ? '唤醒浏览器中…' : '已存凭证 · 按需唤醒'}
-                  </button>
-                </Tooltip>
               ) : (
                 <button
                   type="button"
                   onClick={handleOpenLogin}
                   disabled={openingLogin}
-                  className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 px-2 py-0.5 text-[11px] font-medium transition-colors"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/12 hover:bg-amber-500/20 hover:border-amber-500/60 text-amber-800 dark:text-amber-300 px-2.5 py-0.5 text-[11px] font-medium shadow-[0_1px_2px_rgba(245,158,11,0.08)] transition-all cursor-pointer"
                 >
                   <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
                   {openingLogin ? '打开登录中…' : '未登录 · 点击扫码'}
@@ -921,18 +992,21 @@ export default function PlatformWorkbenchShell({
                   type="button"
                   aria-label="切换扫描与采集模式"
                   aria-expanded={showRunMenu}
-                  onClick={() => setShowRunMenu((v) => !v)}
+                  onClick={() => {
+                    if (!showRunMenu) syncRunMenuPos()
+                    setShowRunMenu((v) => !v)
+                  }}
                   className="inline-flex items-center justify-center px-2 hover:bg-black/10 transition-colors cursor-pointer"
                 >
                   <BiChevronDown className={`text-base transition-transform ${showRunMenu ? 'rotate-180' : ''}`} />
                 </button>
               </div>
 
-              {showRunMenu && typeof document !== 'undefined' && createPortal(
+              {showRunMenu && runMenuPos && typeof document !== 'undefined' && createPortal(
                 <div
                   ref={runDropdownRef}
                   style={{ top: `${runMenuPos.top}px`, right: `${runMenuPos.right}px` }}
-                  className="fixed z-[9999] w-80 rounded-2xl border border-[#d7e0ec] dark:border-white/[0.14] bg-white dark:bg-[#1a2130] shadow-2xl p-2 space-y-1.5 animate-in fade-in zoom-in-95 duration-150"
+                  className="fixed z-[9999] w-80 origin-top-right rounded-2xl border border-[#d7e0ec] dark:border-white/[0.14] bg-white dark:bg-[#1a2130] shadow-2xl p-2 space-y-1.5 animate-in fade-in zoom-in-95 duration-150"
                 >
                   <div className="px-2.5 pt-0.5 pb-1 text-[11px] text-muted-foreground">
                     选择采集模式后，点击顶部主按钮开始执行
@@ -1084,7 +1158,9 @@ export default function PlatformWorkbenchShell({
       {notice && (
         <div
           className={`flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs ${
-            notice.success
+            notice.tone === 'info'
+              ? 'border-amber-500/35 bg-amber-500/10 text-amber-900 dark:text-amber-200'
+              : notice.success
               ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
               : 'border-rose-500/35 bg-rose-500/10 text-rose-800 dark:text-rose-200'
           }`}
@@ -1206,33 +1282,18 @@ export default function PlatformWorkbenchShell({
       )}
 
       {/* 退出登录确认弹框 */}
-      {showLogoutDialog && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40">
-          <Card className="bg-white dark:bg-neutral-900 rounded-2xl shadow-2xl w-[92%] max-w-sm border-0">
-            <CardHeader className="pb-2">
-              <CardTitle className="text-lg flex items-center gap-2">
-                <BiLogOut className="text-rose-500" /> 确认退出 {desc.displayName}
-              </CardTitle>
-            </CardHeader>
-            <CardContent>
-              <p className="text-sm text-muted-foreground mb-4">
-                退出后将清除 {desc.displayName} 的数据库 Cookie 并切换为未登录状态，已采集的岗位数据不会受影响。
-              </p>
-              <div className="flex justify-end gap-2">
-                <Button variant="ghost" onClick={() => setShowLogoutDialog(false)} className="rounded-full px-4">
-                  取消
-                </Button>
-                <Button
-                  onClick={handleLogout}
-                  className="rounded-full bg-gradient-to-r from-rose-500 to-red-600 text-white px-4"
-                >
-                  确认退出
-                </Button>
-              </div>
-            </CardContent>
-          </Card>
-        </div>
-      )}
+      <ConfirmDialog
+        open={showLogoutDialog}
+        onClose={() => setShowLogoutDialog(false)}
+        onConfirm={handleLogout}
+        tone="danger"
+        icon={<BiLogOut className="h-[18px] w-[18px]" />}
+        title={`退出 ${desc.displayName} 登录？`}
+        description="仅清除本地登录 Cookie，已采集岗位与跟进记录不受影响。"
+        confirmLabel="确认退出"
+        loading={loggingOut}
+        loadingLabel="退出中..."
+      />
     </div>
   )
 }

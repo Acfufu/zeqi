@@ -180,7 +180,10 @@ public class OfferIntelController {
             return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
         } catch (Exception e) {
             log.error("AI 识别情报截图失败", e);
-            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "识别截图失败：" + e.getMessage()));
+            return ResponseEntity.internalServerError().body(Map.of(
+                    "success", false,
+                    "message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "识别截图失败")
+            ));
         }
     }
 
@@ -295,11 +298,16 @@ public class OfferIntelController {
     @GetMapping("/offers/candidates")
     public ResponseEntity<Map<String, Object>> searchCandidates(
             @RequestParam(required = false, defaultValue = "") String keyword,
-            @RequestParam(required = false, defaultValue = "20") int limit
+            @RequestParam(required = false, defaultValue = "20") int limit,
+            @RequestParam(required = false, defaultValue = "false") boolean onlyRemoved
     ) {
         try {
-            List<Map<String, Object>> items = offerDecisionService.searchCandidateJobs(keyword, limit);
-            return ResponseEntity.ok(Map.of("success", true, "items", items));
+            OfferDecisionService.CandidateSearchResult res = offerDecisionService.searchCandidateJobsWithMeta(keyword, limit, onlyRemoved);
+            return ResponseEntity.ok(Map.of(
+                    "success", true,
+                    "items", res.items(),
+                    "removedCount", res.removedCount()
+            ));
         } catch (Exception e) {
             log.error("检索候选跟进岗位失败", e);
             return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "检索候选岗位失败"));

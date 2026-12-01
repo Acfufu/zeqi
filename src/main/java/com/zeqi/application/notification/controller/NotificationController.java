@@ -118,7 +118,10 @@ public class NotificationController {
             return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
         } catch (Exception e) {
             log.error("切换推送通道状态失败 (id={})", id, e);
-            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "操作失败: " + e.getMessage()));
+            return ResponseEntity.internalServerError().body(Map.of(
+                    "success", false,
+                    "message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "切换推送通道状态失败")
+            ));
         }
     }
 
@@ -132,7 +135,10 @@ public class NotificationController {
             return ResponseEntity.ok(Map.of("success", true, "message", "已删除该推送通道"));
         } catch (Exception e) {
             log.error("删除推送通道失败 (id={})", id, e);
-            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "删除失败: " + e.getMessage()));
+            return ResponseEntity.internalServerError().body(Map.of(
+                    "success", false,
+                    "message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "删除推送通道失败")
+            ));
         }
     }
 

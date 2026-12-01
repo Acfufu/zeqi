@@ -328,6 +328,14 @@ class M3DecisionSystemTest {
 
         offer.removeFromWorkspace("boss", job.getId(), false);
         assertEquals("REMOVED", offer.searchCandidateJobs("合成企业", 5).getFirst().get("trackingStatus"));
+        var removedOnly = offer.searchCandidateJobsWithMeta("", 5, true);
+        assertEquals(1, removedOnly.removedCount());
+        assertEquals(1, removedOnly.items().size());
+        assertEquals("REMOVED", removedOnly.items().getFirst().get("trackingStatus"));
+        assertNotNull(removedOnly.items().getFirst().get("removedAt"));
+        var candResp = controller.searchCandidates("", 5, true);
+        assertEquals(HttpStatus.OK, candResp.getStatusCode());
+        assertEquals(1, candResp.getBody().get("removedCount"));
         assertThrows(ApplicationTrackerService.RemovedTrackerException.class,
                 () -> tracker.upsertJobTracker("boss", job.getId(), "REPLIED", null, null, "迟到的资料", null, false));
         assertTrue(offer.getOfferWorkspace("ALL").getItems().isEmpty());

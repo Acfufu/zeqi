@@ -417,7 +417,7 @@ const AnalysisContent = memo(function AnalysisContent({
   const [rowMenu, setRowMenu] = useState<{ job: BossJob; top: number; right: number } | null>(null)
   const rowMenuRef = useRef<HTMLDivElement | null>(null)
   const [showColMenu, setShowColMenu] = useState(false)
-  const [colMenuPos, setColMenuPos] = useState<{ top: number; right: number }>({ top: 0, right: 0 })
+  const [colMenuPos, setColMenuPos] = useState<{ top: number; right: number } | null>(null)
   const colBtnRef = useRef<HTMLButtonElement | null>(null)
   const colPopoverRef = useRef<HTMLDivElement | null>(null)
   const [extraCols, setExtraCols] = useState<ExtraColsState>(DEFAULT_EXTRA_COLS)
@@ -1226,7 +1226,7 @@ const AnalysisContent = memo(function AnalysisContent({
       URL.revokeObjectURL(url)
     } catch (e) {
       console.error("export CSV failed", e)
-      alert("导出失败，请稍后重试")
+      setActionNotice({ success: false, text: "导出 CSV 失败，请稍后重试" })
     } finally {
       setExporting(false)
     }
@@ -3130,12 +3130,12 @@ const AnalysisContent = memo(function AnalysisContent({
       )}
 
       {/* Portal：列设置弹层（自动记忆到 localStorage） */}
-      {showColMenu && typeof document !== "undefined" &&
+      {showColMenu && colMenuPos && typeof document !== "undefined" &&
         createPortal(
           <div
             ref={colPopoverRef}
             style={{ top: `${colMenuPos.top}px`, right: `${colMenuPos.right}px` }}
-            className="fixed z-[9999] w-52 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-neutral-900 shadow-xl p-2.5 space-y-1 text-xs"
+            className="fixed z-[9999] w-52 origin-top-right rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-neutral-900 shadow-xl p-2.5 space-y-1 text-xs animate-in fade-in zoom-in-95 duration-150"
           >
             <div className="font-semibold text-muted-foreground px-1 pb-1.5 mb-0.5 border-b border-slate-100 dark:border-white/10">
               按需展开补充列（自动记忆）
@@ -3173,7 +3173,7 @@ const AnalysisContent = memo(function AnalysisContent({
           <div
             ref={rowMenuRef}
             style={{ top: `${rowMenu.top}px`, right: `${rowMenu.right}px` }}
-            className="fixed z-[9999] w-44 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-neutral-900 shadow-2xl p-1.5 text-xs space-y-0.5"
+            className="fixed z-[9999] w-44 origin-top-right rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-neutral-900 shadow-2xl p-1.5 text-xs space-y-0.5 animate-in fade-in zoom-in-95 duration-150"
           >
             <button
               type="button"

@@ -26,6 +26,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { InfoTip, Tooltip } from '@/components/ui/tooltip'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { API_BASE } from '@/lib/api'
 import ResumeParseReviewModal, { AppliedResumeChanges } from './components/ResumeParseReviewModal'
@@ -831,6 +832,7 @@ export default function PreferencesPage() {
   const [industryPresets, setIndustryPresets] = useState<IndustryTrackPreset[]>([])
   const [createModalOpen, setCreateModalOpen] = useState(false)
   const [creatingTrack, setCreatingTrack] = useState(false)
+  const [deleteTrackTarget, setDeleteTrackTarget] = useState<JobTrack | null>(null)
   const [busyTrackAction, setBusyTrackAction] = useState<string | null>(null)
   const [skillIndustryId, setSkillIndustryId] = useState<string>('general')
   const trackLoadSeqRef = useRef(0)
@@ -1368,17 +1370,21 @@ export default function PreferencesPage() {
     }
   }
 
-  const handleDeleteTrack = async (track: JobTrack) => {
-    if (tracks.length <= 1) return
-    if (typeof window !== 'undefined' && !window.confirm(`确定删除求职岗位「${track.name}」吗？\n\n仅清理该岗位的独立评分快照与偏好档案，不会删除已采集的原始岗位库。`)) {
-      return
-    }
+  const handleDeleteTrack = (track: JobTrack) => {
+    if (tracks.length <= 1 || busyTrackAction) return
+    setDeleteTrackTarget(track)
+  }
+
+  const confirmDeleteTrack = async () => {
+    if (!deleteTrackTarget || tracks.length <= 1) return
+    const track = deleteTrackTarget
     setBusyTrackAction('delete')
     setSaveNotice(null)
     try {
       const res = await fetch(`${API_BASE}/api/tracks/${track.id}`, { method: 'DELETE' })
       const data = await res.json().catch(() => ({}))
       if (res.ok && data.success) {
+        setDeleteTrackTarget(null)
         const remaining: JobTrack[] = Array.isArray(data.tracks) ? data.tracks : tracks.filter((t) => t.id !== track.id)
         setTracks(remaining)
         setSaveNotice({ success: true, text: data.message || `已删除求职岗位「${track.name}」` })
@@ -1387,9 +1393,11 @@ export default function PreferencesPage() {
           await loadTrackDetail(nextId, false)
         }
       } else {
+        setDeleteTrackTarget(null)
         setSaveNotice({ success: false, text: data.message || '删除求职岗位失败' })
       }
     } catch {
+      setDeleteTrackTarget(null)
       setSaveNotice({ success: false, text: '删除求职岗位失败，请检查后端连接' })
     } finally {
       setBusyTrackAction(null)
@@ -2611,6 +2619,18 @@ export default function PreferencesPage() {
         existingCount={tracks.length}
         onClose={() => setCreateModalOpen(false)}
         onSubmit={handleCreateTrack}
+      />
+
+      <ConfirmDialog
+        open={Boolean(deleteTrackTarget)}
+        onClose={() => setDeleteTrackTarget(null)}
+        onConfirm={confirmDeleteTrack}
+        tone="danger"
+        title={deleteTrackTarget ? `删除「${deleteTrackTarget.name}」？` : ''}
+        description="仅清理该方向的偏好与评分快照，不影响已采集岗位库。"
+        confirmLabel="确认删除"
+        loading={busyTrackAction === 'delete'}
+        loadingLabel="删除中..."
       />
     </div>
   )

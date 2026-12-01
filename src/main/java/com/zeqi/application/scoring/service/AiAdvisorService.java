@@ -319,6 +319,8 @@ public class AiAdvisorService {
         }
 
         List<AiAdvisorPoolItemDto> items = new ArrayList<>();
+        List<AiAdvisorPoolItemDto> inactiveItems = new ArrayList<>();
+        int countEvaluated = 0;
         int countGo = 0, countVerify = 0, countBackup = 0, countSkip = 0, countActive = 0, countPrep = 0, countTailor = 0;
         int countTracked = 0, countInterview = 0;
 
@@ -355,6 +357,14 @@ public class AiAdvisorService {
             }
             if (job == null) continue;
 
+            boolean userIgnored = BossService.isUserIgnored(job);
+            boolean userArchived = BossService.isManuallyArchived(job);
+            boolean platformClosed = BossService.isPlatformClosed(job);
+            boolean hardPlatformClosed = BossService.OBS_CLOSED_CONFIRMED.equals(job.getObservationStatus())
+                    || BossService.isClosedRecruitmentStatus(job.getRecruitmentStatus());
+            boolean inactive = userIgnored || platformClosed;
+            boolean restorable = (userIgnored || userArchived) && !hardPlatformClosed;
+
             boolean evaluated = aiEval != null;
             AiSignalsDto signals = evaluated ? AiDeepAnalysisService.parseSignals(aiEval.getSignalsJson()) : null;
             List<RedFlagDto> redFlags = evaluated ? CompanyResearchService.parseRedFlags(aiEval.getRedFlagsJson()) : Collections.emptyList();
@@ -374,31 +384,12 @@ public class AiAdvisorService {
                 verdict = AiDeepAnalysisService.resolveActionVerdict(signals != null ? signals.getActionVerdict() : null,
                         aiScore, Integer.valueOf(1).equals(aiEval.getVetoTriggered()), highFlags > 0);
                 verdictLabel = AiDeepAnalysisService.verdictLabel(verdict);
-                switch (verdict) {
-                    case Phase3Models.VERDICT_GO -> countGo++;
-                    case Phase3Models.VERDICT_VERIFY -> countVerify++;
-                    case Phase3Models.VERDICT_BACKUP -> countBackup++;
-                    case Phase3Models.VERDICT_SKIP -> countSkip++;
-                    default -> {}
-                }
             }
-            if (activeTask != null) countActive++;
 
             boolean hasPrep = evaluated && AiDeepAnalysisService.parseInterviewPrep(aiEval.getInterviewPrepJson()) != null;
-            if (hasPrep) countPrep++;
             boolean hasTailor = evaluated && AiDeepAnalysisService.parseResumeTailor(aiEval.getResumeTailorJson()) != null;
-            if (hasTailor) countTailor++;
-            if (tracker != null) {
-                if (ApplicationTrackerService.ACTIVE_STAGES.contains(tracker.getStage())
-                        || ApplicationTrackerService.STAGE_OFFER.equals(tracker.getStage())) {
-                    countTracked++;
-                }
-                if (ApplicationTrackerService.INTERVIEW_STAGES.contains(tracker.getStage())) {
-                    countInterview++;
-                }
-            }
 
-            items.add(AiAdvisorPoolItemDto.builder()
+            AiAdvisorPoolItemDto dto = AiAdvisorPoolItemDto.builder()
                     .jobId(job.getId())
                     .jobKey(jk)
                     .trackId(trackId)
@@ -413,7 +404,10 @@ public class AiAdvisorService {
                     .degree(job.getDegree())
                     .deliveryStatus(job.getDeliveryStatus())
                     .observationStatus(job.getObservationStatus())
-                    .platformClosed(BossService.isPlatformClosed(job))
+                    .platformClosed(platformClosed)
+                    .userIgnored(userIgnored)
+                    .userArchived(userArchived)
+                    .restorable(restorable)
                     .evaluated(evaluated)
                     .aiScore(aiScore)
                     .aiGrade(aiGrade)
@@ -433,7 +427,36 @@ public class AiAdvisorService {
                     .activeTask(activeTask)
                     .lastFailedTask(failedTask)
                     .tracker(tracker)
-                    .build());
+                    .build();
+
+            if (inactive) {
+                inactiveItems.add(dto);
+                continue;
+            }
+
+            if (evaluated) {
+                countEvaluated++;
+                switch (verdict) {
+                    case Phase3Models.VERDICT_GO -> countGo++;
+                    case Phase3Models.VERDICT_VERIFY -> countVerify++;
+                    case Phase3Models.VERDICT_BACKUP -> countBackup++;
+                    case Phase3Models.VERDICT_SKIP -> countSkip++;
+                    default -> {}
+                }
+            }
+            if (activeTask != null) countActive++;
+            if (hasPrep) countPrep++;
+            if (hasTailor) countTailor++;
+            if (tracker != null) {
+                if (ApplicationTrackerService.ACTIVE_STAGES.contains(tracker.getStage())
+                        || ApplicationTrackerService.STAGE_OFFER.equals(tracker.getStage())) {
+                    countTracked++;
+                }
+                if (ApplicationTrackerService.INTERVIEW_STAGES.contains(tracker.getStage())) {
+                    countInterview++;
+                }
+            }
+            items.add(dto);
         }
 
         items.sort((a, b) -> {
@@ -458,10 +481,19 @@ public class AiAdvisorService {
             return Long.compare(b.getJobId() != null ? b.getJobId() : 0L, a.getJobId() != null ? a.getJobId() : 0L);
         });
 
+        inactiveItems.sort((a, b) -> {
+            LocalDateTime tA = a.getAnalyzedAt();
+            LocalDateTime tB = b.getAnalyzedAt();
+            if (tA != null && tB != null) return tB.compareTo(tA);
+            if (tA != null) return -1;
+            if (tB != null) return 1;
+            return Long.compare(b.getJobId() != null ? b.getJobId() : 0L, a.getJobId() != null ? a.getJobId() : 0L);
+        });
+
         AiAdvisorPolicyDto policy = getPolicy(normPlatform, null, trackFilter);
         Map<String, Object> counts = new LinkedHashMap<>();
         counts.put("total", items.size());
-        counts.put("evaluated", aiByJob.size());
+        counts.put("evaluated", countEvaluated);
         counts.put("GO", countGo);
         counts.put("VERIFY", countVerify);
         counts.put("BACKUP", countBackup);
@@ -471,6 +503,7 @@ public class AiAdvisorService {
         counts.put("resumeTailor", countTailor);
         counts.put("tracked", countTracked);
         counts.put("interviewing", countInterview);
+        counts.put("inactive", inactiveItems.size());
 
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("success", true);
@@ -481,6 +514,7 @@ public class AiAdvisorService {
         }
         resp.put("policy", policy);
         resp.put("items", items);
+        resp.put("inactiveItems", inactiveItems);
         resp.put("counts", counts);
         resp.put("queueSummary", jobAnalysisQueueService != null ? jobAnalysisQueueService.getQueueSummary() : QueueSummaryDto.builder().build());
         resp.put("aiConfigured", aiDeepAnalysisService != null && aiDeepAnalysisService.isAiConfigured());

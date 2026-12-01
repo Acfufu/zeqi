@@ -50,7 +50,7 @@ public class ConfigController {
         } catch (Exception e) {
             log.error("获取配置失败", e);
             response.put("success", false);
-            response.put("message", "获取配置失败: " + e.getMessage());
+            response.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "读取配置失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -81,7 +81,7 @@ public class ConfigController {
         } catch (Exception e) {
             log.error("获取配置失败: {}", key, e);
             response.put("success", false);
-            response.put("message", "获取配置失败: " + e.getMessage());
+            response.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "读取配置失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -117,7 +117,7 @@ public class ConfigController {
         } catch (Exception e) {
             log.error("批量更新配置失败", e);
             response.put("success", false);
-            response.put("message", "配置更新失败: " + e.getMessage());
+            response.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "保存配置失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -162,7 +162,7 @@ public class ConfigController {
         } catch (Exception e) {
             log.error("更新配置失败: {}", key, e);
             response.put("success", false);
-            response.put("message", "配置更新失败: " + e.getMessage());
+            response.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "保存配置失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }

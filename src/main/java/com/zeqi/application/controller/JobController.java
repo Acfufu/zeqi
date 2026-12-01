@@ -9,6 +9,7 @@ import com.zeqi.application.scoring.service.PreferenceProfileService;
 import com.zeqi.application.service.BossService;
 import com.zeqi.application.service.CookieService;
 import com.zeqi.application.service.Job51Service;
+import com.zeqi.application.util.UserFriendlyErrorTranslator;
 import com.zeqi.worker.job51.Job51Config;
 import com.zeqi.worker.manager.PlaywrightManager;
 import com.zeqi.worker.scheduler.Job51MonitorScheduler;
@@ -459,9 +460,16 @@ public class JobController {
                     : "已在独立受控浏览器打开 51job 登录页，请前往扫码登录（完成后自动同步状态）。");
             return ResponseEntity.ok(response);
         } catch (Exception e) {
+            if (UserFriendlyErrorTranslator.isBrowserClosed(e)) {
+                log.info("用户关闭了采集浏览器窗口，已取消 51job 登录");
+                response.put("success", false);
+                response.put("cancelled", true);
+                response.put("message", UserFriendlyErrorTranslator.translateLoginError(e, "51job"));
+                return ResponseEntity.ok(response);
+            }
             log.error("触发51job登录失败", e);
             response.put("success", false);
-            response.put("message", "触发登录失败: " + e.getMessage());
+            response.put("message", UserFriendlyErrorTranslator.translateLoginError(e, "51job"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -481,7 +489,7 @@ public class JobController {
         } catch (Exception e) {
             log.error("检查登录状态失败", e);
             response.put("success", false);
-            response.put("message", "检查登录状态失败: " + e.getMessage());
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "检查 51job 登录状态失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -500,7 +508,7 @@ public class JobController {
         } catch (Exception e) {
             log.error("退出登录失败", e);
             response.put("success", false);
-            response.put("message", "退出登录失败: " + e.getMessage());
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "退出登录失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -527,8 +535,9 @@ public class JobController {
             response.put("data", data);
             return ResponseEntity.ok(response);
         } catch (Exception e) {
+            log.error("读取 51job Cookie 记录失败", e);
             response.put("success", false);
-            response.put("message", "读取Cookie记录失败: " + e.getMessage());
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "读取 Cookie 记录失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -543,8 +552,9 @@ public class JobController {
             response.put("message", "已主动保存51job Cookie到数据库");
             return ResponseEntity.ok(response);
         } catch (Exception e) {
+            log.error("保存 51job Cookie 失败", e);
             response.put("success", false);
-            response.put("message", "保存51job Cookie失败: " + e.getMessage());
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "保存 51job Cookie 失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -595,8 +605,7 @@ public class JobController {
         } catch (Exception e) {
             log.error("启动51job任务失败", e);
             response.put("success", false);
-            response.put("message", "启动51job任务失败: " + e.getMessage());
-            response.put("error", e.getClass().getSimpleName());
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "启动 51job 任务失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -674,7 +683,7 @@ public class JobController {
         } catch (Exception e) {
             log.error("停止51job任务失败", e);
             response.put("success", false);
-            response.put("message", "停止51job任务失败: " + e.getMessage());
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "停止 51job 任务失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -692,7 +701,7 @@ public class JobController {
         } catch (Exception e) {
             log.error("获取当前状态失败", e);
             response.put("success", false);
-            response.put("message", "获取状态失败: " + e.getMessage());
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "获取 51job 状态失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }

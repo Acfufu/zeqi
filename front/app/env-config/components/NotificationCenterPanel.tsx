@@ -9,6 +9,7 @@ import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Tooltip } from '@/components/ui/tooltip'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { API_BASE } from '@/lib/api'
 import {
@@ -346,6 +347,7 @@ export default function NotificationCenterPanel() {
   const [testingChannelId, setTestingChannelId] = useState<number | null>(null)
   const [togglingChannelId, setTogglingChannelId] = useState<number | null>(null)
   const [deletingChannelId, setDeletingChannelId] = useState<number | null>(null)
+  const [deleteChannelTarget, setDeleteChannelTarget] = useState<NotificationChannel | null>(null)
 
   // 添加/编辑通道弹窗状态
   const [modalOpen, setModalOpen] = useState(false)
@@ -526,11 +528,23 @@ export default function NotificationCenterPanel() {
 
   const enabledCount = useMemo(() => channels.filter((c) => c.enabled).length, [channels])
 
-  const closeChannelModal = () => {
+  const closeChannelModal = useCallback(() => {
     modalTestRequestId.current++
     setModalTesting(false)
     setModalOpen(false)
-  }
+  }, [])
+
+  useEffect(() => {
+    if (!modalOpen) return
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !modalSaving) {
+        event.preventDefault()
+        closeChannelModal()
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [modalOpen, modalSaving, closeChannelModal])
 
   const openAddModal = (initialType: ChannelType = 'EMAIL_SMTP') => {
     setEditingChannel(null)
@@ -735,21 +749,26 @@ export default function NotificationCenterPanel() {
     }
   }
 
-  const handleDeleteChannel = async (ch: NotificationChannel) => {
+  const handleDeleteChannel = (ch: NotificationChannel) => {
     if (deletingChannelId != null) return
-    if (typeof window !== 'undefined' && !window.confirm(`确认删除推送通道「${ch.name}」吗？`)) {
-      return
-    }
+    setDeleteChannelTarget(ch)
+  }
+
+  const confirmDeleteChannel = async () => {
+    if (!deleteChannelTarget || deletingChannelId != null) return
+    const ch = deleteChannelTarget
     try {
       setDeletingChannelId(ch.id)
       const res = await fetch(`${API_BASE}/api/notifications/channels/${ch.id}`, { method: 'DELETE' })
       const data = await res.json().catch(() => ({}))
+      setDeleteChannelTarget(null)
       setNotice({
         success: Boolean(res.ok && data.success),
         text: data.message || (res.ok ? '通道已删除' : '删除失败'),
       })
       await loadOverview()
     } catch {
+      setDeleteChannelTarget(null)
       setNotice({ success: false, text: '删除通道请求失败' })
     } finally {
       setDeletingChannelId(null)
@@ -1543,8 +1562,15 @@ export default function NotificationCenterPanel() {
       {modalOpen &&
         typeof document !== 'undefined' &&
         createPortal(
-          <div className="fixed inset-0 z-[9990] flex items-center justify-center bg-black/45 p-4" role="dialog" aria-modal="true">
-            <div className="w-full max-w-2xl max-h-[90vh] flex flex-col rounded-2xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] shadow-2xl overflow-hidden">
+          <div
+            className="fixed inset-0 z-[9990] flex items-center justify-center bg-slate-950/45 dark:bg-black/65 backdrop-blur-[2px] p-4 animate-in fade-in duration-150"
+            role="dialog"
+            aria-modal="true"
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget && !modalSaving) closeChannelModal()
+            }}
+          >
+            <div className="celadon-corners w-full max-w-2xl max-h-[90vh] flex flex-col rounded-2xl border border-[#d7e0ec] dark:border-white/[0.12] bg-white dark:bg-[#171d29] shadow-2xl overflow-hidden animate-in zoom-in-95 duration-150">
               <div className="flex items-center justify-between gap-2 border-b border-slate-200/80 dark:border-white/10 px-5 py-3.5 shrink-0">
                 <div className="text-sm font-semibold text-foreground">
                   {editingChannel ? `编辑通道 · ${editingChannel.name}` : '添加推送通道'}
@@ -1974,6 +2000,20 @@ export default function NotificationCenterPanel() {
           </div>,
           document.body
         )}
+
+      <ConfirmDialog
+        open={Boolean(deleteChannelTarget)}
+        onClose={() => setDeleteChannelTarget(null)}
+        onConfirm={confirmDeleteChannel}
+        tone="danger"
+        title={deleteChannelTarget ? `删除通道「${deleteChannelTarget.name}」？` : ''}
+        subtitle={deleteChannelTarget?.channelTypeLabel}
+        privacyMaskTitle
+        description="将清空该通道配置与密钥，并停止接收推送。"
+        confirmLabel="确认删除"
+        loading={deletingChannelId != null}
+        loadingLabel="删除中..."
+      />
     </div>
   )
 }

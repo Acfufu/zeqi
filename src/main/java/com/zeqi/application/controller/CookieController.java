@@ -58,7 +58,7 @@ public class CookieController {
         } catch (Exception e) {
             log.error("读取Cookie记录失败", e);
             response.put("success", false);
-            response.put("message", "读取Cookie记录失败: " + e.getMessage());
+            response.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "读取 Cookie 记录失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -87,7 +87,7 @@ public class CookieController {
         } catch (Exception e) {
             log.error("保存Cookie失败", e);
             response.put("success", false);
-            response.put("message", "保存Cookie失败: " + e.getMessage());
+            response.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "保存 Cookie 失败"));
             return ResponseEntity.internalServerError().body(response);
         }
     }
