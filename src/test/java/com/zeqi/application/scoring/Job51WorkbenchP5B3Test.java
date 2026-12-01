@@ -367,15 +367,19 @@ class Job51WorkbenchP5B3Test {
         assertEquals(1, market.getKpi().getActiveHrJobCount());
         assertEquals(4, JobChangeLogService.hrHeatRank("5分钟前活跃"));
 
-        // 复扫命中老岗位绝不能篡改 update_time
+        // 复扫命中老岗位绝不能篡改 update_time，且应合并而非覆盖既有福利标签
         Job51Entity rescan = new Job51Entity();
         rescan.setJobId(171234567L);
         rescan.setJobTitle("AI视频剪辑与电商运营");
         rescan.setHrActiveStatus("刚刚活跃");
+        rescan.setJobLabels("[\"AIGC\",\"短视频\",\"投流运营\",\"剪映\",\"电商运营\"]");
         svc.upsertObservedJob(rescan, "ai", false);
         Job51Entity afterRescan = svc.getJob51ById(171234567L);
         assertEquals(2, afterRescan.getSeenCount());
         assertEquals("刚刚活跃", afterRescan.getHrActiveStatus());
+        assertTrue(PreScreenScoringService.parseStringList(afterRescan.getJobLabels())
+                .containsAll(List.of("五险一金", "周末双休", "AIGC", "投流运营")),
+                "51job 复扫应合并标签而非覆盖既有福利标签");
         assertEquals(originalUpdateTime, afterRescan.getUpdateTime(), "51job 复扫绝不能篡改 update_time");
     }
 

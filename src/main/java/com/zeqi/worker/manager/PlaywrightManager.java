@@ -1512,7 +1512,9 @@ public class PlaywrightManager {
     private static java.net.URI parseZhaopinUrl(String url) {
         if (url == null || url.isBlank()) return null;
         try {
-            java.net.URI uri = java.net.URI.create(url);
+            // 先剥离 query/fragment 再解析，避免 bkurl / Vue hash 中的未转义空格或花括号导致 URI.create 抛异常
+            String hostAndPath = url.split("[?#]", 2)[0].trim();
+            java.net.URI uri = java.net.URI.create(hostAndPath);
             String host = uri.getHost();
             if (host == null || (!"https".equalsIgnoreCase(uri.getScheme())
                     && !"http".equalsIgnoreCase(uri.getScheme()))) return null;

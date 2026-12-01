@@ -922,8 +922,10 @@ public class Job51 {
 
                 currentPageNum = pageNum;
                 if (pageNum > 1) {
+                    Long previousApiFirstId = !lastPageApiEntities.isEmpty()
+                            ? lastPageApiEntities.get(0).getJobId() : null;
                     lastPageApiEntities.clear();
-                    if (!jumpToPage(pageNum)) {
+                    if (!jumpToPage(pageNum, previousApiFirstId)) {
                         break;
                     }
                     PlaywrightUtil.sleep(2);
@@ -1440,7 +1442,8 @@ public class Job51 {
     }
 
     private Long firstListedJobId(Locator cards) {
-        for (int i = 0, count = cards.count(); i < count; i++) {
+        int limit = Math.min(cards.count(), 5);
+        for (int i = 0; i < limit; i++) {
             Long id = extractJobIdFromCard(cards.nth(i));
             if (id != null) return id;
         }
@@ -1501,7 +1504,14 @@ public class Job51 {
     }
 
     private boolean jumpToPage(int pageNum) {
+        return jumpToPage(pageNum, null);
+    }
+
+    private boolean jumpToPage(int pageNum, Long previousApiFirstId) {
         Long previousFirstId = firstListedJobId(resolveCardLocator());
+        if (previousFirstId == null) {
+            previousFirstId = previousApiFirstId;
+        }
         for (int retry = 0; retry < 2; retry++) {
             try {
                 if (shouldStop()) return false;
@@ -1611,6 +1621,9 @@ public class Job51 {
             }
             Integer activePage = readActiveSearchPage();
             Long currentFirstId = firstListedJobId(resolveCardLocator());
+            if (currentFirstId == null && !lastPageApiEntities.isEmpty()) {
+                currentFirstId = lastPageApiEntities.get(0).getJobId();
+            }
             if (isConfirmedPageChange(pageNum, activePage, previousFirstId, currentFirstId, responseReceived)) return true;
             if (check < 4) PlaywrightUtil.sleepMs(300);
         }

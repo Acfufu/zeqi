@@ -78,6 +78,7 @@ class ZhilianApplyReceiptTest {
         assertFalse(worker.matchesModernDetail(stalePanel, job));
         ReflectionTestUtils.invokeMethod(worker, "tryDeliverOnModernSplitPane", job);
         verify(cardHandle).click(any(ElementHandle.ClickOptions.class));
+        verify(cardHandle).dispose();
         verifyNoInteractions(svc);
 
         Locator summary = visibleLocator("测试岗位", "job-detail-summary");
@@ -130,7 +131,16 @@ class ZhilianApplyReceiptTest {
         assertNotEquals(ZhiLian.modernDedupeKey(downtown), ZhiLian.modernDedupeKey(otherDistrict));
         assertEquals("Java 开发", ZhiLian.searchKeywordFromUrl(
                 "https://www.zhaopin.com/jobs/?jl=0&kw=Java+%E5%BC%80%E5%8F%91"));
+        assertEquals("Java 开发", ZhiLian.searchKeywordFromUrl(
+                "https://www.zhaopin.com/jobs/?jl=773&kw=Java 开发&extra={\"a\":1}#list"));
         assertNull(ZhiLian.searchKeywordFromUrl("https://www.zhaopin.com/jobs/?from=%2Fjobs%2F%3Fkw%3DJava"));
+
+        Page ciPage = mock(Page.class);
+        when(ciPage.url()).thenReturn("https://www.zhaopin.com/jobs/?jl=773&kw=ai");
+        ZhiLian ciWorker = new ZhiLian(mock(ZhilianService.class));
+        ciWorker.setPage(ciPage);
+        assertTrue(Boolean.TRUE.equals(ReflectionTestUtils.invokeMethod(ciWorker, "confirmSearchKeyword", "AI")),
+                "关键词 URL 大小写归一化不应误判跳过");
     }
 
     @Test

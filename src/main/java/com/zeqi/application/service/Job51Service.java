@@ -559,9 +559,8 @@ public class Job51Service {
             update.setLatitude(incoming.getLatitude());
             if (nonBlank(incoming.getGeoSource())) update.setGeoSource(incoming.getGeoSource().trim());
         }
-        if (nonBlank(incoming.getJobLabels())
-                && (!nonBlank(existing.getJobLabels()) || incoming.getJobLabels().length() > existing.getJobLabels().length())) {
-            update.setJobLabels(incoming.getJobLabels().trim());
+        if (nonBlank(incoming.getJobLabels())) {
+            update.setJobLabels(JobLabels.mergeJson(existing.getJobLabels(), incoming.getJobLabels()));
         }
         if (nonBlank(incoming.getCompanyAddress()) && !nonBlank(existing.getCompanyAddress())) {
             update.setCompanyAddress(incoming.getCompanyAddress().trim());

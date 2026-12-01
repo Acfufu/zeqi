@@ -71,6 +71,10 @@ class PlaywrightManagerZhilianLoginTest {
                 "个人中心 query 参数包含 /login 时绝不能误判为登录页");
         assertFalse(PlaywrightManager.isZhilianLoginUrl("https://example.test/login?next=https://passport.zhaopin.com/login"));
         assertFalse(PlaywrightManager.isZhilianLoginUrl("https://passport.zhaopin.com.example.test/login"));
+        assertTrue(PlaywrightManager.isZhilianLoginUrl("https://passport.zhaopin.com/login?bkurl=https://www.zhaopin.com/jobs/?kw=Java 开发&filter={\"a\":1}"),
+                "登录回调参数含未转义空格或花括号时仍应准确识别为智联登录页");
+        assertFalse(PlaywrightManager.isZhilianLoginUrl("https://i.zhaopin.com/#/?filter={\"tab\":1}"),
+                "个人中心 hash 含花括号时不应误判或抛异常");
     }
 
     @Test

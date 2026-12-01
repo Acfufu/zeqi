@@ -688,22 +688,28 @@ public class ZhiLian {
     }
 
     static String searchKeywordFromUrl(String url) {
-        try {
-            String query = URI.create(url).getRawQuery();
-            if (query == null) return null;
-            for (String param : query.split("&")) {
-                if (param.startsWith("kw=")) {
-                    return URLDecoder.decode(param.substring(3), StandardCharsets.UTF_8).trim();
+        if (url == null || url.isBlank()) return null;
+        int qIdx = url.indexOf('?');
+        if (qIdx < 0 || qIdx + 1 >= url.length()) return null;
+        int hashIdx = url.indexOf('#', qIdx + 1);
+        String query = hashIdx >= 0 ? url.substring(qIdx + 1, hashIdx) : url.substring(qIdx + 1);
+        if (query.isEmpty()) return null;
+        for (String param : query.split("&")) {
+            if (param.startsWith("kw=")) {
+                String rawVal = param.substring(3);
+                try {
+                    return URLDecoder.decode(rawVal, StandardCharsets.UTF_8).trim();
+                } catch (IllegalArgumentException ignored) {
+                    return rawVal.trim();
                 }
             }
-        } catch (IllegalArgumentException | NullPointerException ignored) {
         }
         return null;
     }
 
     private boolean confirmSearchKeyword(String keyword) {
         String expected = keyword.trim();
-        if (expected.equals(searchKeywordFromUrl(safeUrl(page)))) return true;
+        if (expected.equalsIgnoreCase(searchKeywordFromUrl(safeUrl(page)))) return true;
         Locator input = findKeywordInput();
         if (input == null) return false;
         String previousCard = firstSearchCardText();
@@ -715,10 +721,10 @@ public class ZhiLian {
             input.press("Enter");
             PlaywrightUtil.sleep(2);
             String actual = searchKeywordFromUrl(safeUrl(page));
-            if (actual != null) return expected.equals(actual);
+            if (actual != null) return expected.equalsIgnoreCase(actual);
             Locator currentInput = findKeywordInput();
             String currentCard = firstSearchCardText();
-            return currentInput != null && expected.equals(currentInput.inputValue().trim())
+            return currentInput != null && expected.equalsIgnoreCase(currentInput.inputValue().trim())
                     && !currentCard.isBlank() && !currentCard.equals(previousCard);
         } catch (Exception e) {
             log.debug("智联搜索框提交失败: {}", e.getMessage());
@@ -935,10 +941,12 @@ public class ZhiLian {
         int dailyCap = config.getDailyDeliverLimit() != null
                 ? config.getDailyDeliverLimit()
                 : ZhilianConfig.DEFAULT_DAILY_DELIVER_LIMIT;
+        ElementHandle cardHandle = null;
+        ElementHandle clickedHandle = null;
         try {
             dismissOverlayGuides(page);
             Locator card = findModernCardForJob(saved);
-            ElementHandle cardHandle = card != null ? safeElementHandle(card) : null;
+            cardHandle = card != null ? safeElementHandle(card) : null;
             if (cardHandle == null) return;
             cardHandle.scrollIntoViewIfNeeded(new ElementHandle.ScrollIntoViewIfNeededOptions().setTimeout(8_000));
             if (shouldStop()) { stoppedByUser = true; return; }
@@ -956,7 +964,7 @@ public class ZhiLian {
             Locator applyBtn = findDetailApplyButton(panel::locator);
             if (applyBtn == null) return;
 
-            ElementHandle clickedHandle = safeElementHandle(applyBtn);
+            clickedHandle = safeElementHandle(applyBtn);
             if (clickedHandle == null) return;
             AtomicBoolean popupSawSuccess = new AtomicBoolean(false);
             AtomicReference<String> popupFailureReason = new AtomicReference<>(null);
@@ -990,6 +998,13 @@ public class ZhiLian {
             }
         } catch (Exception e) {
             log.warn("智联新版分栏自动投递点击失败，跳过岗位 {}: {}", saved.getJobTitle(), e.getMessage());
+        } finally {
+            if (clickedHandle != null) {
+                try { clickedHandle.dispose(); } catch (Exception ignored) {}
+            }
+            if (cardHandle != null) {
+                try { cardHandle.dispose(); } catch (Exception ignored) {}
+            }
         }
     }
 
