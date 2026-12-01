@@ -505,17 +505,17 @@ export default function CrossPlatformMarketPage() {
 
         {/* 主搜索与时间窗 */}
         <div
-          className="flex flex-wrap items-center gap-2"
+          className="flex flex-wrap items-center gap-1.5"
           onKeyDown={(e) => {
             if (e.key === 'Enter') applyFilters()
           }}
         >
-          <div className="relative flex-1 min-w-[180px]">
+          <div className="relative flex-1 min-w-[140px]">
             <BiSearch className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground text-base" />
             <Input
               value={draftFilters.keyword}
               onChange={(e) => updateDraft({ keyword: e.target.value })}
-              placeholder="搜岗位 / 技能 / 公司 / 行业（如 电商运营、财务分析、Java）"
+              placeholder="搜岗位 / 技能 / 公司 / 行业（回车）"
               className="h-9 pl-8 pr-7 text-sm bg-white/90 dark:bg-blacksection/60"
             />
             {draftFilters.keyword && (
@@ -534,12 +534,12 @@ export default function CrossPlatformMarketPage() {
             )}
           </div>
 
-          <div className="relative w-36 sm:w-44 shrink-0">
+          <div className="relative w-32 2xl:w-40 shrink-0">
             <BiMap className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground text-sm" />
             <Input
               value={draftFilters.location}
               onChange={(e) => updateDraft({ location: e.target.value })}
-              placeholder="城市/商圈 如上海"
+              placeholder="城市/商圈"
               className="h-9 pl-7 text-sm bg-white/90 dark:bg-blacksection/60"
             />
           </div>
@@ -555,7 +555,7 @@ export default function CrossPlatformMarketPage() {
                 key={opt.value}
                 type="button"
                 onClick={() => setWindowDays(opt.value)}
-                className={`h-7 rounded-md px-2.5 text-xs font-medium transition-colors ${
+                className={`h-7 rounded-md px-2 text-xs font-medium transition-colors ${
                   windowDays === opt.value
                     ? 'bg-blue-600 text-white shadow-sm'
                     : 'text-muted-foreground hover:text-foreground'
@@ -574,7 +574,7 @@ export default function CrossPlatformMarketPage() {
             onKeyDown={(e) => {
               if (e.key === 'Enter') applyFilters()
             }}
-            className="h-9 w-36 shrink-0 text-xs"
+            className="h-9 w-28 2xl:w-36 shrink-0 text-xs"
           />
 
           <Button
@@ -582,7 +582,7 @@ export default function CrossPlatformMarketPage() {
             size="sm"
             variant="outline"
             onClick={() => setShowAdvancedFilters((v) => !v)}
-            className={`h-9 px-3 text-xs shrink-0 ${
+            className={`h-9 px-2.5 text-xs shrink-0 ${
               showAdvancedFilters || advancedFilterCount > 0
                 ? 'border-blue-500/60 bg-blue-500/10 text-blue-700 dark:text-blue-300'
                 : ''
@@ -598,7 +598,7 @@ export default function CrossPlatformMarketPage() {
             <BiChevronDown className={`ml-0.5 text-sm transition-transform ${showAdvancedFilters ? 'rotate-180' : ''}`} />
           </Button>
 
-          <Button type="button" size="sm" onClick={() => applyFilters()} className="h-9 px-3.5 text-xs shrink-0">
+          <Button type="button" size="sm" onClick={() => applyFilters()} className="h-9 px-3 text-xs shrink-0">
             筛选
           </Button>
 

@@ -211,11 +211,11 @@ public class AiConfigController {
                         jobName,
                         realJob.getSalary() != null && !realJob.getSalary().isBlank() ? " (" + realJob.getSalary() + ")" : "");
             } else {
-                jobName = firstNonBlank(strOpt(body, "sampleJobName"), "高级AI应用开发工程师");
+                jobName = firstNonBlank(strOpt(body, "sampleJobName"), "资深产品/运营");
                 jd = firstNonBlank(strOpt(body, "sampleJd"),
-                        "岗位职责：1. 负责企业级大模型应用、Agent 工作流与 RAG 知识库系统的架构设计与落地；"
-                                + "2. 与产品团队协作优化 Prompt、检索召回率与推理耗时。\n"
-                                + "任职要求：3年以上后端或全栈研发经验，熟悉 Java/Python/Spring Boot 或大模型工程化落地，周末双休。");
+                        "岗位职责：梳理用户需求，制定产品迭代和运营计划，协调相关团队推动落地。"
+                                + "跟踪关键指标，复盘用户反馈并持续优化体验。\n"
+                                + "任职要求：3 年以上产品或运营经验，能独立分析数据、推进项目并总结结果。");
                 sampleSource = "内置示例岗位：" + jobName;
             }
 

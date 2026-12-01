@@ -2563,6 +2563,25 @@ public class PlaywrightManager {
     }
 
     /**
+     * 在已登录的共享浏览器上下文中，以独立临时标签页执行只读任务（执行完毕自动关闭临时页，绝不干扰主采集页）。
+     */
+    public <T> T callWithReadOnlyTab(String platform, java.util.function.Function<Page, T> action) {
+        String key = normalizePlatform(platform);
+        ensurePlatformReady(key);
+        return callOnPlaywright(() -> {
+            if (context == null || browserClosed) {
+                throw new IllegalStateException("抓岗浏览器上下文未就绪");
+            }
+            Page tempPage = context.newPage();
+            try {
+                return action.apply(tempPage);
+            } finally {
+                closeQuietly(tempPage, key + "只读进展同步临时页");
+            }
+        });
+    }
+
+    /**
      * 兼容旧入口：确保抓岗浏览器及 Boss 平台页可用（若已关闭则自动重新拉起）。
      */
     public synchronized void ensureReady() {

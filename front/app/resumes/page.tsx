@@ -1466,7 +1466,7 @@ export default function ResumesCenterPage() {
                   size="sm"
                   disabled={Boolean(busyStage)}
                   onClick={() => fileInputRef.current?.click()}
-                  className="rounded-full h-8 bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-700 hover:to-emerald-700 text-white px-3.5 text-xs font-medium shadow"
+                  className="h-9 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground px-3.5 text-xs font-medium shadow-sm"
                 >
                   <Upload className="mr-1.5 h-3.5 w-3.5" />
                   导入简历
@@ -1477,7 +1477,7 @@ export default function ResumesCenterPage() {
                 type="button"
                 size="sm"
                 onClick={() => setAdviceModalOpen(true)}
-                className="rounded-full h-8 bg-gradient-to-r from-violet-600 to-teal-600 hover:opacity-95 text-white px-3.5 text-xs font-medium shadow"
+                className="h-9 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground px-3.5 text-xs font-medium shadow-sm"
               >
                 <Wand2 className="mr-1.5 h-3.5 w-3.5" />
                 新建简历优化
@@ -1487,28 +1487,34 @@ export default function ResumesCenterPage() {
         }
       />
 
-      {/* 顶层双 Tab 切换条：简历原版（母版库） vs AI 岗位优化建议 */}
+      {/* 顶层双 Tab 切换条（与四平台 / 面试与 Offer 统一天青分段风格） */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#d7e0ec] dark:border-white/[0.11] bg-white dark:bg-[#171d29] px-3 py-2 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
-        <div className="inline-flex items-center gap-1.5">
+        <div
+          role="tablist"
+          aria-label="简历中心视图切换"
+          className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl bg-[#eef2f7] dark:bg-[#0d111a] p-1 border border-[#dfe6f0] dark:border-white/[0.08]"
+        >
           <button
             type="button"
+            role="tab"
+            aria-selected={topTab === 'masters'}
             onClick={() => {
               setTopTab('masters')
               setDetailSubTab('profile')
             }}
-            className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold transition-all ${
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 py-1.5 text-xs sm:text-[13px] font-medium transition-all ${
               topTab === 'masters'
-                ? 'bg-teal-600 text-white shadow-xs'
-                : 'text-muted-foreground hover:text-foreground hover:bg-slate-100/80 dark:hover:bg-white/5'
+                ? 'bg-white dark:bg-[#21293a] text-[#008483] dark:text-[#2dd4bf] font-semibold shadow-sm'
+                : 'text-slate-600 dark:text-slate-400 hover:text-foreground'
             }`}
           >
             <FolderOpen className="h-3.5 w-3.5" />
             <span>简历原版（母版库）</span>
             <span
-              className={`rounded-full px-1.5 py-0.2 text-[10.5px] tabular-nums ${
+              className={`rounded-full px-1.5 py-0.2 text-[10.5px] font-bold tabular-nums ${
                 topTab === 'masters'
-                  ? 'bg-white/20 text-white'
-                  : 'bg-slate-100 dark:bg-white/10 text-muted-foreground'
+                  ? 'bg-primary/12 text-primary'
+                  : 'bg-slate-200/70 dark:bg-white/10 text-muted-foreground'
               }`}
             >
               {masterResumes.length}
@@ -1517,21 +1523,23 @@ export default function ResumesCenterPage() {
 
           <button
             type="button"
+            role="tab"
+            aria-selected={topTab === 'tailored'}
             onClick={() => {
               setTopTab('tailored')
             }}
-            className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold transition-all ${
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 py-1.5 text-xs sm:text-[13px] font-medium transition-all ${
               topTab === 'tailored'
-                ? 'bg-gradient-to-r from-violet-600 to-teal-600 text-white shadow-xs'
-                : 'text-muted-foreground hover:text-foreground hover:bg-slate-100/80 dark:hover:bg-white/5'
+                ? 'bg-white dark:bg-[#21293a] text-[#008483] dark:text-[#2dd4bf] font-semibold shadow-sm'
+                : 'text-slate-600 dark:text-slate-400 hover:text-foreground'
             }`}
           >
             <Wand2 className="h-3.5 w-3.5" />
             <span>AI 简历优化</span>
             <span
-              className={`rounded-full px-1.5 py-0.2 text-[10.5px] tabular-nums ${
+              className={`rounded-full px-1.5 py-0.2 text-[10.5px] font-bold tabular-nums ${
                 topTab === 'tailored'
-                  ? 'bg-white/20 text-white'
+                  ? 'bg-primary/12 text-primary'
                   : 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
               }`}
             >
@@ -1880,7 +1888,7 @@ export default function ResumesCenterPage() {
                   <Card>
                     <CardContent className="p-4 sm:p-5 space-y-3.5">
                       <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="min-w-[260px] flex-1 space-y-1.5">
                           {editingTitle ? (
                             <div className="flex flex-wrap items-center gap-1.5">
                               <Input
@@ -1970,7 +1978,7 @@ export default function ResumesCenterPage() {
                               type="button"
                               size="sm"
                               onClick={() => startTailorFromMaster(selectedResume.id)}
-                              className="h-8 rounded-lg bg-gradient-to-r from-violet-600 to-teal-600 hover:opacity-95 text-white text-xs px-3"
+                              className="h-8 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground text-xs px-3"
                             >
                               <Wand2 className="mr-1.5 h-3.5 w-3.5" />
                               生成 AI 简历优化 →
@@ -2047,8 +2055,8 @@ export default function ResumesCenterPage() {
                                 void handleAddRoleTag()
                               }
                             }}
-                            placeholder="添加方向如 抖音运营 / Java，回车"
-                            className="h-6 w-44 rounded-full border border-slate-200 dark:border-white/15 bg-white dark:bg-white/5 px-2.5 text-[11px] outline-none focus:border-teal-500"
+                            placeholder="输入适用方向后回车"
+                            className="h-6 w-48 rounded-full border border-slate-200 dark:border-white/15 bg-white dark:bg-white/5 px-2.5 text-[11px] outline-none focus:border-teal-500"
                           />
                           {tagInput.trim() && (
                             <button

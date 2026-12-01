@@ -333,6 +333,11 @@ export default function BossJobDetailDrawer({
   blacklistingCompany,
   ignoreDisabledReason,
   onDeliver,
+  originalJobUrl,
+  onFetchOriginalJd,
+  fetchingOriginalJd = false,
+  originalJdError,
+  onOpenOfferFollow,
   onToggleIgnore,
   onMarkClosed,
   onBlacklistCompany,
@@ -358,7 +363,12 @@ export default function BossJobDetailDrawer({
   updatingObsId: number | null
   blacklistingCompany: string | null
   ignoreDisabledReason?: string
-  onDeliver: (job: BossJob, customGreeting?: string, explicitTrackId?: number | null) => void
+  onDeliver?: (job: BossJob, customGreeting?: string, explicitTrackId?: number | null) => void
+  originalJobUrl?: string
+  onFetchOriginalJd?: () => void
+  fetchingOriginalJd?: boolean
+  originalJdError?: string | null
+  onOpenOfferFollow?: () => void
   onToggleIgnore: (job: BossJob) => void
   onMarkClosed?: (job: BossJob) => void
   onBlacklistCompany: (companyName?: string) => void
@@ -859,8 +869,15 @@ export default function BossJobDetailDrawer({
                 {jdRendered ? (
                   jdRendered
                 ) : (
-                  <div className="py-8 text-center text-xs text-muted-foreground">
-                    该岗位暂无抓取到完整 JD 正文
+                  <div className="flex flex-col items-center gap-2 py-8 text-xs text-muted-foreground">
+                    <p>该岗位暂无抓取到完整 JD 正文</p>
+                    {onFetchOriginalJd && (
+                      <Button type="button" size="sm" onClick={onFetchOriginalJd} disabled={fetchingOriginalJd}>
+                        {fetchingOriginalJd && <Loader2 aria-hidden="true" className="mr-1 h-3.5 w-3.5 animate-spin" />}
+                        {fetchingOriginalJd ? "正在拉取原岗 JD..." : "拉取原岗 JD"}
+                      </Button>
+                    )}
+                    {originalJdError && <p role="status" className="text-rose-700 dark:text-rose-300">{originalJdError}</p>}
                   </div>
                 )}
               </div>
@@ -1146,7 +1163,7 @@ export default function BossJobDetailDrawer({
               refreshKey={aiReportRefreshKey}
               deliveringId={deliveringId}
               onStartAnalysis={(target, forceRefresh) => onQueueAiDeep([target], forceRefresh, effectiveTrackId)}
-              onDeliverWithGreeting={(target, greeting) => onDeliver(target, greeting, effectiveTrackId)}
+              onDeliverWithGreeting={onDeliver ? (target, greeting) => onDeliver(target, greeting, effectiveTrackId) : undefined}
               onReportNotice={onReportNotice}
               onTrackerChanged={onTrackerChanged}
               onCompanyNotesChanged={onCompanyNotesChanged}
@@ -1159,11 +1176,18 @@ export default function BossJobDetailDrawer({
                 <span className="text-muted-foreground">可在此记录一手沟通/面试情报、重评对比，或前往工作台横向对比多个 Offer</span>
                 <Link
                   href={`/offers?platform=${encodeURIComponent(platform)}&jobId=${job.id}`}
-                  onClick={onClose}
+                  onClick={(e) => {
+                    if (onOpenOfferFollow) {
+                      e.preventDefault()
+                      onOpenOfferFollow()
+                    } else {
+                      onClose()
+                    }
+                  }}
                   className="inline-flex items-center gap-1 font-medium text-primary hover:underline shrink-0"
                 >
                   <Scale className="h-3.5 w-3.5" />
-                  去「面试与 Offer」对比 →
+                  {onOpenOfferFollow ? "查看跟进 →" : "去「面试与 Offer」对比 →"}
                 </Link>
               </div>
               <JobIntelPanel
@@ -1196,25 +1220,33 @@ export default function BossJobDetailDrawer({
         {/* 底部吸顶操作栏 */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/85 dark:border-white/10 bg-slate-50/90 dark:bg-neutral-900 px-5 py-3">
           <div className="flex items-center gap-2">
-            <Button
-              type="button"
-              size="sm"
-              disabled={loadingTrackView || deliveringId != null || isDelivered || isClosed}
-              onClick={() => onDeliver(activeJob, undefined, effectiveTrackId)}
-              className={`h-8 px-3.5 text-xs ${
-                isDelivered
-                  ? "bg-emerald-600/80 text-white"
-                  : "bg-gradient-to-r from-[#00BEBD] to-sky-600 hover:opacity-95 text-white"
-              }`}
-            >
-              {deliveringId === job.id
-                ? `${platformDesc.deliverActionLabel}中...`
-                : isDelivered
-                ? `✓ ${platformDesc.deliveryMode === "CHAT_GREETING" ? "已打招呼" : platformDesc.deliverDoneLabel}`
-                : platformDesc.supportsSingleDeliver
-                ? `一键${platformDesc.deliverActionLabel}`
-                : platformDesc.externalLinkFallbackLabel}
-            </Button>
+            {onDeliver ? (
+              <Button
+                type="button"
+                size="sm"
+                disabled={loadingTrackView || deliveringId != null || isDelivered || isClosed}
+                onClick={() => onDeliver(activeJob, undefined, effectiveTrackId)}
+                className={`h-8 px-3.5 text-xs ${
+                  isDelivered
+                    ? "bg-emerald-600/80 text-white"
+                    : "bg-gradient-to-r from-[#00BEBD] to-sky-600 hover:opacity-95 text-white"
+                }`}
+              >
+                {deliveringId === job.id
+                  ? `${platformDesc.deliverActionLabel}中...`
+                  : isDelivered
+                  ? `✓ ${platformDesc.deliveryMode === "CHAT_GREETING" ? "已打招呼" : platformDesc.deliverDoneLabel}`
+                  : platformDesc.supportsSingleDeliver
+                  ? `一键${platformDesc.deliverActionLabel}`
+                  : platformDesc.externalLinkFallbackLabel}
+              </Button>
+            ) : originalJobUrl ? (
+              <Button asChild size="sm" className="h-8 px-3 text-xs">
+                <a href={originalJobUrl} target="_blank" rel="noopener noreferrer">
+                  去原平台查看 <ExternalLink aria-hidden="true" className="ml-1 h-3.5 w-3.5" />
+                </a>
+              </Button>
+            ) : null}
 
             <Button
               type="button"
@@ -1246,7 +1278,7 @@ export default function BossJobDetailDrawer({
           </div>
 
           <div className="flex items-center gap-1.5">
-            {job.jobUrl && (
+            {onDeliver && job.jobUrl && (
               <a
                 href={job.jobUrl}
                 target="_blank"

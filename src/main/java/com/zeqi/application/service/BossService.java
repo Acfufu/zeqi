@@ -1282,6 +1282,15 @@ public class BossService {
      * 并通过 JobChangeLogService 记录实质变化（涨薪/降薪/门槛放宽/JD改写/HR升降温/停招/重启）。
      * 严守红线：绝不修改 updated_at 与 delivery_status！
      */
+    /** 给已核验的本地岗位补正文，不刷新投递时间，也不覆盖已补齐的正文。 */
+    public void fillMissingJobDescription(Long rowId, String description) {
+        if (dataSource == null || rowId == null || description == null || description.isBlank()) return;
+        new JdbcTemplate(dataSource).update("""
+                UPDATE boss_data SET job_description = ?, last_detail_fetched_at = ?
+                WHERE id = ? AND (job_description IS NULL OR TRIM(job_description) = '')
+                """, description.trim(), LocalDateTime.now().toString(), rowId);
+    }
+
     public List<JobChangeItemDto> recordBossJobDetailObservationWithDiff(
             BossJobDataEntity fresh,
             JobChangeLogService changeLogService,

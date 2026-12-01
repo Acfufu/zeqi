@@ -203,6 +203,7 @@ type OverviewSummary = {
     offerCount: number
     closedCount?: number
     items: Array<{
+      id?: number
       platform?: string
       sourceRowId?: number
       companyName?: string
@@ -1061,7 +1062,8 @@ export default function HomeOverviewPage() {
                   return (
                   <Link
                     key={`${item.platform ?? 'boss'}-${item.sourceRowId ?? idx}`}
-                    href={item.sourceRowId ? `${itemBaseHref}?tab=advisor&jobId=${item.sourceRowId}` : `${itemBaseHref}?tab=advisor`}
+                    href={item.sourceRowId ? `${itemBaseHref}?tab=advisor&jobId=${item.sourceRowId}`
+                      : item.id == null ? '/offers?tab=follow' : `/offers?tab=follow&trackerId=${item.id}`}
                     className="group rounded-xl border border-slate-200/80 dark:border-white/10 bg-white/90 dark:bg-white/[0.03] px-3 py-2 flex items-center justify-between gap-2 hover:border-violet-400/60 transition-colors"
                   >
                     <div className="min-w-0 space-y-0.5">

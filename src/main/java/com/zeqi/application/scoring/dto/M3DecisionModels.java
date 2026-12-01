@@ -425,7 +425,9 @@ public final class M3DecisionModels {
         private String compensationSource;
         private String workScheduleLabel;
         private String updatedAt;
+        private String externalUrl;
         private ApplicationTrackerDto tracker;
+        private PlatformCommSnapshotDto latestComm;
     }
 
     @Data
@@ -444,6 +446,79 @@ public final class M3DecisionModels {
         @Builder.Default
         private List<OfferWorkspaceItemDto> items = new ArrayList<>();
         private boolean aiConfigured;
+        private int totalUnreadCommCount;
+        @Builder.Default
+        private List<PlatformCommSyncStateDto> commSyncStates = new ArrayList<>();
+        @Builder.Default
+        private List<PlatformCommSnapshotDto> pendingCommItems = new ArrayList<>();
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class PlatformCommSnapshotDto {
+        private Long id;
+        private String platform;
+        private String platformLabel;
+        private String externalThreadKey;
+        private String externalJobKey;
+        private String matchedJobKey;
+        private Long matchedSourceRowId;
+        private boolean matchedLocalJob;
+        private String companyName;
+        private String jobName;
+        private String salaryText;
+        private String hrName;
+        private String hrTitle;
+        private String commStatus;
+        private String commStatusLabel;
+        private int unreadCount;
+        private String lastMessagePreview;
+        private boolean lastMessageFromHr;
+        private String lastActivityAt;
+        private String lastActivityLabel;
+        private String externalUrl;
+        private String claimStatus;
+        private String rawSource;
+        private String lastSyncedAt;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class PlatformCommSyncStateDto {
+        private String platform;
+        private String platformLabel;
+        private boolean loggedIn;
+        private boolean savedSession;
+        private String lastSyncedAt;
+        private String lastStatus;
+        private String lastMessage;
+        private int fetchedCount;
+        private int unreadTotal;
+        private int autoAdvancedCount;
+        private int pendingInboxCount;
+        private long cooldownRemainingSeconds;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class PlatformCommSyncResultDto {
+        private int syncedPlatformsCount;
+        private int totalFetchedCount;
+        private int totalAutoAdvancedCount;
+        private int totalNewPendingCount;
+        private int totalUnreadCount;
+        private String summaryMessage;
+        @Builder.Default
+        private List<PlatformCommSyncStateDto> platformStates = new ArrayList<>();
     }
 
     @Data

@@ -1,0 +1,1045 @@
+package com.zeqi.application.scoring;
+
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
+import com.microsoft.playwright.Page;
+import com.microsoft.playwright.Response;
+import com.zeqi.application.config.CorsConfig;
+import com.zeqi.application.config.ZeQiRuntimeProperties;
+import com.zeqi.application.entity.BossJobDataEntity;
+import com.zeqi.application.entity.ZhilianJobDataEntity;
+import com.zeqi.application.scoring.controller.OfferIntelController;
+import com.zeqi.application.scoring.dto.M3DecisionModels.*;
+import com.zeqi.application.scoring.dto.Phase3Models.ApplicationTrackerDto;
+import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.mapper.*;
+import com.zeqi.application.scoring.platform.CanonicalJob;
+import com.zeqi.application.scoring.platform.PlatformJobAdapter;
+import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
+import com.zeqi.application.scoring.platform.ZhilianPlatformJobAdapter;
+import com.zeqi.application.scoring.service.*;
+import com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommBatch;
+import com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommItem;
+import com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedJobDetail;
+import com.zeqi.application.service.BossService;
+import com.zeqi.application.service.ZhilianService;
+import com.zeqi.worker.comm.PlaywrightPlatformCommFetcher;
+import com.zeqi.worker.manager.PlaywrightManager;
+import org.apache.ibatis.mapping.Environment;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.mybatis.spring.SqlSessionTemplate;
+import org.mybatis.spring.transaction.SpringManagedTransactionFactory;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.sqlite.SQLiteDataSource;
+
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.time.LocalDateTime;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.Supplier;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+class PlatformCommSyncTest {
+
+    @Test
+    void schemaCreatesCommTablesIdempotently(@TempDir Path tempDir) throws Exception {
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + tempDir.resolve("comm-schema.db").toAbsolutePath().toString().replace('\\', '/'));
+        ScoringSchemaInitializer init = new ScoringSchemaInitializer(ds);
+        init.ensureSchema();
+        init.ensureSchema(); // 幂等重复初始化
+
+        Set<String> tables = new HashSet<>();
+        try (Connection conn = ds.getConnection();
+             Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery("SELECT name FROM sqlite_master WHERE type='table'")) {
+            while (rs.next()) {
+                tables.add(rs.getString(1));
+            }
+        }
+        assertTrue(tables.contains("platform_comm_snapshot"), "应创建 platform_comm_snapshot 表");
+        assertTrue(tables.contains("platform_comm_sync_state"), "应创建 platform_comm_sync_state 表");
+    }
+
+    @Test
+    void parsersHandleAllFourPlatformsAccurately() {
+        // 1. Boss直聘：面试名单 + HR回复 + 不合适 + 仅打招呼
+        String bossJson = """
+            {
+              "code": 0,
+              "zpData": {
+                "result": [
+                  {
+                    "encryptJobId": "job-boss-1",
+                    "encryptBossId": "boss-iv-1",
+                    "uid": 9001,
+                    "brandName": "星云数科",
+                    "jobName": "产品经理",
+                    "salaryDesc": "15-20K",
+                    "name": "陈女士",
+                    "title": "招聘负责人",
+                    "unreadMsgCount": 2,
+                    "lastTime": "14:20",
+                    "lastMessageInfo": {"fromId": 9001, "showText": "方便约一下明天下午面试吗？", "msgTime": 1765000000000}
+                  },
+                  {
+                    "encryptJobId": "job-boss-2",
+                    "encryptBossId": "boss-re-2",
+                    "uid": 9002,
+                    "brandName": "青禾互动",
+                    "jobName": "运营主管",
+                    "name": "周先生",
+                    "title": "HRBP",
+                    "unreadMsgCount": 1,
+                    "lastMessageInfo": {"fromId": 9002, "showText": "你好，可以发一份简历看看吗", "msgTime": 1765000100000}
+                  },
+                  {
+                    "encryptJobId": "job-boss-3",
+                    "encryptBossId": "boss-ap-3",
+                    "uid": 9003,
+                    "brandName": "海岚科技",
+                    "jobName": "数据分析",
+                    "name": "林女士",
+                    "unreadMsgCount": 0,
+                    "lastMessageInfo": {"fromId": 10001, "showText": "您好，我对贵司岗位很感兴趣", "msgTime": 1765000200000}
+                  },
+                  {
+                    "encryptJobId": "job-boss-4",
+                    "encryptBossId": "boss-rj-4",
+                    "uid": 9004,
+                    "brandName": "远航物流",
+                    "jobName": "项目专员",
+                    "filtered": true,
+                    "unreadMsgCount": 0,
+                    "lastMessageInfo": {"fromId": 9004, "showText": "感谢关注", "msgTime": 1765000300000}
+                  }
+                ]
+              }
+            }
+            """;
+        List<FetchedCommItem> bossItems = PlaywrightPlatformCommFetcher.parseBossFriendListJson(bossJson, Set.of("boss-iv-1"));
+        assertEquals(4, bossItems.size());
+        assertEquals(PlatformCommSyncService.COMM_INTERVIEW_INVITED, bossItems.get(0).commStatus());
+        assertEquals(2, bossItems.get(0).unreadCount());
+        assertEquals(PlatformCommSyncService.COMM_REPLIED, bossItems.get(1).commStatus());
+        assertTrue(bossItems.get(1).lastMessageFromHr());
+        assertEquals(PlatformCommSyncService.COMM_APPLIED, bossItems.get(2).commStatus());
+        assertFalse(bossItems.get(2).lastMessageFromHr());
+        assertEquals(PlatformCommSyncService.COMM_REJECTED, bossItems.get(3).commStatus());
+
+        // 2. 智联招聘：投递反馈 + 面试邀请 + IM 会话 + 未读数
+        String zlFeedback = """
+            {"code":200,"data":{"list":[
+              {"jobNumber":"CC123456","companyName":"邕城云链","jobName":"JAVA工程师","salary60":"12-18K","feedbackStatusName":"被查看","updateTime":"2026-11-30 10:15:00"},
+              {"jobNumber":"CC654321","companyName":"绿城数智","jobName":"实施顾问","salary60":"10-14K","feedbackStatusName":"有意向","updateTime":"2026-12-01 09:00:00"}
+            ]}}
+            """;
+        List<FetchedCommItem> zlFbItems = PlaywrightPlatformCommFetcher.parseZhilianFeedbackJson(zlFeedback);
+        assertEquals(2, zlFbItems.size());
+        assertEquals(PlatformCommSyncService.COMM_VIEWED, zlFbItems.get(0).commStatus());
+        assertEquals(PlatformCommSyncService.COMM_INTERESTED, zlFbItems.get(1).commStatus());
+
+        String zlInterview = """
+            {"code":200,"data":{"list":[
+              {"jobNumber":"CC123456","companyName":"邕城云链","jobName":"JAVA工程师","interviewTime":"2026-12-03 14:30","interviewAddress":"青秀区金湖路"}
+            ]}}
+            """;
+        List<FetchedCommItem> zlIvItems = PlaywrightPlatformCommFetcher.parseZhilianInterviewJson(zlInterview);
+        assertEquals(1, zlIvItems.size());
+        assertEquals(PlatformCommSyncService.COMM_INTERVIEW_INVITED, zlIvItems.get(0).commStatus());
+        assertTrue(zlIvItems.get(0).lastMessagePreview().contains("青秀区金湖路"));
+
+        String zlTalk = """
+            {"code":200,"data":{"list":[
+              {"jobNumber":"CC999","companyName":"东盟科创","jobName":"测试工程师","hrName":"李经理","unreadCount":3,"lastMsg":"请问下周一方便线上面试吗？","lastSenderRole":"HR"}
+            ]}}
+            """;
+        List<FetchedCommItem> zlTalkItems = PlaywrightPlatformCommFetcher.parseZhilianTalkListJson(zlTalk);
+        assertEquals(1, zlTalkItems.size());
+        assertEquals(PlatformCommSyncService.COMM_REPLIED, zlTalkItems.get(0).commStatus(), "疑问句不能当作确认的邀约");
+        assertEquals(3, zlTalkItems.get(0).unreadCount());
+
+        assertEquals(5, PlaywrightPlatformCommFetcher.parseZhilianUnreadCountJson(
+                "{\"code\":200,\"data\":{\"totalCount\":5,\"communicationMsgCount\":3,\"greetMsgCount\":2}}"));
+
+        // 3. 51job：全部申请 + 邀面试标签合并
+        List<Map<String, Object>> job51All = List.of(
+                Map.of("href", "https://jobs.51job.com/nanning/159812345.html", "jobName", "电商运营",
+                        "companyName", "桂林优品", "salary", "8-12千", "statusText", "HR已查阅", "timeText", "2026-12-01"),
+                Map.of("href", "https://jobs.51job.com/nanning/159867890.html", "jobName", "客服主管",
+                        "companyName", "桂南电商", "salary", "7-10千", "statusText", "HR感兴趣", "timeText", "2026-12-01")
+        );
+        List<Map<String, Object>> job51Iv = List.of(
+                Map.of("href", "https://jobs.51job.com/nanning/159812345.html", "jobName", "电商运营",
+                        "companyName", "桂林优品", "salary", "8-12千", "statusText", "邀面试", "timeText", "2026-12-01")
+        );
+        List<FetchedCommItem> j51Items = PlaywrightPlatformCommFetcher.parseJob51ApplyRows(job51All, job51Iv);
+        assertEquals(2, j51Items.size());
+        assertEquals("159812345", j51Items.get(0).externalJobKey());
+        assertEquals(PlatformCommSyncService.COMM_INTERVIEW_INVITED, j51Items.get(0).commStatus());
+        assertEquals(PlatformCommSyncService.COMM_INTERESTED, j51Items.get(1).commStatus());
+
+        // 4. 猎聘：超级聊卡片 + 明确发件人判定 + DOM + 未读接口
+        String lpJson = """
+            {
+              "flag": 1,
+              "data": {
+                "list": [
+                  {"jobId": "68012345", "imId": "im_01", "compName": "华南智造", "jobTitle": "项目经理", "recruiterName": "赵顾问", "unreadCount": 1, "fromRecruiter": true, "lastMsg": "您好，看您背景很匹配"},
+                  {"jobId": "68054321", "imId": "im_02", "compName": "北部湾数能", "jobTitle": "商务拓展", "recruiterName": "王女士", "unreadCount": 0, "fromRecruiter": false, "lastMsg": "您好，已投递简历"}
+                ]
+              }
+            }
+            """;
+        List<FetchedCommItem> lpItems = PlaywrightPlatformCommFetcher.parseLiepinSuperchatJson(lpJson);
+        assertEquals(2, lpItems.size());
+        assertEquals(PlatformCommSyncService.COMM_REPLIED, lpItems.get(0).commStatus());
+        assertEquals(PlatformCommSyncService.COMM_APPLIED, lpItems.get(1).commStatus());
+
+        List<FetchedCommItem> lpDom = PlaywrightPlatformCommFetcher.parseLiepinDomConversations(List.of(
+                Map.of("hrName", "孙猎头", "companyName", "广西文旅数科", "jobName", "产品总监",
+                        "preview", "方便安排这周四一面吗", "unreadText", "2", "href", "https://www.liepin.com/job/1968001122.shtml"),
+                Map.of("hrName", "吴HR", "companyName", "普通科技", "jobName", "文案策划",
+                        "preview", "您好我已发简历", "unreadText", "", "threadId", "t-88")
+        ));
+        assertEquals(2, lpDom.size());
+        assertEquals("1968001122", lpDom.get(0).externalJobKey());
+        assertEquals(PlatformCommSyncService.COMM_REPLIED, lpDom.get(0).commStatus());
+        assertEquals(PlatformCommSyncService.COMM_APPLIED, lpDom.get(1).commStatus());
+        assertEquals(4, PlaywrightPlatformCommFetcher.parseLiepinUnreadCountJson("{\"flag\":1,\"data\":{\"count\":4}}"));
+    }
+
+    @Test
+    void syncServiceAntiClutterTriageOneWayAdvanceAndNeverResurrect(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+
+        BossJobDataEntity jobA = sampleJob(101L, "boss", "enc-a", "星云数科", "产品经理", "15-20K");
+        BossJobDataEntity jobB = sampleJob(102L, "boss", "enc-b", "青禾互动", "运营主管", "12-16K");
+        BossJobDataEntity jobC = sampleJob(103L, "boss", "enc-c", "海岚科技", "数据分析", "10-14K");
+        BossJobDataEntity jobD = sampleJob(104L, "boss", "enc-d", "远航物流", "项目专员", "9-12K");
+        h.registerPlatformJobs("boss", jobA, jobB, jobC, jobD);
+
+        // 预设：jobB 已人工推进到 OFFER；jobD 曾被用户主动移出跟进
+        h.trackerService.upsertJobTracker("boss", 102L, ApplicationTrackerService.STAGE_OFFER, "终面", null, null, null, true);
+        h.trackerService.upsertJobTracker("boss", 104L, ApplicationTrackerService.STAGE_REPLIED, null, null, null, null, true);
+        assertTrue(h.trackerService.removeJobTracker("boss", 104L));
+
+        LocalDateTime t1 = LocalDateTime.now().minusMinutes(20);
+        h.setBatch("boss", new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "同步成功", 3, List.of(
+                // jobA: 本地未跟进 + HR已回复 -> 应自动建轨进入主列表 (REPLIED)
+                new FetchedCommItem("boss", "enc-a:b1", "enc-a", "星云数科", "产品经理", "15-20K",
+                        "陈女士", "HR", PlatformCommSyncService.COMM_REPLIED, "HR 已回复", 2,
+                        "你好，方便聊聊吗", true, t1, "14:00", "https://www.zhipin.com/web/geek/chat", "BOSS_FRIEND_LIST"),
+                // jobB: 已是 OFFER + HR消息 -> 绝不降级，保持 OFFER 并挂载动态
+                new FetchedCommItem("boss", "enc-b:b2", "enc-b", "青禾互动", "运营主管", "12-16K",
+                        "周先生", "HRBP", PlatformCommSyncService.COMM_REPLIED, "HR 已回复", 1,
+                        "Offer邮件已发", true, t1, "14:05", "https://www.zhipin.com/web/geek/chat", "BOSS_FRIEND_LIST"),
+                // jobC: 本地未跟进 + 仅已投递 -> 防刷屏，不进主列表，落入待认领收件箱
+                new FetchedCommItem("boss", "enc-c:b3", "enc-c", "海岚科技", "数据分析", "10-14K",
+                        "林女士", "招聘", PlatformCommSyncService.COMM_APPLIED, "已投递", 0,
+                        "您好，我对贵司岗位很感兴趣", false, t1, "13:00", "https://www.zhipin.com/web/geek/chat", "BOSS_FRIEND_LIST"),
+                // jobD: 用户已主动移出 -> 绝不自动复活回主列表
+                new FetchedCommItem("boss", "enc-d:b4", "enc-d", "远航物流", "项目专员", "9-12K",
+                        "郑先生", "主管", PlatformCommSyncService.COMM_REPLIED, "HR 已回复", 0,
+                        "看看简历", true, t1, "13:30", "https://www.zhipin.com/web/geek/chat", "BOSS_FRIEND_LIST")
+        )));
+
+        PlatformCommSyncResultDto res1 = h.syncService.syncPlatforms(List.of("boss"));
+        assertEquals(4, res1.getTotalFetchedCount());
+        assertEquals(1, res1.getTotalAutoAdvancedCount(), "仅 jobA 应被自动新建入轨");
+        assertEquals(3, res1.getTotalUnreadCount());
+
+        // 核验 jobA 自动推进到 REPLIED
+        ApplicationTrackerDto trA = h.trackerService.getTrackerByJobKey("boss", BossService.buildBossJobKey(jobA));
+        assertNotNull(trA);
+        assertEquals(ApplicationTrackerService.STAGE_REPLIED, trA.getStage());
+
+        // 核验 jobB 绝未降级
+        ApplicationTrackerDto trB = h.trackerService.getTrackerByJobKey("boss", BossService.buildBossJobKey(jobB));
+        assertNotNull(trB);
+        assertEquals(ApplicationTrackerService.STAGE_OFFER, trB.getStage());
+
+        // 核验 jobC 未自动建轨，而是进入待认领收件箱
+        assertNull(h.trackerService.getTrackerByJobKey("boss", BossService.buildBossJobKey(jobC)));
+        List<PlatformCommSnapshotDto> pending1 = h.syncService.loadPendingInboxItems();
+        assertTrue(pending1.stream().anyMatch(p -> "海岚科技".equals(p.getCompanyName())), "仅投递的本地岗应进待认领收件箱");
+
+        // 核验 jobD 未被自动复活
+        assertNull(h.trackerService.getTrackerByJobKey("boss", BossService.buildBossJobKey(jobD)));
+
+        // 第二轮同步：jobA 升级为邀面试 -> 单向推进 REPLIED -> INTERVIEW_SCHEDULED
+        h.setBatch("boss", new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "同步成功", 2, List.of(
+                new FetchedCommItem("boss", "enc-a:b1", "enc-a", "星云数科", "产品经理", "15-20K",
+                        "陈女士", "HR", PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试", 2,
+                        "约您周三下午两点面试", true, LocalDateTime.now(), "15:00", "https://www.zhipin.com/web/geek/chat", "BOSS_FRIEND_LIST")
+        )));
+        PlatformCommSyncResultDto res2 = h.syncService.syncPlatforms(List.of("boss"));
+        assertEquals(1, res2.getTotalAutoAdvancedCount());
+        ApplicationTrackerDto trAAfter = h.trackerService.getTrackerByJobKey("boss", BossService.buildBossJobKey(jobA));
+        assertNotNull(trAAfter);
+        assertEquals(ApplicationTrackerService.STAGE_INTERVIEW_SCHEDULED, trAAfter.getStage());
+    }
+
+    @Test
+    void offDbClaimUpdateAdvanceDismissAndRemoveFlow(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        h.registerPlatformJobs("zhilian"); // 本地智联库为空，模拟手机直投库外岗位
+
+        LocalDateTime now = LocalDateTime.now().minusMinutes(5);
+        h.setBatch("zhilian", new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "同步成功", 2, List.of(
+                new FetchedCommItem("zhilian", "ZL-OFFDB-1", "ZL-OFFDB-1", "南宁绿城科技", "运营经理", "11-15K",
+                        "黄经理", "招聘主管", PlatformCommSyncService.COMM_REPLIED, "HR 已回复", 2,
+                        "看了简历，方便电话沟通吗", true, now, "今天 10:20", "https://www.zhaopin.com/jobdetail/ZL-OFFDB-1.htm", "ZHILIAN_IM"),
+                new FetchedCommItem("zhilian", "ZL-OFFDB-2", "ZL-OFFDB-2", "桂象商贸", "行政专员", "5-7K",
+                        null, null, PlatformCommSyncService.COMM_VIEWED, "已查看", 0,
+                        "HR 已查看简历", false, now, "今天 09:00", "https://www.zhaopin.com/jobdetail/ZL-OFFDB-2.htm", "ZHILIAN_FEEDBACK")
+        )));
+
+        h.syncService.syncPlatforms(List.of("zhilian"));
+        List<PlatformCommSnapshotDto> pending = h.syncService.loadPendingInboxItems();
+        assertEquals(2, pending.size());
+        // 强进展排在前面
+        PlatformCommSnapshotDto first = pending.get(0);
+        PlatformCommSnapshotDto second = pending.get(1);
+        assertEquals("南宁绿城科技", first.getCompanyName());
+        assertEquals("桂象商贸", second.getCompanyName());
+
+        // 1. 忽略第二条，重扫同状态不会再次弹出
+        assertTrue(h.syncService.dismissSnapshot(second.getId()));
+        h.syncService.syncPlatforms(List.of("zhilian"));
+        assertEquals(1, h.syncService.loadPendingInboxItems().size());
+
+        // 2. 认领第一条库外岗进入「面试与 Offer」主工作台
+        ApplicationTrackerDto claimed = h.syncService.claimSnapshot(first.getId());
+        assertNotNull(claimed.getId());
+        assertEquals("comm:ZL-OFFDB-1", claimed.getJobKey());
+        assertEquals(ApplicationTrackerService.STAGE_REPLIED, claimed.getStage());
+
+        OfferWorkspaceResponse ws = h.offerDecisionService.getOfferWorkspace("ALL");
+        assertEquals(1, ws.getTotalCount());
+        assertEquals(2, ws.getTotalUnreadCommCount());
+        assertEquals(4, ws.getCommSyncStates().size());
+        OfferWorkspaceItemDto item = ws.getItems().get(0);
+        assertNull(item.getJobId(), "库外岗 jobId 应为 null");
+        assertEquals("11-15K", item.getListedSalary(), "库外岗薪资应从平台动态回填");
+        assertNotNull(item.getLatestComm());
+        assertEquals("黄经理", item.getLatestComm().getHrName());
+        assertEquals("https://www.zhaopin.com/jobdetail/ZL-OFFDB-1.htm", item.getExternalUrl());
+
+        // 3. 更新库外岗备忘与排期
+        ApplicationTrackerDto updated = h.trackerService.updateTrackerById(
+                claimed.getId(), null, "电话初面", "周五 15:00", "HR 透露 13 薪", "双休、交通便利");
+        assertEquals("电话初面", updated.getInterviewRound());
+        assertEquals("HR 透露 13 薪", updated.getSalaryNotes());
+
+        // 4. 后续同步该库外岗收到邀面试 -> 自动单向推进到 INTERVIEW_SCHEDULED；同时已忽略的第二条若升级为邀面试，可重新提示
+        h.setBatch("zhilian", new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "同步成功", 3, List.of(
+                new FetchedCommItem("zhilian", "ZL-OFFDB-1", "ZL-OFFDB-1", "南宁绿城科技", "运营经理", "11-15K",
+                        "黄经理", "招聘主管", PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试", 2,
+                        "正式邀请您下周一复试", true, LocalDateTime.now(), "今天 11:00", "https://www.zhaopin.com/jobdetail/ZL-OFFDB-1.htm", "ZHILIAN_INTERVIEW"),
+                new FetchedCommItem("zhilian", "ZL-OFFDB-2", "ZL-OFFDB-2", "桂象商贸", "行政专员", "5-7K",
+                        "陆女士", "HR", PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试", 1,
+                        "邀请面试", true, LocalDateTime.now(), "今天 11:10", "https://www.zhaopin.com/jobdetail/ZL-OFFDB-2.htm", "ZHILIAN_INTERVIEW")
+        )));
+        PlatformCommSyncResultDto upRes = h.syncService.syncPlatforms(List.of("zhilian"));
+        assertEquals(1, upRes.getTotalAutoAdvancedCount(), "已认领库外岗收到邀面试应自动单向推进");
+        assertEquals(ApplicationTrackerService.STAGE_INTERVIEW_SCHEDULED,
+                h.trackerService.getTrackerByJobKey("zhilian", "comm:ZL-OFFDB-1").getStage());
+        assertEquals(1, h.syncService.loadPendingInboxItems().size(), "曾忽略项升级为邀面试后应重新提醒");
+
+        // 5. 移出该库外岗后，后续同级别重扫绝不再复活
+        assertTrue(h.trackerService.removeTrackerById(claimed.getId()));
+        assertEquals(0, h.offerDecisionService.getOfferWorkspace("ALL").getTotalCount());
+        h.syncService.syncPlatforms(List.of("zhilian"));
+        assertEquals(0, h.offerDecisionService.getOfferWorkspace("ALL").getTotalCount(), "已移出的库外岗绝不应被自动复活");
+    }
+
+    @Test
+    void cooldownGuardAlsoAppliesToPublicForceParameter(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        h.syncService.setCooldownSecondsForTest(PlatformCommSyncService.DEFAULT_COOLDOWN_SECONDS);
+        h.registerPlatformJobs("job51");
+        h.setBatch("job51", new FetchedCommBatch("job51", PlatformCommFetcher.STATUS_SUCCESS, "同步成功", 0, List.of()));
+
+        PlatformCommSyncResultDto first = h.syncService.syncPlatforms(List.of("job51"));
+        assertEquals(1, h.fetchCalls.get());
+        assertEquals(1, first.getSyncedPlatformsCount());
+        PlatformCommSyncStateDto firstState = first.getPlatformStates().stream()
+                .filter(s -> "job51".equals(s.getPlatform())).findFirst().orElseThrow();
+        assertEquals(PlatformCommFetcher.STATUS_SUCCESS, firstState.getLastStatus());
+
+        PlatformCommSyncResultDto cooled = h.syncService.syncPlatforms(List.of("job51"));
+        assertEquals(1, h.fetchCalls.get(), "冷却期内不应再次调用抓取器");
+        assertEquals(0, cooled.getSyncedPlatformsCount(), "冷却期内实际同步平台数应为 0");
+        assertTrue(cooled.getSummaryMessage().contains("冷却中"), "汇总文案应提示冷却中");
+        PlatformCommSyncStateDto cooledState = cooled.getPlatformStates().stream()
+                .filter(s -> "job51".equals(s.getPlatform())).findFirst().orElseThrow();
+        assertTrue(cooledState.getCooldownRemainingSeconds() > 0);
+
+        OfferIntelController controller = new OfferIntelController(null, h.offerDecisionService, null, h.trackerService, h.syncService);
+        assertEquals(HttpStatus.OK, controller.syncPlatformComm(Map.of("platforms", List.of("job51"), "force", true)).getStatusCode());
+        assertEquals(1, h.fetchCalls.get(), "旧客户端传 force 也不能绕过冷却");
+    }
+
+    @Test
+    void failuresKeepPreviousUnreadAndCoolDownButLoginCanRetryImmediately(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        h.setBatch("boss", new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "同步成功", 4, List.of()));
+        h.syncService.syncPlatforms(List.of("boss"));
+        var previous = stateFor(h, "boss");
+
+        h.setBatch("boss", FetchedCommBatch.riskPaused("boss", "请完成安全验证"));
+        h.syncService.syncPlatforms(List.of("boss"));
+        var paused = stateFor(h, "boss");
+        assertEquals(4, paused.getUnreadTotal());
+        assertEquals(previous.getLastSyncedAt(), paused.getLastSyncedAt());
+        assertTrue(paused.getCooldownRemainingSeconds() > 0 && paused.getCooldownRemainingSeconds() <= 30);
+        h.syncService.syncPlatforms(List.of("boss"));
+        assertEquals(2, h.fetchCalls.get());
+
+        h.setBatch("zhilian", FetchedCommBatch.skippedNotLoggedIn("zhilian", "请登录"));
+        h.syncService.syncPlatforms(List.of("zhilian"));
+        assertEquals(0, stateFor(h, "zhilian").getCooldownRemainingSeconds());
+        h.setBatch("zhilian", new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "同步成功", 0, List.of()));
+        assertEquals(1, h.syncService.syncPlatforms(List.of("zhilian")).getSyncedPlatformsCount());
+        assertEquals(4, h.fetchCalls.get());
+    }
+
+    private static PlatformCommSyncStateDto stateFor(TestHarness h, String platform) {
+        return h.syncService.loadSyncStates().stream().filter(state -> platform.equals(state.getPlatform())).findFirst().orElseThrow();
+    }
+
+    @Test
+    void conflictingPlatformJobOrBossRecruiterStaysPending(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        BossJobDataEntity bossJob = sampleJob(201L, "boss", "same-job", "同名科技", "产品经理", "15-20K");
+        bossJob.setEncryptUserId("another-hr");
+        h.registerPlatformJobs("boss", bossJob);
+        h.registerPlatformJobs("zhilian", sampleJob(202L, "zhilian", "CC-A", "同名科技", "产品经理", "15-20K"));
+        LocalDateTime now = LocalDateTime.now();
+        ingest(h, comm("boss", "same-job:target-hr", "same-job", PlatformCommSyncService.COMM_REPLIED, now, "已回复"), now);
+        ingest(h, comm("zhilian", "CC-B", "CC-B", PlatformCommSyncService.COMM_REPLIED, now, "已回复"), now);
+        assertEquals(0, h.offerDecisionService.getOfferWorkspace("ALL").getTotalCount());
+        assertEquals(2, h.syncService.loadPendingInboxItems().size());
+        assertTrue(h.syncService.loadPendingInboxItems().stream().noneMatch(PlatformCommSnapshotDto::isMatchedLocalJob));
+    }
+
+    @Test
+    void removedOffDbTrackSurvivesImportAndOnlyNewReadReplyReturnsToInbox(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        h.registerPlatformJobs("zhilian");
+        LocalDateTime now = LocalDateTime.now().minusMinutes(3);
+        FetchedCommItem initial = comm("zhilian", "CC-TRACK", "CC-TRACK", PlatformCommSyncService.COMM_REPLIED, now, "第一条回复");
+        ingest(h, initial, now);
+        Long snapshotId = h.syncService.loadPendingInboxItems().get(0).getId();
+        ApplicationTrackerDto tracker = h.syncService.claimSnapshot(snapshotId);
+        h.trackerService.updateTrackerById(tracker.getId(), ApplicationTrackerService.STAGE_OFFER, null, null, null, "已记下条款");
+        assertTrue(h.trackerService.removeTrackerById(tracker.getId()));
+        assertTrue(h.syncService.restoreSnapshot(snapshotId), "页面中因移出而显示已忽略的记录也应可恢复");
+        assertEquals(ApplicationTrackerService.STAGE_OFFER, h.syncService.claimSnapshot(snapshotId).getStage());
+        assertTrue(h.trackerService.removeTrackerById(tracker.getId()));
+
+        h.registerPlatformJobs("zhilian", sampleJob(203L, "zhilian", "CC-TRACK", "同名科技", "产品经理", "15-20K"));
+        ingest(h, initial, now.plusMinutes(1));
+        assertEquals(0, h.offerDecisionService.getOfferWorkspace("ALL").getTotalCount());
+        assertTrue(h.syncService.loadPendingInboxItems().isEmpty());
+
+        FetchedCommItem newer = comm("zhilian", "CC-TRACK", "CC-TRACK", PlatformCommSyncService.COMM_REPLIED,
+                now.plusMinutes(2), "重新发来的回复");
+        ingest(h, newer, now.plusMinutes(2));
+        ingest(h, newer, now.plusMinutes(3));
+        assertEquals(0, h.offerDecisionService.getOfferWorkspace("ALL").getTotalCount());
+        assertEquals(snapshotId, h.syncService.loadPendingInboxItems().get(0).getId());
+        var reclaimed = h.syncService.claimSnapshot(snapshotId);
+        assertEquals(tracker.getId(), reclaimed.getId());
+        assertEquals(ApplicationTrackerService.STAGE_OFFER, reclaimed.getStage());
+        assertEquals("已记下条款", reclaimed.getUserNotes());
+    }
+
+    @Test
+    void rejectionKeepsLocalLinkAndClaimPreservesTerminalStage(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        h.registerPlatformJobs("zhilian", sampleJob(204L, "zhilian", "CC-LOCAL", "同名科技", "产品经理", "15-20K"));
+        LocalDateTime now = LocalDateTime.now().minusMinutes(2);
+        ingest(h, comm("zhilian", "CC-LOCAL", "CC-LOCAL", PlatformCommSyncService.COMM_APPLIED, now, "已投递"), now);
+        Long snapshotId = h.syncService.loadPendingInboxItems().get(0).getId();
+        var tracker = h.trackerService.joinJobTracker("zhilian", 204L);
+        h.trackerService.updateTrackerById(tracker.getId(), ApplicationTrackerService.STAGE_WITHDRAWN, null, null, null, "主动放弃");
+        assertEquals(ApplicationTrackerService.STAGE_WITHDRAWN, h.syncService.claimSnapshot(snapshotId).getStage());
+        ingest(h, comm("zhilian", "CC-LOCAL", "CC-LOCAL", PlatformCommSyncService.COMM_REJECTED,
+                now.plusMinutes(1), "不合适"), now.plusMinutes(1));
+        assertTrue(h.syncService.loadPendingInboxItems().isEmpty());
+        assertEquals(1, h.syncService.loadSnapshotFeed("zhilian", "LINKED").items().size());
+        assertEquals(ApplicationTrackerService.STAGE_WITHDRAWN, h.trackerService.getTrackerByJobKey("zhilian", "CC-LOCAL").getStage());
+    }
+
+    @Test
+    void offersRequiresLoopbackAndAllowsOnlyTrustedCrossOriginClients() throws Exception {
+        var service = mock(PlatformCommSyncService.class);
+        var controller = new OfferIntelController(null, null, null, null, service);
+        var mvc = MockMvcBuilders.standaloneSetup(controller)
+                .addFilters(new CorsConfig().corsFilter(new ZeQiRuntimeProperties())).build();
+        String path = "/api/scoring/offers/comm/status";
+        for (String origin : List.of("http://localhost:6866", "http://127.0.0.1:6866", "http://[::1]:6866",
+                "tauri://localhost", "https://tauri.localhost")) {
+            mvc.perform(get(path).header("Origin", origin))
+                    .andExpect(status().isOk()).andExpect(header().string("Access-Control-Allow-Origin", origin));
+        }
+        mvc.perform(get(path).header("Origin", "https://external.test")).andExpect(status().isForbidden());
+        mvc.perform(get(path).with(request -> {
+            request.setRemoteAddr("192.0.2.10");
+            return request;
+        })).andExpect(status().isForbidden());
+        mvc.perform(get(path).with(request -> {
+            request.setServerName("external.test");
+            return request;
+        })).andExpect(status().isForbidden());
+    }
+
+    @Test
+    void offDbClaimLaterScrapedIntoLocalDbDoesNotDuplicateTracker(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        h.registerPlatformJobs("boss"); // 初始本地库为空
+
+        LocalDateTime t1 = LocalDateTime.now().minusMinutes(10);
+        h.setBatch("boss", new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "同步成功", 1, List.of(
+                new FetchedCommItem("boss", "enc-dup:b1", "enc-dup", "东盟智联", "后端开发", "14-18K",
+                        "林女士", "HR", PlatformCommSyncService.COMM_REPLIED, "HR已回复", 1,
+                        "你好方便聊聊吗", true, t1, "10:00", "https://www.zhipin.com/web/geek/chat", "BOSS_FRIEND_LIST")
+        )));
+        h.syncService.syncPlatforms(List.of("boss"));
+        PlatformCommSnapshotDto pending = h.syncService.loadPendingInboxItems().get(0);
+        ApplicationTrackerDto claimed = h.syncService.claimSnapshot(pending.getId());
+        assertEquals("comm:enc-dup:b1", claimed.getJobKey());
+
+        // 随后该岗位被采入本地库，再收到邀面试同步 -> 应沿用原 comm:... 轨并单向推进，绝不新建第二条重复轨
+        BossJobDataEntity scraped = sampleJob(888L, "boss", "enc-dup", "东盟智联", "后端开发", "14-18K");
+        h.registerPlatformJobs("boss", scraped);
+        h.setBatch("boss", new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "同步成功", 1, List.of(
+                new FetchedCommItem("boss", "enc-dup:b1", "enc-dup", "东盟智联", "后端开发", "14-18K",
+                        "林女士", "HR", PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试", 1,
+                        "邀请你参加面试", true, LocalDateTime.now(), "11:00", "https://www.zhipin.com/web/geek/chat", "BOSS_FRIEND_LIST")
+        )));
+        h.syncService.syncPlatforms(List.of("boss"));
+
+        OfferWorkspaceResponse ws = h.offerDecisionService.getOfferWorkspace("ALL");
+        assertEquals(1, ws.getTotalCount(), "同一岗位被采入本地库后不应生成重复跟进轨");
+        assertEquals(ApplicationTrackerService.STAGE_INTERVIEW_SCHEDULED, ws.getItems().get(0).getStage());
+    }
+
+    @Test
+    void claimSnapshotFallsBackToOffDbWhenLocalJobDeleted(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        BossJobDataEntity localJob = sampleJob(501L, "boss", "enc-del", "南宁数科", "数据运营", "10-14K");
+        h.registerPlatformJobs("boss", localJob);
+
+        // 先以仅投递落入待认领收件箱（绑定 matched_source_row_id=501）
+        h.setBatch("boss", new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "同步成功", 0, List.of(
+                new FetchedCommItem("boss", "enc-del:b1", "enc-del", "南宁数科", "数据运营", "10-14K",
+                        "王先生", "HR", PlatformCommSyncService.COMM_APPLIED, "已投递", 0,
+                        "您好已投递", false, LocalDateTime.now(), "09:30", "https://www.zhipin.com/web/geek/chat", "BOSS_FRIEND_LIST")
+        )));
+        h.syncService.syncPlatforms(List.of("boss"));
+        PlatformCommSnapshotDto pending = h.syncService.loadPendingInboxItems().get(0);
+        assertTrue(pending.isMatchedLocalJob());
+
+        // 模拟本地岗位记录被清理后再点击「纳入跟进」
+        h.registerPlatformJobs("boss");
+        ApplicationTrackerDto claimed = h.syncService.claimSnapshot(pending.getId());
+        assertNotNull(claimed.getId());
+        assertEquals("comm:enc-del:b1", claimed.getJobKey());
+        assertEquals(1, h.offerDecisionService.getOfferWorkspace("ALL").getTotalCount());
+    }
+
+    @Test
+    void loginUrlDetectionValidatesHostAndPathNotQueryString() {
+        assertFalse(PlaywrightPlatformCommFetcher.isZhilianLoginOrVerifyUrl("https://i.zhaopin.com/schedule?next=/login"));
+        assertTrue(PlaywrightPlatformCommFetcher.isZhilianLoginOrVerifyUrl("https://passport.zhaopin.com/org/login"));
+        assertFalse(PlaywrightPlatformCommFetcher.isLiepinLoginOrVerifyUrl("https://c.liepin.com/im/?from=passport.liepin.com"));
+        assertTrue(PlaywrightPlatformCommFetcher.isLiepinLoginOrVerifyUrl("https://passport.liepin.com/account/login"));
+        assertTrue(PlaywrightPlatformCommFetcher.isLiepinLoginOrVerifyUrl("https://safe.liepin.com/v/intercept/verifysms"));
+        assertFalse(PlaywrightPlatformCommFetcher.isJob51LoginOrVerifyUrl("https://i.51job.com/userset/my_apply.php?ref=/login"));
+        assertTrue(PlaywrightPlatformCommFetcher.isJob51LoginOrVerifyUrl("https://login.51job.com/login.php"));
+        assertFalse(PlaywrightPlatformCommFetcher.isBossLoginOrVerifyUrl("https://www.zhipin.com/web/geek/chat?next=/web/user/"));
+        assertTrue(PlaywrightPlatformCommFetcher.isBossLoginOrVerifyUrl("https://www.zhipin.com/web/user/?ka=header-login"));
+    }
+
+    @Test
+    void controllerReturns409OnRemovedTrackerAnd503WhenServiceMissing(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        OfferIntelController noCommController = new OfferIntelController(null, h.offerDecisionService, null, h.trackerService);
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, noCommController.getCommSyncStatus().getStatusCode());
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, noCommController.syncPlatformComm(Map.of()).getStatusCode());
+
+        ApplicationTrackerDto tr = h.trackerService.upsertOffDbTracker("boss", "comm:t-1", "演示公司", "演示岗位", ApplicationTrackerService.STAGE_REPLIED);
+        assertTrue(h.trackerService.removeTrackerById(tr.getId()));
+        var resp = noCommController.updateTrackerById(tr.getId(), Map.of("stage", "INTERVIEWING"));
+        assertEquals(HttpStatus.CONFLICT, resp.getStatusCode());
+    }
+
+    @Test
+    void snapshotFeedFiltersByClaimAndPlatformAndRestoresDismissed(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        h.registerPlatformJobs("boss");
+        h.registerPlatformJobs("zhilian");
+
+        LocalDateTime now = LocalDateTime.now();
+        h.setBatch("boss", new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "同步成功", 1, List.of(
+                new FetchedCommItem("boss", "b-1", "jb-1", "青瓷数科", "产品经理", "15-20K",
+                        "林女士", "HR", PlatformCommSyncService.COMM_REPLIED, "HR已回复", 1,
+                        "方便聊聊吗", true, now, "今天 10:00", "https://www.zhipin.com/web/geek/chat", "BOSS_FRIEND_LIST"),
+                new FetchedCommItem("boss", "b-2", "jb-2", "海风科技", "运营", "10-14K",
+                        "陈先生", "HR", PlatformCommSyncService.COMM_APPLIED, "已投递", 0,
+                        "已投递", false, now.minusHours(1), "今天 09:00", "https://www.zhipin.com/web/geek/chat", "BOSS_FRIEND_LIST")
+        )));
+        h.setBatch("zhilian", new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "同步成功", 0, List.of(
+                new FetchedCommItem("zhilian", "z-1", "jz-1", "绿城云", "测试", "9-12K",
+                        null, null, PlatformCommSyncService.COMM_VIEWED, "HR已查看", 0,
+                        "已查看", false, now.minusHours(2), "今天 08:00", "https://i.zhaopin.com/schedule", "ZHILIAN_FEEDBACK")
+        )));
+        h.syncService.syncPlatforms(List.of("boss", "zhilian"));
+
+        var initialFeed = h.syncService.loadSnapshotFeed("ALL", "PENDING");
+        assertEquals(3, initialFeed.items().size());
+        assertEquals(3, initialFeed.statusCounts().get("PENDING"));
+        assertEquals(2, initialFeed.platformCounts().get("boss"));
+        assertEquals(1, initialFeed.platformCounts().get("zhilian"));
+
+        // 认领 b-1 -> 进入 LINKED；忽略 b-2 -> 进入 DISMISSED
+        PlatformCommSnapshotDto b1 = initialFeed.items().stream().filter(i -> "b-1".equals(i.getExternalThreadKey())).findFirst().orElseThrow();
+        PlatformCommSnapshotDto b2 = initialFeed.items().stream().filter(i -> "b-2".equals(i.getExternalThreadKey())).findFirst().orElseThrow();
+        ApplicationTrackerDto claimed = h.syncService.claimSnapshot(b1.getId());
+        assertTrue(h.syncService.dismissSnapshot(b2.getId()));
+
+        assertEquals(1, h.syncService.loadSnapshotFeed("ALL", "LINKED").items().size());
+        assertEquals(1, h.syncService.loadSnapshotFeed("ALL", "DISMISSED").items().size());
+        assertEquals(1, h.syncService.loadSnapshotFeed("zhilian", "PENDING").items().size());
+
+        // 移回待认领：仅允许 DISMISSED -> PENDING，不会误改动已 LINKED 的记录
+        assertFalse(h.syncService.restoreSnapshot(b1.getId()));
+        assertTrue(h.syncService.restoreSnapshot(b2.getId()));
+        assertEquals(2, h.syncService.loadSnapshotFeed("ALL", "PENDING").items().size());
+
+        // 若用户从跟进页移出 b-1，平台动态视图实时核对活跃轨，不再把它标成可跳转的 LINKED
+        assertTrue(h.trackerService.removeTrackerById(claimed.getId()));
+        assertEquals(0, h.syncService.loadSnapshotFeed("ALL", "LINKED").items().size());
+        assertEquals(1, h.syncService.loadSnapshotFeed("ALL", "DISMISSED").items().size());
+    }
+
+    @Test
+    void singleJobDetailParsersUrlGuardAndBossCompositeKeyMatch(@TempDir Path tempDir) {
+        // 1. 域名白名单防 SSRF + Boss 聊天页链接自动升级为真实详情页
+        assertTrue(PlaywrightPlatformCommFetcher.isAllowedDetailUrl("boss", "https://www.zhipin.com/job_detail/abc123.html"));
+        assertFalse(PlaywrightPlatformCommFetcher.isAllowedDetailUrl("boss", "https://evil.example.com/job_detail/abc123.html"));
+        assertFalse(PlaywrightPlatformCommFetcher.isAllowedDetailUrl("boss", "javascript:alert(1)"));
+        assertEquals(
+                "https://www.zhipin.com/job_detail/abc123.html",
+                PlaywrightPlatformCommFetcher.resolveSingleJobDetailUrl("boss", "https://www.zhipin.com/web/geek/chat", "abc123")
+        );
+
+        // 2. Boss 详情 JSON 解析（正常在招 & 已关闭）
+        String okJson = """
+            {
+              "code": 0,
+              "zpData": {
+                "jobInfo": {
+                  "encryptId": "eid-100",
+                  "encryptUserId": "uid-200",
+                  "jobName": "电商运营主管",
+                  "salaryDesc": "10-15K",
+                  "locationName": "南宁",
+                  "areaDistrict": "青秀区",
+                  "experienceName": "3-5年",
+                  "degreeName": "本科",
+                  "postDescription": "负责店铺日常运营与投放优化，双休五险一金",
+                  "showSkills": ["电商运营", "千川投放"],
+                  "jobStatus": 1,
+                  "invalidStatus": 0
+                },
+                "brandComInfo": {"brandName": "永信康", "industryName": "电商", "scaleName": "100-499人"},
+                "bossInfo": {"name": "罗女士", "title": "人事", "activeTimeDesc": "刚刚活跃"}
+              }
+            }
+            """;
+        var parsedOk = PlaywrightPlatformCommFetcher.parseBossJobDetailJson(okJson, "https://www.zhipin.com/job_detail/eid-100.html");
+        assertNotNull(parsedOk);
+        assertEquals(PlatformCommFetcher.STATUS_SUCCESS, parsedOk.status());
+        assertNull(PlaywrightPlatformCommFetcher.parseBossJobDetailJson(okJson, "https://www.zhipin.com/job_detail/another.html"));
+        assertEquals("电商运营主管", parsedOk.jobName());
+        assertEquals("南宁·青秀区", parsedOk.location());
+        assertEquals("电商运营,千川投放", parsedOk.jobLabels());
+
+        String closedJson = """
+            {"code": 0, "zpData": {"jobInfo": {"encryptId": "eid-999", "jobStatus": 0, "invalidStatus": 1}}}
+            """;
+        var parsedClosed = PlaywrightPlatformCommFetcher.parseBossJobDetailJson(closedJson, "https://www.zhipin.com/job_detail/eid-999.html");
+        assertNotNull(parsedClosed);
+        assertEquals(PlatformCommFetcher.STATUS_CLOSED, parsedClosed.status());
+
+        // 3. Boss 本地库包含 encryptId + encryptUserId 复合键时，也能精准命中本地岗
+        TestHarness h = createHarness(tempDir);
+        BossJobDataEntity bossWithUid = sampleJob(701L, "boss", "eid-comp", "青瓷智算", "产品经理", "16-22K");
+        bossWithUid.setEncryptUserId("boss-u701");
+        h.registerPlatformJobs("boss", bossWithUid);
+
+        h.setBatch("boss", new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "同步成功", 1, List.of(
+                new FetchedCommItem("boss", "eid-comp:boss-u701", "eid-comp", "青瓷智算", null, null,
+                        "陈女士", "HR", PlatformCommSyncService.COMM_REPLIED, "HR已回复", 1,
+                        "方便聊聊吗", true, LocalDateTime.now(), "10:00",
+                        "https://www.zhipin.com/job_detail/eid-comp.html", "BOSS_FRIEND_LIST")
+        )));
+        PlatformCommSyncResultDto res = h.syncService.syncPlatforms(List.of("boss"));
+        assertEquals(1, res.getTotalAutoAdvancedCount(), "含 encryptUserId 的 Boss 本地岗应被精准匹配并自动推进");
+    }
+
+    @Test
+    void localBossJobBackfillsItsMissingJd(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        var job = sampleJob(206L, "boss", "origin-job", "同名科技", "产品经理", "15-20K");
+        job.setEncryptUserId("target-hr");
+        h.registerPlatformJobs("boss", job);
+        LocalDateTime now = LocalDateTime.now();
+        ingest(h, comm("boss", "origin-job:target-hr", "origin-job", PlatformCommSyncService.COMM_APPLIED,
+                now, "已沟通"), now);
+        Long snapshotId = h.syncService.loadPendingInboxItems().get(0).getId();
+        h.detailFetcher = () -> detail("origin-job", "target-hr", "https://www.zhipin.com/job_detail/origin-job.html");
+        var result = h.syncService.enrichSnapshotJobDetail(snapshotId);
+        assertEquals(206L, result.sourceRowId());
+        assertTrue(result.fetchedFromPlatform());
+        assertEquals(0, result.rescoredCount());
+        verify(h.bossService).fillMissingJobDescription(206L, "负责调研与产品迭代，推进需求落地");
+        verify(h.bossService, never()).insertBossJob(any());
+    }
+
+    @Test
+    void jdEnrichmentBindsConcurrentlyClaimedTrackAndPreservesHistory(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        h.registerPlatformJobs("zhilian");
+        var importer = mock(ZhilianService.class);
+        when(importer.upsertObservedJob(any(), isNull(), eq(false))).thenAnswer(inv -> {
+            ZhilianJobDataEntity entity = inv.getArgument(0);
+            assertEquals("已投递", entity.getDeliveryStatus());
+            assertNull(entity.getDeliveredAt(), "历史投递没有已知日期");
+            entity.setId(205L);
+            h.registerPlatformJobs("zhilian", ZhilianPlatformJobAdapter.toCanonical(entity).toScoringView());
+            return new ZhilianService.UpsertObservationResult(entity, true, false, null);
+        });
+        ReflectionTestUtils.setField(h.syncService, "zhilianService", importer);
+        var scoring = mock(PreScreenScoringService.class);
+        var profiles = mock(PreferenceProfileService.class);
+        var profile = ScoringModels.PreferenceProfileDto.builder().build();
+        when(profiles.getOrCreateActiveProfile()).thenReturn(profile);
+        when(scoring.rescoreJob("zhilian", 205L, profile)).thenReturn(1);
+        ReflectionTestUtils.setField(h.syncService, "preScreenScoringService", scoring);
+        ReflectionTestUtils.setField(h.syncService, "preferenceProfileService", profiles);
+
+        LocalDateTime now = LocalDateTime.now();
+        ingest(h, comm("zhilian", "CC-MOVE", "CC-MOVE", PlatformCommSyncService.COMM_APPLIED, now, "已投递"), now);
+        Long snapshotId = h.syncService.loadPendingInboxItems().get(0).getId();
+        AtomicReference<Long> claimedId = new AtomicReference<>();
+        // 在远端详情返回前认领。写入阶段必须使用认领后的快照。
+        h.detailFetcher = () -> {
+            var claimed = h.syncService.claimSnapshot(snapshotId);
+            claimedId.set(claimed.getId());
+            h.trackerService.updateTrackerById(claimed.getId(), ApplicationTrackerService.STAGE_OFFER, "二面",
+                    null, "谈薪草稿", "现场笔记");
+            return detail("CC-MOVE", null, "https://www.zhaopin.com/jobdetail/CC-MOVE.htm");
+        };
+
+        var result = h.syncService.enrichSnapshotJobDetail(snapshotId);
+        assertEquals(1, result.rescoredCount());
+        assertEquals("CC-MOVE", result.snapshot().getMatchedJobKey());
+        assertEquals(205L, result.snapshot().getMatchedSourceRowId());
+        var tracker = h.trackerService.joinJobTracker("zhilian", 205L);
+        assertEquals(claimedId.get(), tracker.getId());
+        assertEquals(ApplicationTrackerService.STAGE_OFFER, tracker.getStage());
+        assertEquals("现场笔记", tracker.getUserNotes());
+        assertEquals("谈薪草稿", tracker.getSalaryNotes());
+        assertEquals("二面", tracker.getInterviewRound());
+        var workspace = h.offerDecisionService.getOfferWorkspace("ALL");
+        assertEquals(1, workspace.getTotalCount());
+        assertEquals(205L, workspace.getItems().get(0).getJobId());
+    }
+
+    @Test
+    void detailUrlsRequireExpectedJobAndActualDescription() {
+        assertEquals("https://www.zhaopin.com/jobdetail/CC123.htm",
+                PlaywrightPlatformCommFetcher.resolveSingleJobDetailUrl("zhilian", "https://i.zhaopin.com/interview", "CC123"));
+        assertEquals("https://we.51job.com/pc/jobdetail?jobId=123",
+                PlaywrightPlatformCommFetcher.resolveSingleJobDetailUrl("job51", "/pc/jobdetail?jobId=123", "123"));
+        assertNull(PlaywrightPlatformCommFetcher.resolveSingleJobDetailUrl("job51", "https://i.51job.com/userset/my_apply.php", null));
+        var redirected = PlaywrightPlatformCommFetcher.parseSingleJobDetailDom("zhilian",
+                Map.of("jobName", "另一个岗位", "jobDescription", "与原岗无关的正文"),
+                "https://www.zhaopin.com/jobdetail/CC999.htm", "CC123");
+        assertEquals(PlatformCommFetcher.STATUS_CLOSED, redirected.status());
+        var headerOnly = PlaywrightPlatformCommFetcher.parseSingleJobDetailDom("zhilian",
+                Map.of("jobName", "测试岗位", "jobDescription", "职位描述"),
+                "https://www.zhaopin.com/jobdetail/CC123.htm", "CC123");
+        assertEquals(PlatformCommFetcher.STATUS_ERROR, headerOnly.status());
+    }
+
+    @Test
+    void messageDirectionAndRejectionsCannotTurnIntoInvitations() {
+        String applicant = """
+                {"code":200,"data":{"list":[{"jobNumber":"CC123","lastSenderRole":"CANDIDATE",
+                "lastMsg":"能安排面试吗？","unreadCount":2}]}}
+                """;
+        var talk = PlaywrightPlatformCommFetcher.parseZhilianTalkListJson(applicant).get(0);
+        assertFalse(talk.lastMessageFromHr());
+        assertEquals(PlatformCommSyncService.COMM_APPLIED, talk.commStatus());
+        assertEquals(PlatformCommSyncService.COMM_REJECTED, PlaywrightPlatformCommFetcher.classifyZhilianFeedbackStatus("面试未通过"));
+        assertEquals(PlatformCommSyncService.COMM_REJECTED, PlaywrightPlatformCommFetcher.classifyJob51Status("取消面试", true));
+        var previouslyRead = PlaywrightPlatformCommFetcher.parseJob51ApplyRows(List.of(), List.of(
+                Map.of("href", "/pc/jobdetail?jobId=123", "jobName", "测试岗位", "statusText", "邀面试"))).get(0);
+        assertEquals(0, previouslyRead.unreadCount());
+    }
+
+    @Test
+    void liepinSourcesDedupAndKeepTheLatestMessageFieldsTogether() {
+        LocalDateTime time = LocalDateTime.of(2026, 11, 25, 10, 0);
+        FetchedCommItem api = comm("liepin", "im1:123", "123", PlatformCommSyncService.COMM_REPLIED, time.plusHours(1), "最新回复");
+        FetchedCommItem dom = comm("liepin", "123", "123", PlatformCommSyncService.COMM_INTERVIEW_INVITED, time, "旧邀约");
+        FetchedCommItem other = comm("liepin", "im2:123", "123", PlatformCommSyncService.COMM_REPLIED, time, "另一位招聘者");
+        var merged = PlaywrightPlatformCommFetcher.mergeLiepinSources(List.of(api), List.of(dom, other));
+        assertEquals(2, merged.size());
+        assertEquals("im1:123", merged.get(0).externalThreadKey());
+        assertEquals("最新回复", merged.get(0).lastMessagePreview());
+        assertEquals(api.lastActivityAt(), merged.get(0).lastActivityAt());
+        assertEquals(api.lastActivityLabel(), merged.get(0).lastActivityLabel());
+        assertEquals(PlatformCommSyncService.COMM_INTERVIEW_INVITED, merged.get(0).commStatus(), "进展等级独立于最新聊天内容");
+    }
+
+    @Test
+    void platformVerificationStopsFurtherRequestsAndUnknownDomIsAnError() {
+        Page bossVerification = mock(Page.class);
+        when(bossVerification.url()).thenReturn("https://www.zhipin.com/web/passport/zp/verify.html");
+        assertEquals(PlatformCommFetcher.STATUS_RISK_PAUSED, fetcherOnPage("boss", bossVerification).fetchPlatformComm("boss").status());
+        verify(bossVerification, never()).evaluate(anyString());
+
+        Page unknownApplicationPage = mock(Page.class);
+        when(unknownApplicationPage.url()).thenReturn("https://i.51job.com/userset/my_apply.php");
+        assertEquals(PlatformCommFetcher.STATUS_ERROR, fetcherOnPage("51job", unknownApplicationPage).fetchPlatformComm("job51").status());
+        verify(unknownApplicationPage).navigate(anyString(), any(Page.NavigateOptions.class));
+    }
+
+    @Test
+    void zhilianDispatchesDelayedInterviewAndKeepsReportedZeroUnread() {
+        Page page = mock(Page.class);
+        AtomicReference<Consumer<Response>> listener = new AtomicReference<>();
+        AtomicReference<String> url = new AtomicReference<>();
+        when(page.url()).thenAnswer(inv -> url.get());
+        doAnswer(inv -> { listener.set(inv.getArgument(0)); return null; }).when(page).onResponse(any());
+        when(page.navigate(anyString(), any(Page.NavigateOptions.class))).thenAnswer(inv -> {
+            String target = inv.getArgument(0);
+            url.set(target);
+            if (target.endsWith("/schedule")) {
+                listener.get().accept(response("https://i.zhaopin.com/schedule/feedback", "{\"code\":200,\"data\":[]}"));
+            } else if (target.endsWith("/im")) {
+                listener.get().accept(response("https://i.zhaopin.com/imV2/getTalkList", """
+                        {"code":200,"data":[{"jobNumber":"CC123","unreadCount":3,"lastSenderRole":"HR","lastMsg":"感谢关注"}]}
+                        """));
+                listener.get().accept(response("https://i.zhaopin.com/feedback/notify/countUnread", "{\"code\":200,\"data\":{\"totalCount\":0}}"));
+            }
+            return null;
+        });
+        doAnswer(inv -> {
+            assertTrue(url.get().endsWith("/interview"));
+            listener.get().accept(response("https://i.zhaopin.com/interview/list", """
+                    {"code":200,"data":[{"jobNumber":"CC123","interviewTime":"2026-12-03 14:30"}]}
+                    """));
+            return null;
+        }).when(page).waitForTimeout(250);
+        var result = fetcherOnPage("zhilian", page).fetchPlatformComm("zhilian");
+        assertEquals(PlatformCommFetcher.STATUS_SUCCESS, result.status());
+        assertEquals(0, result.unreadTotal());
+        assertEquals(1, result.items().size());
+        assertEquals(PlatformCommSyncService.COMM_INTERVIEW_INVITED, result.items().get(0).commStatus());
+        verify(page).waitForTimeout(250);
+    }
+
+    private static Response response(String url, String body) {
+        Response response = mock(Response.class);
+        when(response.status()).thenReturn(200);
+        when(response.url()).thenReturn(url);
+        when(response.text()).thenReturn(body);
+        return response;
+    }
+
+    private static PlaywrightPlatformCommFetcher fetcherOnPage(String managerPlatform, Page page) {
+        PlaywrightManager manager = mock(PlaywrightManager.class);
+        when(manager.isLoggedIn(managerPlatform)).thenReturn(true);
+        when(manager.<FetchedCommBatch>callWithReadOnlyTab(eq(managerPlatform), any()))
+                .thenAnswer(inv -> inv.<Function<Page, FetchedCommBatch>>getArgument(1).apply(page));
+        return new PlaywrightPlatformCommFetcher(manager);
+    }
+
+    private static FetchedJobDetail detail(String jobKey, String recruiter, String url) {
+        return new FetchedJobDetail(PlatformCommFetcher.STATUS_SUCCESS, "已拉取", jobKey, recruiter, "产品经理", "同名科技",
+                "15-20K", "南宁", null, null, null, null, null, null, null, null, null,
+                "负责调研与产品迭代，推进需求落地", null, url);
+    }
+
+    private static FetchedCommItem comm(String platform, String threadKey, String jobKey, String status, LocalDateTime time, String text) {
+        return new FetchedCommItem(platform, threadKey, jobKey, "同名科技", "产品经理", "15-20K", null, null,
+                status, PlatformCommSyncService.commStatusLabel(status), 0, text,
+                PlatformCommSyncService.isStrongProgress(status), time, time.toString(), null,
+                "zhilian".equals(platform) ? "ZHILIAN_FEEDBACK" : "FIXTURE");
+    }
+
+    private static void ingest(TestHarness h, FetchedCommItem item, LocalDateTime now) {
+        h.syncService.ingestPlatformBatch(item.platform(),
+                new FetchedCommBatch(item.platform(), PlatformCommFetcher.STATUS_SUCCESS, "成功", 0, List.of(item)), now);
+    }
+
+    // ==================== 测试夹具 ====================
+
+    private static final class TestHarness {
+        final PlatformCommSyncService syncService;
+        final ApplicationTrackerService trackerService;
+        final OfferDecisionService offerDecisionService;
+        final BossService bossService;
+        final Map<String, PlatformJobAdapter> adapters = new LinkedHashMap<>();
+        final Map<String, FetchedCommBatch> stubBatches;
+        final AtomicInteger fetchCalls;
+        Supplier<FetchedJobDetail> detailFetcher = () -> FetchedJobDetail.error("未提供测试详情");
+
+        TestHarness(
+                PlatformCommSyncService syncService,
+                ApplicationTrackerService trackerService,
+                OfferDecisionService offerDecisionService,
+                BossService bossService,
+                Map<String, FetchedCommBatch> stubBatches,
+                AtomicInteger fetchCalls
+        ) {
+            this.syncService = syncService;
+            this.trackerService = trackerService;
+            this.offerDecisionService = offerDecisionService;
+            this.bossService = bossService;
+            this.stubBatches = stubBatches;
+            this.fetchCalls = fetchCalls;
+        }
+
+        void registerPlatformJobs(String platform, BossJobDataEntity... jobs) {
+            String p = ScoringModels.normalizePlatform(platform);
+            PlatformJobAdapter adapter = mock(PlatformJobAdapter.class);
+            when(adapter.platform()).thenReturn(p);
+            List<BossJobDataEntity> list = Arrays.asList(jobs);
+            when(adapter.listAllJobs()).thenReturn(list.stream()
+                    .map(j -> {
+                        CanonicalJob cj = CanonicalJob.fromBossEntity(j);
+                        cj.setPlatform(p);
+                        return cj;
+                    })
+                    .toList());
+            for (BossJobDataEntity j : list) {
+                CanonicalJob cj = CanonicalJob.fromBossEntity(j);
+                cj.setPlatform(p);
+                when(adapter.getJobById(j.getId())).thenReturn(cj);
+            }
+            adapters.put(p, adapter);
+            PlatformJobAdapterRegistry registry = new PlatformJobAdapterRegistry(new ArrayList<>(adapters.values()));
+            trackerService.setAdapterRegistry(registry);
+            syncService.setAdapterRegistry(registry);
+            offerDecisionService.setAdapterRegistry(registry);
+        }
+
+        void setBatch(String platform, FetchedCommBatch batch) {
+            stubBatches.put(ScoringModels.normalizePlatform(platform), batch);
+        }
+    }
+
+    private static TestHarness createHarness(Path tempDir) {
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + tempDir.resolve("comm-sync-test.db").toAbsolutePath().toString().replace('\\', '/'));
+        new ScoringSchemaInitializer(ds).ensureSchema();
+
+        MybatisConfiguration config = new MybatisConfiguration();
+        config.setMapUnderscoreToCamelCase(true);
+        config.setEnvironment(new Environment("comm-test", new SpringManagedTransactionFactory(), ds));
+        config.addMapper(JobApplicationTrackerMapper.class);
+        config.addMapper(JobIntelLogMapper.class);
+        config.addMapper(JobEvaluationMapper.class);
+        config.addMapper(JobEvaluationHistoryMapper.class);
+        config.addMapper(PlatformCommSnapshotMapper.class);
+        config.addMapper(PlatformCommSyncStateMapper.class);
+        SqlSessionTemplate sql = new SqlSessionTemplate(new MybatisSqlSessionFactoryBuilder().build(config));
+
+        JobApplicationTrackerMapper trackerMapper = sql.getMapper(JobApplicationTrackerMapper.class);
+        JobIntelLogMapper intelMapper = sql.getMapper(JobIntelLogMapper.class);
+        JobEvaluationHistoryMapper historyMapper = sql.getMapper(JobEvaluationHistoryMapper.class);
+        JobEvaluationMapper evalMapper = sql.getMapper(JobEvaluationMapper.class);
+        PlatformCommSnapshotMapper snapMapper = sql.getMapper(PlatformCommSnapshotMapper.class);
+        PlatformCommSyncStateMapper stateMapper = sql.getMapper(PlatformCommSyncStateMapper.class);
+
+        ApplicationTrackerService trackerService = new ApplicationTrackerService(trackerMapper, null, evalMapper);
+        JobIntelService intelService = new JobIntelService(intelMapper, historyMapper, evalMapper, null);
+
+        Map<String, FetchedCommBatch> batches = new HashMap<>();
+        AtomicInteger calls = new AtomicInteger(0);
+        BossService bossService = mock(BossService.class);
+        PlatformCommSyncService syncService = new PlatformCommSyncService(
+                snapMapper, stateMapper, trackerService, bossService);
+        syncService.setCooldownSecondsForTest(0);
+        var tx = new DataSourceTransactionManager(ds);
+        ReflectionTestUtils.setField(trackerService, "transactionManager", tx);
+        ReflectionTestUtils.setField(syncService, "transactionManager", tx);
+        OfferDecisionService offerDecisionService = new OfferDecisionService(
+                intelService, trackerMapper, evalMapper, null);
+        offerDecisionService.setPlatformCommSyncService(syncService);
+        TestHarness h = new TestHarness(syncService, trackerService, offerDecisionService, bossService, batches, calls);
+        PlatformCommFetcher stubFetcher = new PlatformCommFetcher() {
+            @Override
+            public boolean isPlatformLoggedIn(String platform) {
+                return batches.containsKey(ScoringModels.normalizePlatform(platform));
+            }
+
+            @Override
+            public boolean hasPlatformSavedSession(String platform) {
+                return isPlatformLoggedIn(platform);
+            }
+
+            @Override
+            public FetchedCommBatch fetchPlatformComm(String platform) {
+                calls.incrementAndGet();
+                String p = ScoringModels.normalizePlatform(platform);
+                return batches.getOrDefault(p, FetchedCommBatch.skippedNotLoggedIn(p, "未登录"));
+            }
+
+            @Override
+            public FetchedJobDetail fetchSingleJobDetail(String platform, String jobUrl, String externalJobKey) {
+                return h.detailFetcher.get();
+            }
+        };
+        syncService.setCommFetcher(stubFetcher);
+        return h;
+    }
+
+    private static BossJobDataEntity sampleJob(long id, String platform, String encryptId, String company, String title, String salary) {
+        BossJobDataEntity j = new BossJobDataEntity();
+        j.setId(id);
+        j.setEncryptId(encryptId);
+        j.setCompanyName(company);
+        j.setJobName(title);
+        j.setSalary(salary);
+        j.setLocation("南宁·青秀");
+        j.setObservationStatus(BossService.OBS_ACTIVE);
+        j.setDeliveryStatus("已投递");
+        j.setFirstSeenAt(LocalDateTime.now().minusDays(2));
+        return j;
+    }
+}

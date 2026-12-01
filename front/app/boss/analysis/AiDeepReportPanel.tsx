@@ -340,7 +340,7 @@ export default function AiDeepReportPanel({
   refreshKey: number
   deliveringId: number | null
   onStartAnalysis: (job: BossJob, forceRefreshCompany?: boolean) => void
-  onDeliverWithGreeting: (job: BossJob, customGreeting: string) => void
+  onDeliverWithGreeting?: (job: BossJob, customGreeting: string) => void
   onReportNotice?: (notice: { success: boolean; text: string }) => void
   onTrackerChanged?: (jobId: number, next: ApplicationTracker | null) => void
   onCompanyNotesChanged?: (jobId: number, notes: SavedCompanyNotes) => void
@@ -851,26 +851,28 @@ export default function AiDeepReportPanel({
                   placeholder={isChatPlatform ? "编辑要发给 HR 的个性化开场白..." : "AI 生成的沟通/自我介绍话术，可按需编辑后复制使用..."}
                   className="w-full rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-3 py-2 text-xs leading-6 text-foreground focus:outline-none focus:ring-2 focus:ring-teal-500/40 resize-y"
                 />
-                <div className="flex justify-end">
-                  <Button
-                    type="button"
-                    size="sm"
-                    disabled={deliveringId != null || isDelivered || isClosed || (isChatPlatform && !draftGreeting.trim())}
-                    onClick={() => onDeliverWithGreeting(job, isChatPlatform ? draftGreeting.trim() : "")}
-                    className="h-8 px-3.5 text-xs bg-gradient-to-r from-[#00BEBD] to-teal-600 hover:opacity-95 text-white shrink-0"
-                  >
-                    <Send className="mr-1.5 h-3.5 w-3.5" />
-                    {deliveringId === job.id
-                      ? `${pDesc.deliverActionLabel}中...`
-                      : isDelivered
-                      ? `✓ ${isChatPlatform ? "已打招呼" : pDesc.deliverDoneLabel}`
-                      : isChatPlatform
-                      ? "用此开场白打招呼"
-                      : pDesc.supportsSingleDeliver
-                      ? `一键${pDesc.deliverActionLabel}`
-                      : pDesc.externalLinkFallbackLabel}
-                  </Button>
-                </div>
+                {onDeliverWithGreeting && (
+                  <div className="flex justify-end">
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={deliveringId != null || isDelivered || isClosed || (isChatPlatform && !draftGreeting.trim())}
+                      onClick={() => onDeliverWithGreeting(job, isChatPlatform ? draftGreeting.trim() : "")}
+                      className="h-8 px-3.5 text-xs bg-gradient-to-r from-[#00BEBD] to-teal-600 hover:opacity-95 text-white shrink-0"
+                    >
+                      <Send className="mr-1.5 h-3.5 w-3.5" />
+                      {deliveringId === job.id
+                        ? `${pDesc.deliverActionLabel}中...`
+                        : isDelivered
+                        ? `✓ ${isChatPlatform ? "已打招呼" : pDesc.deliverDoneLabel}`
+                        : isChatPlatform
+                        ? "用此开场白打招呼"
+                        : pDesc.supportsSingleDeliver
+                        ? `一键${pDesc.deliverActionLabel}`
+                        : pDesc.externalLinkFallbackLabel}
+                    </Button>
+                  </div>
+                )}
               </div>
             )
           })()}

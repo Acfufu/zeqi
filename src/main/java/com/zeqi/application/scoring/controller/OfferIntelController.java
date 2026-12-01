@@ -1,24 +1,32 @@
 package com.zeqi.application.scoring.controller;
 
+import com.zeqi.application.controller.SystemLifecycleController;
 import com.zeqi.application.scoring.dto.M3DecisionModels.*;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.service.ApplicationTrackerService;
 import com.zeqi.application.scoring.service.JobAnalysisQueueService;
 import com.zeqi.application.scoring.service.JobIntelService;
 import com.zeqi.application.scoring.service.OfferDecisionService;
-import lombok.RequiredArgsConstructor;
+import com.zeqi.application.scoring.service.PlatformCommSyncService;
+import com.zeqi.application.util.UserFriendlyErrorTranslator;
+import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.CacheControl;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
+import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.servlet.HandlerMapping;
 
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * M3（T-10 / T-11）：一手情报回填增量重评、谈薪议价参考卡与「面试与 Offer」决策工作台 REST API。
@@ -26,13 +34,49 @@ import java.util.Map;
 @Slf4j
 @RestController
 @RequestMapping("/api/scoring")
-@RequiredArgsConstructor
 public class OfferIntelController {
 
     private final JobIntelService jobIntelService;
     private final OfferDecisionService offerDecisionService;
     private final JobAnalysisQueueService analysisQueueService;
     private final ApplicationTrackerService applicationTrackerService;
+    private final PlatformCommSyncService platformCommSyncService;
+
+    @Autowired
+    public OfferIntelController(
+            JobIntelService jobIntelService,
+            OfferDecisionService offerDecisionService,
+            JobAnalysisQueueService analysisQueueService,
+            ApplicationTrackerService applicationTrackerService,
+            @Autowired(required = false) PlatformCommSyncService platformCommSyncService
+    ) {
+        this.jobIntelService = jobIntelService;
+        this.offerDecisionService = offerDecisionService;
+        this.analysisQueueService = analysisQueueService;
+        this.applicationTrackerService = applicationTrackerService;
+        this.platformCommSyncService = platformCommSyncService;
+    }
+
+    public OfferIntelController(
+            JobIntelService jobIntelService,
+            OfferDecisionService offerDecisionService,
+            JobAnalysisQueueService analysisQueueService,
+            ApplicationTrackerService applicationTrackerService
+    ) {
+        this(jobIntelService, offerDecisionService, analysisQueueService, applicationTrackerService, null);
+    }
+
+    @ModelAttribute
+    void requireLocalOfferRequest(HttpServletRequest request) {
+        Object pattern = request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE);
+        if (pattern == null || !pattern.toString().startsWith("/api/scoring/offers/")) return;
+        String host = request.getServerName();
+        boolean localHost = "localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host)
+                || "::1".equals(host) || "[::1]".equals(host);
+        if (!localHost || !SystemLifecycleController.isLoopbackAddress(request.getRemoteAddr())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "面试与 Offer 工作台仅支持本机访问");
+        }
+    }
 
     // ==================== T-10：一手情报与增量重评 ====================
 
@@ -324,6 +368,239 @@ public class OfferIntelController {
         } catch (Exception e) {
             log.error("多 Offer 横向对比失败", e);
             return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "生成横向对比失败"));
+        }
+    }
+
+    // ==================== T-16：跨平台只读沟通与投递进展同步 ====================
+
+    @GetMapping("/offers/comm/status")
+    public ResponseEntity<Map<String, Object>> getCommSyncStatus() {
+        if (platformCommSyncService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("success", false, "message", "跨平台沟通同步服务未就绪"));
+        }
+        try {
+            List<PlatformCommSyncStateDto> states = platformCommSyncService.loadSyncStates();
+            List<PlatformCommSnapshotDto> pending = platformCommSyncService.loadPendingInboxItems();
+            int unread = states.stream().mapToInt(PlatformCommSyncStateDto::getUnreadTotal).sum();
+            return ResponseEntity.ok(Map.of(
+                    "success", true,
+                    "syncRunning", platformCommSyncService.isSyncRunning(),
+                    "platformStates", states,
+                    "pendingItems", pending,
+                    "totalUnreadCount", unread
+            ));
+        } catch (Exception e) {
+            log.error("读取跨平台沟通同步状态失败", e);
+            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "读取同步状态失败"));
+        }
+    }
+
+    @GetMapping("/offers/comm/snapshots")
+    public ResponseEntity<Map<String, Object>> listCommSnapshots(
+            @RequestParam(required = false, defaultValue = "ALL") String platform,
+            @RequestParam(required = false, defaultValue = "PENDING") String claimStatus
+    ) {
+        if (platformCommSyncService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("success", false, "message", "跨平台沟通同步服务未就绪"));
+        }
+        try {
+            List<PlatformCommSyncStateDto> states = platformCommSyncService.loadSyncStates();
+            PlatformCommSyncService.SnapshotFeedResult feed = platformCommSyncService.loadSnapshotFeed(platform, claimStatus);
+            int unread = states.stream().mapToInt(PlatformCommSyncStateDto::getUnreadTotal).sum();
+            return ResponseEntity.ok(Map.of(
+                    "success", true,
+                    "syncRunning", platformCommSyncService.isSyncRunning(),
+                    "platformStates", states,
+                    "items", feed.items(),
+                    "statusCounts", feed.statusCounts(),
+                    "platformCounts", feed.platformCounts(),
+                    "totalUnreadCount", unread
+            ));
+        } catch (Exception e) {
+            log.error("加载平台动态列表失败: platform={}, claimStatus={}", platform, claimStatus, e);
+            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "加载平台动态失败"));
+        }
+    }
+
+    @PostMapping("/offers/comm/sync")
+    public ResponseEntity<Map<String, Object>> syncPlatformComm(
+            @RequestBody(required = false) Map<String, Object> body
+    ) {
+        if (platformCommSyncService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("success", false, "message", "跨平台沟通同步服务未就绪"));
+        }
+        try {
+            List<String> platforms = null;
+            if (body != null) {
+                Object rawPlats = body.get("platforms");
+                if (rawPlats instanceof List<?> list) {
+                    platforms = list.stream().filter(Objects::nonNull).map(String::valueOf).toList();
+                }
+            }
+            PlatformCommSyncResultDto result = platformCommSyncService.syncPlatforms(platforms);
+            OfferWorkspaceResponse workspace = offerDecisionService != null
+                    ? offerDecisionService.getOfferWorkspace("ALL") : null;
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("success", true);
+            resp.put("result", result);
+            if (workspace != null) resp.put("workspace", workspace);
+            resp.put("message", result.getSummaryMessage());
+            return ResponseEntity.ok(resp);
+        } catch (PlatformCommSyncService.SyncInProgressException e) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("success", false, "message", e.getMessage()));
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        } catch (Exception e) {
+            log.error("同步跨平台沟通进展失败", e);
+            return ResponseEntity.internalServerError().body(Map.of(
+                    "success", false,
+                    "message", UserFriendlyErrorTranslator.translate(e, "同步平台进展失败")
+            ));
+        }
+    }
+
+    @PostMapping("/offers/comm/snapshots/{snapshotId}/claim")
+    public ResponseEntity<Map<String, Object>> claimCommSnapshot(@PathVariable Long snapshotId) {
+        if (platformCommSyncService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("success", false, "message", "跨平台沟通同步服务未就绪"));
+        }
+        try {
+            var tracker = platformCommSyncService.claimSnapshot(snapshotId);
+            return ResponseEntity.ok(Map.of(
+                    "success", true,
+                    "tracker", tracker,
+                    "message", "已纳入「面试与 Offer」跟进列表"
+            ));
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        } catch (Exception e) {
+            log.error("认领平台沟通动态失败: snapshotId={}", snapshotId, e);
+            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "纳入跟进失败"));
+        }
+    }
+
+    @PostMapping("/offers/comm/snapshots/{snapshotId}/dismiss")
+    public ResponseEntity<Map<String, Object>> dismissCommSnapshot(@PathVariable Long snapshotId) {
+        if (platformCommSyncService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("success", false, "message", "跨平台沟通同步服务未就绪"));
+        }
+        try {
+            boolean ok = platformCommSyncService.dismissSnapshot(snapshotId);
+            return ResponseEntity.ok(Map.of(
+                    "success", true,
+                    "dismissed", ok,
+                    "message", ok ? "已忽略该条待认领动态" : "记录不存在或已处理"
+            ));
+        } catch (Exception e) {
+            log.error("忽略平台沟通动态失败: snapshotId={}", snapshotId, e);
+            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "忽略操作失败"));
+        }
+    }
+
+    @PostMapping("/offers/comm/snapshots/{snapshotId}/restore")
+    public ResponseEntity<Map<String, Object>> restoreCommSnapshot(@PathVariable Long snapshotId) {
+        if (platformCommSyncService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("success", false, "message", "跨平台沟通同步服务未就绪"));
+        }
+        try {
+            boolean ok = platformCommSyncService.restoreSnapshot(snapshotId);
+            return ResponseEntity.ok(Map.of(
+                    "success", ok,
+                    "restored", ok,
+                    "message", ok ? "已移回待认领列表" : "记录不存在或无需恢复"
+            ));
+        } catch (Exception e) {
+            log.error("恢复平台沟通动态失败: snapshotId={}", snapshotId, e);
+            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "移回待认领失败"));
+        }
+    }
+
+    @PostMapping("/offers/comm/snapshots/{snapshotId}/fetch-jd")
+    public ResponseEntity<Map<String, Object>> fetchCommSnapshotJd(@PathVariable Long snapshotId) {
+        if (platformCommSyncService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("success", false, "message", "跨平台沟通同步服务未就绪"));
+        }
+        try {
+            PlatformCommSyncService.EnrichedSnapshotResult res = platformCommSyncService.enrichSnapshotJobDetail(snapshotId);
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("success", true);
+            body.put("snapshot", res.snapshot());
+            body.put("sourceRowId", res.sourceRowId());
+            if (res.item() != null) body.put("item", res.item());
+            body.put("fetchedFromPlatform", res.fetchedFromPlatform());
+            body.put("rescoredCount", res.rescoredCount());
+            body.put("message", res.fetchedFromPlatform()
+                    ? (res.rescoredCount() > 0 ? "已补齐原岗 JD 并更新本地规则评分" : "已补齐原岗 JD，规则评分暂未更新")
+                    : "已从本地库加载该岗位完整 JD");
+            return ResponseEntity.ok(body);
+        } catch (PlatformCommSyncService.SyncInProgressException e) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("success", false, "message", e.getMessage()));
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        } catch (Exception e) {
+            log.error("按需拉取平台动态原岗 JD 失败: snapshotId={}", snapshotId, e);
+            return ResponseEntity.internalServerError().body(Map.of(
+                    "success", false,
+                    "message", UserFriendlyErrorTranslator.translate(e, "拉取原岗 JD 失败")
+            ));
+        }
+    }
+
+    @PutMapping("/offers/trackers/{trackerId}")
+    public ResponseEntity<Map<String, Object>> updateTrackerById(
+            @PathVariable Long trackerId,
+            @RequestBody(required = false) Map<String, String> body
+    ) {
+        if (applicationTrackerService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("success", false, "message", "投后追踪服务未就绪"));
+        }
+        try {
+            String stage = body != null ? body.get("stage") : null;
+            String interviewRound = body != null ? body.get("interviewRound") : null;
+            String nextActionAt = body != null ? body.get("nextActionAt") : null;
+            String salaryNotes = body != null ? body.get("salaryNotes") : null;
+            String userNotes = body != null ? body.get("userNotes") : null;
+            var dto = applicationTrackerService.updateTrackerById(
+                    trackerId, stage, interviewRound, nextActionAt, salaryNotes, userNotes);
+            return ResponseEntity.ok(Map.of(
+                    "success", true,
+                    "tracker", dto,
+                    "message", "已更新跟进状态为「" + dto.getStageLabel() + "」"
+            ));
+        } catch (ApplicationTrackerService.RemovedTrackerException e) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("success", false, "message", e.getMessage()));
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        } catch (Exception e) {
+            log.error("按 ID 更新跟进记录失败: trackerId={}", trackerId, e);
+            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "更新跟进状态失败"));
+        }
+    }
+
+    @DeleteMapping("/offers/trackers/{trackerId}")
+    public ResponseEntity<Map<String, Object>> removeTrackerById(@PathVariable Long trackerId) {
+        if (applicationTrackerService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("success", false, "message", "投后追踪服务未就绪"));
+        }
+        try {
+            boolean removed = applicationTrackerService.removeTrackerById(trackerId);
+            return ResponseEntity.ok(Map.of(
+                    "success", true,
+                    "removed", removed,
+                    "message", removed ? "已移出「面试与 Offer」跟进列表" : "记录不存在或已移出"
+            ));
+        } catch (Exception e) {
+            log.error("按 ID 移出跟进记录失败: trackerId={}", trackerId, e);
+            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "移出跟进失败"));
         }
     }
 }

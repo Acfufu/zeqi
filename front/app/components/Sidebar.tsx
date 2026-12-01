@@ -360,12 +360,12 @@ export default function Sidebar({
 
   const healthMeta =
     health === 'up'
-      ? { dot: 'bg-emerald-500', label: '运行正常' }
+      ? { dot: 'bg-emerald-500', label: '正常' }
       : health === 'degraded'
-      ? { dot: 'bg-amber-500', label: '服务降级' }
+      ? { dot: 'bg-amber-500', label: '降级' }
       : health === 'down'
-      ? { dot: 'bg-rose-500', label: '服务异常' }
-      : { dot: 'bg-slate-400', label: '连接中' }
+      ? { dot: 'bg-rose-500', label: '异常' }
+      : { dot: 'bg-slate-400', label: '连线' }
 
   const isHomeActive = pathname === '/'
   const isMarketActive = pathname === '/market' || pathname.startsWith('/market/')
@@ -755,7 +755,7 @@ export default function Sidebar({
                   </span>
                 ) : (
                   <div className="flex items-center gap-1.5 min-w-0">
-                    <span className="truncate text-[11.5px] font-medium text-slate-600 dark:text-slate-300">
+                    <span className="whitespace-nowrap text-[11.5px] font-medium text-slate-600 dark:text-slate-300">
                       {healthMeta.label}
                     </span>
                     <span

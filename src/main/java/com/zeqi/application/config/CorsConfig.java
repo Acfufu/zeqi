@@ -44,6 +44,13 @@ public class CorsConfig {
             update.setAllowedHeaders(List.of("Content-Type", "X-ZeQi-Request"));
         }
         source.registerCorsConfiguration("/api/system/update/**", update);
+
+        CorsConfiguration offers = new CorsConfiguration(config);
+        offers.setAllowedOriginPatterns(List.of(
+                "http://localhost:[*]", "http://127.0.0.1:[*]", "http://[::1]:[*]",
+                "https://localhost:[*]", "https://127.0.0.1:[*]", "https://[::1]:[*]"));
+        offers.setAllowedOrigins(List.of("tauri://localhost", "https://tauri.localhost"));
+        source.registerCorsConfiguration("/api/scoring/offers/**", offers);
         source.registerCorsConfiguration("/**", config);
 
         return new CorsFilter(source);

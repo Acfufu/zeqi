@@ -633,16 +633,16 @@ export default function EnvConfig() {
         celadonArt="bamboo"
         icon={<BiCog className="text-2xl" />}
         title="设置"
-        infoTip="全局控制中心：集中管理大模型引擎、AI 参谋与打招呼策略、跨平台黑名单、地图服务及外观隐私（消息推送已独立至左侧「消息推送」）。"
+        infoTip="全局控制中心：集中管理大模型引擎、AI 参谋与打招呼策略、跨平台黑名单、地图服务及外观隐私。大模型 API、打招呼模板与地图 Key 需点右侧「保存全部配置」保存，黑名单与外观即改即存。"
         actions={
           <Tooltip content="保存「大模型与联网」「AI 打招呼模板」与「地图与外部服务」中的表单修改（黑名单、AI 入池策略与外观切换即改即存）">
             <Button
               onClick={() => void handleSave()}
               disabled={loading || saving || !hasChanges || needsKeyConfirmation}
               size="sm"
-              className="rounded-full bg-gradient-to-r from-blue-500 to-indigo-500 hover:from-blue-600 hover:to-indigo-600 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105"
+              className="h-9 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground px-4 text-xs font-medium shadow-sm transition-colors"
             >
-              <BiSave className="mr-1" /> {saving ? '保存中...' : '保存全部配置'}
+              <BiSave className="mr-1.5 text-sm" /> {saving ? '保存中...' : '保存全部配置'}
             </Button>
           </Tooltip>
         }
@@ -757,11 +757,13 @@ export default function EnvConfig() {
           </button>
         </div>
 
-        <InfoTip
-          maxWidth={360}
-          label="保存与安全脱敏说明"
-          content="大模型 API、打招呼模板、企微与高德 Key 修改后点右上角「保存全部配置」持久化（测试按钮直接使用当前输入框内容验证）；黑名单、AI 入池策略与外观隐私切换均为即改即存。所有密钥仅保存在本地 SQLite，简历敏感信息（手机号/座机/邮箱/身份证）发往大模型前会自动脱敏。"
-        />
+        <span className="hidden lg:inline-flex">
+          <InfoTip
+            maxWidth={360}
+            label="保存与安全脱敏说明"
+            content="大模型 API、打招呼模板与高德 Key 修改后点右上角「保存全部配置」持久化（测试按钮直接使用当前输入框内容验证）；黑名单、AI 入池策略与外观隐私切换均为即改即存。所有密钥仅保存在本地 SQLite，简历敏感信息（手机号/座机/邮箱/身份证）发往大模型前会自动脱敏。"
+          />
+        </span>
       </div>
 
       {loading && (
@@ -788,19 +790,19 @@ export default function EnvConfig() {
           {/* 1. 大模型 API 与推理配置 */}
           <Card className="overflow-visible animate-in fade-in slide-in-from-bottom-4 duration-300">
             <CardHeader>
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                <CardTitle className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
+                <CardTitle className="flex flex-wrap items-center gap-2 min-w-0">
                   <BiCodeAlt className="text-primary shrink-0" />
                   <span>大模型 API 与推理配置</span>
-                  <span className="rounded-full bg-violet-500/10 text-violet-700 dark:text-violet-300 px-2 py-0.5 text-xs font-normal">
-                    驱动 AI 打招呼 &amp; P3 深度评估
+                  <span className="rounded-full bg-primary/10 text-primary px-2 py-0.5 text-xs font-normal">
+                    驱动 AI 打招呼与深度评估
                   </span>
                   <InfoTip
                     maxWidth={340}
                     content="兼容 OpenAI Chat / Responses、DeepSeek、通义千问、OneAPI / NewAPI 与 Ollama 等标准接口。"
                   />
                 </CardTitle>
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
                   <Button
                     type="button"
                     variant="outline"
@@ -1056,7 +1058,7 @@ export default function EnvConfig() {
                   </span>
                   <InfoTip
                     maxWidth={340}
-                    content="控制 Boss 自动投递或列表直接点「打招呼」时是否实时调 AI 生成招呼语（P3 岗位深度报告里的定制开场白始终可用，不受此开关影响）。"
+                    content="控制 Boss 自动投递或列表直接点「打招呼」时是否实时调 AI 生成招呼语（岗位 AI 深度报告里的定制开场白始终可用，不受此开关影响）。"
                   />
                 </CardTitle>
                 <div className="flex shrink-0 items-center gap-2.5">
@@ -1088,7 +1090,7 @@ export default function EnvConfig() {
                   id="introduce"
                   value={aiGreetingConfig.introduce}
                   onChange={(e) => setAiGreetingConfig({ ...aiGreetingConfig, introduce: e.target.value })}
-                  placeholder="请输入您的核心技术栈、代表项目与求职优势（外发给 AI 前会自动剥离手机号/邮箱/身份证）..."
+                  placeholder="请输入您的核心技能、代表经历与求职优势（外发给 AI 前会自动剥离手机号/邮箱/身份证）..."
                   className="min-h-[120px] resize-y text-sm privacy-mask-strong"
                 />
                 <p className="text-[11px] text-muted-foreground">试跑与自动打招呼优先读取选用简历的摘要。保存后，这段介绍会在缺少摘要时使用。</p>
@@ -1131,14 +1133,14 @@ export default function EnvConfig() {
                       content="直接使用上方当前（含未保存）个人介绍、提示词与模型配置模拟真实投递拼装，确认满意后再开启自动打招呼。"
                     />
                   </div>
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
                     <Select
                       aria-label="选择用于试跑的岗位样本"
                       value={selectedSampleJobId}
                       onChange={(e) => setSelectedSampleJobId(e.target.value)}
-                      className="w-56 text-xs"
+                      className="w-full sm:w-56 text-xs"
                     >
-                      <option value="">内置示例岗位（高级AI应用开发工程师）</option>
+                      <option value="">内置通用示例岗位（资深产品/运营）</option>
                       {sampleJobs.map((j) => (
                         <option key={j.id} value={String(j.id)}>
                           {(j.companyName || '未知公司') + ' · ' + (j.jobName || '岗位') + (j.salary ? ` (${j.salary})` : '')}
@@ -1160,7 +1162,7 @@ export default function EnvConfig() {
                       size="sm"
                       disabled={previewingGreeting || dryRunningGreeting || !llmConfigured}
                       onClick={() => handlePreviewGreeting(true)}
-                      className="min-w-[126px] justify-center text-xs bg-gradient-to-r from-violet-600 to-indigo-600 hover:opacity-95 text-white"
+                      className="min-w-[126px] justify-center text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
                     >
                       {dryRunningGreeting ? 'AI 生成中...' : 'AI 试跑生成效果'}
                     </Button>
@@ -1249,18 +1251,6 @@ export default function EnvConfig() {
       {/* ==================== Tab 4：地图与外部服务 ==================== */}
       {activeTab === 'services' && (
         <div className="min-w-0 space-y-5">
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/25 bg-sky-50/70 dark:bg-sky-950/20 px-4 py-2.5 text-xs">
-            <span className="text-sky-900 dark:text-sky-200">
-              个人多通道消息推送（邮箱 / Bark / PushPlus / Server酱 / 企微 / 飞书 / 钉钉 / 每日简报）已独立至左侧导航 <strong>「消息推送」</strong>。
-            </span>
-            <Link
-              href="/notifications"
-              className="font-semibold text-sky-700 dark:text-sky-300 hover:underline shrink-0"
-            >
-              前往消息推送 →
-            </Link>
-          </div>
-
           <fieldset disabled={loading || saving || !savedEnv} className="min-w-0 space-y-5">
           {/* 高德地图 Web 服务 Key（可选） */}
           <Card className="animate-in fade-in slide-in-from-bottom-5 duration-300">

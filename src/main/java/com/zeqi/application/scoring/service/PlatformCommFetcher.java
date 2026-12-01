@@ -1,0 +1,117 @@
+package com.zeqi.application.scoring.service;
+
+import java.time.LocalDateTime;
+import java.util.List;
+
+/**
+ * 跨平台只读沟通与投递进展拉取器契约（T-16）。
+ * <p>
+ * 严格约束：
+ * 1. 纯只读拉取列表/反馈接口或列表 DOM，严禁发送消息、严禁点击具体聊天窗口导致未读红点被误消；
+ * 2. 未登录或触发安全验证时返回对应状态，不抛异常阻塞其他平台。
+ */
+public interface PlatformCommFetcher {
+
+    String STATUS_SUCCESS = "SUCCESS";
+    String STATUS_CLOSED = "CLOSED";
+    String STATUS_NOT_LOGGED_IN = "SKIPPED_NOT_LOGGED_IN";
+    String STATUS_RISK_PAUSED = "RISK_PAUSED";
+    String STATUS_ERROR = "ERROR";
+
+    /**
+     * 按需单岗只读补抓返回的标准化岗位详情（用于将库外打招呼岗位原地拉取 JD 并入库初筛）。
+     */
+    record FetchedJobDetail(
+            String status,
+            String message,
+            String externalJobKey,
+            String encryptUserId,
+            String jobName,
+            String companyName,
+            String salary,
+            String location,
+            String experience,
+            String degree,
+            String industry,
+            String companyScale,
+            String financingStage,
+            String companyAddress,
+            String hrName,
+            String hrPosition,
+            String hrActiveStatus,
+            String jobDescription,
+            String jobLabels,
+            String jobUrl
+    ) {
+        public static FetchedJobDetail closed(String message) {
+            return new FetchedJobDetail(STATUS_CLOSED, message, null, null, null, null, null, null, null, null,
+                    null, null, null, null, null, null, null, null, null, null);
+        }
+
+        public static FetchedJobDetail notLoggedIn(String message) {
+            return new FetchedJobDetail(STATUS_NOT_LOGGED_IN, message, null, null, null, null, null, null, null, null,
+                    null, null, null, null, null, null, null, null, null, null);
+        }
+
+        public static FetchedJobDetail error(String message) {
+            return new FetchedJobDetail(STATUS_ERROR, message, null, null, null, null, null, null, null, null,
+                    null, null, null, null, null, null, null, null, null, null);
+        }
+    }
+
+    /**
+     * 规范化的单条平台沟通/投递进展条目。
+     */
+    record FetchedCommItem(
+            String platform,
+            String externalThreadKey,
+            String externalJobKey,
+            String companyName,
+            String jobName,
+            String salaryText,
+            String hrName,
+            String hrTitle,
+            String commStatus,
+            String commStatusLabel,
+            int unreadCount,
+            String lastMessagePreview,
+            boolean lastMessageFromHr,
+            LocalDateTime lastActivityAt,
+            String lastActivityLabel,
+            String externalUrl,
+            String rawSource
+    ) {}
+
+    /**
+     * 单平台拉取批次结果。
+     */
+    record FetchedCommBatch(
+            String platform,
+            String status,
+            String message,
+            int unreadTotal,
+            List<FetchedCommItem> items
+    ) {
+        public static FetchedCommBatch skippedNotLoggedIn(String platform, String message) {
+            return new FetchedCommBatch(platform, STATUS_NOT_LOGGED_IN, message, 0, List.of());
+        }
+
+        public static FetchedCommBatch riskPaused(String platform, String message) {
+            return new FetchedCommBatch(platform, STATUS_RISK_PAUSED, message, 0, List.of());
+        }
+
+        public static FetchedCommBatch error(String platform, String message) {
+            return new FetchedCommBatch(platform, STATUS_ERROR, message, 0, List.of());
+        }
+    }
+
+    boolean isPlatformLoggedIn(String platform);
+
+    boolean hasPlatformSavedSession(String platform);
+
+    FetchedCommBatch fetchPlatformComm(String platform);
+
+    default FetchedJobDetail fetchSingleJobDetail(String platform, String jobUrl, String externalJobKey) {
+        return FetchedJobDetail.error("当前环境暂不支持按需拉取原岗详情");
+    }
+}

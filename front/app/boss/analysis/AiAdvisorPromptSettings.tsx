@@ -47,7 +47,7 @@ const STYLE_OPTIONS: Array<{
     key: "STRICT",
     title: "严格把关型",
     badge: "默认推荐",
-    desc: "宁缺毋滥，严打伪 AI 岗、宽薪资带赌提成与一人顶全队，拉大 S/A/B/C/D 分差。",
+    desc: "宁缺毋滥，严打挂羊头卖狗肉、宽薪资带赌提成与一人顶全队，拉大 S/A/B/C/D 分差。",
   },
   {
     key: "BALANCED",
@@ -334,7 +334,7 @@ function PromptSettingsBody({
           value={stage2Custom}
           onChange={(e) => setStage2Custom(e.target.value)}
           rows={compact ? 4 : 5}
-          placeholder="留空即使用内置面试教练策略。例如可补充：「重点追问高并发架构设计与大模型成本优化，STAR 腹稿尽量简练口语化」..."
+          placeholder="留空即使用内置面试教练策略。例如可补充：「重点追问核心业绩复盘与跨部门协作细节，STAR 腹稿尽量简练口语化」..."
           className="text-xs leading-5 resize-y"
         />
       </div>

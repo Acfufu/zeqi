@@ -1351,17 +1351,17 @@ const AnalysisContent = memo(function AnalysisContent({
       {/* 第一层：全页共享单行主搜索栏 + 可折叠高级筛选 */}
       <div className="rounded-2xl border border-[#d7e0ec] dark:border-white/[0.11] bg-white dark:bg-[#171d29] px-3.5 py-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.06),0_4px_12px_rgba(15,23,42,0.03)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)] space-y-2.5">
         <div
-          className="flex flex-wrap items-center gap-2"
+          className="flex flex-wrap items-center gap-1.5"
           onKeyDown={(e) => {
             if (e.key === "Enter") applyCurrentFilters()
           }}
         >
-          <div className="relative flex-1 min-w-[180px]">
+          <div className="relative flex-1 min-w-[140px]">
             <BiSearch className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground text-base" />
             <Input
               value={keyword}
               onChange={(e) => updateFilters({ keyword: e.target.value })}
-              placeholder="搜岗位 / 公司 / 技能 / 行业 / HR（回车筛选）"
+              placeholder="搜岗位 / 公司 / 技能 / HR（回车）"
               className="h-9 pl-8 pr-7 text-sm bg-white/90 dark:bg-blacksection/60"
             />
             {keyword && (
@@ -1379,12 +1379,12 @@ const AnalysisContent = memo(function AnalysisContent({
             )}
           </div>
 
-          <div className="relative w-36 sm:w-44 shrink-0">
+          <div className="relative w-32 2xl:w-40 shrink-0">
             <BiMap className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground text-sm" />
             <Input
               value={location}
               onChange={(e) => updateFilters({ location: e.target.value })}
-              placeholder="城市/商圈 如青秀区"
+              placeholder="城市/商圈"
               className="h-9 pl-7 text-sm bg-white/90 dark:bg-blacksection/60"
             />
           </div>
@@ -1401,7 +1401,7 @@ const AnalysisContent = memo(function AnalysisContent({
                   key={opt.value}
                   type="button"
                   onClick={() => setWindowDays(opt.value)}
-                  className={`h-7 rounded-md px-2.5 text-xs font-medium transition-colors ${
+                  className={`h-7 rounded-md px-2 text-xs font-medium transition-colors ${
                     windowDays === opt.value
                       ? "bg-blue-600 text-white shadow-sm"
                       : "text-muted-foreground hover:text-foreground"
@@ -1416,14 +1416,14 @@ const AnalysisContent = memo(function AnalysisContent({
           <Input value={industry} aria-label="行业" placeholder="行业（精确匹配）"
             onChange={(e) => updateFilters({ industry: e.target.value })}
             onKeyDown={(e) => { if (e.key === "Enter") applyCurrentFilters() }}
-            className="h-9 w-36 shrink-0 text-xs"
+            className="h-9 w-28 2xl:w-36 shrink-0 text-xs"
           />
           <Button
             type="button"
             size="sm"
             variant="outline"
             onClick={() => setShowAdvancedFilters((v) => !v)}
-            className={`h-9 px-3 text-xs shrink-0 ${
+            className={`h-9 px-2.5 text-xs shrink-0 ${
               showAdvancedFilters || advancedFilterCount > 0
                 ? "border-blue-500/60 bg-blue-500/10 text-blue-700 dark:text-blue-300"
                 : ""
@@ -1444,7 +1444,7 @@ const AnalysisContent = memo(function AnalysisContent({
             size="sm"
             onClick={() => applyCurrentFilters()}
             disabled={loadingList}
-            className="h-9 px-3.5 text-xs shrink-0"
+            className="h-9 px-3 text-xs shrink-0"
           >
             筛选
           </Button>
@@ -1761,7 +1761,7 @@ const AnalysisContent = memo(function AnalysisContent({
       {/* 岗位推荐清单（偏好维度高亮表格 + 右侧滑出 JD 核对抽屉 + AI 深度分析入口） */}
       {showJobs && (
         <Card className="overflow-hidden">
-          <CardHeader className="pb-3 space-y-3">
+          <CardHeader className="px-4 sm:px-5 pb-3 space-y-3">
             {/* 标题行 + 轻量工具按钮 */}
             <div className="flex flex-wrap items-center justify-between gap-2.5">
               <div className="flex flex-wrap items-center gap-2.5">
@@ -2279,12 +2279,15 @@ const AnalysisContent = memo(function AnalysisContent({
 
           </CardHeader>
 
-          <CardContent className="pt-0">
+          <CardContent className="px-4 sm:px-5 pt-0">
+            {(() => {
+              const hasExtraCols = Object.values(extraCols).some(Boolean)
+              return (
             <div className="overflow-x-auto rounded-xl border border-slate-200/90 dark:border-white/15 bg-white dark:bg-blacksection">
-              <table className="w-full border-collapse text-left">
+              <table className={`w-full border-collapse text-left ${hasExtraCols ? "table-auto" : "min-w-[896px] table-fixed"}`}>
                 <thead>
                   <tr className="bg-slate-50/95 dark:bg-white/5 border-b border-slate-200 dark:border-white/15 divide-x divide-slate-200/60 dark:divide-white/10 text-xs font-semibold text-slate-600 dark:text-slate-300">
-                    <th className="sticky left-0 z-20 w-10 min-w-[40px] bg-slate-50 dark:bg-neutral-900 px-3 py-3 text-center align-middle">
+                    <th className="sticky left-0 z-20 w-9 min-w-[36px] bg-slate-50 dark:bg-neutral-900 px-2 py-3 text-center align-middle">
                       <input
                         type="checkbox"
                         checked={allOnPageSelected}
@@ -2293,22 +2296,22 @@ const AnalysisContent = memo(function AnalysisContent({
                         className="h-3.5 w-3.5 align-middle accent-blue-600 cursor-pointer"
                       />
                     </th>
-                    <th className="sticky left-10 z-20 w-[108px] min-w-[108px] bg-slate-50 dark:bg-neutral-900 px-3 py-3 text-center align-middle whitespace-nowrap shadow-[6px_0_12px_-6px_rgba(15,23,42,0.10)]">
-                      匹配分 / 等级
+                    <th className="sticky left-9 z-20 w-[92px] min-w-[92px] bg-slate-50 dark:bg-neutral-900 px-1.5 py-3 text-center align-middle whitespace-nowrap shadow-[6px_0_12px_-6px_rgba(15,23,42,0.10)]">
+                      匹配 / 等级
                     </th>
-                    <th className="min-w-[235px] max-w-[300px] px-3.5 py-3 text-center align-middle whitespace-nowrap">岗位 & 关键标签</th>
-                    <th className="w-[96px] min-w-[96px] px-3.5 py-3 text-center align-middle whitespace-nowrap">薪资</th>
-                    <th className="min-w-[175px] max-w-[220px] px-3.5 py-3 text-center align-middle whitespace-nowrap">公司 & 背景</th>
-                    <th className="w-[106px] min-w-[106px] px-3 py-3 text-center align-middle whitespace-nowrap">地点 / 商圈</th>
-                    <th className="w-[152px] min-w-[152px] px-3.5 py-3 text-center align-middle whitespace-nowrap">新鲜度 & HR活跃</th>
-                    <th className="w-[96px] min-w-[96px] px-3 py-3 text-center align-middle whitespace-nowrap">状态 / 跟进</th>
+                    <th className={`${hasExtraCols ? "min-w-[164px] max-w-[280px]" : ""} px-2.5 py-3 text-center align-middle whitespace-nowrap`}>岗位 & 关键标签</th>
+                    <th className="w-[78px] min-w-[78px] px-2 py-3 text-center align-middle whitespace-nowrap">薪资</th>
+                    <th className={`${hasExtraCols ? "min-w-[128px] max-w-[220px]" : "w-[144px] 2xl:w-[196px]"} px-2.5 py-3 text-center align-middle whitespace-nowrap`}>公司 & 背景</th>
+                    <th className="w-[78px] min-w-[78px] px-1.5 py-3 text-center align-middle whitespace-nowrap">地点 / 商圈</th>
+                    <th className="w-[116px] min-w-[116px] px-2 py-3 text-center align-middle whitespace-nowrap">新鲜度 / HR</th>
+                    <th className="w-[72px] min-w-[72px] px-1.5 py-3 text-center align-middle whitespace-nowrap">状态 / 跟进</th>
                     {extraCols.expDegree && <th className="w-[108px] min-w-[108px] px-3 py-3 text-center align-middle whitespace-nowrap">经验 / 学历</th>}
                     {extraCols.industry && <th className="w-[120px] min-w-[120px] max-w-[140px] px-3.5 py-3 text-center align-middle whitespace-nowrap">行业</th>}
                     {extraCols.hrDetail && <th className="w-[128px] min-w-[128px] max-w-[144px] px-3.5 py-3 text-center align-middle whitespace-nowrap">HR / 职位</th>}
                     {extraCols.recruitmentStatus && <th className="w-[92px] min-w-[92px] px-3 py-3 text-center align-middle whitespace-nowrap">招聘状态</th>}
                     {extraCols.firstSeen && <th className="w-[104px] min-w-[104px] px-3 py-3 text-center align-middle whitespace-nowrap">首次发现</th>}
                     {extraCols.address && <th className="w-[220px] min-w-[220px] max-w-[240px] px-3.5 py-3 text-center align-middle whitespace-nowrap">办公地址</th>}
-                    <th className="sticky right-0 z-20 w-[148px] min-w-[148px] bg-slate-50 dark:bg-neutral-900 px-3 py-3 text-center align-middle whitespace-nowrap shadow-[-6px_0_12px_-6px_rgba(15,23,42,0.12)]">
+                    <th className="sticky right-0 z-20 w-[140px] min-w-[140px] bg-slate-50 dark:bg-neutral-900 px-1.5 py-3 text-center align-middle whitespace-nowrap shadow-[-6px_0_12px_-6px_rgba(15,23,42,0.12)]">
                       操作
                     </th>
                   </tr>
@@ -2408,7 +2411,7 @@ const AnalysisContent = memo(function AnalysisContent({
                         >
                           {/* 1. 多选（左侧固定） */}
                           <td
-                            className={`sticky left-0 z-10 w-10 min-w-[40px] px-3 py-3 text-center align-middle transition-colors ${
+                            className={`sticky left-0 z-10 w-9 min-w-[36px] px-2 py-3 text-center align-middle transition-colors ${
                               isActiveDrawerRow
                                 ? "bg-blue-50 dark:bg-blue-950"
                                 : isSelected
@@ -2428,7 +2431,7 @@ const AnalysisContent = memo(function AnalysisContent({
 
                           {/* 2. 匹配分 / 等级（左侧固定，横滚看额外列时始终可见） */}
                           <td
-                            className={`sticky left-10 z-10 w-[108px] min-w-[108px] px-3 py-3 align-middle shadow-[6px_0_12px_-6px_rgba(15,23,42,0.10)] transition-colors ${
+                            className={`sticky left-9 z-10 w-[92px] min-w-[92px] px-1.5 py-3 align-middle shadow-[6px_0_12px_-6px_rgba(15,23,42,0.10)] transition-colors ${
                               isActiveDrawerRow
                                 ? "bg-blue-50 dark:bg-blue-950"
                                 : isSelected
@@ -2471,14 +2474,14 @@ const AnalysisContent = memo(function AnalysisContent({
                               }
                             >
                               <div className="rounded-lg p-1 -m-1 hover:bg-blue-500/10 transition-colors">
-                                <div className="flex items-center gap-1.5">
+                                <div className="flex items-center gap-1">
                                   <span className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[11px] font-bold ${gradeStyle}`}>
                                     {grade}
                                   </span>
-                                  <span className="font-bold tabular-nums text-sm text-foreground">
+                                  <span className="font-bold tabular-nums text-[13px] text-foreground">
                                     {pre?.totalScore != null ? pre.totalScore.toFixed(1) : "-"}
                                   </span>
-                                  <span className="text-[10.5px] text-muted-foreground tabular-nums">
+                                  <span className="text-[10px] text-muted-foreground tabular-nums">
                                     {pre?.scoredCount ?? 0}/{pre?.totalDimensionCount ?? 10}
                                   </span>
                                 </div>
@@ -2512,7 +2515,7 @@ const AnalysisContent = memo(function AnalysisContent({
                           </td>
 
                           {/* 3. 岗位 & 关键标签 */}
-                          <td className="min-w-[235px] max-w-[300px] px-3.5 py-3 align-middle">
+                          <td className="min-w-[164px] max-w-[280px] px-2.5 py-3 align-middle">
                             <div className="flex items-center gap-1 min-w-0">
                               <Tooltip
                                 content={
@@ -2632,7 +2635,7 @@ const AnalysisContent = memo(function AnalysisContent({
                           </td>
 
                           {/* 4. 薪资 */}
-                          <td className="w-[96px] min-w-[96px] px-3.5 py-3 align-middle whitespace-nowrap">
+                          <td className="w-[78px] min-w-[78px] px-2 py-3 align-middle whitespace-nowrap">
                             <Tooltip content={salaryMeta.tooltip || undefined}>
                               <div
                                 className={`text-sm font-bold tabular-nums inline-flex items-center gap-0.5 ${
@@ -2657,7 +2660,7 @@ const AnalysisContent = memo(function AnalysisContent({
                           </td>
 
                           {/* 5. 公司 & 背景 */}
-                          <td className="min-w-[175px] max-w-[220px] px-3.5 py-3 align-middle">
+                          <td className="min-w-[128px] max-w-[220px] px-2.5 py-3 align-middle">
                             <Tooltip
                               asBlock
                               content={
@@ -2696,7 +2699,7 @@ const AnalysisContent = memo(function AnalysisContent({
                           </td>
 
                           {/* 6. 地点 / 商圈（同城默认仅展示行政区/商圈，跨城或异地时自动展示城市名） */}
-                          <td className="w-[106px] min-w-[106px] px-3 py-3 align-middle text-center whitespace-nowrap">
+                          <td className="w-[78px] min-w-[78px] px-1.5 py-3 align-middle text-center whitespace-nowrap">
                             <Tooltip
                               content={
                                 locationMeta.tooltip || it.companyAddress ? (
@@ -2719,13 +2722,13 @@ const AnalysisContent = memo(function AnalysisContent({
                                   return (
                                     <>
                                       {locationMeta.isHigh ? (
-                                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 text-xs font-medium max-w-[100px]">
+                                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 px-1.5 py-0.5 text-xs font-medium max-w-[72px]">
                                           <Star className="h-3 w-3 fill-emerald-500 text-emerald-500 shrink-0" />
                                           <span className="truncate">{districtDisplay}</span>
                                         </span>
                                       ) : (
                                         <div
-                                          className={`text-xs font-medium truncate max-w-[96px] mx-auto ${
+                                          className={`text-xs font-medium truncate max-w-[72px] mx-auto ${
                                             isCrossCity && !showCitySub
                                               ? "text-amber-600 dark:text-amber-400"
                                               : "text-foreground"
@@ -2736,7 +2739,7 @@ const AnalysisContent = memo(function AnalysisContent({
                                       )}
                                       {showCitySub && (
                                         <div
-                                          className={`mt-0.5 text-[10.5px] truncate max-w-[96px] mx-auto ${
+                                          className={`mt-0.5 text-[10.5px] truncate max-w-[72px] mx-auto ${
                                             isCrossCity ? "text-amber-600 dark:text-amber-400 font-medium" : "text-muted-foreground"
                                           }`}
                                         >
@@ -2751,7 +2754,7 @@ const AnalysisContent = memo(function AnalysisContent({
                           </td>
 
                           {/* 7. 新鲜度 & HR 活跃（直接体现第 10 维 job_freshness 评分、阶段与复扫异动） */}
-                          <td className="w-[152px] min-w-[152px] px-3.5 py-3 align-middle whitespace-nowrap">
+                          <td className="w-[116px] min-w-[116px] px-2 py-3 align-middle whitespace-nowrap">
                             {(() => {
                               const fScore = freshnessMeta.score
                               const isSpecialObs =
@@ -2855,7 +2858,7 @@ const AnalysisContent = memo(function AnalysisContent({
                                     </Tooltip>
                                     {!extraCols.hrDetail && isDecisionMakerHr && it.hrPosition && (
                                       <Tooltip content={`业务决策人直招：${[it.hrName, it.hrPosition].filter(Boolean).join(" · ")}`}>
-                                        <span className="rounded-md bg-violet-500/12 text-violet-700 dark:text-violet-300 px-1.5 py-0.5 text-[10px] font-medium truncate max-w-[110px]">
+                                        <span className="rounded-md bg-violet-500/12 text-violet-700 dark:text-violet-300 px-1.5 py-0.5 text-[10px] font-medium truncate max-w-[100px]">
                                           直招·{it.hrPosition}
                                         </span>
                                       </Tooltip>
@@ -2907,7 +2910,7 @@ const AnalysisContent = memo(function AnalysisContent({
                           </td>
 
                           {/* 8. 投递状态 & 投后跟进阶段 */}
-                          <td className="w-[96px] min-w-[96px] px-2.5 py-3 align-middle text-center whitespace-nowrap">
+                          <td className="w-[72px] min-w-[72px] px-1.5 py-3 align-middle text-center whitespace-nowrap">
                             {it.tracker ? (
                               <Tooltip
                                 content={
@@ -2940,7 +2943,7 @@ const AnalysisContent = memo(function AnalysisContent({
                                     {it.tracker.stageLabel || trackerStageMeta(it.tracker.stage).label}
                                   </span>
                                   {(it.tracker.interviewRound || it.tracker.nextActionAt) && (
-                                    <span className="max-w-[88px] truncate text-[10px] text-muted-foreground tabular-nums">
+                                    <span className="max-w-[68px] truncate text-[10px] text-muted-foreground tabular-nums">
                                       {it.tracker.interviewRound || it.tracker.nextActionAt}
                                     </span>
                                   )}
@@ -3010,7 +3013,7 @@ const AnalysisContent = memo(function AnalysisContent({
 
                           {/* 9. 固定右侧操作列（与表头居中对齐，永不裁切） */}
                           <td
-                            className={`sticky right-0 z-10 px-3 py-3 align-middle text-center whitespace-nowrap shadow-[-6px_0_12px_-6px_rgba(15,23,42,0.12)] transition-colors ${
+                            className={`sticky right-0 z-10 w-[140px] min-w-[140px] px-1.5 py-3 align-middle text-center whitespace-nowrap shadow-[-6px_0_12px_-6px_rgba(15,23,42,0.12)] transition-colors ${
                               isActiveDrawerRow
                                 ? "bg-blue-50 dark:bg-blue-950"
                                 : isSelected
@@ -3026,7 +3029,7 @@ const AnalysisContent = memo(function AnalysisContent({
                                 variant={isDelivered ? "outline" : "default"}
                                 disabled={isDelivered || isClosed || deliveringId !== null}
                                 onClick={() => handleDeliverSingle(it)}
-                                className={`h-7 px-2.5 text-xs ${
+                                className={`h-7 px-2 text-xs ${
                                   isDelivered
                                     ? "text-emerald-700 border-emerald-500/40"
                                     : "bg-gradient-to-r from-[#00BEBD] to-sky-600 hover:opacity-95 text-white border-0"
@@ -3102,6 +3105,8 @@ const AnalysisContent = memo(function AnalysisContent({
                 </tbody>
               </table>
             </div>
+              )
+            })()}
 
             {/* 分页条 */}
             <div className="mt-4 flex flex-wrap items-center gap-3">

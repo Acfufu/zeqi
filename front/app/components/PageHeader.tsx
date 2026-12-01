@@ -70,7 +70,7 @@ export default function PageHeader({
             <span className={`${iconClass} text-2xl`}>{icon}</span>
           </motion.div>
         )}
-        <div className="relative z-10 flex-1 min-w-0">
+        <div className="relative z-10 flex-1 min-w-[220px]">
           <div className="flex flex-wrap items-center gap-2">
             <h1 className={`${compact ? "text-xl" : "text-2xl"} font-bold tracking-tight text-slate-900 dark:text-slate-100`}>
               {title}
@@ -85,7 +85,7 @@ export default function PageHeader({
           )}
         </div>
         {actions && (
-          <div className="relative z-10 ml-auto flex items-center gap-2">
+          <div className="relative z-10 ml-auto flex flex-wrap items-center gap-2 max-w-full">
             {actions}
           </div>
         )}

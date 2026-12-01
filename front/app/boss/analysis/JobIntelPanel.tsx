@@ -267,6 +267,8 @@ export default function JobIntelPanel({
   jobId,
   trackId,
   refreshKey = 0,
+  prefillDraft,
+  onPrefillApplied,
   onIntelChanged,
   onReevalQueued,
 }: {
@@ -274,6 +276,8 @@ export default function JobIntelPanel({
   jobId: number
   trackId?: number | null
   refreshKey?: number
+  prefillDraft?: { seq: number; sourceType?: string; content: string } | null
+  onPrefillApplied?: (seq: number) => void
   onIntelChanged?: () => void
   onReevalQueued?: (message: string) => void
 }) {
@@ -291,7 +295,7 @@ export default function JobIntelPanel({
   const [content, setContent] = useState("")
   const [qaDrafts, setQaDrafts] = useState<Record<string, IntelQaAnswer>>({})
   const [showFacts, setShowFacts] = useState(false)
-  const [showGuided, setShowGuided] = useState(true)
+  const [showGuided, setShowGuided] = useState(false)
   const [showHistory, setShowHistory] = useState(false)
 
   // 结构化事实草稿
@@ -317,6 +321,23 @@ export default function JobIntelPanel({
   const reqSeqRef = useRef(0)
   const activeTrackRef = useRef(trackId)
   const initialBundleLoaded = useRef(false)
+  const appliedPrefillSeqRef = useRef<number>(0)
+
+  useEffect(() => {
+    if (!prefillDraft || prefillDraft.seq === appliedPrefillSeqRef.current) return
+    appliedPrefillSeqRef.current = prefillDraft.seq
+    setComposerOpen(true)
+    if (prefillDraft.sourceType) {
+      setSourceType(prefillDraft.sourceType)
+    }
+    setContent((prev) => {
+      const next = prefillDraft.content.trim()
+      if (!next) return prev
+      if (!prev.trim()) return next
+      return prev.includes(next) ? prev : `${prev.trim()}\n${next}`
+    })
+    onPrefillApplied?.(prefillDraft.seq)
+  }, [prefillDraft, onPrefillApplied])
   const imageSessionRef = useRef<DraftImageSession>({ active: false, images: [], busy: false })
   const savingSessionRef = useRef<DraftImageSession | null>(null)
   const imagesToRecognize = draftImages.slice(0, MAX_RECOGNIZED_IMAGES)
@@ -472,7 +493,7 @@ export default function JobIntelPanel({
       setBundle(next)
       if (!initialBundleLoaded.current) {
         initialBundleLoaded.current = true
-        setComposerOpen(next.logs.length === 0)
+        if (appliedPrefillSeqRef.current === 0) setComposerOpen(next.logs.length === 0)
       }
     } catch {
       if (seq === reqSeqRef.current) setError("加载一手情报失败，请检查后端连接")
@@ -872,15 +893,21 @@ export default function JobIntelPanel({
             {/* B. 降噪引导式反问核查（紧凑两列，可全留空，支持一键复制发给 HR） */}
             {guidedQuestions.length > 0 && (
               <div className="space-y-2 pt-0.5">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <button
                     type="button"
                     onClick={() => setShowGuided((v) => !v)}
-                    className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-foreground/90 hover:text-foreground"
+                    className="inline-flex flex-wrap items-center gap-1.5 text-[11.5px] font-medium text-foreground/90 hover:text-foreground text-left"
                   >
-                    <ChevronDown className={`h-3 w-3 text-muted-foreground transition-transform ${showGuided ? "" : "-rotate-90"}`} />
-                    <span>{guidedQuestions[0].fromAi ? "AI 反问核查参考" : "新手必问参考"}</span>
-                    <span className="text-[10.5px] font-normal text-muted-foreground">选填 · 问到哪条记哪条</span>
+                    <ChevronDown className={`h-3 w-3 shrink-0 text-muted-foreground transition-transform ${showGuided ? "" : "-rotate-90"}`} />
+                    <span>
+                      {guidedQuestions[0].fromAi ? "AI 反问核查参考" : "新手必问参考"}（{guidedQuestions.length}）
+                    </span>
+                    <span className="text-[10.5px] font-normal text-muted-foreground">
+                      {showGuided
+                        ? "选填 · 问到哪条记哪条"
+                        : Array.from(new Set(guidedQuestions.map((q) => q.category).filter(Boolean))).slice(0, 4).join(" / ")}
+                    </span>
                   </button>
                   <button
                     type="button"

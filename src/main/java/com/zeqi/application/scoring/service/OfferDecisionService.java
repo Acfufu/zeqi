@@ -81,6 +81,9 @@ public class OfferDecisionService {
     @Autowired(required = false)
     private PlatformTransactionManager transactionManager;
 
+    @Autowired(required = false)
+    private PlatformCommSyncService platformCommSyncService;
+
     private volatile AiDeepAnalysisService.LlmCaller llmCallerOverride;
 
     @Autowired
@@ -98,6 +101,10 @@ public class OfferDecisionService {
 
     public void setAdapterRegistry(PlatformJobAdapterRegistry adapterRegistry) {
         this.adapterRegistry = adapterRegistry;
+    }
+
+    public void setPlatformCommSyncService(PlatformCommSyncService platformCommSyncService) {
+        this.platformCommSyncService = platformCommSyncService;
     }
 
     public void setLlmCallerForTesting(AiDeepAnalysisService.LlmCaller caller) {
@@ -173,11 +180,22 @@ public class OfferDecisionService {
             allCompKeys.add(ck);
         }
 
+        Map<String, PlatformCommSnapshotDto> commByCompKey = platformCommSyncService != null
+                ? platformCommSyncService.loadLatestCommByCompositeKey() : Collections.emptyMap();
+        List<PlatformCommSyncStateDto> commSyncStates = platformCommSyncService != null
+                ? platformCommSyncService.loadSyncStates() : Collections.emptyList();
+        List<PlatformCommSnapshotDto> pendingCommItems = platformCommSyncService != null
+                ? platformCommSyncService.loadPendingInboxItems() : Collections.emptyList();
+        int totalUnreadComm = commSyncStates.stream().mapToInt(PlatformCommSyncStateDto::getUnreadTotal).sum();
+
         if (allCompKeys.isEmpty()) {
             return OfferWorkspaceResponse.builder()
                     .stageCounts(stageCounts)
                     .items(Collections.emptyList())
                     .aiConfigured(isAiConfigured())
+                    .totalUnreadCommCount(totalUnreadComm)
+                    .commSyncStates(commSyncStates)
+                    .pendingCommItems(pendingCommItems)
                     .build();
         }
 
@@ -207,6 +225,7 @@ public class OfferDecisionService {
             JobApplicationTrackerEntity tr = trackerByCompKey.get(ck);
             BossJobDataEntity job = jobsByCompKey.get(ck);
             List<JobIntelLogDto> logs = intelByCompKey.getOrDefault(ck, Collections.emptyList());
+            PlatformCommSnapshotDto latestComm = commByCompKey.get(ck);
             if (job == null && tr == null) continue;
 
             String stage = tr != null ? ApplicationTrackerService.normalizeStage(tr.getStage()) : null;
@@ -239,7 +258,9 @@ public class OfferDecisionService {
                     .sourceRowId(job != null ? job.getId() : tr.getSourceRowId())
                     .companyName(job != null ? job.getCompanyName() : tr.getCompanyName())
                     .jobName(job != null ? job.getJobName() : tr.getJobName())
-                    .salary(job != null ? job.getSalary() : null)
+                    .salary(job != null && isNonBlank(job.getSalary())
+                            ? job.getSalary()
+                            : (latestComm != null && isNonBlank(latestComm.getSalaryText()) ? latestComm.getSalaryText() : null))
                     .stage(stage)
                     .stageLabel(ApplicationTrackerService.stageLabel(stage))
                     .interviewRound(tr.getInterviewRound())
@@ -260,7 +281,9 @@ public class OfferDecisionService {
                     .companyName(job != null ? job.getCompanyName() : (tr != null ? tr.getCompanyName() : ""))
                     .jobName(job != null ? job.getJobName() : (tr != null ? tr.getJobName() : ""))
                     .location(job != null ? job.getLocation() : "")
-                    .listedSalary(job != null ? job.getSalary() : "")
+                    .listedSalary(job != null && isNonBlank(job.getSalary())
+                            ? job.getSalary()
+                            : (latestComm != null && isNonBlank(latestComm.getSalaryText()) ? latestComm.getSalaryText() : ""))
                     .stage(stage)
                     .stageLabel(stage != null ? ApplicationTrackerService.stageLabel(stage) : "已有情报（未入轨）")
                     .interviewRound(tr != null ? tr.getInterviewRound() : null)
@@ -281,13 +304,18 @@ public class OfferDecisionService {
                     .compensationSource(comp.source())
                     .workScheduleLabel(comp.workScheduleLabel())
                     .updatedAt(updatedAt)
+                    .externalUrl(latestComm != null && isNonBlank(latestComm.getExternalUrl())
+                            ? latestComm.getExternalUrl()
+                            : (job != null ? job.getJobUrl() : null))
                     .tracker(trackerDto)
+                    .latestComm(latestComm)
                     .build());
         }
 
-        // 按重要程度排序：Offer > 面试中/已约面 > 已沟通 > 已有情报 > 已投递 > 已结束
+        // 按重要程度排序：Offer > 面试中/已约面 > 已沟通 > 已有情报 > 已投递 > 已结束（同阶段未读平台动态优先）
         allItems.sort(Comparator
                 .comparingInt((OfferWorkspaceItemDto d) -> workspaceStageOrder(d.getStage(), d.getIntelCount()))
+                .thenComparingInt(d -> d.getLatestComm() != null && d.getLatestComm().getUnreadCount() > 0 ? 0 : 1)
                 .thenComparing(d -> d.getTotalScore() != null ? -d.getTotalScore() : 0.0)
                 .thenComparing(d -> d.getUpdatedAt() != null ? d.getUpdatedAt() : "", Comparator.reverseOrder()));
 
@@ -303,6 +331,9 @@ public class OfferDecisionService {
                 .stageCounts(stageCounts)
                 .items(filtered)
                 .aiConfigured(isAiConfigured())
+                .totalUnreadCommCount(totalUnreadComm)
+                .commSyncStates(commSyncStates)
+                .pendingCommItems(pendingCommItems)
                 .build();
     }
 

@@ -59,6 +59,7 @@ public class ScoringSchemaInitializer {
             backfillLegacyTrackMembership(stmt);
             ensureNotificationTables(conn, stmt);
             ensureM3IntelAndHistoryTables(stmt);
+            ensurePlatformCommTables(stmt);
         } catch (SQLException e) {
             throw new IllegalStateException("初始化评分与观测数据库表失败", e);
         }
@@ -1111,5 +1112,57 @@ public class ScoringSchemaInitializer {
                 )
                 """);
         stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_job_eval_hist_key ON job_evaluation_history (platform, job_key, track_id, revision_no DESC)");
+    }
+
+    /**
+     * T-16：初始化跨平台只读沟通与投递进展快照表（platform_comm_snapshot）与平台同步状态表（platform_comm_sync_state）。
+     * 全程仅存本地、绝不自动外发大模型；BuildCleanTemplateDb 白名单机制会自动清零这两张个人业务表。
+     */
+    private void ensurePlatformCommTables(Statement stmt) throws SQLException {
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS platform_comm_snapshot (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    platform TEXT NOT NULL,
+                    external_thread_key TEXT NOT NULL,
+                    external_job_key TEXT,
+                    matched_job_key TEXT,
+                    matched_source_row_id INTEGER,
+                    company_name TEXT,
+                    job_name TEXT,
+                    salary_text TEXT,
+                    hr_name TEXT,
+                    hr_title TEXT,
+                    comm_status TEXT NOT NULL DEFAULT 'APPLIED',
+                    comm_status_label TEXT,
+                    unread_count INTEGER NOT NULL DEFAULT 0,
+                    last_message_preview TEXT,
+                    last_message_from_hr INTEGER NOT NULL DEFAULT 0,
+                    last_activity_at TEXT,
+                    last_activity_label TEXT,
+                    external_url TEXT,
+                    claim_status TEXT NOT NULL DEFAULT 'PENDING',
+                    raw_source TEXT,
+                    last_synced_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """);
+        stmt.executeUpdate("CREATE UNIQUE INDEX IF NOT EXISTS uk_platform_comm_thread ON platform_comm_snapshot (platform, external_thread_key)");
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_platform_comm_match ON platform_comm_snapshot (platform, matched_job_key, last_synced_at DESC)");
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_platform_comm_claim ON platform_comm_snapshot (claim_status, updated_at DESC)");
+
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS platform_comm_sync_state (
+                    platform TEXT PRIMARY KEY,
+                    last_synced_at TEXT,
+                    last_status TEXT,
+                    last_message TEXT,
+                    fetched_count INTEGER NOT NULL DEFAULT 0,
+                    unread_total INTEGER NOT NULL DEFAULT 0,
+                    auto_advanced_count INTEGER NOT NULL DEFAULT 0,
+                    pending_inbox_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                )
+                """);
     }
 }

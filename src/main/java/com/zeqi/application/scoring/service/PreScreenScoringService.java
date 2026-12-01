@@ -476,6 +476,27 @@ public class PreScreenScoringService {
         });
     }
 
+    /** 详情补齐后仅重评目标岗位，并保留各求职方向的偏好与版本。 */
+    public int rescoreJob(String platform, long rowId, PreferenceProfileDto activeProfile) {
+        String p = ScoringModels.normalizePlatform(platform);
+        if (jobTrackService == null) return rescoreJobForTrack(p, rowId, activeProfile, resolveDefaultTrackId());
+        int updated = 0;
+        for (var track : jobTrackService.listTrackEntities()) {
+            updated += rescoreJobForTrack(p, rowId, jobTrackService.getProfileForTrack(track.getId()), track.getId());
+        }
+        return updated;
+    }
+
+    private int rescoreJobForTrack(String platform, long rowId, PreferenceProfileDto profile, long trackId) {
+        if (profile == null) return 0;
+        return runInWriteLockTransaction(() -> {
+            if (!isCurrentProfile(profile)) return 0;
+            List<BossJobDataEntity> jobs = loadTrackScoringViews(platform, profile, trackId);
+            List<BossJobDataEntity> target = jobs.stream().filter(job -> Objects.equals(job.getId(), rowId)).toList();
+            return executePlatformRescoreBatch(platform, jobs, target, profile, trackId);
+        });
+    }
+
     private static boolean hasIncompatibleSnapshots(
             List<BossJobDataEntity> jobs, Map<String, JobEvaluationEntity> existing, PreferenceProfileDto profile) {
         for (BossJobDataEntity job : jobs) {
