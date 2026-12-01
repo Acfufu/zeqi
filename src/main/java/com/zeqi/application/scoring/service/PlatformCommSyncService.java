@@ -1202,7 +1202,8 @@ public class PlatformCommSyncService {
         if (ScoringModels.PLATFORM_LIEPIN.equals(p) && !key.isEmpty() && (url.isEmpty() || url.contains("/im"))) {
             return "https://www.liepin.com/job/" + key + ".shtml";
         }
-        if (ScoringModels.PLATFORM_ZHILIAN.equals(p) && !key.isEmpty() && (url.isEmpty() || url.contains("/schedule") || url.contains("/im"))) {
+        if (ScoringModels.PLATFORM_ZHILIAN.equals(p) && !key.isEmpty()
+                && (url.isEmpty() || url.contains("/schedule") || url.contains("/im") || url.contains("/interview"))) {
             return "https://www.zhaopin.com/jobdetail/" + key + ".htm";
         }
         return !url.isEmpty() ? url : defaultPlatformCommUrl(p);

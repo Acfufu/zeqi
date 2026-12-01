@@ -609,7 +609,8 @@ public class ApplicationTrackerService implements ApplicationRunner {
             boolean preferDuplicate = claimedRank > 0 && (duplicateRank < 0 || duplicateRank > claimedRank);
             update.set("stage", preferDuplicate ? duplicate.getStage() : claimed.getStage());
             update.set("stage_updated_at", preferDuplicate ? duplicate.getStageUpdatedAt() : claimed.getStageUpdatedAt());
-            update.set("removed_at", claimed.getRemovedAt() != null ? claimed.getRemovedAt() : duplicate.getRemovedAt());
+            update.set("removed_at", claimed.getRemovedAt() == null || duplicate.getRemovedAt() == null
+                    ? null : claimed.getRemovedAt());
             update.set("track_id", claimed.getTrackId() != null ? claimed.getTrackId() : duplicate.getTrackId());
             update.set("interview_round", mergeTrackerText(claimed.getInterviewRound(), duplicate.getInterviewRound(), " / "));
             update.set("next_action_at", claimed.getNextActionAt() != null ? claimed.getNextActionAt() : duplicate.getNextActionAt());

@@ -777,6 +777,50 @@ class PlatformCommSyncTest {
     }
 
     @Test
+    void activeCommClaimStaysActiveWhenMergedWithPreviouslyRemovedLocalTrackerAndUpgradesZhilianInterviewUrl(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        BossJobDataEntity existingLocal = sampleJob(207L, "zhilian", "CC-MERGE", "同名科技", "产品经理", "15-20K");
+        existingLocal.setJobDescription(null);
+        h.registerPlatformJobs("zhilian", existingLocal);
+
+        // 先创建本地跟进并主动移出（duplicate.removedAt != null）
+        var oldLocal = h.trackerService.joinJobTracker("zhilian", 207L);
+        h.trackerService.updateTrackerById(oldLocal.getId(), ApplicationTrackerService.STAGE_REPLIED, null, null, null, "旧笔记");
+        assertTrue(h.trackerService.removeJobTracker("zhilian", 207L));
+
+        // 模拟库外历史快照（带旧 /interview 列表链接），尚未关联本地岗时先认领形成活跃 comm: 轨
+        h.registerPlatformJobs("zhilian");
+        LocalDateTime now = LocalDateTime.now();
+        ingest(h, new FetchedCommItem("zhilian", "CC-MERGE", "CC-MERGE", "同名科技", "产品经理", "15-20K",
+                null, null, PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试", 0,
+                "面试邀请", true, now, now.toString(), "https://i.zhaopin.com/interview", "ZHILIAN_INTERVIEW"), now);
+        PlatformCommSnapshotDto pending = h.syncService.loadPendingInboxItems().get(0);
+        assertEquals("https://www.zhaopin.com/jobdetail/CC-MERGE.htm", pending.getExternalUrl(),
+                "旧 /interview 列表链接带正式岗位 ID 时应自动升级为详情页 URL");
+        var claimed = h.syncService.claimSnapshot(pending.getId());
+        h.trackerService.updateTrackerById(claimed.getId(), ApplicationTrackerService.STAGE_INTERVIEWING, "一面", null, null, "新笔记");
+
+        // 补抓 JD 命中已存在的本地岗 207L 并触发双轨合并 -> 活跃认领轨绝不能被旧已移出轨覆盖成已移出
+        var importer = mock(ZhilianService.class);
+        when(importer.upsertObservedJob(any(), isNull(), eq(false))).thenAnswer(inv -> {
+            ZhilianJobDataEntity entity = inv.getArgument(0);
+            entity.setId(207L);
+            h.registerPlatformJobs("zhilian", ZhilianPlatformJobAdapter.toCanonical(entity).toScoringView());
+            return new ZhilianService.UpsertObservationResult(entity, false, false, null);
+        });
+        ReflectionTestUtils.setField(h.syncService, "zhilianService", importer);
+        h.detailFetcher = () -> detail("CC-MERGE", null, "https://www.zhaopin.com/jobdetail/CC-MERGE.htm");
+
+        h.syncService.enrichSnapshotJobDetail(pending.getId());
+
+        var merged = h.trackerService.getTrackerByJobKey("zhilian", "CC-MERGE");
+        assertNotNull(merged, "活跃 comm 轨合并历史已移出的本地轨后仍应保持活跃状态");
+        assertEquals(ApplicationTrackerService.STAGE_INTERVIEWING, merged.getStage());
+        assertTrue(merged.getUserNotes().contains("新笔记") && merged.getUserNotes().contains("旧笔记"));
+        assertEquals(1, h.offerDecisionService.getOfferWorkspace("ALL").getTotalCount());
+    }
+
+    @Test
     void detailUrlsRequireExpectedJobAndActualDescription() {
         assertEquals("https://www.zhaopin.com/jobdetail/CC123.htm",
                 PlaywrightPlatformCommFetcher.resolveSingleJobDetailUrl("zhilian", "https://i.zhaopin.com/interview", "CC123"));
