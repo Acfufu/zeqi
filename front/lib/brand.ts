@@ -11,7 +11,7 @@ export const BRAND = {
   englishName: process.env.APP_ENGLISH_NAME || 'ZeQi',
   slogan: process.env.APP_SLOGAN || '良禽择善木而栖',
   subtitle: 'AI 求职决策工作台',
-  version: process.env.APP_VERSION || '1.1.0',
+  version: process.env.APP_VERSION || '1.1.1',
 } as const
 
 export const SEEN_CHANGELOG_VERSION_KEY = 'zeqi_seen_changelog_version_v1'
@@ -60,11 +60,44 @@ export const CHANGELOG_CATEGORY_META: Record<
 
 export const CHANGELOG: ChangelogRelease[] = [
   {
+    version: '1.1.1',
+    date: '2026-12-01',
+    title: '「查 · 择 · 研」全闭环正式版 · 简历中心、多轨意向、动态重评与安全自更新',
+    summary:
+      '全面落地简历档案中心、多方向求职意向调度、跨 4 平台全行业行情大盘、个人级多通道推送、一手情报回填重评、谈薪与多 Offer 决策台，以及 Windows 便携版签名自更新器。',
+    highlight: true,
+    items: [
+      {
+        category: 'feat',
+        text: '上线「简历中心」双区管理：支持 PDF / DOCX / MD / TXT 本地提取与增强隐私脱敏、无限份原版母版库、PDF/Markdown 一键渲染高清 Boss 图片简历，以及自动落库的零编造 AI 岗位优化建议看板',
+      },
+      {
+        category: 'feat',
+        text: '「求职意向」升级为多方向调度中枢（Job Track）：单账号支持同时追踪多个求职方向，独立绑定母版简历、薪资权重与平台开关，同平台严格串行轮转防风控，新增全行业词库、应届/校招实习预设与现东家防撞提示',
+      },
+      {
+        category: 'feat',
+        text: '上线独立「市场行情」跨 4 平台聚合大盘与跨行业技能提取引擎：支持去重薪资分位（P25/中位数/P75）、低样本置信提示与按求职方向隔离透视，彻底消除跨方向行情噪音',
+      },
+      {
+        category: 'feat',
+        text: '新增「消息推送」个人级多通道中心（邮箱 SMTP / Bark / PushPlus / Server酱 / 企微 / 飞书 / 钉钉 / 通用 Webhook），支持高分即时触达与每日定时简报双节奏守护及隐私静默模式',
+      },
+      {
+        category: 'feat',
+        text: '上线「面试与 Offer」动态研判闭环：支持回填 HR 聊天与面试一手情报触发 AI 增量重评（点亮未知维度并展示 Score Diff 变化对比），配套谈薪议价参考卡、有效时薪测算与多 Offer 横向决策对比台',
+      },
+      {
+        category: 'improve',
+        text: '内置 Windows 便携桌面端安全自更新器（Ed25519 数字签名校验、按组件差量热更、升级前 SQLite 热备与失败自动回滚），并确立 PolyForm Noncommercial 1.0.0 许可与分发合规文件',
+      },
+    ],
+  },
+  {
     version: '1.1.0',
     date: '2026-11-28',
     title: 'Phase 5 · 四平台统一决策工作台与跨平台指挥台',
     summary: '完成 Boss 直聘、智联招聘、猎聘与 51job 全 4 平台统一 80/20 决策工作台升级、定时监控调度与跨平台行动指挥中心收口。',
-    highlight: true,
     items: [
       {
         category: 'feat',
