@@ -241,7 +241,7 @@ export default function TailoredResumeSidebar({
               size="sm"
               disabled={masterCount === 0}
               onClick={onStartCreate}
-              className="h-7 rounded-lg px-2 text-[11px] bg-gradient-to-r from-violet-600 to-teal-600 hover:opacity-95 text-white"
+              className="h-7 rounded-lg px-2 text-[11px] bg-primary hover:bg-primary/90 text-primary-foreground"
             >
               <Plus className="mr-0.5 h-3 w-3" />
               新优化

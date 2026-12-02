@@ -875,7 +875,7 @@ const BossJobMapCard = memo(function BossJobMapCard({
                 size="sm"
                 onClick={handleBackfillAmap}
                 disabled={backfilling}
-                className="h-7 px-2.5 text-xs bg-gradient-to-r from-emerald-600 to-teal-600 hover:opacity-95 text-white"
+                className="h-7 px-2.5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
               >
                 <Sparkles className={`mr-1 h-3.5 w-3.5 ${backfilling ? "animate-spin" : ""}`} />
                 {backfilling ? "解析写字楼坐标中..." : `一键高德补全 (${backfillCount}岗)`}

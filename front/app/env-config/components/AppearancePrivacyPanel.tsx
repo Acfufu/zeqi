@@ -18,6 +18,7 @@ import { Switch } from '@/components/ui/switch'
 import ChangelogModal from '@/app/components/ChangelogModal'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { API_BASE } from '@/lib/api'
+import { createTimeoutSignal } from '@/lib/utils'
 import { BRAND, CHANGELOG, formatVersionTag } from '@/lib/brand'
 
 const THEME_CARDS = [
@@ -66,7 +67,7 @@ export default function AppearancePrivacyPanel() {
 
   useEffect(() => {
     const controller = new AbortController()
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(3000)])
+    const { signal, cleanup } = createTimeoutSignal(controller.signal, 3000)
     fetch(`${API_BASE}/api/health`, { signal, cache: 'no-store' })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
@@ -79,7 +80,9 @@ export default function AppearancePrivacyPanel() {
       .catch(() => {
         if (!controller.signal.aborted) setHealth('unknown')
       })
+      .finally(cleanup)
     return () => {
+      cleanup()
       controller.abort()
     }
   }, [])

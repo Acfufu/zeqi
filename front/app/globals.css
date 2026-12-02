@@ -436,6 +436,40 @@ html.celadon .border-blue-500\/30,
 html.celadon .border-blue-500\/25 {
   border-color: rgba(25, 107, 103, 0.28);
 }
+/* 宋瓷天青：全站子页紫色/靛蓝与荧光渐变收口为「天青 #196b67 + 黛青 #2c586b」低饱和雅致色系 */
+html.celadon .text-violet-600,
+html.celadon .text-violet-700,
+html.celadon .text-indigo-600,
+html.celadon .text-indigo-700 {
+  color: #2c586b;
+}
+html.celadon .bg-violet-600,
+html.celadon .bg-indigo-600 {
+  background-color: #265468;
+}
+html.celadon .hover\:bg-violet-700:hover,
+html.celadon .hover\:bg-indigo-700:hover {
+  background-color: #1e4556;
+}
+html.celadon .bg-violet-500\/10,
+html.celadon .bg-violet-500\/12,
+html.celadon .bg-violet-500\/15,
+html.celadon .bg-indigo-500\/10,
+html.celadon .bg-indigo-500\/12 {
+  background-color: rgba(38, 84, 104, 0.10);
+}
+html.celadon .border-violet-500\/30,
+html.celadon .border-violet-500\/40,
+html.celadon .border-violet-400\/40,
+html.celadon .border-indigo-500\/30 {
+  border-color: rgba(38, 84, 104, 0.26);
+}
+html.celadon .from-violet-600.to-indigo-600,
+html.celadon .from-violet-600.to-teal-600,
+html.celadon .from-emerald-500.to-teal-600,
+html.celadon .from-\[\#00BEBD\].to-teal-600 {
+  background-image: linear-gradient(135deg, #196b67 0%, #245764 100%);
+}
 html.celadon input:-webkit-autofill,
 html.celadon input:-webkit-autofill:hover,
 html.celadon input:-webkit-autofill:focus,
@@ -513,5 +547,25 @@ html.privacy-mode .privacy-mask-strong {
 @container market-panel (min-width: 820px) {
   .market-ai-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+/* ============================================================================
+   减弱动态效果（prefers-reduced-motion: reduce）：
+   统一屏蔽 tailwindcss-animate 的空间位移/缩放/旋转入退场，保留柔和淡入并不破坏动效事件
+   ============================================================================ */
+@media (prefers-reduced-motion: reduce) {
+  .animate-in {
+    --tw-enter-translate-x: 0px;
+    --tw-enter-translate-y: 0px;
+    --tw-enter-scale: 1;
+    --tw-enter-rotate: 0deg;
+  }
+
+  .animate-out {
+    --tw-exit-translate-x: 0px;
+    --tw-exit-translate-y: 0px;
+    --tw-exit-scale: 1;
+    --tw-exit-rotate: 0deg;
   }
 }

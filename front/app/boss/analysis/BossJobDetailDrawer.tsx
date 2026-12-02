@@ -1228,8 +1228,8 @@ export default function BossJobDetailDrawer({
                 onClick={() => onDeliver(activeJob, undefined, effectiveTrackId)}
                 className={`h-8 px-3.5 text-xs ${
                   isDelivered
-                    ? "bg-emerald-600/80 text-white"
-                    : "bg-gradient-to-r from-[#00BEBD] to-sky-600 hover:opacity-95 text-white"
+                    ? "bg-slate-200 dark:bg-white/15 text-muted-foreground"
+                    : "bg-primary hover:bg-primary/90 text-primary-foreground"
                 }`}
               >
                 {deliveringId === job.id
@@ -1261,7 +1261,7 @@ export default function BossJobDetailDrawer({
                   onQueueAiDeep([activeJob], false, effectiveTrackId)
                 }
               }}
-              className="h-8 px-3 text-xs border-violet-500/40 text-violet-700 dark:text-violet-300 hover:bg-violet-500/10"
+              className="h-8 px-3 text-xs border-primary/35 text-primary hover:bg-primary/10"
             >
               <Sparkles className="mr-1 h-3.5 w-3.5" />
               {activeJob.aiDeep?.totalScore != null ? "查看 AI 报告" : "AI 深度分析"}
@@ -1269,7 +1269,7 @@ export default function BossJobDetailDrawer({
 
             <Link
               href={`/resumes?tab=tailor&platform=${encodeURIComponent(platform)}&jobId=${job.id}`}
-              className="inline-flex h-8 items-center gap-1 rounded-md border border-teal-500/40 bg-teal-500/[0.06] px-2.5 text-xs font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-500/15 transition-colors"
+              className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-2.5 text-xs font-medium text-foreground/85 hover:border-primary/40 hover:text-primary transition-colors"
               title="在简历中心基于你的简历原版生成该岗位的 AI 简历优化方案"
             >
               <FileText className="h-3.5 w-3.5" />

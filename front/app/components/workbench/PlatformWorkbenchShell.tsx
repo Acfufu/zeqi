@@ -886,7 +886,7 @@ export default function PlatformWorkbenchShell({
               onClick={handleOpenLogin}
               disabled={openingLogin}
               size="sm"
-              className="h-9 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-600 hover:to-orange-600 text-white px-3.5 text-xs shadow-sm"
+              className="h-9 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground px-3.5 text-xs shadow-sm"
             >
               <BiPlay className="mr-1 text-sm" /> {openingLogin ? '正在打开…' : `去登录 ${desc.shortLabel}`}
             </Button>
@@ -963,14 +963,11 @@ export default function PlatformWorkbenchShell({
             return (
             <div ref={runMenuRef} className="relative inline-flex items-center">
               <div
-                className={`inline-flex h-9 items-stretch rounded-xl shadow-sm overflow-hidden text-white transition-colors ${
+                className={`inline-flex h-9 items-stretch rounded-xl shadow-sm overflow-hidden transition-colors ${
                   effectiveRunMode === 'full'
-                    ? 'bg-emerald-600'
-                    : effectiveRunMode === 'single'
-                    ? 'bg-teal-600'
-                    : ''
+                    ? 'bg-emerald-700 dark:bg-emerald-600 text-white'
+                    : 'bg-primary text-primary-foreground'
                 }`}
-                style={effectiveRunMode === 'monitor' ? { backgroundColor: desc.accentHex } : undefined}
               >
                 <Tooltip content={primaryTooltip}>
                   <button
@@ -987,7 +984,7 @@ export default function PlatformWorkbenchShell({
                     <span className="max-w-[116px] truncate">{primaryLabel}</span>
                   </button>
                 </Tooltip>
-                <span className="w-px bg-white/30 my-2" />
+                <span className="w-px bg-current opacity-25 my-2" />
                 <button
                   type="button"
                   aria-label="切换扫描与采集模式"
@@ -1125,8 +1122,7 @@ export default function PlatformWorkbenchShell({
             <Button
               onClick={() => void handleStartFull()}
               size="sm"
-              className="h-9 rounded-xl text-white px-3.5 text-xs shadow-sm"
-              style={{ backgroundColor: desc.accentHex }}
+              className="h-9 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground px-3.5 text-xs shadow-sm"
             >
               <BiPlay className="mr-1 text-sm" /> {effectiveAutoDeliver ? '开始采集投递' : '开始纯采集'}
             </Button>

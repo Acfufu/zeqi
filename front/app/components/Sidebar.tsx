@@ -295,29 +295,29 @@ export default function Sidebar({
       code: 'boss',
       href: '/boss',
       label: 'Boss直聘',
-      activeStyle: 'bg-[#00BEBD]/12 text-[#008b8a] dark:bg-[#00BEBD]/18 dark:text-[#2dd4bf]',
-      indicatorColor: 'bg-[#00BEBD]',
+      activeStyle: 'bg-primary/10 text-primary shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]',
+      indicatorColor: 'bg-primary',
     },
     {
       code: 'zhilian',
       href: '/zhilian',
       label: '智联招聘',
-      activeStyle: 'bg-blue-500/12 text-blue-700 dark:bg-blue-500/18 dark:text-blue-300',
-      indicatorColor: 'bg-blue-600',
+      activeStyle: 'bg-primary/10 text-primary shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]',
+      indicatorColor: 'bg-primary',
     },
     {
       code: 'liepin',
       href: '/liepin',
       label: '猎聘',
-      activeStyle: 'bg-orange-500/12 text-orange-700 dark:bg-orange-500/18 dark:text-orange-300',
-      indicatorColor: 'bg-orange-500',
+      activeStyle: 'bg-primary/10 text-primary shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]',
+      indicatorColor: 'bg-primary',
     },
     {
       code: '51job',
       href: '/51job',
       label: '51job',
-      activeStyle: 'bg-rose-500/12 text-rose-700 dark:bg-rose-500/18 dark:text-rose-300',
-      indicatorColor: 'bg-rose-500',
+      activeStyle: 'bg-primary/10 text-primary shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]',
+      indicatorColor: 'bg-primary',
     },
   ]
 
@@ -326,33 +326,33 @@ export default function Sidebar({
       href: '/preferences',
       label: '求职意向',
       icon: SlidersHorizontal,
-      activeStyle: 'bg-emerald-500/12 text-emerald-700 dark:bg-emerald-500/18 dark:text-emerald-300',
-      iconColor: 'text-emerald-600 dark:text-emerald-400',
-      indicatorColor: 'bg-emerald-500',
+      activeStyle: 'bg-primary/10 text-primary shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]',
+      iconColor: 'text-slate-500 dark:text-slate-400 group-hover:text-foreground',
+      indicatorColor: 'bg-primary',
     },
     {
       href: '/resumes',
       label: '简历中心',
       icon: FileText,
-      activeStyle: 'bg-teal-500/12 text-teal-700 dark:bg-teal-500/18 dark:text-teal-300',
-      iconColor: 'text-teal-600 dark:text-teal-400',
-      indicatorColor: 'bg-teal-500',
+      activeStyle: 'bg-primary/10 text-primary shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]',
+      iconColor: 'text-slate-500 dark:text-slate-400 group-hover:text-foreground',
+      indicatorColor: 'bg-primary',
     },
     {
       href: '/notifications',
       label: '消息推送',
       icon: Bell,
-      activeStyle: 'bg-sky-500/12 text-sky-700 dark:bg-sky-500/18 dark:text-sky-300',
-      iconColor: 'text-sky-600 dark:text-sky-400',
-      indicatorColor: 'bg-sky-500',
+      activeStyle: 'bg-primary/10 text-primary shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]',
+      iconColor: 'text-slate-500 dark:text-slate-400 group-hover:text-foreground',
+      indicatorColor: 'bg-primary',
     },
     {
       href: '/env-config',
       label: '设置',
       icon: Settings2,
-      activeStyle: 'bg-violet-500/12 text-violet-700 dark:bg-violet-500/18 dark:text-violet-300',
-      iconColor: 'text-violet-600 dark:text-violet-400',
-      indicatorColor: 'bg-violet-500',
+      activeStyle: 'bg-primary/10 text-primary shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]',
+      iconColor: 'text-slate-500 dark:text-slate-400 group-hover:text-foreground',
+      indicatorColor: 'bg-primary',
     },
   ]
 
@@ -444,16 +444,16 @@ export default function Sidebar({
                 collapsed ? 'justify-center h-10 w-full' : 'gap-2.5 px-3 py-2'
               } ${
                 isHomeActive
-                  ? 'bg-blue-500/12 text-blue-700 dark:bg-blue-500/18 dark:text-blue-300 font-semibold shadow-[inset_0_0_0_1px_rgba(59,130,246,0.16)]'
+                  ? 'bg-primary/10 text-primary font-semibold shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]'
                   : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100/90 dark:hover:bg-white/[0.06] font-medium'
               }`}
             >
               {isHomeActive && !collapsed && (
-                <span className="celadon-nav-bar absolute left-0 top-1/2 -translate-y-1/2 h-5 w-[3px] rounded-r-full bg-blue-600 dark:bg-blue-400" />
+                <span className="celadon-nav-bar absolute left-0 top-1/2 -translate-y-1/2 h-5 w-[3px] rounded-r-full bg-primary" />
               )}
               <LayoutDashboard
                 className={`h-[18px] w-[18px] shrink-0 transition-transform group-hover:scale-105 ${
-                  isHomeActive ? 'text-blue-600 dark:text-blue-400' : 'text-slate-500 dark:text-slate-400'
+                  isHomeActive ? 'text-primary' : 'text-slate-500 dark:text-slate-400'
                 }`}
               />
               {!collapsed && <span className="truncate text-[13.5px]">总览主页</span>}
@@ -468,16 +468,16 @@ export default function Sidebar({
                 collapsed ? 'justify-center h-10 w-full' : 'gap-2.5 px-3 py-2'
               } ${
                 isMarketActive
-                  ? 'bg-teal-500/12 text-teal-700 dark:bg-teal-500/18 dark:text-teal-300 font-semibold shadow-[inset_0_0_0_1px_rgba(20,184,166,0.2)]'
+                  ? 'bg-primary/10 text-primary font-semibold shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]'
                   : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100/90 dark:hover:bg-white/[0.06] font-medium'
               }`}
             >
               {isMarketActive && !collapsed && (
-                <span className="celadon-nav-bar absolute left-0 top-1/2 -translate-y-1/2 h-5 w-[3px] rounded-r-full bg-teal-600 dark:bg-teal-400" />
+                <span className="celadon-nav-bar absolute left-0 top-1/2 -translate-y-1/2 h-5 w-[3px] rounded-r-full bg-primary" />
               )}
               <TrendingUp
                 className={`h-[18px] w-[18px] shrink-0 transition-transform group-hover:scale-105 ${
-                  isMarketActive ? 'text-teal-600 dark:text-teal-400' : 'text-slate-500 dark:text-slate-400'
+                  isMarketActive ? 'text-primary' : 'text-slate-500 dark:text-slate-400'
                 }`}
               />
               {!collapsed && <span className="truncate text-[13.5px]">市场行情</span>}
@@ -492,16 +492,16 @@ export default function Sidebar({
                 collapsed ? 'justify-center h-10 w-full' : 'gap-2.5 px-3 py-2'
               } ${
                 isOffersActive
-                  ? 'bg-indigo-500/12 text-indigo-700 dark:bg-indigo-500/18 dark:text-indigo-300 font-semibold shadow-[inset_0_0_0_1px_rgba(99,102,241,0.2)]'
+                  ? 'bg-primary/10 text-primary font-semibold shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]'
                   : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100/90 dark:hover:bg-white/[0.06] font-medium'
               }`}
             >
               {isOffersActive && !collapsed && (
-                <span className="celadon-nav-bar absolute left-0 top-1/2 -translate-y-1/2 h-5 w-[3px] rounded-r-full bg-indigo-600 dark:bg-indigo-400" />
+                <span className="celadon-nav-bar absolute left-0 top-1/2 -translate-y-1/2 h-5 w-[3px] rounded-r-full bg-primary" />
               )}
               <Scale
                 className={`h-[18px] w-[18px] shrink-0 transition-transform group-hover:scale-105 ${
-                  isOffersActive ? 'text-indigo-600 dark:text-indigo-400' : 'text-slate-500 dark:text-slate-400'
+                  isOffersActive ? 'text-primary' : 'text-slate-500 dark:text-slate-400'
                 }`}
               />
               {!collapsed && <span className="truncate text-[13.5px]">面试与 Offer</span>}
@@ -863,7 +863,7 @@ export default function Sidebar({
                             }}
                             className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
                               active
-                                ? 'bg-blue-500/12 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300'
+                                ? 'bg-primary/10 text-primary'
                                 : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100/90 dark:hover:bg-white/[0.06]'
                             }`}
                           >

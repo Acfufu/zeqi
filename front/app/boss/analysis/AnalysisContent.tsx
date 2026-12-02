@@ -2257,7 +2257,7 @@ const AnalysisContent = memo(function AnalysisContent({
                     type="button"
                     size="sm"
                     onClick={() => handleQueueAiDeep(selectedJobObjects)}
-                    className="h-7 px-3 text-xs bg-gradient-to-r from-violet-600 to-indigo-600 hover:opacity-95 text-white"
+                    className="h-7 px-3 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
                   >
                     <Sparkles className="mr-1 h-3.5 w-3.5" />
                     送入 AI 深度分析 ({selectedIds.length})
@@ -3029,10 +3029,10 @@ const AnalysisContent = memo(function AnalysisContent({
                                 variant={isDelivered ? "outline" : "default"}
                                 disabled={isDelivered || isClosed || deliveringId !== null}
                                 onClick={() => handleDeliverSingle(it)}
-                                className={`h-7 px-2 text-xs ${
+                                className={`h-7 w-[68px] px-0 justify-center text-xs ${
                                   isDelivered
-                                    ? "text-emerald-700 border-emerald-500/40"
-                                    : "bg-gradient-to-r from-[#00BEBD] to-sky-600 hover:opacity-95 text-white border-0"
+                                    ? "text-muted-foreground border-slate-200/90 dark:border-white/15 bg-slate-50 dark:bg-white/5"
+                                    : "bg-primary hover:bg-primary/90 text-primary-foreground border-0"
                                 }`}
                               >
                                 {deliveringId === it.id ? "..." : isDelivered ? "已投" : platformDesc.deliverActionLabel}
@@ -3063,8 +3063,8 @@ const AnalysisContent = memo(function AnalysisContent({
                                       }}
                                       className={`inline-flex h-7 w-7 items-center justify-center rounded-md border transition-colors ${
                                         hasAiReport
-                                          ? "border-violet-500/60 bg-violet-600 text-white hover:bg-violet-700"
-                                          : "border-violet-400/40 bg-violet-500/10 text-violet-700 dark:text-violet-300 hover:bg-violet-500/20"
+                                          ? "border-primary/40 bg-primary/15 text-primary hover:bg-primary/25"
+                                          : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:border-primary/40 hover:text-primary"
                                       }`}
                                     >
                                       {runningAi ? (

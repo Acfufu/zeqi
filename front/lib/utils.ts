@@ -18,3 +18,43 @@ export function isImeSafeEnter(
   const nativeEvent = "nativeEvent" in event ? event.nativeEvent : event
   return !(nativeEvent.isComposing || event.keyCode === 229 || nativeEvent.keyCode === 229)
 }
+
+/**
+ * 组合“外部取消信号 + 超时截止”：
+ * - 浏览器支持 AbortSignal.any / AbortSignal.timeout 时直接走原生零定时器方案；
+ * - 旧版 Safari (<17.4) 或 Firefox (<124) 自动回退为 AbortController + setTimeout，
+ *   调用方在 finally / 卸载清理中执行 cleanup() 即可释放定时器与监听。
+ */
+export function createTimeoutSignal(
+  parentSignal: AbortSignal,
+  timeoutMs: number
+): { signal: AbortSignal; cleanup: () => void } {
+  if (
+    typeof AbortSignal !== "undefined" &&
+    typeof AbortSignal.any === "function" &&
+    typeof AbortSignal.timeout === "function"
+  ) {
+    return {
+      signal: AbortSignal.any([parentSignal, AbortSignal.timeout(timeoutMs)]),
+      cleanup: () => {},
+    }
+  }
+
+  const controller = new AbortController()
+  if (parentSignal.aborted) {
+    controller.abort(parentSignal.reason)
+    return { signal: controller.signal, cleanup: () => {} }
+  }
+
+  const onParentAbort = () => controller.abort(parentSignal.reason)
+  parentSignal.addEventListener("abort", onParentAbort, { once: true })
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs)
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      globalThis.clearTimeout(timer)
+      parentSignal.removeEventListener("abort", onParentAbort)
+    },
+  }
+}

@@ -1708,7 +1708,7 @@ export default function PreferencesPage() {
               onClick={() => void handleSave()}
               disabled={saving}
               size="sm"
-              className="relative rounded-full h-8 bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700 text-white px-4 text-xs font-medium shadow-xs"
+              className="relative rounded-full h-8 bg-primary hover:bg-primary/90 text-primary-foreground px-4 text-xs font-medium shadow-xs"
             >
               <Save className="mr-1.5 h-3.5 w-3.5" />
               {saving ? '保存中...' : displayTrackName ? `保存「${displayTrackName}」` : '保存配置'}
@@ -2581,7 +2581,7 @@ export default function PreferencesPage() {
           size="sm"
           onClick={() => void handleSave()}
           disabled={saving}
-          className="rounded-full h-9 bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700 text-white px-5 text-xs font-medium shadow"
+          className="rounded-full h-9 bg-primary hover:bg-primary/90 text-primary-foreground px-5 text-xs font-medium shadow"
         >
           <Save className="mr-1.5 h-3.5 w-3.5" />
           {saving ? '保存中...' : displayTrackName ? `保存「${displayTrackName}」` : '保存配置'}

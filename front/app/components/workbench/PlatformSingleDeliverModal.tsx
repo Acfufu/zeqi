@@ -72,10 +72,7 @@ export default function PlatformSingleDeliverModal({
       >
         <div className="px-5 py-4 border-b border-slate-100 dark:border-white/10 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <span
-              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-white text-xs font-bold"
-              style={{ backgroundColor: desc.accentHex }}
-            >
+            <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-primary text-primary-foreground text-xs font-bold">
               <Send className="h-3.5 w-3.5" />
             </span>
             <div>
@@ -135,7 +132,7 @@ export default function PlatformSingleDeliverModal({
                 href={job.jobUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
               >
                 打开{desc.shortLabel}原页 <ExternalLink className="h-3 w-3" />
               </a>
@@ -158,8 +155,7 @@ export default function PlatformSingleDeliverModal({
                 size="sm"
                 disabled={submitting}
                 onClick={() => onConfirm(job)}
-                className="h-8 px-4 text-xs text-white"
-                style={{ backgroundColor: desc.accentHex }}
+                className="h-8 px-4 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
               >
                 {submitting ? (
                   <>

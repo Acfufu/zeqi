@@ -585,7 +585,7 @@ export default function AiDeepReportPanel({
               size="sm"
               disabled={Boolean(isRunning) || !report?.aiConfigured}
               onClick={() => onStartAnalysis(job, false)}
-              className="h-8 px-4 text-xs bg-gradient-to-r from-violet-600 to-indigo-600 hover:opacity-95 text-white"
+              className="h-8 px-4 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
             >
               <Sparkles className="mr-1.5 h-3.5 w-3.5" />
               {isRunning ? "分析队列运行中..." : "立即开始 AI 深度分析"}
@@ -617,7 +617,7 @@ export default function AiDeepReportPanel({
       ) : (
         <>
           {/* 1. 顶部双轨分对比卡 + 刷新/重评动作 */}
-          <div className="rounded-xl border border-violet-500/30 bg-gradient-to-r from-violet-500/[0.07] via-indigo-500/[0.05] to-sky-500/[0.05] p-3.5 space-y-2.5">
+          <div className="rounded-xl border border-primary/25 bg-primary/[0.04] p-3.5 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2.5">
                 <span
@@ -858,7 +858,7 @@ export default function AiDeepReportPanel({
                       size="sm"
                       disabled={deliveringId != null || isDelivered || isClosed || (isChatPlatform && !draftGreeting.trim())}
                       onClick={() => onDeliverWithGreeting(job, isChatPlatform ? draftGreeting.trim() : "")}
-                      className="h-8 px-3.5 text-xs bg-gradient-to-r from-[#00BEBD] to-teal-600 hover:opacity-95 text-white shrink-0"
+                      className="h-8 px-3.5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground shrink-0"
                     >
                       <Send className="mr-1.5 h-3.5 w-3.5" />
                       {deliveringId === job.id

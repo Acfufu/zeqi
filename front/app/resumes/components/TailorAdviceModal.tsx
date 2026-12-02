@@ -434,7 +434,7 @@ export default function TailorAdviceModal({
             type="button"
             disabled={generating || (!pendingSuggestion && (!aiConfigured || !activeMaster))}
             onClick={() => void handleGenerate()}
-            className="h-9 rounded-xl bg-gradient-to-r from-violet-600 to-teal-600 hover:opacity-95 text-white px-4 text-xs font-medium shadow shrink-0"
+            className="h-9 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground px-4 text-xs font-medium shadow shrink-0"
           >
             {generating ? (
               <>

@@ -409,10 +409,10 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
           accentBgClass="bg-orange-500"
           actions={
             <div className="flex items-center gap-2">
-              <Button onClick={() => { loadList(1, size); loadStats(); }} size="sm" className="rounded-full bg-gradient-to-r from-teal-500 to-green-500 hover:from-teal-600 hover:to-green-600 text-white px-4">
+              <Button onClick={() => { loadList(1, size); loadStats(); }} size="sm" className="rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground px-4">
                 <BiRefresh className="mr-1" /> 刷新
               </Button>
-              <Button onClick={exportCSV} disabled={exporting} size="sm" className="rounded-full bg-gradient-to-r from-blue-500 to-indigo-500 hover:from-blue-600 hover:to-indigo-600 text-white px-4">
+              <Button onClick={exportCSV} disabled={exporting} size="sm" variant="outline" className="rounded-lg px-4">
                 <BiDownload className="mr-1" /> 导出CSV
               </Button>
             </div>
@@ -500,10 +500,10 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
             </div>
           </div>
           <div className="mt-4 flex items-center gap-2">
-            <Button onClick={() => { loadList(1, size); loadStats(); }} className="rounded-full bg-gradient-to-r from-teal-500 to-green-500 hover:from-teal-600 hover:to-green-600 text-white px-4">
+            <Button onClick={() => { loadList(1, size); loadStats(); }} className="rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground px-4">
               <BiRefresh className="mr-1" /> 应用筛选
             </Button>
-            <Button onClick={exportCSV} disabled={exporting} className="rounded-full bg-gradient-to-r from-blue-500 to-indigo-500 hover:from-blue-600 hover:to-indigo-600 text-white px-4">
+            <Button onClick={exportCSV} disabled={exporting} variant="outline" className="rounded-lg px-4">
               <BiDownload className="mr-1" /> 导出CSV
             </Button>
           </div>

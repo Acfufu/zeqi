@@ -31,6 +31,7 @@ import {
   AlertTriangle,
   ArrowRight,
   Briefcase,
+  ChevronRight,
   Clock,
   Compass,
   ExternalLink,
@@ -219,12 +220,19 @@ type OverviewSummary = {
   recentRuns: RunHistoryItem[]
 }
 
+const PLATFORM_ORDER: Record<PlatformId, number> = {
+  boss: 0,
+  zhilian: 1,
+  liepin: 2,
+  job51: 3,
+}
+
 const PLATFORM_BADGE_STYLES: Record<string, string> = {
-  boss: 'bg-[#00BEBD]/15 text-[#008f8e] dark:text-[#2dd4bf]',
-  liepin: 'bg-orange-500/12 text-orange-700 dark:text-orange-300',
-  '51job': 'bg-amber-500/12 text-amber-800 dark:text-amber-300',
-  job51: 'bg-amber-500/12 text-amber-800 dark:text-amber-300',
-  zhilian: 'bg-blue-500/12 text-blue-700 dark:text-blue-300',
+  boss: 'border border-slate-200/90 dark:border-white/12 bg-slate-50/90 dark:bg-white/[0.05] text-slate-600 dark:text-slate-300',
+  liepin: 'border border-slate-200/90 dark:border-white/12 bg-slate-50/90 dark:bg-white/[0.05] text-slate-600 dark:text-slate-300',
+  '51job': 'border border-slate-200/90 dark:border-white/12 bg-slate-50/90 dark:bg-white/[0.05] text-slate-600 dark:text-slate-300',
+  job51: 'border border-slate-200/90 dark:border-white/12 bg-slate-50/90 dark:bg-white/[0.05] text-slate-600 dark:text-slate-300',
+  zhilian: 'border border-slate-200/90 dark:border-white/12 bg-slate-50/90 dark:bg-white/[0.05] text-slate-600 dark:text-slate-300',
 }
 
 function getGreetingByHour(): string {
@@ -433,13 +441,15 @@ export default function HomeOverviewPage() {
 
   const allPriorityItems = useMemo(() => data?.priorityItems ?? [], [data?.priorityItems])
 
-  // 跨平台来源列表（有 >= 2 个平台产出优先岗时才显示筛选胶囊，不冗余）
+  // 跨平台来源列表（按固定平台顺序展示，有 >= 2 个平台产出优先岗时才显示筛选胶囊，不冗余）
   const availablePriorityPlatforms = useMemo(() => {
     const map = new Map<string, string>()
     for (const item of allPriorityItems) {
       if (!map.has(item.platform)) map.set(item.platform, item.platformLabel)
     }
-    return Array.from(map.entries())
+    return Array.from(map.entries()).toSorted(
+      ([a], [b]) => PLATFORM_ORDER[normalizePlatformId(a)] - PLATFORM_ORDER[normalizePlatformId(b)]
+    )
   }, [allPriorityItems])
 
   const visiblePriorityItems = useMemo(() => {
@@ -755,19 +765,25 @@ export default function HomeOverviewPage() {
   const pulse = data?.marketPulse
   const platforms = useMemo(() => {
     const raw = data?.platforms ?? []
-    return raw.map((pf) => {
-      const live = liveLoginState[pf.code]
-      if (!live || (!live.checked && pf.loginChecked)) return pf
-      return {
-        ...pf,
-        isLoggedIn: live.isLoggedIn,
-        loginChecked: live.checked || Boolean(pf.loginChecked),
-        savedSession: live.isLoggedIn ? false : Boolean(live.savedSession ?? pf.savedSession),
-      }
-    })
+    return raw
+      .map((pf) => {
+        const live = liveLoginState[pf.code]
+        if (!live || (!live.checked && pf.loginChecked)) return pf
+        return {
+          ...pf,
+          isLoggedIn: live.isLoggedIn,
+          loginChecked: live.checked || Boolean(pf.loginChecked),
+          savedSession: live.isLoggedIn ? false : Boolean(live.savedSession ?? pf.savedSession),
+        }
+      })
+      .toSorted((a, b) => PLATFORM_ORDER[normalizePlatformId(a.code)] - PLATFORM_ORDER[normalizePlatformId(b.code)])
   }, [data?.platforms, liveLoginState])
   const liveLoggedInCount = useMemo(
     () => platforms.filter((p) => p.isLoggedIn).length,
+    [platforms]
+  )
+  const savedSessionCount = useMemo(
+    () => platforms.filter((p) => !p.isLoggedIn && p.savedSession).length,
     [platforms]
   )
   const anyPrimaryLoginChecking = useMemo(
@@ -786,11 +802,11 @@ export default function HomeOverviewPage() {
     const minK = pulse?.expectedSalaryMinK
     const maxK = pulse?.expectedSalaryMaxK
     if (med == null || minK == null || maxK == null) return null
-    if (med > maxK) return { label: '高于期望', cls: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300' }
+    if (med > maxK) return { label: '高于期望', cls: 'bg-primary/12 text-primary' }
     if (med >= minK) {
       return {
         label: privacyMode ? '落入期望 (**–**K)' : `落入期望 (${minK}-${maxK}K)`,
-        cls: 'bg-blue-500/12 text-blue-700 dark:text-blue-300',
+        cls: 'bg-slate-100 dark:bg-white/10 text-foreground/80',
       }
     }
     return {
@@ -830,7 +846,7 @@ export default function HomeOverviewPage() {
               <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                 {profile.homeCity && (
                   <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 dark:bg-white/10 px-2 py-0.5 text-foreground font-medium">
-                    <MapPin className="h-3 w-3 text-blue-500" />
+                    <MapPin className="h-3 w-3 text-primary" />
                     {profile.homeCity}
                   </span>
                 )}
@@ -840,7 +856,7 @@ export default function HomeOverviewPage() {
                   </span>
                 )}
                 {(profile.expectedSalaryMinK != null || profile.expectedSalaryMaxK != null) && (
-                  <span className="rounded-md bg-emerald-500/10 px-2 py-0.5 text-emerald-700 dark:text-emerald-300 font-medium tabular-nums">
+                  <span className="rounded-md bg-primary/10 px-2 py-0.5 text-primary font-medium tabular-nums">
                     {privacyMode ? '期望 **–**K' : `期望 ${profile.expectedSalaryMinK ?? '?'}–${profile.expectedSalaryMaxK ?? '?'}K`}
                   </span>
                 )}
@@ -954,13 +970,13 @@ export default function HomeOverviewPage() {
         </Card>
       )}
 
-      {/* 2. 4 张极简跨平台汇总 KPI 卡（1 核心大数 + 1 句副标，干净通透） */}
+      {/* 2. 4 张极简跨平台汇总 KPI 卡（统一墨色大数，仅核心行动数用主题主色强调） */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
         <Link href={`${primaryHref}?tab=charts`} className="group block">
-          <Card className="h-full transition-all group-hover:border-blue-400/60 group-hover:shadow-sm">
+          <Card className="h-full transition-all group-hover:border-primary/40 group-hover:shadow-sm">
             <CardContent className="p-4 space-y-1.5">
               <div className="text-xs font-medium text-muted-foreground">全平台有效在招</div>
-              <div className="text-3xl font-bold tabular-nums text-blue-600 dark:text-blue-400">
+              <div className="text-3xl font-bold tabular-nums text-foreground">
                 {loading && !data ? '—' : kpi?.activeTotalCount ?? 0}
               </div>
               <div className="text-[11.5px] text-muted-foreground">
@@ -971,10 +987,10 @@ export default function HomeOverviewPage() {
         </Link>
 
         <Link href={`${primaryHref}?tab=jobs&grades=S,A&status=未投递`} className="group block">
-          <Card className="h-full transition-all group-hover:border-emerald-400/60 group-hover:shadow-sm">
+          <Card className="h-full transition-all group-hover:border-primary/40 group-hover:shadow-sm">
             <CardContent className="p-4 space-y-1.5">
               <div className="text-xs font-medium text-muted-foreground">待处理 S/A 优质岗</div>
-              <div className="text-3xl font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+              <div className="text-3xl font-bold tabular-nums text-primary">
                 {loading && !data ? '—' : kpi?.pendingHighGradeCount ?? 0}
               </div>
               <div className="text-[11.5px] text-muted-foreground">
@@ -985,11 +1001,11 @@ export default function HomeOverviewPage() {
         </Link>
 
         <Link href={`${primaryHref}?tab=jobs&status=已投递`} className="group block">
-          <Card className="h-full transition-all group-hover:border-indigo-400/60 group-hover:shadow-sm">
+          <Card className="h-full transition-all group-hover:border-primary/40 group-hover:shadow-sm">
             <CardContent className="p-4 space-y-1.5">
               <div className="text-xs font-medium text-muted-foreground">今日投递 / 沟通</div>
               <div className="flex items-baseline gap-1.5">
-                <span className="text-3xl font-bold tabular-nums text-indigo-600 dark:text-indigo-400">
+                <span className="text-3xl font-bold tabular-nums text-foreground">
                   {loading && !data ? '—' : todayGreet}
                 </span>
                 <span className="text-xs text-muted-foreground tabular-nums">/ {greetLimit}</span>
@@ -997,7 +1013,7 @@ export default function HomeOverviewPage() {
               <div className="space-y-1">
                 <div className="h-1 w-full rounded-full bg-slate-100 dark:bg-white/10 overflow-hidden">
                   <div
-                    className="h-full rounded-full bg-indigo-500 transition-all"
+                    className="h-full rounded-full bg-primary transition-all"
                     style={{ width: `${greetPct}%` }}
                   />
                 </div>
@@ -1021,7 +1037,13 @@ export default function HomeOverviewPage() {
             <div className="text-[11.5px] text-muted-foreground">
               {liveLoggedInCount === 0 && anyPrimaryLoginChecking
                 ? '正在同步平台登录状态...'
-                : `当前已登录 ${liveLoggedInCount} 个平台`}
+                : liveLoggedInCount > 0 && savedSessionCount > 0
+                ? `已在线 ${liveLoggedInCount} 个 · 已存凭证 ${savedSessionCount} 个`
+                : liveLoggedInCount > 0
+                ? `当前已登录 ${liveLoggedInCount} 个平台`
+                : savedSessionCount > 0
+                ? `已存凭证 ${savedSessionCount} 个平台（按需唤醒）`
+                : '当前尚未登录招聘平台'}
             </div>
           </CardContent>
         </Card>
@@ -1029,7 +1051,7 @@ export default function HomeOverviewPage() {
 
       {/* 2.5 投递后求职漏斗速览（仅存在跟进记录时出现，平时零占位） */}
       {data?.applicationPipeline && data.applicationPipeline.totalTracked > 0 && (
-        <Card className="celadon-corners border-violet-500/20 bg-gradient-to-r from-violet-500/[0.03] via-white to-sky-500/[0.03] dark:from-violet-500/[0.07] dark:via-[#171d29] dark:to-sky-500/[0.06]">
+        <Card className="celadon-corners">
           <CardContent className="p-3.5 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex flex-wrap items-center gap-2">
@@ -1037,10 +1059,10 @@ export default function HomeOverviewPage() {
                 <span className="rounded-full bg-slate-100 dark:bg-white/10 px-2 py-0.5 text-[11px] font-medium tabular-nums text-foreground">
                   跟进中 {data.applicationPipeline.activeTotal}
                 </span>
-                <span className="rounded-full bg-sky-500/12 px-2 py-0.5 text-[11px] font-medium tabular-nums text-sky-700 dark:text-sky-300">
+                <span className="rounded-full bg-slate-100/90 dark:bg-white/10 px-2 py-0.5 text-[11px] font-medium tabular-nums text-muted-foreground">
                   已沟通 {data.applicationPipeline.repliedCount}
                 </span>
-                <span className="rounded-full bg-violet-500/15 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-violet-700 dark:text-violet-300">
+                <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-primary">
                   约面/面试中 {data.applicationPipeline.interviewTotal}
                 </span>
                 {data.applicationPipeline.offerCount > 0 && (
@@ -1049,13 +1071,21 @@ export default function HomeOverviewPage() {
                   </span>
                 )}
               </div>
-              <Link href={`${primaryHref}?tab=advisor`} className="text-[11.5px] font-medium text-violet-700 dark:text-violet-300 hover:underline">
+              <Link href={`${primaryHref}?tab=advisor`} className="text-[11.5px] font-medium text-primary hover:underline">
                 打开 AI 参谋跟进 →
               </Link>
             </div>
 
             {data.applicationPipeline.items.length > 0 && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+              <div
+                className={`grid gap-2 ${
+                  data.applicationPipeline.items.length === 1
+                    ? 'grid-cols-1 sm:max-w-md'
+                    : data.applicationPipeline.items.length === 2
+                    ? 'grid-cols-1 sm:grid-cols-2'
+                    : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3'
+                }`}
+              >
                 {data.applicationPipeline.items.slice(0, 6).map((item, idx) => {
                   const itemPlatformDesc = getPlatformDescriptor(item.platform)
                   const itemBaseHref = item.platform ? itemPlatformDesc.routePath : primaryHref
@@ -1064,12 +1094,12 @@ export default function HomeOverviewPage() {
                     key={`${item.platform ?? 'boss'}-${item.sourceRowId ?? idx}`}
                     href={item.sourceRowId ? `${itemBaseHref}?tab=advisor&jobId=${item.sourceRowId}`
                       : item.id == null ? '/offers?tab=follow' : `/offers?tab=follow&trackerId=${item.id}`}
-                    className="group rounded-xl border border-slate-200/80 dark:border-white/10 bg-white/90 dark:bg-white/[0.03] px-3 py-2 flex items-center justify-between gap-2 hover:border-violet-400/60 transition-colors"
+                    className="group rounded-xl border border-slate-200/85 dark:border-white/10 bg-slate-50/55 dark:bg-white/[0.03] px-3 py-2 flex items-center justify-between gap-2 hover:border-primary/40 transition-colors"
                   >
                     <div className="min-w-0 space-y-0.5">
-                      <div className="text-xs font-semibold text-foreground truncate group-hover:text-violet-700 dark:group-hover:text-violet-300 flex items-center gap-1.5">
+                      <div className="text-xs font-semibold text-foreground truncate group-hover:text-primary flex items-center gap-1.5">
                         {item.platform && item.platform !== 'boss' && (
-                          <span className={`rounded px-1 py-0.2 text-[10px] font-medium border shrink-0 ${itemPlatformDesc.badgeClassName}`}>
+                          <span className="rounded border border-slate-200/90 dark:border-white/15 bg-white dark:bg-white/[0.06] px-1 py-0.2 text-[10px] font-medium text-muted-foreground shrink-0">
                             {itemPlatformDesc.shortLabel}
                           </span>
                         )}
@@ -1085,19 +1115,17 @@ export default function HomeOverviewPage() {
                       <span
                         className={`rounded-full px-2 py-0.5 text-[10.5px] font-semibold ${
                           item.stage === 'OFFER'
-                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            ? 'celadon-seal-s bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                             : item.stage === 'INTERVIEW_SCHEDULED' || item.stage === 'INTERVIEWING'
-                            ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
-                            : item.stage === 'REPLIED'
-                            ? 'bg-sky-500/12 text-sky-700 dark:text-sky-300'
-                            : 'bg-teal-500/12 text-teal-700 dark:text-teal-300'
+                            ? 'bg-primary/12 text-primary'
+                            : 'bg-slate-100 dark:bg-white/10 text-muted-foreground'
                         }`}
                       >
                         {item.stageLabel || item.stage}
                         {item.interviewRound ? `·${item.interviewRound}` : ''}
                       </span>
                       {item.hasInterviewPrep && (
-                        <span className="text-[10px] text-violet-600 dark:text-violet-400">已备腹稿</span>
+                        <span className="text-[10px] text-primary">已备腹稿</span>
                       )}
                     </div>
                   </Link>
@@ -1111,13 +1139,13 @@ export default function HomeOverviewPage() {
 
       {/* 3. 主体区：左 7/12 跨平台优先岗位 + 右 5/12 多平台通道 & 市场风向速览 */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
-        {/* 左侧：今日优先处理（跨平台 TOP 6，点行弹抽屉，行尾仅留 1 个主动作） */}
+        {/* 左侧：今日优先处理（跨平台 TOP 6，点行弹抽屉，行尾等宽对齐主动作） */}
         <Card className="xl:col-span-7 flex flex-col">
           <CardHeader className="pb-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 <CardTitle className="text-base flex items-center gap-2">
-                  <Sparkles className="h-4 w-4 text-emerald-500" />
+                  <Sparkles className="h-4 w-4 text-primary" />
                   今日优先处理
                 </CardTitle>
                 {availablePriorityPlatforms.length > 1 && (
@@ -1126,7 +1154,7 @@ export default function HomeOverviewPage() {
                       type="button"
                       onClick={() => setPlatformFilter('ALL')}
                       className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
-                        platformFilter === 'ALL' ? 'bg-white dark:bg-slate-800 text-foreground shadow-sm' : 'text-muted-foreground'
+                        platformFilter === 'ALL' ? 'bg-white dark:bg-slate-800 text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'
                       }`}
                     >
                       全部
@@ -1137,7 +1165,7 @@ export default function HomeOverviewPage() {
                         type="button"
                         onClick={() => setPlatformFilter(code)}
                         className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
-                          platformFilter === code ? 'bg-white dark:bg-slate-800 text-foreground shadow-sm' : 'text-muted-foreground'
+                          platformFilter === code ? 'bg-white dark:bg-slate-800 text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'
                         }`}
                       >
                         {label}
@@ -1149,7 +1177,7 @@ export default function HomeOverviewPage() {
 
               <Link
                 href={`${primaryHref}?tab=jobs&status=未投递`}
-                className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
               >
                 查看全部 <ArrowRight className="h-3.5 w-3.5" />
               </Link>
@@ -1203,23 +1231,23 @@ export default function HomeOverviewPage() {
                       }}
                       className={`group cursor-pointer px-3.5 py-2.5 transition-colors flex items-center justify-between gap-3 ${
                         isActiveRow
-                          ? 'bg-blue-50/70 dark:bg-blue-950/30'
+                          ? 'bg-primary/[0.07]'
                           : 'bg-white dark:bg-blacksection hover:bg-slate-50/90 dark:hover:bg-white/[0.04]'
                       }`}
                     >
                       <div className="min-w-0 flex-1 space-y-1">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span
-                            className={`rounded px-1.5 py-0.2 text-[10px] font-semibold shrink-0 ${
-                              PLATFORM_BADGE_STYLES[platform] || 'bg-slate-100 text-slate-600'
+                            className={`rounded px-1.5 py-0.2 text-[10px] font-medium shrink-0 ${
+                              PLATFORM_BADGE_STYLES[platform] || 'border border-slate-200/90 bg-slate-50 text-slate-600'
                             }`}
                           >
                             {platformLabel}
                           </span>
-                          {selectedTrackId == null && job.bestTrackName && (() => {
+                          {selectedTrackId == null && (data?.tracks?.length ?? 0) > 1 && job.bestTrackName && (() => {
                             const tc = getTrackColorStyle(job.bestTrackColor)
                             return (
-                              <span className="inline-flex items-center gap-1 rounded border border-slate-200/80 dark:border-white/15 bg-slate-50 dark:bg-white/5 px-1.5 py-0.2 text-[10px] font-medium text-foreground/85 shrink-0">
+                              <span className="inline-flex items-center gap-1 rounded border border-slate-200/80 dark:border-white/15 bg-slate-50 dark:bg-white/5 px-1.5 py-0.2 text-[10px] font-medium text-foreground/80 shrink-0">
                                 <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${tc.dot}`} />
                                 <span className="max-w-[85px] truncate">{job.bestTrackName}</span>
                               </span>
@@ -1256,16 +1284,16 @@ export default function HomeOverviewPage() {
                                   setDrawerTarget({ platform: itemPlatform, jobId: job.id })
                                   setDrawerTab('ai')
                                 }}
-                                className="rounded bg-violet-500/15 hover:bg-violet-500/25 px-1.5 py-0.2 text-[10.5px] font-semibold text-violet-700 dark:text-violet-300 shrink-0 transition-colors"
+                                className="rounded border border-primary/25 bg-primary/[0.08] hover:bg-primary/15 px-1.5 py-0.2 text-[10.5px] font-semibold text-primary shrink-0 transition-colors"
                               >
                                 AI {job.aiDeep.totalScore.toFixed(0)}
                               </button>
                             </Tooltip>
                           )}
-                          <span className="text-sm font-semibold text-foreground truncate group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors">
+                          <span className="text-sm font-semibold text-foreground truncate group-hover:text-primary transition-colors">
                             {job.jobName || '未命名岗位'}
                           </span>
-                          <span className="text-sm font-bold tabular-nums text-emerald-600 dark:text-emerald-400 shrink-0">
+                          <span className="text-sm font-bold tabular-nums text-primary shrink-0">
                             {job.salary || '面议'}
                           </span>
                         </div>
@@ -1276,10 +1304,10 @@ export default function HomeOverviewPage() {
                           {job.hrActiveStatus && (
                             <span
                               className={`inline-flex items-center gap-0.5 ${
-                                hotHr ? 'text-emerald-600 dark:text-emerald-400 font-medium' : ''
+                                hotHr ? 'text-foreground/85 font-medium' : ''
                               }`}
                             >
-                              {hotHr && <Flame className="h-3 w-3 text-orange-500" />}
+                              {hotHr && <Flame className="h-3 w-3 text-amber-600 dark:text-amber-400" />}
                               {job.hrActiveStatus}
                             </span>
                           )}
@@ -1287,8 +1315,8 @@ export default function HomeOverviewPage() {
                             <span
                               className={`rounded px-1.5 py-0.2 text-[10.5px] font-medium whitespace-nowrap ${
                                 peerDeliveredSameRole
-                                  ? 'bg-amber-500/20 text-amber-800 dark:text-amber-200'
-                                  : 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300'
+                                  ? 'bg-amber-500/15 text-amber-800 dark:text-amber-200'
+                                  : 'bg-slate-100 dark:bg-white/10 text-muted-foreground'
                               }`}
                             >
                               {peerDeliveredSameRole
@@ -1299,7 +1327,7 @@ export default function HomeOverviewPage() {
                           {reasons.map((r, i) => (
                             <span
                               key={i}
-                              className="rounded bg-blue-500/8 text-blue-700 dark:text-blue-300 px-1.5 py-0.2 text-[10.5px] whitespace-nowrap"
+                              className="rounded bg-slate-100/90 dark:bg-white/[0.06] text-muted-foreground px-1.5 py-0.2 text-[10.5px] whitespace-nowrap"
                             >
                               {r}
                             </span>
@@ -1311,21 +1339,23 @@ export default function HomeOverviewPage() {
                         <Button
                           type="button"
                           size="sm"
+                          variant="outline"
                           disabled={deliveringKey != null || isDelivered}
                           onClick={() => handleDeliverSingle(job, itemPlatform)}
-                          className={`h-7 px-3 text-xs rounded-full ${
+                          className={`h-7 w-[92px] px-0 justify-center text-xs font-medium rounded-lg shadow-none transition-colors ${
                             isDelivered
-                              ? 'bg-slate-100 dark:bg-white/10 text-muted-foreground'
-                              : 'text-white hover:opacity-90'
+                              ? 'border-slate-200/80 dark:border-white/10 bg-slate-100 dark:bg-white/10 text-muted-foreground'
+                              : 'border-primary/25 bg-primary/[0.08] text-primary hover:bg-primary hover:text-primary-foreground hover:border-primary'
                           }`}
-                          style={isDelivered ? undefined : { backgroundColor: itemDesc.accentHex }}
                         >
-                          <Send className="mr-1 h-3 w-3" />
-                          {isDelivering
-                            ? '发送中'
-                            : isDelivered
-                            ? itemDesc.deliverDoneLabel
-                            : itemDesc.deliverActionLabel}
+                          <Send className="mr-1 h-3 w-3 shrink-0" />
+                          <span>
+                            {isDelivering
+                              ? '发送中'
+                              : isDelivered
+                              ? itemDesc.deliverDoneLabel
+                              : itemDesc.deliverActionLabel}
+                          </span>
                         </Button>
                       </div>
                     </div>
@@ -1338,11 +1368,11 @@ export default function HomeOverviewPage() {
 
         {/* 右侧 5/12：多平台统一通道 + 极简市场风向速览 */}
         <div className="xl:col-span-5 space-y-4">
-          {/* 招聘平台通道（全部 4 个平台标准席位，按是否接通评分自动分级） */}
+          {/* 招聘平台通道（全部 4 个平台标准席位，统一主题按钮与等宽对齐） */}
           <Card>
             <CardHeader className="pb-2.5">
               <CardTitle className="text-base flex items-center gap-2">
-                <Layers className="h-4 w-4 text-blue-500" />
+                <Layers className="h-4 w-4 text-primary" />
                 招聘平台通道
               </CardTitle>
             </CardHeader>
@@ -1353,24 +1383,27 @@ export default function HomeOverviewPage() {
                   return (
                     <div
                       key={pf.code}
-                      className="rounded-xl border border-slate-200/90 dark:border-white/15 bg-slate-50/75 dark:bg-white/[0.04] px-3 py-2.5 flex items-center justify-between gap-2"
+                      className="group rounded-xl border border-slate-200/90 dark:border-white/15 bg-slate-50/75 dark:bg-white/[0.04] hover:border-primary/35 px-3 py-2.5 flex items-center justify-between gap-2.5 transition-colors"
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
+                      <Link
+                        href={pf.href}
+                        className="flex flex-1 items-center gap-2.5 min-w-0 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                      >
                         <PlatformBrandLogo platform={pf.code} className="h-8 w-8 shrink-0" />
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 text-sm font-semibold text-foreground">
-                            <span>{pf.name}</span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 text-sm font-semibold text-foreground group-hover:text-primary transition-colors">
+                            <span className="truncate">{pf.name}</span>
                             <span
-                              className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.2 text-[10px] font-medium ${
+                              className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.2 text-[10px] font-medium shrink-0 ${
                                 pf.pausedByRisk
-                                  ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                  ? 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
                                   : pf.isLoggedIn
                                   ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
                                   : pf.loginChecked === false
-                                  ? 'bg-sky-500/12 text-sky-700 dark:text-sky-300'
+                                  ? 'bg-slate-100 dark:bg-white/10 text-muted-foreground'
                                   : pf.savedSession
-                                  ? 'bg-teal-500/12 text-teal-700 dark:text-teal-300'
-                                  : 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                  ? 'bg-primary/10 text-primary'
+                                  : 'bg-amber-500/12 text-amber-800 dark:text-amber-300'
                               }`}
                             >
                               <span
@@ -1380,9 +1413,9 @@ export default function HomeOverviewPage() {
                                     : pf.isLoggedIn
                                     ? 'bg-emerald-500'
                                     : pf.loginChecked === false
-                                    ? 'bg-sky-500 animate-pulse'
+                                    ? 'bg-slate-400 animate-pulse'
                                     : pf.savedSession
-                                    ? 'bg-teal-500'
+                                    ? 'bg-primary'
                                     : 'bg-amber-500'
                                 }`}
                               />
@@ -1397,13 +1430,13 @@ export default function HomeOverviewPage() {
                                 : '未登录'}
                             </span>
                           </div>
-                          <div className="text-[11px] text-muted-foreground tabular-nums mt-0.5">
+                          <div className="text-[11px] text-muted-foreground tabular-nums mt-0.5 truncate">
                             在招 {pf.activeJobs} 岗 · 优质待投 {pf.pendingHighGrade} 岗
                             {pf.todayDelivered > 0 ? ` · 今日 ${pf.todayDelivered}/${pf.dailyGreetLimit || 30}` : ''}
                             {pf.monitorEnabled ? ' · 监控已开' : ''}
                           </div>
                         </div>
-                      </div>
+                      </Link>
 
                       <div className="flex items-center gap-1.5 shrink-0">
                         {pf.isRunning ? (
@@ -1413,9 +1446,9 @@ export default function HomeOverviewPage() {
                             variant="destructive"
                             disabled={isBusy}
                             onClick={() => handlePlatformAction(pf, 'stop')}
-                            className="h-7 px-2.5 text-xs"
+                            className="h-7 w-[68px] px-0 justify-center rounded-lg text-xs font-medium"
                           >
-                            <Square className="mr-1 h-3 w-3 fill-current" /> 停止
+                            <Square className="mr-1 h-3 w-3 fill-current shrink-0" /> 停止
                           </Button>
                         ) : (pf.isLoggedIn || pf.savedSession) && pf.supportsQuickScan ? (
                           <Button
@@ -1423,28 +1456,32 @@ export default function HomeOverviewPage() {
                             size="sm"
                             disabled={isBusy}
                             onClick={() => handlePlatformAction(pf, 'scan')}
-                            className="h-7 px-2.5 text-xs text-white hover:opacity-90"
-                            style={{ backgroundColor: getPlatformDescriptor(pf.code).accentHex }}
+                            className="h-7 w-[68px] px-0 justify-center rounded-lg text-xs font-medium bg-primary text-primary-foreground hover:bg-primary/90"
                           >
-                            <Play className="mr-1 h-3 w-3 fill-current" /> 快扫
+                            <Play className="mr-1 h-3 w-3 fill-current shrink-0" /> 快扫
                           </Button>
                         ) : pf.supportsLoginTrigger ? (
                           <Button
                             type="button"
                             size="sm"
+                            variant="outline"
                             disabled={isBusy}
                             onClick={() => handlePlatformAction(pf, 'login')}
-                            className="h-7 px-2.5 text-xs bg-amber-500 hover:bg-amber-600 text-white"
+                            className="h-7 w-[68px] px-0 justify-center rounded-lg text-xs font-medium border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300 hover:bg-amber-500/20"
                           >
-                            <ExternalLink className="mr-1 h-3 w-3" /> 登录
+                            <ExternalLink className="mr-1 h-3 w-3 shrink-0" /> 登录
                           </Button>
                         ) : null}
 
-                        <Link href={pf.href}>
-                          <Button type="button" size="sm" variant="outline" className="h-7 px-2.5 text-xs">
-                            进入
-                          </Button>
-                        </Link>
+                        <Tooltip content={`进入 ${pf.name} 工作台`}>
+                          <Link
+                            href={pf.href}
+                            aria-label={`进入 ${pf.name} 工作台`}
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground hover:bg-slate-200/70 dark:hover:bg-white/10 hover:text-primary transition-colors"
+                          >
+                            <ChevronRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5" />
+                          </Link>
+                        </Tooltip>
                       </div>
                     </div>
                   )
@@ -1484,17 +1521,17 @@ export default function HomeOverviewPage() {
             <CardHeader className="pb-2.5">
               <div className="flex items-center justify-between gap-2">
                 <CardTitle className="text-base flex items-center gap-2 min-w-0">
-                  <TrendingUp className="h-4 w-4 text-indigo-500 shrink-0" />
+                  <TrendingUp className="h-4 w-4 text-primary shrink-0" />
                   <span className="truncate">市场风向速览</span>
                   {pulse?.platformCount && pulse.platformCount > 1 ? (
-                    <span className="rounded-full bg-teal-500/12 px-1.5 py-0.5 text-[10px] font-medium text-teal-700 dark:text-teal-300 shrink-0">
+                    <span className="rounded-full bg-slate-100 dark:bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground shrink-0">
                       跨{pulse.platformCount}平台去重
                     </span>
                   ) : null}
                 </CardTitle>
                 <Link
                   href={selectedTrackId != null ? `/market?trackId=${selectedTrackId}` : '/market'}
-                  className="text-[11.5px] text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-0.5 shrink-0"
+                  className="text-[11.5px] text-primary hover:underline inline-flex items-center gap-0.5 shrink-0"
                 >
                   跨平台行情大盘 <ArrowRight className="h-3 w-3" />
                 </Link>
@@ -1518,7 +1555,7 @@ export default function HomeOverviewPage() {
                   <div className="flex items-center gap-1.5 shrink-0">
                     {pulse?.sampleConfidence?.lowSampleWarning && (
                       <Tooltip content={pulse.sampleConfidence.message} maxWidth={300}>
-                        <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300 tabular-nums">
+                        <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300 tabular-nums">
                           {pulse.sampleConfidence.label} (n={pulse.salaryValidCount})
                         </span>
                       </Tooltip>
@@ -1540,7 +1577,7 @@ export default function HomeOverviewPage() {
                     <Link
                       key={sk}
                       href={`${primaryHref}?tab=jobs&keyword=${encodeURIComponent(sk)}`}
-                      className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-500/20 transition-colors"
+                      className="rounded-md border border-slate-200/90 dark:border-white/12 bg-slate-50/90 dark:bg-white/[0.04] px-2 py-0.5 text-[11px] font-medium text-foreground/85 hover:border-primary/40 hover:text-primary hover:bg-primary/[0.06] transition-colors"
                     >
                       {sk}
                     </Link>
@@ -1555,11 +1592,11 @@ export default function HomeOverviewPage() {
                     <Link
                       key={d.district}
                       href={`${primaryHref}?tab=charts&location=${encodeURIComponent(d.district)}`}
-                      className="rounded-lg border border-slate-200/80 dark:border-white/10 bg-white dark:bg-blacksection px-2.5 py-1.5 hover:border-emerald-400/60 transition-colors"
+                      className="rounded-lg border border-slate-200/80 dark:border-white/10 bg-white dark:bg-blacksection px-2.5 py-1.5 hover:border-primary/40 transition-colors"
                     >
                       <div className="flex items-center gap-1 text-[11.5px] font-semibold text-foreground truncate">
                         {d.preferred ? (
-                          <Star className="h-2.5 w-2.5 fill-emerald-500 text-emerald-500 shrink-0" />
+                          <Star className="h-2.5 w-2.5 fill-primary text-primary shrink-0" />
                         ) : (
                           <Compass className="h-2.5 w-2.5 text-slate-400 shrink-0" />
                         )}

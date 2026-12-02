@@ -19,6 +19,7 @@ import {
   X,
 } from 'lucide-react'
 import BrandLogo from './BrandLogo'
+import { createTimeoutSignal } from '@/lib/utils'
 import {
   BRAND,
   CHANGELOG,
@@ -109,9 +110,13 @@ export default function ChangelogModal({
         controller = new AbortController()
         statusRequest.current = controller
         const seq = requestSeqRef.current
-        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(3000)])
-        const next = await fetchUpdateStatus(signal)
-        if (next && !stopped && !controller.signal.aborted && requestSeqRef.current === seq) syncUpdate(next)
+        const { signal, cleanup } = createTimeoutSignal(controller.signal, 3000)
+        try {
+          const next = await fetchUpdateStatus(signal)
+          if (next && !stopped && !controller.signal.aborted && requestSeqRef.current === seq) syncUpdate(next)
+        } finally {
+          cleanup()
+        }
         if (statusRequest.current === controller) statusRequest.current = null
       }
       if (!stopped) timer = window.setTimeout(poll, pollMs)

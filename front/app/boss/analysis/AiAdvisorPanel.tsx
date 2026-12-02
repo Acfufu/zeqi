@@ -1504,7 +1504,7 @@ export default function AiAdvisorPanel({
               size="sm"
               disabled={enqueuingEligible || !aiConfigured || policy.eligibleUnanalyzedCount === 0}
               onClick={handleEnqueueEligible}
-              className="h-9 px-4 text-xs bg-gradient-to-r from-violet-600 to-indigo-600 hover:opacity-95 text-white"
+              className="h-9 px-4 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
             >
               <Sparkles className="mr-1.5 h-3.5 w-3.5" />
               立即研判未分析 {policy.autoGrades.join("/")} 级岗位 ({policy.eligibleUnanalyzedCount})
@@ -2536,7 +2536,7 @@ export default function AiAdvisorPanel({
                               (platformDesc.deliveryMode === "CHAT_GREETING" && !draftGreeting.trim())
                             }
                             onClick={() => handleOpenGreetingConfirm()}
-                            className="h-8 px-4 text-xs bg-gradient-to-r from-[#00BEBD] to-teal-600 hover:opacity-95 text-white"
+                            className="h-8 px-4 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
                           >
                             <Send className="mr-1.5 h-3.5 w-3.5" />
                             {deliveringId === selectedPoolItem.jobId
@@ -2557,8 +2557,8 @@ export default function AiAdvisorPanel({
                   /* ==================== Stage 2：按需面试攻略与 STAR 腹稿 ==================== */
                   <div className="space-y-4">
                     {!report.interviewPrep ? (
-                      <div className="rounded-2xl border-2 border-dashed border-violet-400/50 bg-gradient-to-br from-violet-500/[0.06] to-sky-500/[0.04] p-8 text-center space-y-4">
-                        <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-violet-600/15 text-violet-600 dark:text-violet-300">
+                      <div className="rounded-2xl border-2 border-dashed border-primary/30 bg-primary/[0.04] p-8 text-center space-y-4">
+                        <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-primary/12 text-primary">
                           <Mic className="h-6 w-6" />
                         </div>
                         <div className="space-y-1.5 max-w-xl mx-auto">
@@ -2582,7 +2582,7 @@ export default function AiAdvisorPanel({
                           ].map((tag) => (
                             <span
                               key={tag}
-                              className="rounded-full border border-violet-500/25 bg-white/85 dark:bg-white/5 px-3 py-1 font-medium text-violet-800 dark:text-violet-300"
+                              className="rounded-full border border-slate-200/90 dark:border-white/15 bg-white/85 dark:bg-white/5 px-3 py-1 font-medium text-foreground/85"
                             >
                               {tag}
                             </span>
@@ -2593,7 +2593,7 @@ export default function AiAdvisorPanel({
                           size="sm"
                           disabled={generatingPrep || !aiConfigured}
                           onClick={() => handleGenerateInterviewPrep(selectedPoolItem.jobId, false)}
-                          className="h-9 px-5 text-xs bg-gradient-to-r from-violet-600 to-indigo-600 hover:opacity-95 text-white"
+                          className="h-9 px-5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
                         >
                           {generatingPrep ? (
                             <>
@@ -2936,7 +2936,7 @@ export default function AiAdvisorPanel({
                             size="sm"
                             disabled={generatingTailor || !aiConfigured}
                             onClick={() => handleGenerateResumeTailor(selectedPoolItem.jobId, false)}
-                            className="h-9 px-5 text-xs bg-gradient-to-r from-teal-600 to-emerald-600 hover:opacity-95 text-white"
+                            className="h-9 px-5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
                           >
                             {generatingTailor ? (
                               <>
@@ -3029,7 +3029,7 @@ export default function AiAdvisorPanel({
                                 size="sm"
                                 disabled={savingTailoredToCenter}
                                 onClick={() => void handleSaveStage3ToResumeCenter()}
-                                className="h-8 text-xs bg-gradient-to-r from-violet-600 to-teal-600 hover:opacity-95 text-white font-medium"
+                                className="h-8 text-xs bg-primary hover:bg-primary/90 text-primary-foreground font-medium"
                               >
                                 {savingTailoredToCenter ? (
                                   <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
