@@ -10,6 +10,7 @@ import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Input } from '@/components/ui/input'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { API_BASE } from '@/lib/api'
+import { isImeSafeEnter } from '@/lib/utils'
 import { enqueueAnalysisGroups } from '@/lib/analysis-tasks'
 import { getPlatformDescriptor, type PlatformId } from '@/lib/platforms'
 import { trackerStageMeta, TRACKER_STAGES, type ApplicationStage, type ApplicationTracker } from '@/app/boss/analysis/ApplicationTrackerBar'
@@ -2677,7 +2678,7 @@ function OffersWorkbenchInner() {
                       value={pickerQuery}
                       onChange={(e) => setPickerQuery(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === 'Enter') void loadCandidates(pickerQuery, pickerFilter === 'removed')
+                        if (isImeSafeEnter(e)) void loadCandidates(pickerQuery, pickerFilter === 'removed')
                       }}
                       placeholder={pickerFilter === 'removed' ? '在曾移出岗位中搜公司名或岗位名...' : '搜公司名、岗位名或城市...'}
                       className="h-8 pl-8 text-xs"

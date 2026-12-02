@@ -638,7 +638,7 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
   const filtersSignature = JSON.stringify(filters)
   const platformsKey =
     platform === "all" && selectedPlatforms && selectedPlatforms.length > 0 && selectedPlatforms.length < 4
-      ? [...selectedPlatforms].sort().join(",")
+      ? selectedPlatforms.toSorted().join(",")
       : ""
 
   const buildQueryParams = () => {
@@ -949,8 +949,8 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
       withMinSamples.length >= 3
         ? withMinSamples
         : scoped.filter((s) => s.salaryValidCount >= 1 && s.avgSalaryMedianK != null)
-    return [...pool]
-      .sort((a, b) => (b.avgSalaryMedianK ?? 0) - (a.avgSalaryMedianK ?? 0))
+    return pool
+      .toSorted((a, b) => (b.avgSalaryMedianK ?? 0) - (a.avgSalaryMedianK ?? 0))
       .slice(0, 20)
   }, [data, skillSortMode, skillCategoryFilter])
 

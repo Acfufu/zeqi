@@ -6,6 +6,7 @@
 
 @layer base {
   :root {
+    color-scheme: light;
     /* 浅色模式（方案 1 · 经典冷灰）：画布 #E9EEF5 → 侧边栏 #FAFBFD → 卡片 #FFFFFF，前后景约 7% 明度差 */
     --background: 215 38% 93.7%;
     --foreground: 222 47% 11%;
@@ -50,6 +51,7 @@
   }
 
   .dark {
+    color-scheme: dark;
     /* 深色模式（方案 1 · 深邃冷炭）：画布 #080B11 → 导航 #0E131D → 卡片 #171D29 */
     --background: 220 36% 4.9%;
     --foreground: 210 40% 96%;
@@ -73,6 +75,7 @@
   }
 
   .celadon {
+    color-scheme: light;
     /* 新中式旗舰默认主题（宋瓷天青）：画布 #EBF0EC → 侧边栏 #F6F9F6 → 月白玉瓷卡 #FDFDFB */
     --background: 132 16% 93%;
     --foreground: 165 17% 14%;
@@ -252,16 +255,18 @@
     scrollbar-width: none;
   }
 
-  .animate_top {
-    animation: animateTop 0.45s ease-out;
-  }
+  @media (prefers-reduced-motion: no-preference) {
+    .animate_top {
+      animation: animateTop 0.45s ease-out;
+    }
 
-  .animate_left {
-    animation: animateLeft 0.45s ease-out;
-  }
+    .animate_left {
+      animation: animateLeft 0.45s ease-out;
+    }
 
-  .animate_right {
-    animation: animateRight 0.45s ease-out;
+    .animate_right {
+      animation: animateRight 0.45s ease-out;
+    }
   }
 
   @keyframes animateTop {
@@ -307,19 +312,41 @@ html.celadon ::selection {
   color: #123634;
 }
 
-html.celadon ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+html.celadon {
+  --scrollbar-thumb: #6f867f;
+  --scrollbar-thumb-hover: #196b67;
+  --scrollbar-track: transparent;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: thin;
 }
-html.celadon ::-webkit-scrollbar-track {
-  background: transparent;
+
+html.celadon :where(*:not(.no-scrollbar)) {
+  scrollbar-width: thin;
 }
-html.celadon ::-webkit-scrollbar-thumb {
-  background: rgba(91, 118, 110, 0.28);
-  border-radius: 9999px;
-}
-html.celadon ::-webkit-scrollbar-thumb:hover {
-  background: rgba(25, 107, 103, 0.6);
+
+@supports not (scrollbar-color: auto) {
+  html.celadon,
+  html.celadon :where(*:not(.no-scrollbar)) {
+    scrollbar-width: auto;
+  }
+
+  html.celadon :not(.no-scrollbar)::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  html.celadon :not(.no-scrollbar)::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+
+  html.celadon :not(.no-scrollbar)::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 9999px;
+  }
+
+  html.celadon :not(.no-scrollbar)::-webkit-scrollbar-thumb:hover {
+    background: var(--scrollbar-thumb-hover);
+  }
 }
 
 /* 宋瓷侧边栏素青绢底 + 朱砂激活细竖线 */

@@ -29,6 +29,7 @@ import { InfoTip, Tooltip } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { API_BASE } from '@/lib/api'
+import { isImeSafeEnter } from '@/lib/utils'
 import ResumeParseReviewModal, { AppliedResumeChanges } from './components/ResumeParseReviewModal'
 import ResumeSanitizePreviewModal, { SanitizePreviewTarget } from './components/ResumeSanitizePreviewModal'
 import { ResumeReviewPayload, ResumeSummary } from './components/resume-types'
@@ -445,7 +446,7 @@ function InlineChipInput({
             if (hasDropdown) setOpen(true)
           }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter') {
+            if (isImeSafeEnter(e)) {
               e.preventDefault()
               commitDraft()
             } else if (e.key === 'Backspace' && draft === '' && values.length > 0) {
@@ -632,7 +633,7 @@ function SearchableCityCombobox({
             setOpen(true)
           }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && filtered.length > 0) {
+            if (isImeSafeEnter(e) && filtered.length > 0) {
               e.preventDefault()
               selectCity(filtered[0])
             } else if (e.key === 'Escape') {
@@ -852,8 +853,8 @@ export default function PreferencesPage() {
 
   const hasDirtyTrackMeta = useMemo(() => {
     if (!selectedTrack || !trackDraft) return false
-    const origPlatforms = [...normalizeTrackPlatforms(selectedTrack.platforms)].sort()
-    const nextPlatforms = [...normalizeTrackPlatforms(trackDraft.platforms)].sort()
+    const origPlatforms = normalizeTrackPlatforms(selectedTrack.platforms).toSorted()
+    const nextPlatforms = normalizeTrackPlatforms(trackDraft.platforms).toSorted()
     return (
       trackDraft.name.trim() !== (selectedTrack.name || '').trim() ||
       trackDraft.colorTag !== (selectedTrack.colorTag || 'celadon') ||

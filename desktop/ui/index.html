@@ -3,9 +3,11 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light" />
   <title>择栖 ZeQi · 正在启动</title>
   <style>
     :root {
+      color-scheme: light;
       --bg-a: #f4f8f5;
       --bg-b: #e6eee9;
       --card: rgba(253, 253, 251, 0.90);
@@ -63,10 +65,21 @@
       background: radial-gradient(circle, rgba(25, 107, 103, 0.08) 0%, transparent 72%);
       pointer-events: none;
       z-index: 1;
-      animation: celadonBreath 2.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+      opacity: 0.45;
     }
     .logo-halo-outer {
-      animation-delay: 1.3s;
+      display: none;
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      .logo-halo,
+      .logo-halo-outer {
+        display: block;
+        opacity: 1;
+        animation: celadonBreath 2.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+      }
+      .logo-halo-outer {
+        animation-delay: 1.3s;
+      }
     }
     .logo-wrap.is-error .logo-halo,
     .logo-wrap.is-error .logo-halo-outer {
@@ -106,6 +119,11 @@
       background: linear-gradient(90deg, rgba(25, 107, 103, 0.08) 0%, #196b67 52%, rgba(25, 107, 103, 0.08) 100%);
       animation: shimmerSlide 1.7s cubic-bezier(0.4, 0, 0.2, 1) infinite;
     }
+    @media (prefers-reduced-motion: reduce) {
+      .progress-bar {
+        animation-duration: 6s;
+      }
+    }
     @keyframes shimmerSlide {
       0% { transform: translateX(-115%); }
       100% { transform: translateX(255%); }
@@ -142,7 +160,11 @@
       height: 8px;
       border-radius: 50%;
       background: currentColor;
-      animation: pulse 1.3s ease-in-out infinite;
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      .dot {
+        animation: pulse 1.3s ease-in-out infinite;
+      }
     }
     .status.error .dot { animation: none; }
     @keyframes pulse {
@@ -168,6 +190,7 @@
       user-select: text;
     }
     .log-tail {
+      color-scheme: dark;
       background: #0f172a;
       color: #cbd5e1;
       font-family: Consolas, "Cascadia Mono", monospace;
@@ -194,9 +217,14 @@
       font-size: 13px;
       font-weight: 600;
       cursor: pointer;
-      transition: transform 0.12s ease, opacity 0.12s ease;
+      transition: opacity 0.12s ease, background-color 0.12s ease;
     }
-    button:active { transform: scale(0.98); }
+    @media (prefers-reduced-motion: no-preference) {
+      button {
+        transition: transform 0.12s ease, opacity 0.12s ease, background-color 0.12s ease;
+      }
+      button:active { transform: scale(0.98); }
+    }
     .btn-secondary {
       background: rgba(15, 23, 42, 0.07);
       color: var(--ink);

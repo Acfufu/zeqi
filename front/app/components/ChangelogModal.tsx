@@ -109,9 +109,8 @@ export default function ChangelogModal({
         controller = new AbortController()
         statusRequest.current = controller
         const seq = requestSeqRef.current
-        const deadline = window.setTimeout(() => controller?.abort(), 3000)
-        const next = await fetchUpdateStatus(controller.signal)
-        window.clearTimeout(deadline)
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(3000)])
+        const next = await fetchUpdateStatus(signal)
         if (next && !stopped && !controller.signal.aborted && requestSeqRef.current === seq) syncUpdate(next)
         if (statusRequest.current === controller) statusRequest.current = null
       }

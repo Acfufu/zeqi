@@ -66,8 +66,8 @@ export default function AppearancePrivacyPanel() {
 
   useEffect(() => {
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 3000)
-    fetch(`${API_BASE}/api/health`, { signal: controller.signal, cache: 'no-store' })
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(3000)])
+    fetch(`${API_BASE}/api/health`, { signal, cache: 'no-store' })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!data) return
@@ -76,10 +76,10 @@ export default function AppearancePrivacyPanel() {
         if (typeof data.version === 'string' && data.version.trim()) setBackendVersion(data.version.trim())
         if (typeof data.buildTime === 'string' && data.buildTime.trim()) setBackendBuildTime(data.buildTime.trim())
       })
-      .catch(() => setHealth('unknown'))
-      .finally(() => clearTimeout(timer))
+      .catch(() => {
+        if (!controller.signal.aborted) setHealth('unknown')
+      })
     return () => {
-      clearTimeout(timer)
       controller.abort()
     }
   }, [])

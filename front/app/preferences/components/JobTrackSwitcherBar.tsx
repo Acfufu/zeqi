@@ -3,6 +3,7 @@
 import { useEffect, useRef } from 'react'
 import { Check, Pencil, Plus } from 'lucide-react'
 import { Input } from '@/components/ui/input'
+import { isImeSafeEnter } from '@/lib/utils'
 import {
   JobTrack,
   TRACK_COLOR_LIST,
@@ -127,7 +128,7 @@ export default function JobTrackSwitcherBar({
                       value={effectiveName}
                       onChange={(e) => onChangeName(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === 'Enter') onToggleRenamePopover(false)
+                        if (isImeSafeEnter(e)) onToggleRenamePopover(false)
                       }}
                       maxLength={36}
                       placeholder="输入求职岗位名称"

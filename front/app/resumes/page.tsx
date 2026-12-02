@@ -41,6 +41,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { InfoTip, Tooltip } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { API_BASE } from '@/lib/api'
+import { isImeSafeEnter } from '@/lib/utils'
 import { printTailoredResumeMarkdown } from '@/app/boss/analysis/tailored-resume-print'
 import ResumeParseReviewModal, {
   AppliedResumeChanges,
@@ -1895,7 +1896,7 @@ export default function ResumesCenterPage() {
                                 value={titleDraft}
                                 onChange={(e) => setTitleDraft(e.target.value)}
                                 onKeyDown={(e) => {
-                                  if (e.key === 'Enter') void handleSaveTitle()
+                                  if (isImeSafeEnter(e)) void handleSaveTitle()
                                   if (e.key === 'Escape') {
                                     setEditingTitle(false)
                                     setTitleDraft(selectedResume.title || '')
@@ -2050,7 +2051,7 @@ export default function ResumesCenterPage() {
                             value={tagInput}
                             onChange={(e) => setTagInput(e.target.value)}
                             onKeyDown={(e) => {
-                              if (e.key === 'Enter') {
+                              if (isImeSafeEnter(e)) {
                                 e.preventDefault()
                                 void handleAddRoleTag()
                               }
@@ -2301,7 +2302,7 @@ export default function ResumesCenterPage() {
                   value={newBlankTitle}
                   onChange={(e) => setNewBlankTitle(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') void handleCreateBlankResume()
+                    if (isImeSafeEnter(e)) void handleCreateBlankResume()
                   }}
                   maxLength={60}
                   autoFocus

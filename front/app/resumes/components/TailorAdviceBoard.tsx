@@ -28,6 +28,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { InfoTip } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { API_BASE } from '@/lib/api'
+import { isImeSafeEnter } from '@/lib/utils'
 import { useLocalStorageValue } from '@/lib/useLocalStorageValue'
 import {
   ResumeSummary,
@@ -231,7 +232,7 @@ export default function TailorAdviceBoard({
                     value={titleDraft}
                     onChange={(e) => onChangeTitleDraft(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter') void onSaveTitle()
+                      if (isImeSafeEnter(e)) void onSaveTitle()
                       if (e.key === 'Escape') onCancelEditTitle()
                     }}
                     maxLength={60}

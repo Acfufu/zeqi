@@ -6,6 +6,7 @@ import ContentArea from "./components/ContentArea";
 import DesktopThemeSync from "./components/DesktopThemeSync";
 import { PrivacyProvider } from "./components/PrivacyProvider";
 import { ThemeProvider } from "next-themes";
+import { MotionConfig } from "framer-motion";
 import { useLocalStorageValue } from "@/lib/useLocalStorageValue";
 
 const SIDEBAR_COLLAPSED_KEY = "zeqi_sidebar_collapsed_v1";
@@ -27,6 +28,7 @@ export default function RootLayout({
       <head>
         <title>择栖 ZeQi · AI 求职决策工作台</title>
         <meta name="description" content="择栖 (ZeQi) — 良禽择善木而栖：跨平台岗位监控、10 维量化评分、市场情报大盘、AI 深度背调与零编造简历精修" />
+        <meta name="color-scheme" content="light dark" />
         <meta name="theme-color" content="#EBF0EC" />
         <link rel="manifest" href="/manifest.webmanifest" />
         <link rel="icon" href="/favicon.ico?v=3" sizes="16x16 20x20 24x24 32x32 40x40 48x48 64x64 96x96 128x128 256x256" />
@@ -49,14 +51,16 @@ export default function RootLayout({
           enableSystem={false}
         >
           <DesktopThemeSync />
-          <PrivacyProvider>
-            <div className="flex min-h-screen">
-              <Sidebar collapsed={sidebarCollapsed} onToggleCollapse={toggleSidebar} />
-              <ContentArea sidebarCollapsed={sidebarCollapsed}>
-                {children}
-              </ContentArea>
-            </div>
-          </PrivacyProvider>
+          <MotionConfig reducedMotion="user">
+            <PrivacyProvider>
+              <div className="flex min-h-screen">
+                <Sidebar collapsed={sidebarCollapsed} onToggleCollapse={toggleSidebar} />
+                <ContentArea sidebarCollapsed={sidebarCollapsed}>
+                  {children}
+                </ContentArea>
+              </div>
+            </PrivacyProvider>
+          </MotionConfig>
         </ThemeProvider>
       </body>
     </html>

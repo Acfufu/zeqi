@@ -10,6 +10,7 @@ import { Select } from "@/components/ui/select"
 import { Label } from "@/components/ui/label"
 import { InfoTip, Tooltip } from "@/components/ui/tooltip"
 import PageHeader from "@/app/components/PageHeader"
+import { isImeSafeEnter } from "@/lib/utils"
 import BossGreetingConfirmModal, {
   type GreetingDeliveryOptions,
   type GreetingTargetJob,
@@ -1353,7 +1354,7 @@ const AnalysisContent = memo(function AnalysisContent({
         <div
           className="flex flex-wrap items-center gap-1.5"
           onKeyDown={(e) => {
-            if (e.key === "Enter") applyCurrentFilters()
+            if (e.target instanceof HTMLInputElement && isImeSafeEnter(e)) applyCurrentFilters()
           }}
         >
           <div className="relative flex-1 min-w-[140px]">
@@ -1415,7 +1416,6 @@ const AnalysisContent = memo(function AnalysisContent({
 
           <Input value={industry} aria-label="行业" placeholder="行业（精确匹配）"
             onChange={(e) => updateFilters({ industry: e.target.value })}
-            onKeyDown={(e) => { if (e.key === "Enter") applyCurrentFilters() }}
             className="h-9 w-28 2xl:w-36 shrink-0 text-xs"
           />
           <Button
@@ -1695,7 +1695,7 @@ const AnalysisContent = memo(function AnalysisContent({
             <div
               className="grid grid-cols-2 lg:grid-cols-4 gap-2"
               onKeyDown={(e) => {
-                if (e.key === "Enter") applyCurrentFilters()
+                if (e.target instanceof HTMLInputElement && isImeSafeEnter(e)) applyCurrentFilters()
               }}
             >
               <div className="flex items-center gap-1.5">
@@ -3126,7 +3126,7 @@ const AnalysisContent = memo(function AnalysisContent({
                   value={inputPage}
                   onChange={(e) => setInputPage(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") {
+                    if (isImeSafeEnter(e)) {
                       const toPage = Math.max(1, Number(inputPage) || 1)
                       loadList(toPage, size)
                     }

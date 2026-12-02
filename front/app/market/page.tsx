@@ -22,6 +22,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Tooltip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
+import { isImeSafeEnter } from '@/lib/utils'
 import { enqueueAnalysisGroups } from '@/lib/analysis-tasks'
 import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from '@/lib/platforms'
 import type { JobTrack } from '@/app/preferences/components/job-track-types'
@@ -239,7 +240,7 @@ export default function CrossPlatformMarketPage() {
   )
 
   const primaryPlatformForListJump = useMemo<PlatformId>(() => {
-    return [...selectedPlatforms].sort((a, b) =>
+    return selectedPlatforms.toSorted((a, b) =>
       (platformBreakdownMap.get(b)?.uniqueJobCount ?? 0) - (platformBreakdownMap.get(a)?.uniqueJobCount ?? 0)
         || ALL_PLATFORMS.indexOf(a) - ALL_PLATFORMS.indexOf(b)
     )[0] ?? 'boss'
@@ -507,7 +508,7 @@ export default function CrossPlatformMarketPage() {
         <div
           className="flex flex-wrap items-center gap-1.5"
           onKeyDown={(e) => {
-            if (e.key === 'Enter') applyFilters()
+            if (e.target instanceof HTMLInputElement && isImeSafeEnter(e)) applyFilters()
           }}
         >
           <div className="relative flex-1 min-w-[140px]">
@@ -571,9 +572,6 @@ export default function CrossPlatformMarketPage() {
             aria-label="行业"
             placeholder="行业（精确匹配）"
             onChange={(e) => updateDraft({ industry: e.target.value })}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') applyFilters()
-            }}
             className="h-9 w-28 2xl:w-36 shrink-0 text-xs"
           />
 
@@ -761,7 +759,7 @@ export default function CrossPlatformMarketPage() {
             <div
               className="grid grid-cols-2 lg:grid-cols-4 gap-2"
               onKeyDown={(e) => {
-                if (e.key === 'Enter') applyFilters()
+                if (e.target instanceof HTMLInputElement && isImeSafeEnter(e)) applyFilters()
               }}
             >
               <div className="flex items-center gap-1.5">

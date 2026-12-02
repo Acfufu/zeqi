@@ -9,6 +9,7 @@ import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
 import { InfoTip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
+import { isImeSafeEnter } from '@/lib/utils'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 
 export type BlacklistItem = {
@@ -167,7 +168,7 @@ export default function GlobalBlacklistPanel({ onCountChange }: Props) {
                 : '输入想跳过的 HR 职位或关键词（如猎头顾问）'
             }
             onKeyDown={(e) => {
-              if (e.key === 'Enter') {
+              if (isImeSafeEnter(e)) {
                 e.preventDefault()
                 void handleAdd()
               }

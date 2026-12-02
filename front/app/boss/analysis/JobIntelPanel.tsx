@@ -1139,7 +1139,7 @@ export default function JobIntelPanel({
           </div>
         ) : (
           <div className="space-y-2.5">
-            {[...bundle.logs].reverse().map((item) => (
+            {bundle.logs.toReversed().map((item) => (
               <div
                 key={item.id}
                 className="rounded-xl border border-slate-200/85 dark:border-white/10 bg-white dark:bg-[#171d29] p-3.5 space-y-2"

@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { InfoTip, Tooltip } from "@/components/ui/tooltip"
 import { API_BASE } from "@/lib/api"
+import { isImeSafeEnter } from "@/lib/utils"
 import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from "@/lib/platforms"
 import {
   ArrowLeft,
@@ -165,7 +166,7 @@ function resolveHubLabel(p: MapJobPoint): string {
 }
 
 function sortJobsInsideCluster(points: MapJobPoint[]): MapJobPoint[] {
-  return [...points].sort((a, b) => {
+  return points.toSorted((a, b) => {
     const sa = a.totalScore ?? -1
     const sb = b.totalScore ?? -1
     if (sb !== sa) return sb - sa
@@ -993,7 +994,7 @@ const BossJobMapCard = memo(function BossJobMapCard({
                 value={originInput}
                 onChange={(e) => setOriginInput(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") handleResolveOrigin()
+                  if (isImeSafeEnter(e)) handleResolveOrigin()
                 }}
                 placeholder={amapConfigured ? "输入小区/地铁站/商圈（如 青秀万达、南宁东站）" : "输入行政区（如 青秀区），或点击右侧「图上选点」"}
                 className="h-7 flex-1 min-w-[200px] text-xs bg-white dark:bg-blacksection"

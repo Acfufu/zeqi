@@ -801,7 +801,7 @@ export default function HomeOverviewPage() {
 
   const primaryHref = useMemo(() => {
     if (platforms.length === 0) return '/boss'
-    const sorted = [...platforms].sort(
+    const sorted = platforms.toSorted(
       (a, b) => (b.activeJobs - a.activeJobs) || (b.totalJobs - a.totalJobs)
     )
     if ((sorted[0]?.activeJobs ?? 0) > 0 || (sorted[0]?.totalJobs ?? 0) > 0) {

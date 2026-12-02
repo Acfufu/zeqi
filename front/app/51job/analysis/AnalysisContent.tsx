@@ -9,6 +9,7 @@ import { Label } from "@/components/ui/label"
 import { InfoTip, Tooltip } from "@/components/ui/tooltip"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import PageHeader from "@/app/components/PageHeader"
+import { isImeSafeEnter } from "@/lib/utils"
 import { BiRefresh, BiDownload, BiBarChart, BiLineChart, BiPieChart, BiBriefcase } from "react-icons/bi"
 
 type NameValue = { name: string; value: number }
@@ -271,7 +272,7 @@ export default function AnalysisContent({ showHeader = false }:{ showHeader?: bo
             <Button variant="outline" onClick={()=>loadList(page+1, size)} disabled={loadingList || page>=Math.ceil(total/size)}>下一页</Button>
             <div className="flex items-center gap-2 ml-4">
               <Label className="text-sm">页码</Label>
-              <Input type="number" value={inputPage} onChange={e=>setInputPage(e.target.value)} onKeyDown={e=>{ if (e.key==='Enter'){ const toPage=Math.max(1, Number(inputPage)||1); loadList(toPage, size) } }} className="h-8 w-20" />
+              <Input type="number" value={inputPage} onChange={e=>setInputPage(e.target.value)} onKeyDown={e=>{ if (isImeSafeEnter(e)){ const toPage=Math.max(1, Number(inputPage)||1); loadList(toPage, size) } }} className="h-8 w-20" />
               <Label className="text-sm">每页</Label>
               <select value={String(inputSize)} onChange={e=>{ const v=Number(e.target.value); setInputSize(v); loadList(1, Math.max(1,v)) }} className="h-8 w-28 border rounded">
                 <option value="20">20</option>

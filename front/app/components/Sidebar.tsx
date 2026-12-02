@@ -144,12 +144,11 @@ export default function Sidebar({
       if (checkingRef.current) return
       checkingRef.current = true
       const baseUrl = API_BASE
-      const controller = new AbortController()
-      const timeout = setTimeout(() => controller.abort(), 3000)
+      const signal = AbortSignal.timeout(3000)
       try {
-        let res = await fetch(`${baseUrl}/api/health`, { signal: controller.signal })
+        let res = await fetch(`${baseUrl}/api/health`, { signal })
         if (res.status === 404) {
-          res = await fetch(`${baseUrl}/actuator/health`, { signal: controller.signal })
+          res = await fetch(`${baseUrl}/actuator/health`, { signal })
         }
         if (!res.ok) throw new Error(`status ${res.status}`)
         const data = await res.json()
@@ -167,14 +166,13 @@ export default function Sidebar({
         if (typeof data.buildTime === 'string' && data.buildTime.trim()) {
           setBackendBuildTime(data.buildTime.trim())
         }
-        const upd = await fetchUpdateStatus(controller.signal)
+        const upd = await fetchUpdateStatus(signal)
         if (upd) {
           syncUpdateStatus(upd)
         }
       } catch {
         setHealth('unknown')
       } finally {
-        clearTimeout(timeout)
         checkingRef.current = false
       }
     }

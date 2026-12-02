@@ -18,6 +18,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { InfoTip } from '@/components/ui/tooltip'
+import { isImeSafeEnter } from '@/lib/utils'
 import {
   ParsedResumeDraft,
   ParsedResumeProject,
@@ -609,7 +610,7 @@ export default function ResumeProfileEditor({
                       value={coreSkillInput}
                       onChange={(e) => setCoreSkillInput(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
+                        if (isImeSafeEnter(e)) {
                           e.preventDefault()
                           addSkillTag('core')
                         }
@@ -655,7 +656,7 @@ export default function ResumeProfileEditor({
                       value={bonusSkillInput}
                       onChange={(e) => setBonusSkillInput(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
+                        if (isImeSafeEnter(e)) {
                           e.preventDefault()
                           addSkillTag('bonus')
                         }

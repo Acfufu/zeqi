@@ -19,6 +19,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { API_BASE } from '@/lib/api'
+import { isImeSafeEnter } from '@/lib/utils'
 import {
   ResumeSummary,
   ResumeTailorWorkbenchResult,
@@ -308,7 +309,7 @@ export default function TailorAdviceModal({
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') void loadCandidates(platformFilter, searchQuery)
+                    if (isImeSafeEnter(e)) void loadCandidates(platformFilter, searchQuery)
                   }}
                   placeholder="搜索岗位名称、公司名或城市，回车筛选..."
                   className="h-8 pl-8 text-xs"
