@@ -72,13 +72,30 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         if (!isPlatformLoggedIn(platform) && !hasPlatformSavedSession(platform)) {
             return FetchedCommBatch.skippedNotLoggedIn(platform, "未登录，已跳过");
         }
-        return playwrightManager.callWithReadOnlyTab(toManagerPlatformKey(platform), page -> switch (platform) {
+        return playwrightManager.callWithReadOnlyTab(toManagerPlatformKey(platform), page -> fetchCommInTab(platform, page));
+    }
+
+    @Override
+    public boolean isPlatformHot(String platform) {
+        return isPlatformLoggedIn(platform) && playwrightManager.isPlatformReady(toManagerPlatformKey(platform));
+    }
+
+    @Override
+    public FetchedCommBatch fetchPlatformCommHot(String rawPlatform) {
+        String platform = ScoringModels.normalizePlatform(rawPlatform);
+        if (playwrightManager == null) return FetchedCommBatch.error(platform, "浏览器管理器未就绪");
+        return playwrightManager.callWithHotReadOnlyTab(toManagerPlatformKey(platform), page -> fetchCommInTab(platform, page))
+                .orElseGet(() -> FetchedCommBatch.skippedNotLoggedIn(platform, "平台会话未在线，已跳过"));
+    }
+
+    private FetchedCommBatch fetchCommInTab(String platform, Page page) {
+        return switch (platform) {
             case ScoringModels.PLATFORM_BOSS -> fetchBossComm(page);
             case ScoringModels.PLATFORM_ZHILIAN -> fetchZhilianComm(page);
             case ScoringModels.PLATFORM_LIEPIN -> fetchLiepinComm(page);
             case ScoringModels.PLATFORM_JOB51 -> fetchJob51Comm(page);
             default -> FetchedCommBatch.error(platform, "不支持的平台：" + platform);
-        });
+        };
     }
 
     /**

@@ -12,7 +12,7 @@ import { isImeSafeEnter } from '@/lib/utils'
  */
 export function useCityDistrictOptions(city: string) {
   const [cities, setCities] = useState<string[]>([])
-  const [districts, setDistricts] = useState<string[]>([])
+  const [districtsByCity, setDistrictsByCity] = useState<{ city: string; options: string[] } | null>(null)
   const [loading, setLoading] = useState(false)
   const seqRef = useRef(0)
 
@@ -30,7 +30,7 @@ export function useCityDistrictOptions(city: string) {
           if (Array.isArray(data.cities) && data.cities.length > 0) {
             setCities(data.cities)
           }
-          setDistricts(Array.isArray(data.districts) ? data.districts : [])
+          setDistrictsByCity({ city: trimmed, options: Array.isArray(data.districts) ? data.districts : [] })
         }
       } catch {
         // 忽略网络抖动，允许手输
@@ -42,6 +42,7 @@ export function useCityDistrictOptions(city: string) {
     return () => window.clearTimeout(timer)
   }, [city])
 
+  const districts = districtsByCity?.city === city.trim() ? districtsByCity.options : []
   return { cities, districts, loading }
 }
 
@@ -132,7 +133,8 @@ export function SearchableCitySelect({
             if (isImeSafeEnter(e) && filtered.length > 0) {
               e.preventDefault()
               selectCity(filtered[0])
-            } else if (e.key === 'Escape') {
+            } else if (e.key === 'Escape' && open) {
+              e.stopPropagation()
               setOpen(false)
             }
           }}
@@ -368,7 +370,8 @@ export function SearchableDistrictSelect({
               commitDraft()
             } else if (e.key === 'Backspace' && draft === '' && values.length > 0) {
               onChange(values.slice(0, -1))
-            } else if (e.key === 'Escape') {
+            } else if (e.key === 'Escape' && open) {
+              e.stopPropagation()
               setOpen(false)
             }
           }}

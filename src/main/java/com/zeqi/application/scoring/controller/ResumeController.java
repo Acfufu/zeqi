@@ -1,6 +1,8 @@
 package com.zeqi.application.scoring.controller;
 
+import com.zeqi.application.controller.SystemLifecycleController;
 import com.zeqi.application.scoring.dto.ResumeModels;
+import jakarta.servlet.http.HttpServletRequest;
 import com.zeqi.application.scoring.service.ResumeSanitizer;
 import com.zeqi.application.scoring.service.ResumeTailorService;
 import com.zeqi.application.scoring.service.UserResumeService;
@@ -19,6 +21,7 @@ import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.ModelAttribute;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -29,6 +32,8 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.MultipartFile;
+import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.servlet.HandlerMapping;
 
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
@@ -122,12 +127,24 @@ public class ResumeController {
     /**
      * 从指定招聘平台只读同步在线简历 -> 本地脱敏 -> AI/本地解析 -> 幂等入库为本地母版简历。
      */
+    @ModelAttribute
+    void requireLocalOnlineResumeSync(HttpServletRequest request) {
+        Object pattern = request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE);
+        if (pattern == null || !pattern.toString().startsWith("/api/resumes/sync-platform/")) return;
+        String host = request.getServerName();
+        boolean localHost = "localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host)
+                || "::1".equals(host) || "[::1]".equals(host);
+        if (!localHost || !SystemLifecycleController.isLoopbackAddress(request.getRemoteAddr())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "在线简历同步仅支持本机访问");
+        }
+    }
+
     @PostMapping("/sync-platform/{platform}")
     public ResponseEntity<Map<String, Object>> syncPlatformOnlineResume(
             @PathVariable String platform,
             @RequestBody(required = false) Map<String, Object> body
     ) {
-        boolean useAi = body == null || !Boolean.FALSE.equals(body.get("useAi"));
+        boolean useAi = body != null && Boolean.TRUE.equals(body.get("useAi"));
         try {
             UserResumeService.PlatformResumeSyncResult res = userResumeService.syncPlatformOnlineResume(platform, useAi);
             Map<String, Object> resp = new LinkedHashMap<>();

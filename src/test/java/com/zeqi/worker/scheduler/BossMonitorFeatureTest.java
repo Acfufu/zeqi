@@ -8,6 +8,7 @@ import com.zeqi.application.mapper.BossConfigMapper;
 import com.zeqi.application.service.BossService;
 import com.zeqi.application.service.ConfigService;
 import com.zeqi.application.service.PlatformRiskCooldown;
+import com.zeqi.worker.boss.Boss;
 import com.zeqi.worker.boss.BossConfig;
 import com.zeqi.worker.manager.PlaywrightManager;
 import com.zeqi.worker.service.BossJobService;
@@ -160,6 +161,32 @@ class BossMonitorFeatureTest {
         assertNull(service.executeMonitorScan(null, "MANUAL", null, false));
         assertEquals("FAILED", service.getLastRun().status());
         assertTrue(service.getLastRun().summaryMessage().contains(BossJobService.AUTO_GREETING_CHANGED));
+    }
+
+    @Test
+    void forcedPureCollectionDisablesGreetingOnlyOnTheWorkerConfig() {
+        PlaywrightManager browser = mock(PlaywrightManager.class);
+        when(browser.getBossPage()).thenReturn(mock(com.microsoft.playwright.Page.class));
+        when(browser.isLoggedIn("boss")).thenReturn(true);
+        ConfigService configService = mock(ConfigService.class);
+        when(configService.getBossConfig()).thenAnswer(call -> {
+            var config = new BossConfig();
+            config.setAutoGreet(true);
+            return config;
+        });
+        var worker = mock(Boss.class);
+        @SuppressWarnings("unchecked")
+        var workers = (org.springframework.beans.factory.ObjectProvider<Boss>) mock(org.springframework.beans.factory.ObjectProvider.class);
+        when(workers.getObject()).thenReturn(worker);
+        var service = new BossJobService(browser, configService, mock(BossService.class),
+                mock(PlatformRiskCooldown.class), workers, null, null);
+
+        service.executeMonitorScan(null, "MANUAL", null, null, true);
+
+        var runConfig = org.mockito.ArgumentCaptor.forClass(BossConfig.class);
+        verify(worker).setConfig(runConfig.capture());
+        assertFalse(runConfig.getValue().getAutoGreet());
+        assertTrue(configService.getBossConfig().getAutoGreet());
     }
 
     @Test

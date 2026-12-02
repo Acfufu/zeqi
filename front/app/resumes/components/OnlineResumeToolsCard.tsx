@@ -1,6 +1,7 @@
 'use client'
 
-import { useEffect, useId, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { usePrivacy } from '@/app/components/PrivacyProvider'
 import {
   AlertCircle,
   Check,
@@ -87,6 +88,7 @@ export default function OnlineResumeToolsCard({
   onJumpToAssets,
   onImportLocalFile,
 }: OnlineResumeToolsCardProps) {
+  const { privacyMode } = usePrivacy()
   const localSelectId = useId()
   const trackSelectId = useId()
 
@@ -95,10 +97,10 @@ export default function OnlineResumeToolsCard({
     [masterResumes]
   )
   const localMasters = useMemo(
-    () => masterResumes.filter((r) => !r.platformSyncSource),
+    () => masterResumes.filter((r) => !r.platformSyncSource && ((r.structuredMarkdownLength ?? 0) > 0 || (r.sanitizedTextLength ?? 0) > 0)),
     [masterResumes]
   )
-  const isZeroFileMode = masterResumes.length > 0 && localMasters.length === 0 && onlineResumes.length > 0
+  const isZeroFileMode = onlineResumes.length > 0 && masterResumes.every((r) => Boolean(r.platformSyncSource))
 
   const hasBothSides = onlineResumes.length > 0 && localMasters.length > 0
   const [activeTab, setActiveTab] = useState<ToolTab>(() => (hasBothSides ? 'compare' : 'advantage'))
@@ -115,14 +117,29 @@ export default function OnlineResumeToolsCard({
   const [advantageResult, setAdvantageResult] = useState<OptimizeAdvantageResult | null>(null)
   const [advantageError, setAdvantageError] = useState<string | null>(null)
 
+  const compareRequestSeq = useRef(0)
+  const advantageRequestSeq = useRef(0)
+
+  const clearCompare = () => {
+    compareRequestSeq.current++
+    setComparing(false)
+    setCompareReport(null)
+    setCompareError(null)
+  }
+
+  const clearAdvantage = () => {
+    advantageRequestSeq.current++
+    setOptimizing(false)
+    setAdvantageResult(null)
+    setAdvantageError(null)
+  }
+
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
 
   // 切换选中母版时自动同步对比双方默认项并清空旧报告，防止串版本展示
   useEffect(() => {
-    setCompareReport(null)
-    setCompareError(null)
-    setAdvantageResult(null)
-    setAdvantageError(null)
+    clearCompare()
+    clearAdvantage()
 
     if (selectedResume.platformSyncSource) {
       setSelectedOnlineId(selectedResume.id)
@@ -135,7 +152,7 @@ export default function OnlineResumeToolsCard({
 
     const boundTrack = tracks.find((t) => t.resumeId === selectedResume.id)
     setSelectedTrackId(boundTrack ? String(boundTrack.id) : '')
-  }, [selectedResume.id, selectedResume.platformSyncSource, localMasters, onlineResumes, tracks])
+  }, [selectedResume.id, selectedResume.platformSyncSource, selectedResume.updatedAt, localMasters, onlineResumes, tracks])
 
   const effectiveOnline = useMemo(
     () => onlineResumes.find((r) => r.id === selectedOnlineId) ?? onlineResumes[0] ?? null,
@@ -161,6 +178,7 @@ export default function OnlineResumeToolsCard({
 
   const handleRunCompare = async () => {
     if (comparing || !effectiveOnline || !effectiveLocal) return
+    const seq = ++compareRequestSeq.current
     setComparing(true)
     setCompareError(null)
     try {
@@ -174,20 +192,22 @@ export default function OnlineResumeToolsCard({
         }),
       })
       const data = await res.json().catch(() => ({}))
+      if (seq !== compareRequestSeq.current) return
       if (!res.ok || !data.success || !data.report) {
         setCompareError(data.message || `一致性体检失败（HTTP ${res.status}）`)
         return
       }
       setCompareReport(data.report as OnlineResumeCompareReport)
     } catch {
-      setCompareError('无法连接后端服务，请稍后重试。')
+      if (seq === compareRequestSeq.current) setCompareError('无法连接后端服务，请稍后重试。')
     } finally {
-      setComparing(false)
+      if (seq === compareRequestSeq.current) setComparing(false)
     }
   }
 
   const handleRunOptimizeAdvantage = async () => {
     if (optimizing) return
+    const seq = ++advantageRequestSeq.current
     setOptimizing(true)
     setAdvantageError(null)
     try {
@@ -201,15 +221,16 @@ export default function OnlineResumeToolsCard({
         }),
       })
       const data = await res.json().catch(() => ({}))
+      if (seq !== advantageRequestSeq.current) return
       if (!res.ok || !data.success || !data.result) {
         setAdvantageError(data.message || `个人优势优化失败（HTTP ${res.status}）`)
         return
       }
       setAdvantageResult(data.result as OptimizeAdvantageResult)
     } catch {
-      setAdvantageError('无法连接后端服务，请稍后重试。')
+      if (seq === advantageRequestSeq.current) setAdvantageError('无法连接后端服务，请稍后重试。')
     } finally {
-      setOptimizing(false)
+      if (seq === advantageRequestSeq.current) setOptimizing(false)
     }
   }
 
@@ -384,12 +405,15 @@ export default function OnlineResumeToolsCard({
                   <select
                     id={localSelectId}
                     value={effectiveLocal?.id ?? ''}
-                    onChange={(e) => setSelectedLocalId(Number(e.target.value) || null)}
+                    onChange={(e) => {
+                      clearCompare()
+                      setSelectedLocalId(Number(e.target.value) || null)
+                    }}
                     className="h-8 min-w-[160px] max-w-[260px] flex-1 rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-[#111827] px-2.5 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-teal-500/40 privacy-mask-strong"
                   >
-                    {localMasters.map((m) => (
+                    {localMasters.map((m, index) => (
                       <option key={m.id} value={m.id}>
-                        {m.title}
+                        {privacyMode ? `本地母版 ${index + 1}` : m.title}
                         {m.active ? '（默认）' : ''}
                       </option>
                     ))}
@@ -444,7 +468,7 @@ export default function OnlineResumeToolsCard({
                       </div>
                     </div>
 
-                    <p className="text-xs leading-5 text-foreground/90">{compareReport.executiveSummary}</p>
+                    <p className="text-xs leading-5 text-foreground/90 privacy-mask-strong">{compareReport.executiveSummary}</p>
 
                     {/* 基础资料差异（可能包含薪资区间，强制 privacy-mask） */}
                     {compareReport.profileMismatches.length > 0 && (
@@ -530,7 +554,7 @@ export default function OnlineResumeToolsCard({
                                     </Button>
                                   )}
                                 </div>
-                                <p className="text-[11.5px] text-muted-foreground leading-5">{item.gap}</p>
+                                <p className="text-[11.5px] text-muted-foreground leading-5 privacy-mask-strong">{item.gap}</p>
                                 {item.suggestedCopy && (
                                   <div className="rounded-lg border border-teal-500/20 bg-white dark:bg-[#0f1623] px-2.5 py-2 text-xs leading-5 text-foreground privacy-mask-strong">
                                     {item.suggestedCopy}
@@ -559,7 +583,10 @@ export default function OnlineResumeToolsCard({
               <select
                 id={trackSelectId}
                 value={selectedTrackId}
-                onChange={(e) => setSelectedTrackId(e.target.value)}
+                onChange={(e) => {
+                  clearAdvantage()
+                  setSelectedTrackId(e.target.value)
+                }}
                 className="h-8 min-w-[160px] max-w-[260px] flex-1 rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-[#111827] px-2.5 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-teal-500/40"
               >
                 <option value="">自动按当前简历主方向</option>
@@ -646,11 +673,15 @@ export default function OnlineResumeToolsCard({
                           ) : (
                             <AlertCircle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
                           )}
-                          <span>{chk}</span>
+                          <span className="privacy-mask-strong">{chk}</span>
                         </div>
                       )
                     })}
                   </div>
+                )}
+
+                {advantageResult.versions.length === 0 && (
+                  <p className="text-xs text-muted-foreground">简历缺少可用于生成个人优势的资历、技能或成果信息。</p>
                 )}
 
                 {/* 改写版本卡片 */}

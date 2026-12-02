@@ -463,6 +463,7 @@ public class ScoringSchemaInitializer {
                     role_tags_json TEXT,
                     resume_kind TEXT NOT NULL DEFAULT 'MASTER',
                     parent_resume_id INTEGER,
+                    platform_sync_source TEXT,
                     target_platform TEXT,
                     target_job_id INTEGER,
                     target_job_title TEXT,
@@ -502,6 +503,17 @@ public class ScoringSchemaInitializer {
         }
         if (!cols.contains("target_platform")) {
             stmt.executeUpdate("ALTER TABLE user_resume ADD COLUMN target_platform TEXT");
+        }
+        if (!cols.contains("platform_sync_source")) {
+            stmt.executeUpdate("ALTER TABLE user_resume ADD COLUMN platform_sync_source TEXT");
+            // 旧版同步同时写入平台、固定文件名和母版类型。本地同名上传没有平台标记。
+            stmt.executeUpdate("""
+                    UPDATE user_resume SET platform_sync_source = target_platform
+                    WHERE target_platform IN ('boss', 'zhilian', 'liepin', 'job51')
+                      AND file_name = target_platform || '-online-resume.md'
+                      AND COALESCE(resume_kind, 'MASTER') = 'MASTER'
+                      AND parent_resume_id IS NULL
+                    """);
         }
         if (!cols.contains("target_job_id")) {
             stmt.executeUpdate("ALTER TABLE user_resume ADD COLUMN target_job_id INTEGER");

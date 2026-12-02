@@ -26,6 +26,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
@@ -2568,17 +2569,28 @@ public class PlaywrightManager {
     public <T> T callWithReadOnlyTab(String platform, java.util.function.Function<Page, T> action) {
         String key = normalizePlatform(platform);
         ensurePlatformReady(key);
+        return callOnPlaywright(() -> withTemporaryReadOnlyPage(key, action));
+    }
+
+    /** 自动任务只使用当前打开且已登录的会话。 */
+    public <T> Optional<T> callWithHotReadOnlyTab(String platform, java.util.function.Function<Page, T> action) {
+        String key = normalizePlatform(platform);
         return callOnPlaywright(() -> {
-            if (context == null || browserClosed) {
-                throw new IllegalStateException("抓岗浏览器上下文未就绪");
-            }
-            Page tempPage = context.newPage();
-            try {
-                return action.apply(tempPage);
-            } finally {
-                closeQuietly(tempPage, key + "只读进展同步临时页");
-            }
+            if (!isPlatformReady(key) || !isLoggedIn(key)) return Optional.empty();
+            return Optional.ofNullable(withTemporaryReadOnlyPage(key, action));
         });
+    }
+
+    private <T> T withTemporaryReadOnlyPage(String key, java.util.function.Function<Page, T> action) {
+        if (context == null || browserClosed) {
+            throw new IllegalStateException("抓岗浏览器上下文未就绪");
+        }
+        Page tempPage = context.newPage();
+        try {
+            return action.apply(tempPage);
+        } finally {
+            closeQuietly(tempPage, key + "只读进展同步临时页");
+        }
     }
 
     /**

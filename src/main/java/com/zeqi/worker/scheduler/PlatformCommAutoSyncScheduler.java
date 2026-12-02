@@ -64,7 +64,10 @@ public class PlatformCommAutoSyncScheduler {
                     pendingAfterScan.remove(platform);
                     if (!autoTaskActive.compareAndSet(false, true)) return;
                     try {
-                        runQuietSyncSafely(List.of(platform), cfg.getIntervalMinutes(), "扫岗顺手同步");
+                        CommAutoSyncConfigDto current = commSyncService.loadAutoSyncConfig();
+                        if (current.isSyncAfterScan()) {
+                            runQuietSyncSafely(List.of(platform), current.getIntervalMinutes(), "扫岗顺手同步");
+                        }
                     } finally {
                         autoTaskActive.set(false);
                     }
@@ -122,6 +125,10 @@ public class PlatformCommAutoSyncScheduler {
                 autoTaskActive.set(false);
             }
         });
+    }
+
+    public boolean isAutoSyncRunning() {
+        return autoTaskActive.get();
     }
 
     private boolean isBrowserBusyOrFrozen() {

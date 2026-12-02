@@ -222,6 +222,9 @@ public final class JobTrackModels {
         private List<SmartFillTrackItemDto> items = new ArrayList<>();
         @Builder.Default
         private List<Long> updatedTrackIds = new ArrayList<>();
+        @com.fasterxml.jackson.annotation.JsonIgnore
+        @Builder.Default
+        private List<Long> resumeBindingChangedTrackIds = new ArrayList<>();
         private String message;
     }
 
@@ -234,7 +237,7 @@ public final class JobTrackModels {
     @AllArgsConstructor
     public static class ApplyOnboardingPreferencesRequest {
         private String presetMode;
-        /** 目标方向 ID 列表；为空时应用到全部方向 */
+        /** 缺省时应用到全部启用方向，显式空列表无效。 */
         private List<Long> trackIds;
         private String homeCity;
         private List<String> preferredDistricts;
@@ -243,12 +246,16 @@ public final class JobTrackModels {
         private Integer expectedSalaryMinK;
         private Integer expectedSalaryMaxK;
         private ScoringModels.HardVetoRules hardVetoRules;
+        private OnboardingVetoPatch vetoPatch;
         private Boolean filterDeadHr;
         private List<String> excludeKeywords;
         /** 是否同时把城市覆盖到已设城市的轨道（默认 false：仅填补空城市或统一新用户默认城市） */
         @Builder.Default
         private boolean overwriteTrackCity = false;
     }
+
+    public record OnboardingVetoPatch(Boolean vetoOutsource, Boolean vetoHeadhunter,
+                                      Boolean vetoBelowFloorSalary, Boolean vetoSingleRest) {}
 
     @Data
     @Builder
@@ -260,6 +267,9 @@ public final class JobTrackModels {
         private int updatedTrackCount;
         @Builder.Default
         private List<Long> updatedTrackIds = new ArrayList<>();
+        @com.fasterxml.jackson.annotation.JsonIgnore
+        @Builder.Default
+        private List<Long> weightsOnlyTrackIds = new ArrayList<>();
         private String message;
     }
 

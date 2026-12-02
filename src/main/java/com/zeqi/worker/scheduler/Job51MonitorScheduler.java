@@ -400,7 +400,7 @@ public class Job51MonitorScheduler {
                         log.warn("51job 扫描结束后触发 AI 参谋自动入池异常: {}", ex.getMessage());
                     }
                 }
-                if (commAutoSyncScheduler != null) {
+                if (commAutoSyncScheduler != null && !summary.stoppedByUser()) {
                     commAutoSyncScheduler.notifyScanCompleted(SCORING_PLATFORM);
                 }
             } else {

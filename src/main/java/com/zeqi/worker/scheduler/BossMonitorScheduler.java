@@ -161,7 +161,13 @@ public class BossMonitorScheduler {
 
     public synchronized Map<String, Object> triggerScanNow(Consumer<JobProgressMessage> progressListener,
                                                             Long requestedTrackId, Boolean expectedAutoGreet) {
-        if (expectedAutoGreet != null && !bossJobService.autoGreetingModeMatches(expectedAutoGreet)) {
+        return triggerScanNow(progressListener, requestedTrackId, expectedAutoGreet, false);
+    }
+
+    public synchronized Map<String, Object> triggerScanNow(Consumer<JobProgressMessage> progressListener,
+                                                            Long requestedTrackId, Boolean expectedAutoGreet,
+                                                            boolean forcePureCollect) {
+        if (!forcePureCollect && expectedAutoGreet != null && !bossJobService.autoGreetingModeMatches(expectedAutoGreet)) {
             return Map.of("success", false, "message", BossJobService.AUTO_GREETING_CHANGED);
         }
         Map<String, Object> resp = new LinkedHashMap<>();
@@ -189,7 +195,7 @@ public class BossMonitorScheduler {
         }
         pausedByRisk = false;
         pauseReason = null;
-        runScanAsync(progressListener, "MANUAL", requestedTrackId, expectedAutoGreet);
+        runScanAsync(progressListener, "MANUAL", requestedTrackId, expectedAutoGreet, forcePureCollect);
         resp.put("success", true);
         resp.put("message", requestedTrackId != null ? "已启动 Boss 单岗位增量快扫" : "已启动 Boss 增量快扫");
         return resp;
@@ -343,11 +349,11 @@ public class BossMonitorScheduler {
     }
 
     private void runScanAsync(Consumer<JobProgressMessage> progressListener, String triggerSource) {
-        runScanAsync(progressListener, triggerSource, null, null);
+        runScanAsync(progressListener, triggerSource, null, null, false);
     }
 
     private void runScanAsync(Consumer<JobProgressMessage> progressListener, String triggerSource,
-                              Long requestedTrackId, Boolean expectedAutoGreet) {
+                              Long requestedTrackId, Boolean expectedAutoGreet, boolean forcePureCollect) {
         lastMessage = "正在执行增量快扫...";
         CompletableFuture.runAsync(() -> {
             BossConfig config = configService.getBossConfig();
@@ -359,7 +365,9 @@ public class BossMonitorScheduler {
                 }
                 log.info("[boss-monitor] {}", pm.getMessage());
             };
-            Boss.RunSummary summary = expectedAutoGreet != null
+            Boss.RunSummary summary = forcePureCollect
+                    ? bossJobService.executeMonitorScan(callback, triggerSource, requestedTrackId, expectedAutoGreet, true)
+                    : expectedAutoGreet != null
                     ? bossJobService.executeMonitorScan(callback, triggerSource, requestedTrackId, expectedAutoGreet)
                     : requestedTrackId != null ? bossJobService.executeMonitorScan(callback, triggerSource, requestedTrackId)
                     : bossJobService.executeMonitorScan(callback, triggerSource);
@@ -396,7 +404,7 @@ public class BossMonitorScheduler {
                         log.warn("扫描结束后触发 AI 参谋自动入池异常（不影响主监控流程）: {}", ex.getMessage());
                     }
                 }
-                if (commAutoSyncScheduler != null) {
+                if (commAutoSyncScheduler != null && !summary.stoppedByUser()) {
                     commAutoSyncScheduler.notifyScanCompleted("boss");
                 }
             } else {

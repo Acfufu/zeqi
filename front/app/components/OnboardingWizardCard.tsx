@@ -14,6 +14,7 @@ import {
 } from '@/app/components/CityDistrictPicker'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { API_BASE } from '@/lib/api'
+import { gatewayOrigin } from '@/lib/llm-gateway'
 import { isImeSafeEnter } from '@/lib/utils'
 import {
   type JobTrack,
@@ -96,7 +97,7 @@ type Props = {
   defaultHomeCity?: string | null
   defaultSalaryMinK?: number | null
   onLoginPlatform: (code: string) => Promise<void> | void
-  onScanPlatform: (code: string) => Promise<void> | void
+  onScanPlatform: (code: string) => Promise<boolean>
   onRefreshOverview: () => Promise<void> | void
   onClose: () => void
 }
@@ -155,6 +156,9 @@ export default function OnboardingWizardCard({
   const [showApiKey, setShowApiKey] = useState(false)
   const [aiConfigured, setAiConfigured] = useState(false)
   const [aiSkipped, setAiSkipped] = useState(false)
+  const effectiveUseAi = aiConfigured && !aiSkipped
+  const apiKeyOrigin = useRef<string | null>(null)
+  const aiDraftTouched = useRef(false)
   const [savingAi, setSavingAi] = useState(false)
   const [testingAi, setTestingAi] = useState(false)
   const [fetchingModels, setFetchingModels] = useState(false)
@@ -169,7 +173,8 @@ export default function OnboardingWizardCard({
   // Step 3: 选方向 + 简历分析智能填充
   const [localTracks, setLocalTracks] = useState<JobTrack[]>(tracks)
   const [selectedTrackIds, setSelectedTrackIds] = useState<number[]>([])
-  const [targetPlatformForBinding, setTargetPlatformForBinding] = useState<string>('boss')
+  const [targetPlatformForBinding, setTargetPlatformForBinding] = useState('')
+  const trackSelectionEdited = useRef(false)
   const [quickTrackName, setQuickTrackName] = useState('')
   const [creatingQuickTrack, setCreatingQuickTrack] = useState(false)
   const [resumes, setResumes] = useState<ResumeSummary[]>([])
@@ -193,9 +198,9 @@ export default function OnboardingWizardCard({
   const [preferredDistricts, setPreferredDistricts] = useState<string[]>([])
   const [districtsDirty, setDistrictsDirty] = useState(false)
   const [userDegree, setUserDegree] = useState('')
-  const [hardFloorSalaryK, setHardFloorSalaryK] = useState<string>(
-    defaultSalaryMinK && defaultSalaryMinK > 0 ? String(Math.max(1, Math.floor(defaultSalaryMinK * 0.85))) : ''
-  )
+  const [hardFloorSalaryK, setHardFloorSalaryK] = useState('')
+  const editedPrefs = useRef(new Set<string>())
+  const [scanFailed, setScanFailed] = useState(false)
   const [applyingPrefs, setApplyingPrefs] = useState(false)
   const [prefsApplied, setPrefsApplied] = useState(false)
   const [step4Notice, setStep4Notice] = useState<{ ok: boolean; text: string } | null>(null)
@@ -224,12 +229,9 @@ export default function OnboardingWizardCard({
   const readyPlatforms = useMemo(() => platforms.filter(isPlatformReady), [platforms])
 
   useEffect(() => {
-    if (readyPlatforms.length > 0) {
-      const firstCode = normalizePlatformCode(readyPlatforms[0].code)
-      setTargetPlatformForBinding((prev) =>
-        readyPlatforms.some((p) => normalizePlatformCode(p.code) === prev) ? prev : firstCode
-      )
-    }
+    setTargetPlatformForBinding((prev) =>
+      readyPlatforms.some((p) => normalizePlatformCode(p.code) === prev) ? prev : ''
+    )
   }, [readyPlatforms])
 
   const masterResumes = useMemo(
@@ -251,10 +253,13 @@ export default function OnboardingWizardCard({
         const b = (d.BASE_URL || '').trim()
         const k = (d.API_KEY || '').trim()
         const m = (d.MODEL || '').trim()
-        setBaseUrl(b)
-        setApiKey(k)
-        setModel(m)
-        setSavedAiSnapshot({ baseUrl: b, apiKey: k, model: m })
+        if (!aiDraftTouched.current) {
+          setBaseUrl(b)
+          setApiKey(k)
+          setModel(m)
+          apiKeyOrigin.current = gatewayOrigin(b)
+          setSavedAiSnapshot({ baseUrl: b, apiKey: k, model: m })
+        }
         setAiConfigured(Boolean(b && k && m))
       }
 
@@ -278,9 +283,8 @@ export default function OnboardingWizardCard({
         if (list.length > 0) {
           setLocalTracks(list)
           setSelectedTrackIds((prev) => {
-            if (prev.length > 0) {
-              const valid = prev.filter((id) => list.some((t) => t.id === id))
-              if (valid.length > 0) return valid
+            if (trackSelectionEdited.current || prev.length > 0) {
+              return prev.filter((id) => list.some((t) => t.id === id))
             }
             const enabledBound = list.filter((t) => t.enabled && (t.platforms?.length ?? 0) > 0).map((t) => t.id)
             return enabledBound.length > 0 ? enabledBound : list.filter((t) => t.enabled).map((t) => t.id)
@@ -294,21 +298,23 @@ export default function OnboardingWizardCard({
       if (profRes.status === 'fulfilled' && profRes.value?.success && profRes.value.profile) {
         const p = profRes.value.profile
         if (p.presetMode && p.presetMode !== 'CUSTOM') setPresetMode(p.presetMode)
-        if (p.homeCity) setHomeCity((prev) => prev || p.homeCity)
-        if (Array.isArray(p.preferredDistricts) && p.preferredDistricts.length > 0) {
-          setPreferredDistricts((prev) => (prev.length > 0 ? prev : p.preferredDistricts))
+        if (!editedPrefs.current.has('homeCity')) {
+          if (p.homeCity) setHomeCity((prev) => prev || p.homeCity)
+          if (!editedPrefs.current.has('districts') && Array.isArray(p.preferredDistricts)) {
+            setPreferredDistricts(p.preferredDistricts)
+          }
         }
         if (p.userDegree) setUserDegree((prev) => prev || p.userDegree)
-        if (p.hardFloorSalaryK && p.hardFloorSalaryK > 0) {
-          setHardFloorSalaryK((prev) => prev || String(p.hardFloorSalaryK))
+        if (!editedPrefs.current.has('floor')) {
+          setHardFloorSalaryK(p.hardFloorSalaryK > 0 ? String(p.hardFloorSalaryK) : '')
         }
         if (p.hardVetoRules) {
-          setVetoOutsource(Boolean(p.hardVetoRules.vetoOutsource))
-          setVetoSingleRest(Boolean(p.hardVetoRules.vetoSingleRest))
-          setVetoHeadhunter(Boolean(p.hardVetoRules.vetoHeadhunter))
-          setVetoBelowFloorSalary(Boolean(p.hardVetoRules.vetoBelowFloorSalary))
+          if (!editedPrefs.current.has('vetoOutsource')) setVetoOutsource(Boolean(p.hardVetoRules.vetoOutsource))
+          if (!editedPrefs.current.has('vetoSingleRest')) setVetoSingleRest(Boolean(p.hardVetoRules.vetoSingleRest))
+          if (!editedPrefs.current.has('vetoHeadhunter')) setVetoHeadhunter(Boolean(p.hardVetoRules.vetoHeadhunter))
+          if (!editedPrefs.current.has('vetoBelowFloorSalary')) setVetoBelowFloorSalary(Boolean(p.hardVetoRules.vetoBelowFloorSalary))
         }
-        if (typeof p.filterDeadHr === 'boolean') setFilterDeadHr(p.filterDeadHr)
+        if (!editedPrefs.current.has('filterDeadHr') && typeof p.filterDeadHr === 'boolean') setFilterDeadHr(p.filterDeadHr)
       }
     } catch {
       // 忽略首次加载抖动
@@ -320,8 +326,25 @@ export default function OnboardingWizardCard({
   }, [refreshWizardData])
 
   // Step 1 handlers
+  const changeGateway = (nextUrl: string) => {
+    aiDraftTouched.current = true
+    if (gatewayOrigin(nextUrl) !== gatewayOrigin(baseUrl)) {
+      setApiKey('')
+      setShowApiKey(false)
+      apiKeyOrigin.current = null
+      setAvailableModels([])
+    }
+    setBaseUrl(nextUrl)
+    setStep1Notice(null)
+  }
+
+  const gatewayHasKey = () => {
+    const origin = gatewayOrigin(baseUrl)
+    return Boolean(origin && apiKey.trim() && origin === apiKeyOrigin.current)
+  }
+
   const handleFetchModels = async () => {
-    if (!baseUrl.trim() || !apiKey.trim()) {
+    if (!gatewayHasKey()) {
       setStep1Notice({ ok: false, text: '请先填写接口地址（Base URL）和 API Key' })
       return
     }
@@ -353,7 +376,7 @@ export default function OnboardingWizardCard({
   }
 
   const handleTestAi = async () => {
-    if (!baseUrl.trim() || !apiKey.trim() || !model.trim()) {
+    if (!gatewayHasKey() || !model.trim()) {
       setStep1Notice({ ok: false, text: '请完整填写接口地址、API Key 和模型名后再测试' })
       return
     }
@@ -378,7 +401,7 @@ export default function OnboardingWizardCard({
   }
 
   const handleSaveAiAndNext = async () => {
-    if (!baseUrl.trim() || !apiKey.trim() || !model.trim()) {
+    if (!gatewayHasKey() || !model.trim()) {
       setStep1Notice({ ok: false, text: '请填写完整的接口地址、API Key 与模型名，或点击「暂不配置，0-Key 跳过」' })
       return
     }
@@ -421,12 +444,12 @@ export default function OnboardingWizardCard({
       const expRes = await fetch(`${API_BASE}/api/platforms/${norm}/expectations/detect`, { method: 'POST' })
       const expData = await expRes.json().catch(() => ({}))
       if (expRes.ok && expData.supported) {
-        const count = Array.isArray(expData.expectations) ? expData.expectations.length : 0
-        if (count > 0) {
+        const { lastStatus, detectedCount } = expData.syncState ?? {}
+        if (lastStatus === 'SUCCESS' || lastStatus === 'EMPTY') {
           anySuccess = true
-          parts.push(`已同步 ${count} 个平台自选方向`)
-        } else if (expData.message) {
-          parts.push(expData.message)
+          parts.push(detectedCount > 0 ? `已同步 ${detectedCount} 个平台自选方向` : '平台当前没有自选方向')
+        } else {
+          parts.push(expData.message || '本次未能同步平台自选方向')
         }
       }
 
@@ -434,7 +457,7 @@ export default function OnboardingWizardCard({
         const resRes = await fetch(`${API_BASE}/api/resumes/sync-platform/${norm}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ useAi: aiConfigured }),
+          body: JSON.stringify({ useAi: effectiveUseAi }),
         })
         const resData = await resRes.json().catch(() => ({}))
         if (resRes.ok && resData.success && resData.resume) {
@@ -442,7 +465,7 @@ export default function OnboardingWizardCard({
           setSelectedResumeId(resData.resume.id)
           const attachTip =
             Array.isArray(resData.detectedAttachments) && resData.detectedAttachments.length > 0
-              ? `（另检测到附件：${resData.detectedAttachments[0]}）`
+              ? `（检测到 ${resData.detectedAttachments.length} 份平台附件）`
               : ''
           parts.push(`${resData.message || '已同步平台在线简历'}${attachTip}`)
         } else if (resData.message) {
@@ -465,19 +488,8 @@ export default function OnboardingWizardCard({
 
   // Step 3 handlers
   const toggleTrackSelection = (id: number) => {
+    trackSelectionEdited.current = true
     setSelectedTrackIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
-  }
-
-  const persistSelectedTracksToPlatform = async (ids: number[]) => {
-    if (readyPlatforms.length === 0) return
-    const targetPlat = normalizePlatformCode(targetPlatformForBinding || readyPlatforms[0].code)
-    try {
-      await fetch(`${API_BASE}/api/tracks/platform/${targetPlat}/bindings`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ trackIds: ids }),
-      })
-    } catch {}
   }
 
   const handleQuickCreateTrack = async () => {
@@ -486,8 +498,7 @@ export default function OnboardingWizardCard({
     setCreatingQuickTrack(true)
     setStep3Notice(null)
     try {
-      const bindPlatforms =
-        readyPlatforms.length > 0 ? [normalizePlatformCode(targetPlatformForBinding || readyPlatforms[0].code)] : []
+      const bindPlatforms = targetPlatformForBinding ? [targetPlatformForBinding] : []
       const res = await fetch(`${API_BASE}/api/tracks`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -523,7 +534,7 @@ export default function OnboardingWizardCard({
     try {
       const fd = new FormData()
       fd.append('file', file)
-      fd.append('useAi', String(aiConfigured))
+      fd.append('useAi', String(effectiveUseAi))
       const res = await fetch(`${API_BASE}/api/resumes/upload`, { method: 'POST', body: fd })
       const data = await res.json().catch(() => ({}))
       if (res.ok && data.success && data.resume) {
@@ -531,7 +542,7 @@ export default function OnboardingWizardCard({
         await refreshWizardData()
         setStep3Notice({
           ok: true,
-          text: `已上传并脱敏解析「${data.resume.title || file.name}」，现在可点击下方一键填充所选方向`,
+          text: '已上传并脱敏解析简历，可点击下方一键填充所选方向',
         })
       } else {
         setStep3Notice({ ok: false, text: data.message || '上传简历失败，支持 PDF / Word(.docx) / Markdown / TXT' })
@@ -556,14 +567,13 @@ export default function OnboardingWizardCard({
     setSmartFilling(true)
     setStep3Notice(null)
     try {
-      await persistSelectedTracksToPlatform(selectedTrackIds)
       const res = await fetch(`${API_BASE}/api/tracks/smart-fill-from-resume`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           resumeId: selectedResumeId,
           trackIds: selectedTrackIds,
-          useAi: aiConfigured,
+          useAi: effectiveUseAi,
           overwriteExisting: false,
         }),
       })
@@ -586,10 +596,13 @@ export default function OnboardingWizardCard({
 
   // Step 4 handler
   const handleApplyPreferences = async () => {
+    if (selectedTrackIds.length === 0) {
+      setStep4Notice({ ok: false, text: '请先选择至少一个要应用偏好的求职方向' })
+      return
+    }
     setApplyingPrefs(true)
     setStep4Notice(null)
     try {
-      if (selectedTrackIds.length > 0) await persistSelectedTracksToPlatform(selectedTrackIds)
       const floorNum = Number(hardFloorSalaryK)
       const res = await fetch(`${API_BASE}/api/tracks/onboarding/apply-preferences`, {
         method: 'POST',
@@ -598,18 +611,18 @@ export default function OnboardingWizardCard({
           presetMode,
           trackIds: selectedTrackIds,
           homeCity: homeCity.trim() || undefined,
-          preferredDistricts: districtsDirty || preferredDistricts.length > 0 ? preferredDistricts : undefined,
+          preferredDistricts: districtsDirty ? preferredDistricts : undefined,
           overwriteTrackCity: homeCityDirty,
           userDegree: userDegree || undefined,
-          hardFloorSalaryK: Number.isFinite(floorNum) && floorNum > 0 ? Math.round(floorNum) : undefined,
-          hardVetoRules: {
-            vetoBlacklist: true,
-            vetoOutsource,
-            vetoSingleRest,
-            vetoHeadhunter,
-            vetoBelowFloorSalary,
+          hardFloorSalaryK: editedPrefs.current.has('floor') && Number.isFinite(floorNum) && floorNum > 0
+            ? Math.round(floorNum) : undefined,
+          vetoPatch: {
+            vetoOutsource: editedPrefs.current.has('vetoOutsource') ? vetoOutsource : undefined,
+            vetoSingleRest: editedPrefs.current.has('vetoSingleRest') ? vetoSingleRest : undefined,
+            vetoHeadhunter: editedPrefs.current.has('vetoHeadhunter') ? vetoHeadhunter : undefined,
+            vetoBelowFloorSalary: editedPrefs.current.has('vetoBelowFloorSalary') ? vetoBelowFloorSalary : undefined,
           },
-          filterDeadHr,
+          filterDeadHr: editedPrefs.current.has('filterDeadHr') ? filterDeadHr : undefined,
         }),
       })
       const data = await res.json().catch(() => ({}))
@@ -679,7 +692,7 @@ export default function OnboardingWizardCard({
                 key={p.id}
                 type="button"
                 onClick={() => {
-                  setBaseUrl(p.baseUrl)
+                  changeGateway(p.baseUrl)
                   setModel(p.model)
                   setStep1Notice(null)
                 }}
@@ -702,8 +715,7 @@ export default function OnboardingWizardCard({
               <Input
                 value={baseUrl}
                 onChange={(e) => {
-                  setBaseUrl(e.target.value)
-                  setStep1Notice(null)
+                  changeGateway(e.target.value)
                 }}
                 placeholder="https://api.deepseek.com"
                 className="h-9 text-xs"
@@ -718,6 +730,8 @@ export default function OnboardingWizardCard({
                   type={showApiKey ? 'text' : 'password'}
                   value={apiKey}
                   onChange={(e) => {
+                    aiDraftTouched.current = true
+                    apiKeyOrigin.current = gatewayOrigin(baseUrl)
                     setApiKey(e.target.value)
                     setStep1Notice(null)
                   }}
@@ -749,6 +763,7 @@ export default function OnboardingWizardCard({
               <Input
                 value={model}
                 onChange={(e) => {
+                  aiDraftTouched.current = true
                   setModel(e.target.value)
                   setStep1Notice(null)
                 }}
@@ -956,7 +971,7 @@ export default function OnboardingWizardCard({
                   : 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
               }`}
             >
-              {step2Notice.text}
+              <span className="privacy-mask-strong">{step2Notice.text}</span>
             </div>
           )}
 
@@ -1000,9 +1015,9 @@ export default function OnboardingWizardCard({
                     已选 {selectedTrackIds.length} / {localTracks.length}
                   </span>
                 </div>
-                {readyPlatforms.length > 1 && (
+                {readyPlatforms.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
-                    <span>主采集平台：</span>
+                    <span>新建方向挂载平台（选填）：</span>
                     {readyPlatforms.map((p) => {
                       const code = normalizePlatformCode(p.code)
                       const active = targetPlatformForBinding === code
@@ -1010,7 +1025,8 @@ export default function OnboardingWizardCard({
                         <button
                           key={code}
                           type="button"
-                          onClick={() => setTargetPlatformForBinding(code)}
+                          aria-pressed={active}
+                          onClick={() => setTargetPlatformForBinding(active ? '' : code)}
                           className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] cursor-pointer ${
                             active
                               ? 'border-teal-600 bg-teal-600 text-white'
@@ -1250,7 +1266,7 @@ export default function OnboardingWizardCard({
                   : 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
               }`}
             >
-              {step3Notice.text}
+              <span className="privacy-mask-strong">{step3Notice.text}</span>
             </div>
           )}
 
@@ -1261,10 +1277,7 @@ export default function OnboardingWizardCard({
             <Button
               type="button"
               size="sm"
-              onClick={async () => {
-                if (selectedTrackIds.length > 0) await persistSelectedTracksToPlatform(selectedTrackIds)
-                setStep(4)
-              }}
+              onClick={() => setStep(4)}
               className="h-8 rounded-full bg-teal-600 hover:bg-teal-700 text-white px-4 text-xs"
             >
               下一步
@@ -1318,16 +1331,19 @@ export default function OnboardingWizardCard({
             <div className="text-xs font-semibold text-foreground">Q2. 哪些情况直接排除？（多选）</div>
             <div className="flex flex-wrap gap-2">
               {[
-                { label: '不要外包 / 驻场', active: vetoOutsource, toggle: () => setVetoOutsource((v) => !v) },
-                { label: '不要单休', active: vetoSingleRest, toggle: () => setVetoSingleRest((v) => !v) },
-                { label: '拒绝猎头代招', active: vetoHeadhunter, toggle: () => setVetoHeadhunter((v) => !v) },
-                { label: '低于心理底薪直接淘汰', active: vetoBelowFloorSalary, toggle: () => setVetoBelowFloorSalary((v) => !v) },
-                { label: '过滤长期不活跃 HR', active: filterDeadHr, toggle: () => setFilterDeadHr((v) => !v) },
+                { label: '不要外包 / 驻场', active: vetoOutsource, key: 'vetoOutsource', toggle: () => setVetoOutsource((v) => !v) },
+                { label: '不要单休', active: vetoSingleRest, key: 'vetoSingleRest', toggle: () => setVetoSingleRest((v) => !v) },
+                { label: '拒绝猎头代招', active: vetoHeadhunter, key: 'vetoHeadhunter', toggle: () => setVetoHeadhunter((v) => !v) },
+                { label: '低于心理底薪直接淘汰', active: vetoBelowFloorSalary, key: 'vetoBelowFloorSalary', toggle: () => setVetoBelowFloorSalary((v) => !v) },
+                { label: '过滤长期不活跃 HR', active: filterDeadHr, key: 'filterDeadHr', toggle: () => setFilterDeadHr((v) => !v) },
               ].map((opt) => (
                 <button
                   key={opt.label}
                   type="button"
-                  onClick={opt.toggle}
+                  onClick={() => {
+                    editedPrefs.current.add(opt.key)
+                    opt.toggle()
+                  }}
                   className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
                     opt.active
                       ? 'border-rose-500/45 bg-rose-500/10 text-rose-800 dark:text-rose-200'
@@ -1348,8 +1364,12 @@ export default function OnboardingWizardCard({
               value={homeCity}
               cities={cityOptions}
               onChange={(city) => {
+                if (city === homeCity) return
+                editedPrefs.current.add('homeCity')
                 setHomeCity(city)
                 setHomeCityDirty(true)
+                setPreferredDistricts([])
+                setDistrictsDirty(true)
               }}
             />
             <SearchableDistrictSelect
@@ -1360,6 +1380,7 @@ export default function OnboardingWizardCard({
               districts={districtOptions}
               maxVisibleChips={2}
               onChange={(next) => {
+                editedPrefs.current.add('districts')
                 setPreferredDistricts(next)
                 setDistrictsDirty(true)
               }}
@@ -1389,8 +1410,11 @@ export default function OnboardingWizardCard({
                 min={1}
                 max={200}
                 value={hardFloorSalaryK}
-                onChange={(e) => setHardFloorSalaryK(e.target.value)}
-                placeholder="如：12"
+                onChange={(e) => {
+                  editedPrefs.current.add('floor')
+                  setHardFloorSalaryK(e.target.value)
+                }}
+                placeholder={defaultSalaryMinK ? `如：${Math.max(1, Math.floor(defaultSalaryMinK * 0.85))}` : '如：12'}
                 className="h-9 rounded-lg text-xs privacy-mask"
               />
             </div>
@@ -1436,15 +1460,16 @@ export default function OnboardingWizardCard({
               <span>确认就绪，立即开扫</span>
             </h3>
             <p className="text-xs text-muted-foreground">
-              默认纯采集模式，绝不自动打招呼；任选下方平台即可开扫。
+              本次仅采集岗位。任选下方平台即可开扫。
             </p>
+            {scanFailed && <p role="alert" className="mt-2 text-xs text-amber-700 dark:text-amber-300">扫描未启动，请检查平台登录和运行状态后重试。</p>}
           </div>
 
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
             <div className="rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/60 dark:bg-white/[0.02] p-3 space-y-1">
               <div className="text-[11px] text-muted-foreground">大模型</div>
               <div className="font-semibold text-foreground truncate">
-                {aiConfigured ? model || '已配置' : '0-Key 模式'}
+                {effectiveUseAi ? model || '已配置' : '0-Key 模式'}
               </div>
             </div>
             <div className="rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/60 dark:bg-white/[0.02] p-3 space-y-1">
@@ -1522,8 +1547,10 @@ export default function OnboardingWizardCard({
                           size="sm"
                           disabled={isBusy || !p.supportsQuickScan}
                           onClick={async () => {
-                            await onScanPlatform(p.code)
-                            if (mode === 'modal') onClose()
+                            setScanFailed(false)
+                            const started = await onScanPlatform(p.code)
+                            if (!started) setScanFailed(true)
+                            else if (mode === 'modal') onClose()
                           }}
                           className="w-full h-8 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-medium"
                         >

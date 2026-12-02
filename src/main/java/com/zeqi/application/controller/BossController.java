@@ -125,10 +125,11 @@ public class BossController {
                     ? trackIdParam
                     : parseOptionalLong(body != null ? body.get("trackId") : null);
             Boolean expectedAutoGreet = parseOptionalBoolean(body != null ? body.get("expectedAutoGreet") : null);
-            if (expectedAutoGreet != null && !bossJobService.autoGreetingModeMatches(expectedAutoGreet)) {
+            boolean forcePureCollect = body != null && Boolean.TRUE.equals(body.get("forcePureCollect"));
+            if (!forcePureCollect && expectedAutoGreet != null && !bossJobService.autoGreetingModeMatches(expectedAutoGreet)) {
                 return ResponseEntity.badRequest().body(Map.of("success", false, "message", BossJobService.AUTO_GREETING_CHANGED));
             }
-            CompletableFuture.runAsync(() -> bossJobService.executeDelivery(requestedTrackId, expectedAutoGreet, pm -> {
+            CompletableFuture.runAsync(() -> bossJobService.executeDelivery(requestedTrackId, expectedAutoGreet, forcePureCollect, pm -> {
                 sendBossProgress(pm);
                 log.info("[{}] {}", pm.getPlatform(), pm.getMessage());
             }));
@@ -240,10 +241,11 @@ public class BossController {
                 ? trackIdParam
                 : parseOptionalLong(body != null ? body.get("trackId") : null);
         Boolean expectedAutoGreet = parseOptionalBoolean(body != null ? body.get("expectedAutoGreet") : null);
+        boolean forcePureCollect = body != null && Boolean.TRUE.equals(body.get("forcePureCollect"));
         Map<String, Object> result = bossMonitorScheduler.triggerScanNow(pm -> {
             sendBossProgress(pm);
             log.info("[{}] {}", pm.getPlatform(), pm.getMessage());
-        }, requestedTrackId, expectedAutoGreet);
+        }, requestedTrackId, expectedAutoGreet, forcePureCollect);
         boolean ok = Boolean.TRUE.equals(result.get("success"));
         return ok ? ResponseEntity.ok(result) : ResponseEntity.badRequest().body(result);
     }

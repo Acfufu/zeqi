@@ -400,7 +400,10 @@ function OffersWorkbenchInner() {
     lastAutoSyncMessage: null,
   })
   const [savingAutoSync, setSavingAutoSync] = useState(false)
-  const pageOpenAutoSyncDoneRef = useRef(false)
+  const [autoSyncConfigReady, setAutoSyncConfigReady] = useState(false)
+  const autoSyncConfigSeq = useRef(0)
+  const autoSyncSavingRef = useRef(false)
+  const pageOpenAutoSyncRequest = useRef<Promise<boolean> | null>(null)
   const [intelPrefill, setIntelPrefill] = useState<{ key: string; seq: number; sourceType?: string; content: string } | null>(null)
 
   // T-16 右侧滑出 JD 详情抽屉（库内岗直开 BossJobDetailDrawer；库外打招呼岗先展示全文与一键只读拉取 JD 并原地升级）
@@ -562,6 +565,7 @@ function OffersWorkbenchInner() {
     if (commFiltersRef.current.claimStatus === claimStatus) return
     commFiltersRef.current = { ...commFiltersRef.current, claimStatus }
     setSelectedPendingIds([])
+    setCommFeed(null)
     setCommClaimFilter(claimStatus)
   }
 
@@ -569,29 +573,35 @@ function OffersWorkbenchInner() {
     if (commFiltersRef.current.platform === platform) return
     commFiltersRef.current = { ...commFiltersRef.current, platform }
     setSelectedPendingIds([])
+    setCommFeed(null)
     setCommPlatformFilter(platform)
   }
 
   const loadAutoSyncConfig = useCallback(async () => {
+    if (autoSyncSavingRef.current) return
+    const seq = ++autoSyncConfigSeq.current
     try {
       const res = await fetch(`${API_BASE}/api/scoring/offers/comm/auto-sync/config`, { cache: 'no-store' })
       const data = await res.json().catch(() => ({}))
-      if (res.ok && data.success && data.config) {
+      if (seq === autoSyncConfigSeq.current && res.ok && data.success && data.config) {
         setAutoSyncConfig(data.config as CommAutoSyncConfig)
+        setAutoSyncConfigReady(true)
       }
     } catch {
       // ignore
     }
   }, [])
 
-  const handleSaveAutoSyncConfig = async (next: CommAutoSyncConfig) => {
-    setAutoSyncConfig(next)
+  const handleSaveAutoSyncConfig = async (patch: Partial<CommAutoSyncConfig>) => {
+    if (!autoSyncConfigReady || autoSyncSavingRef.current) return
+    autoSyncSavingRef.current = true
+    autoSyncConfigSeq.current++
     setSavingAutoSync(true)
     try {
       const res = await fetch(`${API_BASE}/api/scoring/offers/comm/auto-sync/config`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(next),
+        body: JSON.stringify(patch),
       })
       const data = await res.json().catch(() => ({}))
       if (res.ok && data.success && data.config) {
@@ -602,6 +612,7 @@ function OffersWorkbenchInner() {
     } catch {
       setNotice({ ok: false, text: '保存自动拉取策略失败，请检查后端连接' })
     } finally {
+      autoSyncSavingRef.current = false
       setSavingAutoSync(false)
     }
   }
@@ -658,20 +669,18 @@ function OffersWorkbenchInner() {
   // 进页加载自动同步策略，并在开启「进页静默补拉」时后台异步刷新已在线平台（绝不唤醒休眠平台）
   useEffect(() => {
     void loadAutoSyncConfig()
-    if (pageOpenAutoSyncDoneRef.current) return
-    pageOpenAutoSyncDoneRef.current = true
     let cancelled = false
     const runQuietAutoTrigger = async () => {
       try {
-        const res = await fetch(`${API_BASE}/api/scoring/offers/comm/auto-sync/trigger`, { method: 'POST' })
-        const data = await res.json().catch(() => ({}))
-        if (cancelled || !res.ok || !data.triggered) return
-        for (let i = 0; i < 10; i++) {
-          await new Promise((r) => window.setTimeout(r, 2500))
+        pageOpenAutoSyncRequest.current ??= fetch(`${API_BASE}/api/scoring/offers/comm/auto-sync/trigger`, { method: 'POST' })
+          .then(async (res) => res.ok && Boolean((await res.json()).triggered))
+        if (!(await pageOpenAutoSyncRequest.current) || cancelled) return
+        for (let i = 0; !cancelled; i++) {
+          await new Promise((resolve) => window.setTimeout(resolve, i < 30 ? 2500 : 10000))
           if (cancelled) return
-          const stRes = await fetch(`${API_BASE}/api/scoring/offers/comm/status`, { cache: 'no-store' })
-          const stData = await stRes.json().catch(() => ({}))
-          if (!stData?.syncRunning) break
+          const res = await fetch(`${API_BASE}/api/scoring/offers/comm/status?runningOnly=true`, { cache: 'no-store' })
+          const data = await res.json().catch(() => ({}))
+          if (res.ok && data.autoSyncRunning === false) break
         }
         if (cancelled) return
         await Promise.all([loadWorkspace(), loadCommFeed(), loadAutoSyncConfig()])
@@ -1335,6 +1344,8 @@ function OffersWorkbenchInner() {
               <CommAutoSyncPopover
                 config={autoSyncConfig}
                 saving={savingAutoSync}
+                ready={autoSyncConfigReady}
+                onReload={() => void loadAutoSyncConfig()}
                 onSave={handleSaveAutoSyncConfig}
               />
               <Button

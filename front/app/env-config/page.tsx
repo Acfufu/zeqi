@@ -34,6 +34,7 @@ import AiAdvisorPolicyCard from './components/AiAdvisorPolicyCard'
 import GlobalBlacklistPanel from './components/GlobalBlacklistPanel'
 import AppearancePrivacyPanel from './components/AppearancePrivacyPanel'
 import { API_BASE } from '@/lib/api'
+import { gatewayOrigin } from '@/lib/llm-gateway'
 
 type EnvTab = 'ai' | 'ai-policy' | 'blacklist' | 'services' | 'appearance'
 
@@ -63,16 +64,6 @@ function envPayload(config: typeof initialEnvConfig) {
 
 function changedValues(saved: Record<string, string> | null, draft: Record<string, string>) {
   return Object.fromEntries(Object.entries(draft).filter(([key, value]) => saved && saved[key] !== value))
-}
-
-function gatewayOrigin(url: string) {
-  try {
-    const parsed = new URL(url.trim())
-    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-      !parsed.username && !parsed.password && !parsed.search && !parsed.hash ? parsed.origin : null
-  } catch {
-    return null
-  }
 }
 
 async function readConfig(path: string) {

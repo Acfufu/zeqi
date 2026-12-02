@@ -234,6 +234,7 @@ public class OverviewService {
         List<String> platformsWithJobs = new ArrayList<>();
 
         int totalAllPlatformActive = 0;
+        int globalActiveTotal = 0;
         int totalAllPlatformJobs = 0;
         int totalRecent7dNew = 0;
         int totalPendingHighGrade = 0;
@@ -276,6 +277,10 @@ public class OverviewService {
             // 1b. 原始岗位行 & 市场洞察口径
             List<BossJobDataEntity> rawRows = loadPlatformRows(spec.scoringPlatform());
             if (trackFilter != null) {
+                globalActiveTotal += (int) MarketInsightService.deduplicateByJobKey(rawRows).stream()
+                        .filter(job -> !BossService.isPlatformClosed(job) && !BossService.isUserIgnored(job)
+                                && !BossService.isManuallyArchived(job))
+                        .count();
                 rawRows = rawRows.stream()
                         .filter(j -> JobTrackService.jobBelongsToTrack(j, trackFilter, defaultTrackId, trackKws))
                         .toList();
@@ -475,6 +480,7 @@ public class OverviewService {
         // 7. 跨平台行动漏斗 KPI
         Map<String, Object> funnelKpi = new LinkedHashMap<>();
         funnelKpi.put("activeTotalCount", totalAllPlatformActive);
+        funnelKpi.put("globalActiveTotalCount", trackFilter == null ? totalAllPlatformActive : globalActiveTotal);
         funnelKpi.put("totalUniqueJobs", totalAllPlatformJobs);
         funnelKpi.put("recent7dNewCount", totalRecent7dNew);
         funnelKpi.put("pendingHighGradeCount", totalPendingHighGrade);

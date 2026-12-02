@@ -146,7 +146,13 @@ public class BossJobService implements JobPlatformService {
     }
 
     public void executeDelivery(Long requestedTrackId, Boolean expectedAutoGreet, Consumer<JobProgressMessage> progressCallback) {
-        executeWithMode(Boss.ExecutionMode.FULL_DELIVERY, "MANUAL", requestedTrackId, expectedAutoGreet, progressCallback);
+        executeDelivery(requestedTrackId, expectedAutoGreet, false, progressCallback);
+    }
+
+    public void executeDelivery(Long requestedTrackId, Boolean expectedAutoGreet, boolean forcePureCollect,
+                                Consumer<JobProgressMessage> progressCallback) {
+        executeWithMode(Boss.ExecutionMode.FULL_DELIVERY, "MANUAL", requestedTrackId, expectedAutoGreet,
+                forcePureCollect, progressCallback);
     }
 
     /**
@@ -166,8 +172,13 @@ public class BossJobService implements JobPlatformService {
 
     public Boss.RunSummary executeMonitorScan(Consumer<JobProgressMessage> progressCallback, String triggerSource,
                                              Long requestedTrackId, Boolean expectedAutoGreet) {
+        return executeMonitorScan(progressCallback, triggerSource, requestedTrackId, expectedAutoGreet, false);
+    }
+
+    public Boss.RunSummary executeMonitorScan(Consumer<JobProgressMessage> progressCallback, String triggerSource,
+                                             Long requestedTrackId, Boolean expectedAutoGreet, boolean forcePureCollect) {
         return executeWithMode(Boss.ExecutionMode.MONITOR_SCAN, triggerSource != null ? triggerSource : "MANUAL",
-                requestedTrackId, expectedAutoGreet, progressCallback);
+                requestedTrackId, expectedAutoGreet, forcePureCollect, progressCallback);
     }
 
     public static final String AUTO_GREETING_CHANGED = "自动打招呼开关已变更，请确认当前模式后重试";
@@ -185,6 +196,7 @@ public class BossJobService implements JobPlatformService {
             String triggerSource,
             Long requestedTrackId,
             Boolean expectedAutoGreet,
+            boolean forcePureCollect,
             Consumer<JobProgressMessage> progressCallback
     ) {
         Consumer<JobProgressMessage> rawCb = progressCallback != null ? progressCallback : pm -> {};
@@ -244,7 +256,9 @@ public class BossJobService implements JobPlatformService {
             playwrightManager.pauseBossMonitoring();
 
             BossConfig baseConfig = configService.getBossConfig();
-            if (!autoGreetingModeMatches(expectedAutoGreet, baseConfig)) {
+            if (forcePureCollect) {
+                baseConfig.setAutoGreet(false);
+            } else if (!autoGreetingModeMatches(expectedAutoGreet, baseConfig)) {
                 throw new IllegalStateException(AUTO_GREETING_CHANGED);
             }
             cb.accept(JobProgressMessage.info(PLATFORM, "配置加载成功"));
@@ -567,7 +581,7 @@ public class BossJobService implements JobPlatformService {
                         failMsg
                 ));
             }
-            return summary;
+            return summary != null && wasStopped ? summary.asStoppedByUser() : summary;
         } catch (Exception e) {
             log.error("Boss任务执行失败 (mode={})", mode, e);
             String errMsg = com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "Boss 任务执行失败");

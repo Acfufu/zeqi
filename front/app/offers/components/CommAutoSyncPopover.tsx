@@ -9,17 +9,19 @@ import type { CommAutoSyncConfig } from '@/lib/offers-badge'
 const INTERVAL_OPTIONS = [15, 30, 60, 120] as const
 const ACTIVE_HOURS_OPTIONS = [
   { value: '08:00-23:00', label: '08:00-23:00（推荐）' },
-  { value: '09:00-21:00', label: '09:00-21:00（工作日）' },
+  { value: '09:00-21:00', label: '09:00-21:00（白天）' },
   { value: '00:00-23:59', label: '全天' },
 ] as const
 
 type Props = {
   config: CommAutoSyncConfig
   saving: boolean
-  onSave: (next: CommAutoSyncConfig) => Promise<void> | void
+  ready: boolean
+  onReload: () => void
+  onSave: (patch: Partial<CommAutoSyncConfig>) => Promise<void> | void
 }
 
-export default function CommAutoSyncPopover({ config, saving, onSave }: Props) {
+export default function CommAutoSyncPopover({ config, saving, ready, onReload, onSave }: Props) {
   const [open, setOpen] = useState(false)
   const containerRef = useRef<HTMLDivElement | null>(null)
 
@@ -41,10 +43,10 @@ export default function CommAutoSyncPopover({ config, saving, onSave }: Props) {
     }
   }, [open])
 
-  const anyEnabled = config.syncAfterScan || config.syncOnPageOpen || config.periodicEnabled
+  const anyEnabled = ready && (config.syncAfterScan || config.syncOnPageOpen || config.periodicEnabled)
 
   const patch = (partial: Partial<CommAutoSyncConfig>) => {
-    void onSave({ ...config, ...partial })
+    if (ready && !saving) void onSave(partial)
   }
 
   return (
@@ -78,6 +80,11 @@ export default function CommAutoSyncPopover({ config, saving, onSave }: Props) {
             <ShieldCheck className="h-4 w-4 text-teal-600 dark:text-teal-400 shrink-0" />
           </div>
 
+          {!ready && (
+            <button type="button" onClick={onReload} className="text-xs text-primary hover:underline">
+              重新读取自动拉取策略
+            </button>
+          )}
           <div className="space-y-3">
             <label className="flex items-start justify-between gap-3 cursor-pointer">
               <div className="space-y-0.5">
@@ -89,7 +96,7 @@ export default function CommAutoSyncPopover({ config, saving, onSave }: Props) {
               <Switch
                 size="sm"
                 checked={config.syncAfterScan}
-                disabled={saving}
+                disabled={saving || !ready}
                 onCheckedChange={(v) => patch({ syncAfterScan: v })}
               />
             </label>
@@ -104,7 +111,7 @@ export default function CommAutoSyncPopover({ config, saving, onSave }: Props) {
               <Switch
                 size="sm"
                 checked={config.syncOnPageOpen}
-                disabled={saving}
+                disabled={saving || !ready}
                 onCheckedChange={(v) => patch({ syncOnPageOpen: v })}
               />
             </label>
@@ -119,7 +126,7 @@ export default function CommAutoSyncPopover({ config, saving, onSave }: Props) {
               <Switch
                 size="sm"
                 checked={config.periodicEnabled}
-                disabled={saving}
+                disabled={saving || !ready}
                 onCheckedChange={(v) => patch({ periodicEnabled: v })}
               />
             </label>
@@ -134,7 +141,7 @@ export default function CommAutoSyncPopover({ config, saving, onSave }: Props) {
                   <button
                     key={min}
                     type="button"
-                    disabled={saving}
+                    disabled={saving || !ready}
                     onClick={() => patch({ intervalMinutes: min })}
                     className={`rounded-lg border py-1 text-[11px] font-medium transition-colors cursor-pointer ${
                       active
@@ -159,7 +166,7 @@ export default function CommAutoSyncPopover({ config, saving, onSave }: Props) {
                     <button
                       key={opt.value}
                       type="button"
-                      disabled={saving}
+                      disabled={saving || !ready}
                       onClick={() => patch({ activeHours: opt.value })}
                       className={`rounded-lg border px-2 py-1 text-[11px] transition-colors cursor-pointer ${
                         active

@@ -51,6 +51,7 @@ public class CorsConfig {
                 "https://localhost:[*]", "https://127.0.0.1:[*]", "https://[::1]:[*]"));
         offers.setAllowedOrigins(List.of("tauri://localhost", "https://tauri.localhost"));
         source.registerCorsConfiguration("/api/scoring/offers/**", offers);
+        source.registerCorsConfiguration("/api/resumes/sync-platform/**", offers);
         source.registerCorsConfiguration("/**", config);
 
         return new CorsFilter(source);

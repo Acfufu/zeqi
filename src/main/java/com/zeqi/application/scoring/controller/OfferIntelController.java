@@ -414,14 +414,14 @@ public class OfferIntelController {
 
     @PutMapping("/offers/comm/auto-sync/config")
     public ResponseEntity<Map<String, Object>> saveCommAutoSyncConfig(
-            @RequestBody(required = false) CommAutoSyncConfigDto req
+            @RequestBody(required = false) CommAutoSyncConfigPatch req
     ) {
         if (platformCommSyncService == null) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                     .body(Map.of("success", false, "message", "跨平台沟通同步服务未就绪"));
         }
         try {
-            CommAutoSyncConfigDto saved = platformCommSyncService.saveAutoSyncConfig(req);
+            CommAutoSyncConfigDto saved = platformCommSyncService.patchAutoSyncConfig(req);
             return ResponseEntity.ok(Map.of(
                     "success", true,
                     "config", saved,
@@ -468,11 +468,21 @@ public class OfferIntelController {
         }
     }
 
-    @GetMapping("/offers/comm/status")
     public ResponseEntity<Map<String, Object>> getCommSyncStatus() {
+        return getCommSyncStatus(false);
+    }
+
+    @GetMapping("/offers/comm/status")
+    public ResponseEntity<Map<String, Object>> getCommSyncStatus(
+            @RequestParam(defaultValue = "false") boolean runningOnly
+    ) {
         if (platformCommSyncService == null) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                     .body(Map.of("success", false, "message", "跨平台沟通同步服务未就绪"));
+        }
+        boolean autoSyncRunning = commAutoSyncScheduler != null && commAutoSyncScheduler.isAutoSyncRunning();
+        if (runningOnly) {
+            return ResponseEntity.ok(Map.of("success", true, "autoSyncRunning", autoSyncRunning));
         }
         try {
             List<PlatformCommSyncStateDto> states = platformCommSyncService.loadSyncStates();
@@ -482,6 +492,7 @@ public class OfferIntelController {
                     "success", true,
                     "syncRunning", platformCommSyncService.isSyncRunning(),
                     "platformStates", states,
+                    "autoSyncRunning", autoSyncRunning,
                     "pendingItems", pending,
                     "totalUnreadCount", unread
             ));

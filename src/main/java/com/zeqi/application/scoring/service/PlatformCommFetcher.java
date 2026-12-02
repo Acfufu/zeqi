@@ -109,7 +109,15 @@ public interface PlatformCommFetcher {
 
     boolean hasPlatformSavedSession(String platform);
 
+    default boolean isPlatformHot(String platform) {
+        return false;
+    }
+
     FetchedCommBatch fetchPlatformComm(String platform);
+
+    default FetchedCommBatch fetchPlatformCommHot(String platform) {
+        return FetchedCommBatch.skippedNotLoggedIn(platform, "平台会话未在线，已跳过");
+    }
 
     default FetchedJobDetail fetchSingleJobDetail(String platform, String jobUrl, String externalJobKey) {
         return FetchedJobDetail.error("当前环境暂不支持按需拉取原岗详情");

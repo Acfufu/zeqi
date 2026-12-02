@@ -113,8 +113,24 @@ public class Boss {
             int detailClickedCount,
             int changeDetectedCount,
             List<Long> newJobIds,
-            Map<Long, List<Long>> newJobIdsByTrack
+            Map<Long, List<Long>> newJobIdsByTrack,
+            boolean stoppedByUser
     ) {
+        public RunSummary(ExecutionMode mode, int scannedCount, int newJobCount, int qualifiedNewJobCount,
+                          int deliveredCount, boolean hitSecurityVerify, boolean hitDailyLimit,
+                          List<NewJobDigest> qualifiedNewJobs, int listRefreshedCount, int detailClickedCount,
+                          int changeDetectedCount, List<Long> newJobIds, Map<Long, List<Long>> newJobIdsByTrack) {
+            this(mode, scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount, hitSecurityVerify,
+                    hitDailyLimit, qualifiedNewJobs, listRefreshedCount, detailClickedCount, changeDetectedCount,
+                    newJobIds, newJobIdsByTrack, false);
+        }
+
+        public RunSummary asStoppedByUser() {
+            return new RunSummary(mode, scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount,
+                    hitSecurityVerify, hitDailyLimit, qualifiedNewJobs, listRefreshedCount, detailClickedCount,
+                    changeDetectedCount, newJobIds, newJobIdsByTrack, true);
+        }
+
         public RunSummary(
                 ExecutionMode mode,
                 int scannedCount,

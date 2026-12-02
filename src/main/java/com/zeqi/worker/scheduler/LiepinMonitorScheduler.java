@@ -395,7 +395,7 @@ public class LiepinMonitorScheduler {
                         log.warn("猎聘扫描结束后触发 AI 参谋自动入池异常: {}", ex.getMessage());
                     }
                 }
-                if (commAutoSyncScheduler != null) {
+                if (commAutoSyncScheduler != null && !summary.stoppedByUser()) {
                     commAutoSyncScheduler.notifyScanCompleted(PLATFORM);
                 }
             } else {

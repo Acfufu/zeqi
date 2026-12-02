@@ -159,6 +159,7 @@ type OverviewSummary = {
   alerts: OverviewAlert[]
   funnelKpi: {
     activeTotalCount: number
+    globalActiveTotalCount?: number
     totalUniqueJobs: number
     recent7dNewCount: number
     pendingHighGradeCount: number
@@ -495,7 +496,11 @@ export default function HomeOverviewPage() {
     }
   }, [data?.profileSummary])
 
-  const handlePlatformAction = async (platform: PlatformSummary, action: 'login' | 'scan' | 'stop') => {
+  const handlePlatformAction = async (
+    platform: PlatformSummary,
+    action: 'login' | 'scan' | 'stop',
+    forcePureCollect = false
+  ) => {
     const desc = getPlatformDescriptor(platform.code)
     try {
       setBusyPlatform(platform.code)
@@ -506,15 +511,18 @@ export default function HomeOverviewPage() {
           : action === 'scan'
           ? `${API_BASE}/api/${desc.apiPrefix}/monitor/scan-now`
           : `${API_BASE}/api/${desc.apiPrefix}/stop`
-      const sendAutoDeliverBody = action === 'scan' && desc.platform !== 'boss'
+      const scanOptions = action !== 'scan' ? null
+        : forcePureCollect && desc.platform === 'boss' ? { forcePureCollect: true }
+        : desc.platform !== 'boss' ? { autoDeliver: !forcePureCollect && Boolean(platform.autoGreet) }
+        : null
       const res = await fetch(endpoint, {
         method: 'POST',
-        headers: sendAutoDeliverBody ? { 'Content-Type': 'application/json' } : undefined,
-        body: sendAutoDeliverBody ? JSON.stringify({ autoDeliver: Boolean(platform.autoGreet) }) : undefined,
+        headers: scanOptions ? { 'Content-Type': 'application/json' } : undefined,
+        body: scanOptions ? JSON.stringify(scanOptions) : undefined,
       })
       const body = await res.json().catch(() => ({}))
       const isCancelled = Boolean(body.cancelled)
-      const isOk = Boolean(body.success ?? res.ok)
+      const isOk = res.ok && Boolean(body.success ?? !forcePureCollect)
       setActionNotice({
         success: isOk,
         tone: isCancelled ? 'info' : isOk ? 'success' : 'error',
@@ -527,8 +535,10 @@ export default function HomeOverviewPage() {
             : `已向 ${desc.displayName} 发送停止信号`),
       })
       await fetchOverview(true)
+      return isOk && !isCancelled
     } catch {
       setActionNotice({ success: false, text: `${desc.displayName} 操作失败，请检查后端服务状态` })
+      return false
     } finally {
       setBusyPlatform(null)
     }
@@ -838,7 +848,8 @@ export default function HomeOverviewPage() {
     return platforms.find((p) => p.scoringEnabled)?.href || '/boss'
   }, [platforms])
 
-  const isColdStartEmpty = !loading && data != null && (kpi?.activeTotalCount ?? 0) === 0
+  const globalActiveTotal = kpi?.globalActiveTotalCount ?? (selectedTrackId == null ? kpi?.activeTotalCount : undefined)
+  const isColdStartEmpty = !loading && data != null && globalActiveTotal === 0
   const showFocusWizard =
     isColdStartEmpty && (wizardOpenOverride !== null ? wizardOpenOverride : !wizardDismissedInSession)
   const showModalWizard = !isColdStartEmpty && wizardOpenOverride === true
@@ -1020,7 +1031,7 @@ export default function HomeOverviewPage() {
           }}
           onScanPlatform={async (code) => {
             const target = platforms.find((p) => p.code === code)
-            if (target) await handlePlatformAction(target, 'scan')
+            return target ? handlePlatformAction(target, 'scan', true) : false
           }}
           onRefreshOverview={async () => {
             await fetchOverview(true)
@@ -1046,15 +1057,14 @@ export default function HomeOverviewPage() {
         </div>
       )}
 
-      {!showFocusWizard && (
-        <>
-      {/* 1.5 多方向求职岗位筛选胶囊（单岗位时精简，多岗位时支持一键切换单轨 / 全部视角） */}
       <TrackFilterBar
         tracks={data?.tracks ?? []}
         selectedTrackId={selectedTrackId}
         onSelect={setSelectedTrackId}
       />
 
+      {!showFocusWizard && (
+        <>
       {error && (
         <Card className="border-rose-500/30 bg-rose-500/5">
           <CardContent className="py-3.5 flex items-center justify-between gap-3 text-xs text-rose-700 dark:text-rose-300">

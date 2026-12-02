@@ -22,6 +22,7 @@ import com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommBatch
 import com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommItem;
 import com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedJobDetail;
 import com.zeqi.application.service.BossService;
+import com.zeqi.application.service.PlatformRiskCooldown;
 import com.zeqi.application.service.ZhilianService;
 import com.zeqi.worker.comm.PlaywrightPlatformCommFetcher;
 import com.zeqi.worker.manager.PlaywrightManager;
@@ -936,9 +937,9 @@ class PlatformCommSyncTest {
         assertEquals(1, normal.getPendingCount());
 
         // 新增 1 条未读 HR 回复 + 1 条面试邀请 -> urgent(2)
-        ingest(h, new FetchedCommItem("boss", "t-unread", "job-u", "青禾互动", "电商主管", "15-20K",
+        ingest(h, new FetchedCommItem("boss", "t-unread", "job-u", "青禾互动", null, "15-20K",
                 "周先生", "HRBP", PlatformCommSyncService.COMM_REPLIED, "HR已回复", 2,
-                "方便发份最新简历吗", true, now.minusMinutes(20), "刚刚", null, "BOSS_CHAT"), now);
+                "方便发份简历吗", true, now.minusMinutes(20), "刚刚", null, "BOSS_CHAT"), now);
         ingest(h, new FetchedCommItem("boss", "t-invite", "job-i", "星云数科", "运营经理", "18-25K",
                 "陈女士", "招聘负责人", PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试", 1,
                 "方便约一下明天下午面试吗", true, now.minusMinutes(5), "刚刚", null, "BOSS_CHAT"), now);
@@ -1041,7 +1042,17 @@ class PlatformCommSyncTest {
             }
 
             @Override
+            public boolean isPlatformHot(String platform) {
+                return isPlatformLoggedIn(platform);
+            }
+
+            @Override
             public FetchedCommBatch fetchPlatformComm(String platform) {
+                throw new AssertionError("automatic sync used a path that may wake the browser");
+            }
+
+            @Override
+            public FetchedCommBatch fetchPlatformCommHot(String platform) {
                 String p = ScoringModels.normalizePlatform(platform);
                 if ("boss".equals(p)) {
                     bossCalls.incrementAndGet();
@@ -1080,6 +1091,57 @@ class PlatformCommSyncTest {
                 .syncAfterScan(true).syncOnPageOpen(false).periodicEnabled(false).intervalMinutes(999).build());
         assertEquals(240, clampedHigh.getIntervalMinutes());
         assertFalse(clampedHigh.isSyncOnPageOpen());
+    }
+
+    @Test
+    void quietAutoSyncRespectsSharedRiskAndFailedAttemptInterval(@TempDir Path tempDir) {
+        var h = createHarness(tempDir);
+        PlatformCommFetcher fetcher = mock(PlatformCommFetcher.class);
+        when(fetcher.isPlatformHot("boss")).thenReturn(true);
+        when(fetcher.fetchPlatformCommHot("boss")).thenThrow(new IllegalStateException("fetch failed"));
+        h.syncService.setCommFetcher(fetcher);
+        PlatformRiskCooldown risk = mock(PlatformRiskCooldown.class);
+        ReflectionTestUtils.setField(h.syncService, "platformRiskCooldown", risk);
+        when(risk.isActive(eq("boss"), any())).thenReturn(true);
+        assertTrue(h.syncService.findEligibleAutoSyncPlatforms(List.of("boss"), 30).isEmpty());
+        verify(fetcher, never()).fetchPlatformCommHot("boss");
+
+        when(risk.isActive(eq("boss"), any())).thenReturn(false);
+        h.syncService.syncPlatformsQuietAuto(List.of("boss"), 30, "test");
+        h.syncService.syncPlatformsQuietAuto(List.of("boss"), 30, "test");
+        verify(fetcher).fetchPlatformCommHot("boss");
+        verify(fetcher, never()).fetchPlatformComm(anyString());
+    }
+
+    @Test
+    void batchIdsDismissOnlyPendingRowsOnTheSelectedPlatform(@TempDir Path tempDir) {
+        var h = createHarness(tempDir);
+        var now = LocalDateTime.now();
+        ingest(h, comm("boss", "b", "boss-b", PlatformCommSyncService.COMM_REPLIED, now, "你好"), now);
+        ingest(h, comm("boss", "b2", "boss-b2", PlatformCommSyncService.COMM_REPLIED, now, "你好"), now);
+        ingest(h, comm("liepin", "l", "liepin-l", PlatformCommSyncService.COMM_REPLIED, now, "你好"), now);
+        var bossRows = h.syncService.loadSnapshotFeed("boss", "PENDING").items();
+        var claimed = bossRows.getFirst();
+        var pending = bossRows.getLast();
+        var otherPlatform = h.syncService.loadSnapshotFeed("liepin", "PENDING").items().getFirst();
+        h.syncService.claimSnapshot(claimed.getId());
+
+        int dismissed = h.syncService.batchDismissSnapshots(BatchDismissCommRequest.builder()
+                .mode("IDS").platform("boss")
+                .ids(List.of(claimed.getId(), pending.getId(), otherPlatform.getId())).build());
+        assertEquals(1, dismissed);
+        assertEquals(claimed.getId(), h.syncService.loadSnapshotFeed("boss", "LINKED").items().getFirst().getId());
+        assertEquals(otherPlatform.getId(), h.syncService.loadSnapshotFeed("liepin", "PENDING").items().getFirst().getId());
+    }
+
+    @Test
+    void changingAnAutoIntervalPreservesTheSavedFlags(@TempDir Path tempDir) {
+        var h = createHarness(tempDir);
+        h.syncService.patchAutoSyncConfig(new CommAutoSyncConfigPatch(false, false, null, null, null));
+        var saved = h.syncService.patchAutoSyncConfig(new CommAutoSyncConfigPatch(null, null, null, 60, null));
+        assertEquals(60, saved.getIntervalMinutes());
+        assertFalse(saved.isSyncAfterScan());
+        assertFalse(saved.isSyncOnPageOpen());
     }
 
     private static Response response(String url, String body) {

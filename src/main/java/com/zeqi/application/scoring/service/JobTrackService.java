@@ -344,7 +344,9 @@ public class JobTrackService {
 
         // 1. 组装初始偏好档案
         PreferenceProfileDto seed;
-        if (req.getCloneFromTrackId() != null && req.getCloneFromTrackId() > 0) {
+        boolean cloningTrack = req.getCloneFromTrackId() != null && req.getCloneFromTrackId() > 0;
+        boolean inheritFloor = req.isInheritBaseline() && baseline != null && baseline.getHardFloorSalaryK() != null;
+        if (cloningTrack) {
             seed = copyProfile(getProfileForTrack(req.getCloneFromTrackId()));
         } else {
             seed = PreferenceProfileDto.builder()
@@ -411,6 +413,7 @@ public class JobTrackService {
             if (req.getIndustryPreset() != null && !req.getIndustryPreset().isBlank()) {
                 applyIndustryPreset(seed, req.getIndustryPreset().trim());
             }
+            if (inheritFloor) seed.setHardFloorSalaryK(baseline.getHardFloorSalaryK());
         }
 
         // 2. 若绑定了母版简历且勾选套用母版识别结果
@@ -438,8 +441,8 @@ public class JobTrackService {
                         if (draft.getExpectedSalaryMaxK() != null && draft.getExpectedSalaryMaxK() > 0) {
                             seed.setExpectedSalaryMaxK(draft.getExpectedSalaryMaxK());
                         }
-                        if (seed.getExpectedSalaryMinK() != null && (seed.getHardFloorSalaryK() == null
-                                || seed.getHardFloorSalaryK() > seed.getExpectedSalaryMinK())) {
+                        if (!cloningTrack && !inheritFloor && seed.getExpectedSalaryMinK() != null
+                                && (seed.getHardFloorSalaryK() == null || seed.getHardFloorSalaryK() > seed.getExpectedSalaryMinK())) {
                             seed.setHardFloorSalaryK(Math.max(1, (int) Math.floor(seed.getExpectedSalaryMinK() * 0.85)));
                         }
                         if ((seed.getUserDegree() == null || seed.getUserDegree().isBlank())
@@ -1694,7 +1697,8 @@ public class JobTrackService {
             throw new IllegalArgumentException("请先上传本地简历或从平台同步在线简历");
         }
         UserResumeService.ResumeDetailResult resumeDetail = userResumeService.getResumeDetail(targetResumeId);
-        if (resumeDetail == null || resumeDetail.resume() == null) {
+        if (resumeDetail == null || resumeDetail.resume() == null
+                || "TAILORED".equalsIgnoreCase(resumeDetail.resume().getResumeKind())) {
             throw new IllegalArgumentException("未找到指定的母版简历");
         }
         String sanitizedText = resumeDetail.sanitizedText() != null ? resumeDetail.sanitizedText().trim() : "";
@@ -1737,126 +1741,150 @@ public class JobTrackService {
         String draftCity = draft.getHomeCity() != null ? draft.getHomeCity().trim() : "";
         String summaryText = resumeDetail.summaryText() != null ? resumeDetail.summaryText().trim() : "";
 
-        List<SmartFillTrackItemDto> items = new ArrayList<>();
-        List<Long> updatedTrackIds = new ArrayList<>();
-        int filledCount = 0;
-        int keptExistingCount = 0;
-        int skippedCrossDomainCount = 0;
+        final var resolvedMatches = aiMatches;
+        final String fillMode = mode;
+        final String fillModel = modelUsed;
+        return ScoringWriteLock.executeInWriteTransaction(transactionManager, this::primeTrackWriteLock, () -> {
+            List<SmartFillTrackItemDto> items = new ArrayList<>();
+            List<Long> updatedTrackIds = new ArrayList<>();
+            List<Long> bindingChangedTrackIds = new ArrayList<>();
+            int filledCount = 0;
+            int keptExistingCount = 0;
+            int skippedCrossDomainCount = 0;
 
-        for (JobTrackEntity track : targetTracks) {
-            PreferenceProfileDto profile = getProfileForTrack(track.getId());
-            if (profile == null) continue;
+            for (JobTrackEntity selectedTrack : targetTracks) {
+                JobTrackEntity track = jobTrackMapper.selectById(selectedTrack.getId());
+                if (track == null) continue;
+                if (!overwriteExisting && track.getResumeId() != null && !targetResumeId.equals(track.getResumeId())) {
+                    keptExistingCount++;
+                    items.add(SmartFillTrackItemDto.builder()
+                            .trackId(track.getId())
+                            .trackName(track.getName())
+                            .status("KEPT_EXISTING")
+                            .boundResume(false)
+                            .reason("已保留本方向绑定的专属简历，请到求职意向手动改绑")
+                            .build());
+                    continue;
+                }
+                PreferenceProfileDto profile = getProfileForTrack(track.getId());
+                if (profile == null) continue;
 
-            TrackMatchDraft match = aiMatches != null && aiMatches.containsKey(track.getId())
-                    ? aiMatches.get(track.getId())
-                    : matchTrackLocally(track, profile, finalResumeText, draft, targetTracks.size() == 1);
+                TrackMatchDraft match = resolvedMatches != null && resolvedMatches.containsKey(track.getId())
+                        ? resolvedMatches.get(track.getId())
+                        : matchTrackLocally(track, profile, finalResumeText, draft);
 
-            boolean alreadyHasCoreSkills = profile.getCoreSkills() != null && !profile.getCoreSkills().isEmpty();
-            boolean alreadyHasResume = profile.getResumeText() != null && !profile.getResumeText().isBlank();
+                boolean alreadyHasCoreSkills = profile.getCoreSkills() != null && !profile.getCoreSkills().isEmpty();
+                boolean alreadyHasResume = profile.getResumeText() != null && !profile.getResumeText().isBlank();
 
-            if ("LOW".equalsIgnoreCase(match.relevance())) {
-                // 诚实保护：跨方向不硬塞无关技能，但若学历仍为空仍补齐通用学历
+                if ("LOW".equalsIgnoreCase(match.relevance())) {
+                    // 诚实保护：跨方向不硬塞无关技能，但若学历仍为空仍补齐通用学历
+                    if (!draftDegree.isBlank() && (profile.getUserDegree() == null || profile.getUserDegree().isBlank())) {
+                        profile.setUserDegree(draftDegree);
+                        preferenceProfileService.saveProfileById(track.getProfileId(), profile, false);
+                        updatedTrackIds.add(track.getId());
+                    }
+                    skippedCrossDomainCount++;
+                    items.add(SmartFillTrackItemDto.builder()
+                            .trackId(track.getId())
+                            .trackName(track.getName())
+                            .status("SKIPPED_CROSS_DOMAIN")
+                            .relevance("LOW")
+                            .boundResume(false)
+                            .reason(match.reason())
+                            .build());
+                    continue;
+                }
+
+                if (!overwriteExisting && alreadyHasCoreSkills && alreadyHasResume) {
+                    // 已有完整画像：不破坏用户手调内容，仅在尚未绑专属简历时绑定母版
+                    boolean boundNow = false;
+                    if (track.getResumeId() == null) {
+                        bindResumeToTrackInternal(track, targetResumeId);
+                        boundNow = true;
+                        updatedTrackIds.add(track.getId());
+                        bindingChangedTrackIds.add(track.getId());
+                    }
+                    keptExistingCount++;
+                    items.add(SmartFillTrackItemDto.builder()
+                            .trackId(track.getId())
+                            .trackName(track.getName())
+                            .status("KEPT_EXISTING")
+                            .relevance(match.relevance())
+                            .appliedCoreSkills(profile.getCoreSkills())
+                            .boundResume(boundNow || Objects.equals(track.getResumeId(), targetResumeId))
+                            .reason(boundNow ? "保留你已精调的技能与经历，并关联了本简历母版" : "已保留你此前完善好的技能与简历背景")
+                            .build());
+                    continue;
+                }
+
+                List<String> appliedCore = (!match.coreSkills().isEmpty()) ? match.coreSkills()
+                        : (draft.getCoreSkills() != null ? cleanKeywords(draft.getCoreSkills()) : List.of());
+                List<String> appliedBonus = (!match.bonusSkills().isEmpty()) ? match.bonusSkills()
+                        : (draft.getBonusSkills() != null ? cleanKeywords(draft.getBonusSkills()) : List.of());
+
+                if (overwriteExisting || !alreadyHasCoreSkills) {
+                    profile.setCoreSkills(new ArrayList<>(appliedCore));
+                }
+                if (overwriteExisting || profile.getBonusSkills() == null || profile.getBonusSkills().isEmpty()) {
+                    profile.setBonusSkills(new ArrayList<>(appliedBonus));
+                }
+                if ((overwriteExisting || !alreadyHasResume) && !finalResumeText.isBlank()) {
+                    profile.setResumeText(finalResumeText);
+                }
+                if (!match.targetLevels().isEmpty() && (overwriteExisting || profile.getTargetLevels() == null || profile.getTargetLevels().isEmpty())) {
+                    profile.setTargetLevels(new ArrayList<>(match.targetLevels()));
+                    profile.setTargetLevel(match.targetLevels().get(0));
+                }
                 if (!draftDegree.isBlank() && (profile.getUserDegree() == null || profile.getUserDegree().isBlank())) {
                     profile.setUserDegree(draftDegree);
-                    preferenceProfileService.saveProfileById(track.getProfileId(), profile, false);
-                    updatedTrackIds.add(track.getId());
                 }
-                skippedCrossDomainCount++;
+                if (!draftCity.isBlank() && (profile.getHomeCity() == null || profile.getHomeCity().isBlank())) {
+                    profile.setHomeCity(draftCity);
+                }
+                if (!summaryText.isBlank() && (profile.getGreetingIntroduce() == null || profile.getGreetingIntroduce().isBlank())) {
+                    profile.setGreetingIntroduce(summaryText);
+                }
+                profile.setActiveResumeId(targetResumeId);
+                preferenceProfileService.saveProfileById(track.getProfileId(), profile, false);
+                if (!targetResumeId.equals(track.getResumeId())) {
+                    bindResumeToTrackInternal(track, targetResumeId);
+                    bindingChangedTrackIds.add(track.getId());
+                }
+
+                filledCount++;
+                updatedTrackIds.add(track.getId());
                 items.add(SmartFillTrackItemDto.builder()
                         .trackId(track.getId())
                         .trackName(track.getName())
-                        .status("SKIPPED_CROSS_DOMAIN")
-                        .relevance("LOW")
-                        .boundResume(false)
+                        .status("FILLED")
+                        .relevance(match.relevance())
+                        .appliedCoreSkills(profile.getCoreSkills() != null ? profile.getCoreSkills() : List.of())
+                        .appliedBonusSkills(profile.getBonusSkills() != null ? profile.getBonusSkills() : List.of())
+                        .boundResume(true)
                         .reason(match.reason())
                         .build());
-                continue;
             }
 
-            if (!overwriteExisting && alreadyHasCoreSkills && alreadyHasResume) {
-                // 已有完整画像：不破坏用户手调内容，仅在尚未绑专属简历时绑定母版
-                boolean boundNow = false;
-                if (track.getResumeId() == null) {
-                    bindResumeToTrackInternal(track, targetResumeId);
-                    boundNow = true;
-                    updatedTrackIds.add(track.getId());
-                }
-                keptExistingCount++;
-                items.add(SmartFillTrackItemDto.builder()
-                        .trackId(track.getId())
-                        .trackName(track.getName())
-                        .status("KEPT_EXISTING")
-                        .relevance(match.relevance())
-                        .appliedCoreSkills(profile.getCoreSkills())
-                        .boundResume(boundNow || Objects.equals(track.getResumeId(), targetResumeId))
-                        .reason(boundNow ? "保留你已精调的技能与经历，并关联了本简历母版" : "已保留你此前完善好的技能与简历背景")
-                        .build());
-                continue;
-            }
+            StringBuilder summaryMsg = new StringBuilder();
+            summaryMsg.append("AI_MATCHED".equals(fillMode) ? "AI 智能分析完成：" : "本地规则提取完成：");
+            summaryMsg.append("已填充 ").append(filledCount).append(" 个方向");
+            if (keptExistingCount > 0) summaryMsg.append("，保留 ").append(keptExistingCount).append(" 个已有配置");
+            if (skippedCrossDomainCount > 0) summaryMsg.append("，").append(skippedCrossDomainCount).append(" 个跨方向已诚实保留空白");
 
-            List<String> appliedCore = (!match.coreSkills().isEmpty()) ? match.coreSkills()
-                    : (draft.getCoreSkills() != null ? cleanKeywords(draft.getCoreSkills()) : List.of());
-            List<String> appliedBonus = (!match.bonusSkills().isEmpty()) ? match.bonusSkills()
-                    : (draft.getBonusSkills() != null ? cleanKeywords(draft.getBonusSkills()) : List.of());
-
-            if (overwriteExisting || !alreadyHasCoreSkills) {
-                profile.setCoreSkills(new ArrayList<>(appliedCore));
-            }
-            if (overwriteExisting || profile.getBonusSkills() == null || profile.getBonusSkills().isEmpty()) {
-                profile.setBonusSkills(new ArrayList<>(appliedBonus));
-            }
-            if ((overwriteExisting || !alreadyHasResume) && !finalResumeText.isBlank()) {
-                profile.setResumeText(finalResumeText);
-            }
-            if (!match.targetLevels().isEmpty() && (overwriteExisting || profile.getTargetLevels() == null || profile.getTargetLevels().isEmpty())) {
-                profile.setTargetLevels(new ArrayList<>(match.targetLevels()));
-                profile.setTargetLevel(match.targetLevels().get(0));
-            }
-            if (!draftDegree.isBlank() && (profile.getUserDegree() == null || profile.getUserDegree().isBlank())) {
-                profile.setUserDegree(draftDegree);
-            }
-            if (!draftCity.isBlank() && (profile.getHomeCity() == null || profile.getHomeCity().isBlank())) {
-                profile.setHomeCity(draftCity);
-            }
-            if (!summaryText.isBlank() && (profile.getGreetingIntroduce() == null || profile.getGreetingIntroduce().isBlank())) {
-                profile.setGreetingIntroduce(summaryText);
-            }
-            profile.setActiveResumeId(targetResumeId);
-            preferenceProfileService.saveProfileById(track.getProfileId(), profile, false);
-            bindResumeToTrackInternal(track, targetResumeId);
-
-            filledCount++;
-            updatedTrackIds.add(track.getId());
-            items.add(SmartFillTrackItemDto.builder()
-                    .trackId(track.getId())
-                    .trackName(track.getName())
-                    .status("FILLED")
-                    .relevance(match.relevance())
-                    .appliedCoreSkills(profile.getCoreSkills() != null ? profile.getCoreSkills() : List.of())
-                    .appliedBonusSkills(profile.getBonusSkills() != null ? profile.getBonusSkills() : List.of())
-                    .boundResume(true)
-                    .reason(match.reason())
-                    .build());
-        }
-
-        StringBuilder summaryMsg = new StringBuilder();
-        summaryMsg.append("AI_MATCHED".equals(mode) ? "AI 智能分析完成：" : "本地规则提取完成：");
-        summaryMsg.append("已填充 ").append(filledCount).append(" 个方向");
-        if (keptExistingCount > 0) summaryMsg.append("，保留 ").append(keptExistingCount).append(" 个已有完整配置");
-        if (skippedCrossDomainCount > 0) summaryMsg.append("，").append(skippedCrossDomainCount).append(" 个跨方向已诚实保留空白");
-
-        return SmartFillTracksFromResumeResponse.builder()
-                .resumeId(targetResumeId)
-                .resumeTitle(resumeDetail.resume().getTitle())
-                .mode(mode)
-                .modelUsed(modelUsed)
-                .filledCount(filledCount)
-                .keptExistingCount(keptExistingCount)
-                .skippedCrossDomainCount(skippedCrossDomainCount)
-                .items(items)
-                .updatedTrackIds(updatedTrackIds)
-                .message(summaryMsg.toString())
-                .build();
+            return SmartFillTracksFromResumeResponse.builder()
+                    .resumeId(targetResumeId)
+                    .resumeTitle(resumeDetail.resume().getTitle())
+                    .mode(fillMode)
+                    .modelUsed(fillModel)
+                    .filledCount(filledCount)
+                    .keptExistingCount(keptExistingCount)
+                    .skippedCrossDomainCount(skippedCrossDomainCount)
+                    .items(items)
+                    .updatedTrackIds(updatedTrackIds)
+                    .resumeBindingChangedTrackIds(bindingChangedTrackIds)
+                    .message(summaryMsg.toString())
+                    .build();
+        });
     }
 
     /**
@@ -1878,6 +1906,9 @@ public class JobTrackService {
 
         List<JobTrackEntity> allTracks = listTrackEntities();
         List<JobTrackEntity> targetTracks = selectTargetTracks(allTracks, req.getTrackIds());
+        if (req.getTrackIds() != null && targetTracks.isEmpty()) {
+            throw new IllegalArgumentException("请至少选择 1 个有效的求职方向");
+        }
         JobTrackEntity defaultTrack = pickDefaultEntity(allTracks);
 
         LinkedHashMap<Long, JobTrackEntity> toUpdate = new LinkedHashMap<>();
@@ -1897,6 +1928,7 @@ public class JobTrackService {
         List<String> cleanExcludes = req.getExcludeKeywords() != null ? cleanKeywords(req.getExcludeKeywords()) : null;
 
         List<Long> updatedIds = new ArrayList<>();
+        List<Long> weightsOnlyTrackIds = new ArrayList<>();
         for (JobTrackEntity track : toUpdate.values()) {
             PreferenceProfileDto prof = getProfileForTrack(track.getId());
             if (prof == null) continue;
@@ -1908,11 +1940,13 @@ public class JobTrackService {
             if (!cleanDegree.isBlank()) {
                 prof.setUserDegree(cleanDegree);
             }
-            if (!cleanCity.isBlank() && (req.isOverwriteTrackCity() || prof.getHomeCity() == null || prof.getHomeCity().isBlank())) {
+            String priorCity = prof.getHomeCity() != null ? prof.getHomeCity().trim() : "";
+            if (!cleanCity.isBlank() && (req.isOverwriteTrackCity() || priorCity.isBlank())
+                    && !cleanCity.equals(priorCity)) {
                 prof.setHomeCity(cleanCity);
+                prof.setPreferredDistricts(new ArrayList<>());
             }
-            if (cleanDistricts != null && (req.isOverwriteTrackCity() || prof.getPreferredDistricts() == null || prof.getPreferredDistricts().isEmpty()
-                    || cleanCity.isBlank() || cleanCity.equals(prof.getHomeCity()))) {
+            if (cleanDistricts != null && !cleanCity.isBlank() && cleanCity.equals(prof.getHomeCity())) {
                 prof.setPreferredDistricts(new ArrayList<>(cleanDistricts));
             }
             if (req.getHardVetoRules() != null) {
@@ -1924,6 +1958,15 @@ public class JobTrackService {
                         .vetoBelowFloorSalary(r.isVetoBelowFloorSalary())
                         .vetoSingleRest(r.isVetoSingleRest())
                         .build());
+            }
+            if (req.getVetoPatch() != null) {
+                OnboardingVetoPatch patch = req.getVetoPatch();
+                HardVetoRules rules = prof.getHardVetoRules() != null ? prof.getHardVetoRules() : new HardVetoRules();
+                if (patch.vetoOutsource() != null) rules.setVetoOutsource(patch.vetoOutsource());
+                if (patch.vetoHeadhunter() != null) rules.setVetoHeadhunter(patch.vetoHeadhunter());
+                if (patch.vetoBelowFloorSalary() != null) rules.setVetoBelowFloorSalary(patch.vetoBelowFloorSalary());
+                if (patch.vetoSingleRest() != null) rules.setVetoSingleRest(patch.vetoSingleRest());
+                prof.setHardVetoRules(rules);
             }
             if (req.getFilterDeadHr() != null) {
                 prof.setFilterDeadHr(req.getFilterDeadHr());
@@ -1959,7 +2002,8 @@ public class JobTrackService {
                 prof.setTargetLevel("JUNIOR");
             }
 
-            preferenceProfileService.saveProfileById(track.getProfileId(), prof, false);
+            var outcome = preferenceProfileService.saveProfileById(track.getProfileId(), prof, false);
+            if (outcome.weightsOnlyChanged()) weightsOnlyTrackIds.add(track.getId());
             updatedIds.add(track.getId());
         }
 
@@ -1968,6 +2012,7 @@ public class JobTrackService {
                 .presetName(preset.getName())
                 .updatedTrackCount(updatedIds.size())
                 .updatedTrackIds(updatedIds)
+                .weightsOnlyTrackIds(weightsOnlyTrackIds)
                 .message(String.format("已应用「%s」求职倾向与避坑设置至 %d 个方向（后续新方向将自动继承）",
                         preset.getName(), updatedIds.size()))
                 .build();
@@ -1975,26 +2020,18 @@ public class JobTrackService {
 
     private void bindResumeToTrackInternal(JobTrackEntity track, Long resumeId) {
         if (track == null || track.getId() == null || resumeId == null) return;
-        ScoringWriteLock.executeInWriteTransaction(
-                transactionManager,
-                this::primeTrackWriteLock,
-                () -> {
-                    jobTrackMapper.update(null, new UpdateWrapper<JobTrackEntity>()
-                            .eq("id", track.getId())
-                            .set("resume_id", resumeId)
-                            .set("updated_at", LocalDateTime.now()));
-                    return 1;
-                }
-        );
+        jobTrackMapper.update(null, new UpdateWrapper<JobTrackEntity>()
+                .eq("id", track.getId())
+                .set("resume_id", resumeId)
+                .set("updated_at", LocalDateTime.now()));
         track.setResumeId(resumeId);
-        if (Integer.valueOf(1).equals(track.getIsDefault())) {
-            preferenceProfileService.updateProfileActiveResumeId(track.getProfileId(), resumeId, true);
-        }
+        preferenceProfileService.updateProfileActiveResumeId(track.getProfileId(), resumeId,
+                Integer.valueOf(1).equals(track.getIsDefault()));
     }
 
     private List<JobTrackEntity> selectTargetTracks(List<JobTrackEntity> allTracks, List<Long> requestedIds) {
         if (allTracks == null || allTracks.isEmpty()) return List.of();
-        if (requestedIds == null || requestedIds.isEmpty()) {
+        if (requestedIds == null) {
             return allTracks.stream().filter(t -> Integer.valueOf(1).equals(t.getEnabled())).toList();
         }
         Set<Long> idSet = new LinkedHashSet<>(requestedIds);
@@ -2064,13 +2101,14 @@ public class JobTrackService {
             if (tid <= 0) continue;
             String rel = item.optString("relevance", "MEDIUM").trim().toUpperCase(Locale.ROOT);
             if (!Set.of("HIGH", "MEDIUM", "LOW").contains(rel)) rel = "MEDIUM";
-            List<String> core = cleanKeywords(jsonArrayToList(item.optJSONArray("coreSkills")));
+            List<String> core = groundedSkills(item.optJSONArray("coreSkills"), sanitizedResume, draft.getCoreSkills());
             if (core.size() > 12) core = core.subList(0, 12);
-            List<String> bonus = cleanKeywords(jsonArrayToList(item.optJSONArray("bonusSkills")));
+            List<String> bonus = groundedSkills(item.optJSONArray("bonusSkills"), sanitizedResume, draft.getBonusSkills());
             if (bonus.size() > 8) bonus = bonus.subList(0, 8);
             List<String> levels = jsonArrayToList(item.optJSONArray("targetLevels")).stream()
                     .map(s -> s.trim().toUpperCase(Locale.ROOT))
                     .filter(ResumeParserService.ALLOWED_TARGET_LEVELS::contains)
+                    .filter(level -> draft.getSuggestedTargetLevels() != null && draft.getSuggestedTargetLevels().contains(level))
                     .distinct()
                     .toList();
             String reason = trimLen(item.optString("reason", ""), 80);
@@ -2090,8 +2128,7 @@ public class JobTrackService {
             JobTrackEntity track,
             PreferenceProfileDto profile,
             String sanitizedText,
-            ParsedResumeDraftDto draft,
-            boolean singleTrackOnly
+            ParsedResumeDraftDto draft
     ) {
         String resumeLower = (sanitizedText + " "
                 + String.join(" ", draft.getSuggestedTargetRoles() != null ? draft.getSuggestedTargetRoles() : List.of()) + " "
@@ -2121,7 +2158,7 @@ public class JobTrackService {
             if (gramHits >= 1) hits += 1;
         }
 
-        if (!singleTrackOnly && hits == 0) {
+        if (hits == 0) {
             return new TrackMatchDraft(
                     "LOW",
                     List.of(),
@@ -2141,6 +2178,14 @@ public class JobTrackService {
                 ? "已关联当前简历并填充脱敏经历背景（本地规则未检出细分技能词，可按需补充）"
                 : "已从当前简历提取 " + core.size() + " 项真实核心技能并填充经历背景";
         return new TrackMatchDraft(rel, core, bonus, levels, reason);
+    }
+
+    private static List<String> groundedSkills(JSONArray skills, String resume, List<String> extracted) {
+        String lower = resume.toLowerCase(Locale.ROOT);
+        return cleanKeywords(jsonArrayToList(skills)).stream()
+                .filter(skill -> CrossIndustrySkillCatalog.matchesProfileSkill(lower, skill)
+                        || (extracted != null && extracted.stream().anyMatch(skill::equalsIgnoreCase)))
+                .toList();
     }
 
     private static List<String> jsonArrayToList(JSONArray arr) {

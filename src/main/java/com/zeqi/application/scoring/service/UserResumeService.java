@@ -849,24 +849,13 @@ public class UserResumeService {
         byte[] mdBytes = sanitizedMd.getBytes(StandardCharsets.UTF_8);
         String sha256 = computeSha256Bytes(mdBytes);
 
-        // 查找该平台历史同步记录（幂等覆盖更新，避免重复建一堆副本）
-        UserResumeEntity existingSynced = userResumeMapper.selectOne(
-                new QueryWrapper<UserResumeEntity>()
-                        .eq("file_name", syncFileName)
-                        .and(w -> w.isNull("resume_kind").or().ne("resume_kind", ResumeModels.KIND_TAILORED))
-                        .orderByDesc("updated_at", "id")
-                        .last("LIMIT 1")
-        );
-        boolean contentChanged = existingSynced != null && !sha256.equals(existingSynced.getFileSha256());
-        boolean wantsAiUpgrade = useAi && isAiConfigured()
-                && existingSynced != null
-                && !ResumeModels.PARSE_AI_STRUCTURED.equalsIgnoreCase(existingSynced.getParseMode());
-
-        if (existingSynced != null && !contentChanged && !wantsAiUpgrade) {
+        UserResumeEntity existingSynced = findPlatformSyncResume(platform);
+        boolean wantsAi = useAi && isAiConfigured();
+        if (canReusePlatformResume(existingSynced, sha256, wantsAi)) {
             ResumeDetailResult detail = buildDetailResult(existingSynced, getCurrentProfileActiveResumeId());
             return new PlatformResumeSyncResult(
                     true, platform, com.zeqi.application.scoring.dto.PlatformResumeModels.STATUS_SUCCESS,
-                    "在线简历无变化，已复用现有「" + existingSynced.getTitle() + "」",
+                    "在线简历无变化，已复用现有简历",
                     detail.resume(), detail.draft(), detail.sanitizedText(), detail.summaryText(),
                     detail.sanitizeSummary(), detail.warnings(), true,
                     fetched.detectedAttachments() != null ? fetched.detectedAttachments() : List.of(), 0
@@ -892,57 +881,46 @@ public class UserResumeService {
 
         Path storageDir = resolveStorageDir();
         Files.createDirectories(storageDir);
-        boolean autoActivate = resolveGlobalDefaultMasterResumeId(false) == null;
-
-        UserResumeEntity saved = ScoringWriteLock.executeInWriteTransaction(
+        record SyncWrite(UserResumeEntity resume, boolean existed, boolean reused) {}
+        boolean parsedWithAi = ResumeModels.PARSE_AI_STRUCTURED.equalsIgnoreCase(parseResult.parseMode());
+        SyncWrite write = ScoringWriteLock.executeInWriteTransaction(
                 transactionManager,
                 this::primeResumeWriteLock,
                 () -> {
+                    UserResumeEntity current = findPlatformSyncResume(platform);
+                    if (canReusePlatformResume(current, sha256, parsedWithAi)) {
+                        return new SyncWrite(current, true, true);
+                    }
                     LocalDateTime now = LocalDateTime.now();
-                    UserResumeEntity entity;
-                    if (existingSynced != null) {
-                        entity = existingSynced;
-                        entity.setTitle(cleanTitle);
-                        entity.setFileSize((long) mdBytes.length);
-                        entity.setFileSha256(sha256);
-                        entity.setExtractionStatus(ResumeModels.EXTRACT_OK);
-                        entity.setParseMode(parseResult.parseMode());
-                        entity.setModelUsed(parseResult.modelUsed());
-                        entity.setRawText(sanitizedMd);
-                        entity.setSanitizedText(sanitizedMd);
-                        entity.setStructuredMarkdown(finalMd);
-                        entity.setSummaryText(summaryText);
-                        entity.setParsedProfileJson(payloadJson);
-                        entity.setMaskedCount(sanitizeReport.summary().getTotalMasked());
-                        entity.setRoleTagsJson(toJson(roleTags));
-                        entity.setTargetPlatform(platform);
-                        if (autoActivate) entity.setIsActive(1);
-                        entity.setUpdatedAt(now);
-                        userResumeMapper.updateById(entity);
+                    UserResumeEntity entity = new UserResumeEntity();
+                    entity.setTitle(cleanTitle);
+                    entity.setFileSize((long) mdBytes.length);
+                    entity.setFileSha256(sha256);
+                    entity.setExtractionStatus(ResumeModels.EXTRACT_OK);
+                    entity.setParseMode(parseResult.parseMode());
+                    entity.setModelUsed(parseResult.modelUsed());
+                    entity.setRawText(sanitizedMd);
+                    entity.setSanitizedText(sanitizedMd);
+                    entity.setStructuredMarkdown(finalMd);
+                    entity.setSummaryText(summaryText);
+                    entity.setParsedProfileJson(payloadJson);
+                    entity.setMaskedCount(sanitizeReport.summary().getTotalMasked());
+                    entity.setRoleTagsJson(toJson(roleTags));
+                    entity.setUpdatedAt(now);
+                    if (current != null) {
+                        entity.setId(current.getId());
+                        userResumeMapper.update(entity, new UpdateWrapper<UserResumeEntity>().eq("id", current.getId())
+                                .set(entity.getModelUsed() == null, "model_used", null));
                     } else {
-                        entity = new UserResumeEntity();
-                        entity.setTitle(cleanTitle);
                         entity.setFileName(syncFileName);
                         entity.setFileExt(ResumeModels.EXT_MD);
-                        entity.setFileSize((long) mdBytes.length);
                         entity.setPageCount(1);
-                        entity.setFileSha256(sha256);
                         entity.setRelativePath("pending");
-                        entity.setRoleTagsJson(toJson(roleTags));
                         entity.setResumeKind(ResumeModels.KIND_MASTER);
                         entity.setTargetPlatform(platform);
-                        entity.setExtractionStatus(ResumeModels.EXTRACT_OK);
-                        entity.setParseMode(parseResult.parseMode());
-                        entity.setModelUsed(parseResult.modelUsed());
-                        entity.setRawText(sanitizedMd);
-                        entity.setSanitizedText(sanitizedMd);
-                        entity.setStructuredMarkdown(finalMd);
-                        entity.setSummaryText(summaryText);
-                        entity.setParsedProfileJson(payloadJson);
-                        entity.setMaskedCount(sanitizeReport.summary().getTotalMasked());
-                        entity.setIsActive(autoActivate ? 1 : 0);
+                        entity.setPlatformSyncSource(platform);
+                        entity.setIsActive(resolveGlobalDefaultMasterResumeId(false) == null ? 1 : 0);
                         entity.setCreatedAt(now);
-                        entity.setUpdatedAt(now);
                         userResumeMapper.insert(entity);
                     }
 
@@ -958,26 +936,25 @@ public class UserResumeService {
                     patch.setId(entity.getId());
                     patch.setRelativePath(relPath);
                     userResumeMapper.updateById(patch);
-                    entity.setRelativePath(relPath);
-                    return entity;
+                    return new SyncWrite(userResumeMapper.selectById(entity.getId()), current != null, false);
                 }
         );
-
-        // 能力 ④：在线简历内容确有更新时，自动标记关联方向的旧 AI 深度报告过期待刷新
-        int staleAiMarked = contentChanged ? markRelatedAiReportsStaleOnResumeChange(saved.getId()) : 0;
+        UserResumeEntity saved = write.resume();
+        int staleAiMarked = write.existed() && !write.reused() ? markRelatedAiReportsStaleOnResumeChange(saved.getId()) : 0;
 
         ResumeDetailResult detail = buildDetailResult(saved, getCurrentProfileActiveResumeId());
-        String msg = (existingSynced != null ? "已更新「" : "已同步并导入「") + saved.getTitle() + "」"
-                + (ResumeModels.PARSE_AI_STRUCTURED.equalsIgnoreCase(parseResult.parseMode()) ? "（AI 已结构化提取）" : "（已完成本地脱敏提取）");
+        String msg = (write.reused() ? "在线简历无变化，已复用现有简历"
+                : write.existed() ? "已更新平台在线简历" : "已同步并导入平台在线简历")
+                + (ResumeModels.PARSE_AI_STRUCTURED.equalsIgnoreCase(saved.getParseMode()) ? "（AI 已结构化提取）" : "（已完成本地脱敏提取）");
         if (staleAiMarked > 0) {
             msg += "，并已标记 " + staleAiMarked + " 份旧 AI 研判报告待刷新";
         }
-        log.info("平台 {} 在线简历同步完成: resumeId={}, parseMode={}, autoActive={}, staleAiMarked={}",
-                platform, saved.getId(), parseResult.parseMode(), autoActivate, staleAiMarked);
+        log.info("平台 {} 在线简历同步完成: resumeId={}, parseMode={}, staleAiMarked={}",
+                platform, saved.getId(), saved.getParseMode(), staleAiMarked);
         return new PlatformResumeSyncResult(
                 true, platform, com.zeqi.application.scoring.dto.PlatformResumeModels.STATUS_SUCCESS,
                 msg, detail.resume(), detail.draft(), detail.sanitizedText(), detail.summaryText(),
-                detail.sanitizeSummary(), detail.warnings(), false,
+                detail.sanitizeSummary(), detail.warnings(), write.reused(),
                 fetched.detectedAttachments() != null ? fetched.detectedAttachments() : List.of(),
                 staleAiMarked
         );
@@ -1053,8 +1030,16 @@ public class UserResumeService {
             throw new IllegalArgumentException("暂无可对照的本地母版简历，请先导入一份本地 PDF / Word 简历原件后再做一致性体检");
         }
 
+        if (detectPlatformSyncSource(onlineEntity) == null || detectPlatformSyncSource(localEntity) != null
+                || Objects.equals(onlineEntity.getId(), localEntity.getId())
+                || ResumeModels.KIND_TAILORED.equalsIgnoreCase(localEntity.getResumeKind())) {
+            throw new IllegalArgumentException("请选择一份平台在线简历和一份不同的本地母版");
+        }
         String onlineText = firstNonBlank(onlineEntity.getStructuredMarkdown(), onlineEntity.getSanitizedText(), "");
         String localText = firstNonBlank(localEntity.getStructuredMarkdown(), localEntity.getSanitizedText(), "");
+        if (onlineText.isBlank() || localText.isBlank()) {
+            throw new IllegalArgumentException("两份简历都需要可比较的正文。请补充文字或导入 PDF / Word 原件后重试");
+        }
         String onlineLower = onlineText.toLowerCase(Locale.ROOT);
 
         ParsedResumeDraftDto onlineDraft = extractDraftSafe(onlineEntity);
@@ -1172,7 +1157,7 @@ public class UserResumeService {
         }
 
         List<String> diagnostics = diagnoseGoldenAdvantage(currentAdvantage, targetKeywords);
-        List<AdvantageVersionDto> versions = buildLocalAdvantageVersions(draft, sanitizedMd, targetTrackName);
+        List<AdvantageVersionDto> versions = buildLocalAdvantageVersions(draft, targetTrackName);
         String mode = "LOCAL_RULE";
         String modelUsed = null;
 
@@ -1452,41 +1437,37 @@ public class UserResumeService {
     }
 
     private static List<AdvantageVersionDto> buildLocalAdvantageVersions(
-            ParsedResumeDraftDto draft,
-            String sanitizedMd,
-            String targetTrackName
+            ParsedResumeDraftDto draft, String targetTrackName
     ) {
-        String yearsPart = draft.getYearsOfExperience() != null && draft.getYearsOfExperience() > 0
-                ? draft.getYearsOfExperience() + "年" : "多年";
-        String rolePart = targetTrackName != null && !targetTrackName.isBlank()
-                ? targetTrackName
-                : (draft.getSuggestedTargetRoles() != null && !draft.getSuggestedTargetRoles().isEmpty()
-                    ? draft.getSuggestedTargetRoles().get(0) : "相关领域");
-        String skillsPart = draft.getCoreSkills() != null && !draft.getCoreSkills().isEmpty()
-                ? String.join("、", draft.getCoreSkills().stream().limit(6).toList())
-                : "核心业务全链路实战";
-        String degreePart = draft.getUserDegree() != null && !draft.getUserDegree().isBlank()
-                ? draft.getUserDegree() + "学历，" : "";
-
-        String topHighlight = "";
-        if (draft.getProjects() != null) {
-            for (ParsedResumeProjectDto p : draft.getProjects()) {
-                if (p.getHighlights() != null && !p.getHighlights().isEmpty()) {
-                    topHighlight = p.getHighlights().get(0).trim();
-                    break;
-                }
-            }
+        List<String> facts = new ArrayList<>();
+        if (draft.getUserDegree() != null && !draft.getUserDegree().isBlank()) {
+            facts.add("学历：" + draft.getUserDegree());
         }
-
-        String text = String.format("%s%s%s一线实战经验，擅长%s。%s具备独立推进核心业务与跨团队协同落地能力，期待与贵司高效沟通。",
-                degreePart, yearsPart, rolePart, skillsPart,
-                topHighlight.isBlank() ? "" : "代表成果：" + truncateLen(topHighlight, 72) + "。");
+        if (draft.getYearsOfExperience() != null && draft.getYearsOfExperience() > 0) {
+            facts.add("工作经验：" + draft.getYearsOfExperience() + " 年");
+        }
+        if (draft.getCoreSkills() != null && !draft.getCoreSkills().isEmpty()) {
+            facts.add("核心技能：" + String.join("、", draft.getCoreSkills().stream().limit(6).toList()));
+        }
+        if (draft.getProjects() != null) {
+            draft.getProjects().stream().filter(Objects::nonNull)
+                    .filter(p -> p.getHighlights() != null)
+                    .flatMap(p -> p.getHighlights().stream())
+                    .filter(h -> h != null && !h.isBlank())
+                    .findFirst()
+                    .ifPresent(h -> facts.add("代表成果：" + truncateLen(h.trim(), 72)));
+        }
+        if (facts.isEmpty()) return List.of();
+        if (targetTrackName != null && !targetTrackName.isBlank()) {
+            facts.addFirst("求职方向：" + targetTrackName);
+        }
+        String text = String.join("。", facts) + "。";
         return List.of(AdvantageVersionDto.builder()
                 .label("0-Key 本地精炼版")
-                .styleTag("零编造直出")
+                .styleTag("基于简历")
                 .text(text)
                 .charCount(text.length())
-                .highlights(List.of("基于简历真实年限、技能与代表成果组装", "可直接复制到平台「个人优势」"))
+                .highlights(List.of("根据简历中的已有信息整理"))
                 .build());
     }
 
@@ -1564,14 +1545,26 @@ public class UserResumeService {
         return new JSONObject(trimmed.substring(start, end + 1));
     }
 
+    private UserResumeEntity findPlatformSyncResume(String platform) {
+        return userResumeMapper.selectOne(new QueryWrapper<UserResumeEntity>()
+                .eq("platform_sync_source", platform)
+                .eq("resume_kind", ResumeModels.KIND_MASTER)
+                .orderByDesc("updated_at", "id")
+                .last("LIMIT 1"));
+    }
+
+    private static boolean canReusePlatformResume(UserResumeEntity current, String hash, boolean wantsAi) {
+        return current != null && hash.equals(current.getFileSha256())
+                && (!wantsAi || ResumeModels.PARSE_AI_STRUCTURED.equalsIgnoreCase(current.getParseMode()));
+    }
+
     public static String detectPlatformSyncSource(UserResumeEntity entity) {
-        if (entity == null || entity.getFileName() == null) return null;
-        String fn = entity.getFileName().trim().toLowerCase(Locale.ROOT);
-        if (fn.endsWith("-online-resume.md")) {
-            String prefix = fn.substring(0, fn.length() - "-online-resume.md".length());
-            if (!prefix.isBlank()) return ScoringModels.normalizePlatform(prefix);
-        }
-        return null;
+        if (entity == null || entity.getPlatformSyncSource() == null) return null;
+        String source = entity.getPlatformSyncSource().trim().toLowerCase(Locale.ROOT);
+        return switch (source) {
+            case "boss", "zhilian", "liepin", "job51" -> source;
+            default -> null;
+        };
     }
 
     private static String firstNonBlank(String... values) {

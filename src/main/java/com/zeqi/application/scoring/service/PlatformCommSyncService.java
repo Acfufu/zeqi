@@ -8,6 +8,7 @@ import com.zeqi.application.entity.LiepinEntity;
 import com.zeqi.application.entity.ZhilianJobDataEntity;
 import com.zeqi.application.scoring.dto.M3DecisionModels.BatchDismissCommRequest;
 import com.zeqi.application.scoring.dto.M3DecisionModels.CommAutoSyncConfigDto;
+import com.zeqi.application.scoring.dto.M3DecisionModels.CommAutoSyncConfigPatch;
 import com.zeqi.application.scoring.dto.M3DecisionModels.OffersBadgeSummaryDto;
 import com.zeqi.application.scoring.dto.M3DecisionModels.PlatformCommSnapshotDto;
 import com.zeqi.application.scoring.dto.M3DecisionModels.PlatformCommSyncResultDto;
@@ -28,6 +29,7 @@ import com.zeqi.application.service.BossService;
 import com.zeqi.application.service.ConfigService;
 import com.zeqi.application.service.Job51Service;
 import com.zeqi.application.service.LiepinService;
+import com.zeqi.application.service.PlatformRiskCooldown;
 import com.zeqi.application.service.ZhilianService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -36,6 +38,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
@@ -134,6 +137,10 @@ public class PlatformCommSyncService {
     @Autowired(required = false)
     private JobTrackMapper jobTrackMapper;
 
+    @Autowired(required = false)
+    private PlatformRiskCooldown platformRiskCooldown;
+
+    private final Map<String, LocalDateTime> lastAutoAttemptAt = new ConcurrentHashMap<>();
     private final AtomicBoolean syncRunning = new AtomicBoolean(false);
     private final AtomicBoolean detailFetchRunning = new AtomicBoolean(false);
     private final Map<String, LocalDateTime> lastFailedAttempt = new ConcurrentHashMap<>();
@@ -207,21 +214,26 @@ public class PlatformCommSyncService {
      * 保存自动拉取配置（区间强制约束在 15~240 分钟，守住防风控底线）。
      */
     public CommAutoSyncConfigDto saveAutoSyncConfig(CommAutoSyncConfigDto req) {
+        return patchAutoSyncConfig(req == null ? null : new CommAutoSyncConfigPatch(req.isSyncAfterScan(),
+                req.isSyncOnPageOpen(), req.isPeriodicEnabled(), req.getIntervalMinutes(), req.getActiveHours()));
+    }
+
+    public synchronized CommAutoSyncConfigDto patchAutoSyncConfig(CommAutoSyncConfigPatch req) {
         CommAutoSyncConfigDto current = loadAutoSyncConfig();
-        boolean afterScan = req != null ? req.isSyncAfterScan() : current.isSyncAfterScan();
-        boolean onOpen = req != null ? req.isSyncOnPageOpen() : current.isSyncOnPageOpen();
-        boolean periodic = req != null ? req.isPeriodicEnabled() : current.isPeriodicEnabled();
-        int intervalMin = clampIntervalMinutes(req != null && req.getIntervalMinutes() > 0
-                ? req.getIntervalMinutes() : current.getIntervalMinutes());
-        String candidateHours = firstNonBlank(req != null ? req.getActiveHours() : null, current.getActiveHours(), "08:00-23:00");
-        String activeHours = normalizeActiveHours(candidateHours);
+        if (req == null) return current;
+        boolean afterScan = req.syncAfterScan() != null ? req.syncAfterScan() : current.isSyncAfterScan();
+        boolean onOpen = req.syncOnPageOpen() != null ? req.syncOnPageOpen() : current.isSyncOnPageOpen();
+        boolean periodic = req.periodicEnabled() != null ? req.periodicEnabled() : current.isPeriodicEnabled();
+        int intervalMin = clampIntervalMinutes(req.intervalMinutes() != null && req.intervalMinutes() > 0
+                ? req.intervalMinutes() : current.getIntervalMinutes());
+        String activeHours = normalizeActiveHours(firstNonBlank(req.activeHours(), current.getActiveHours(), "08:00-23:00"));
 
         if (configService != null) {
-            configService.updateConfig(CFG_AUTO_SYNC_AFTER_SCAN, String.valueOf(afterScan));
-            configService.updateConfig(CFG_AUTO_SYNC_ON_PAGE_OPEN, String.valueOf(onOpen));
-            configService.updateConfig(CFG_AUTO_SYNC_PERIODIC, String.valueOf(periodic));
-            configService.updateConfig(CFG_AUTO_SYNC_INTERVAL_MIN, String.valueOf(intervalMin));
-            configService.updateConfig(CFG_AUTO_SYNC_ACTIVE_HOURS, activeHours);
+            if (req.syncAfterScan() != null) configService.updateConfig(CFG_AUTO_SYNC_AFTER_SCAN, String.valueOf(afterScan));
+            if (req.syncOnPageOpen() != null) configService.updateConfig(CFG_AUTO_SYNC_ON_PAGE_OPEN, String.valueOf(onOpen));
+            if (req.periodicEnabled() != null) configService.updateConfig(CFG_AUTO_SYNC_PERIODIC, String.valueOf(periodic));
+            if (req.intervalMinutes() != null) configService.updateConfig(CFG_AUTO_SYNC_INTERVAL_MIN, String.valueOf(intervalMin));
+            if (req.activeHours() != null) configService.updateConfig(CFG_AUTO_SYNC_ACTIVE_HOURS, activeHours);
         } else {
             inMemoryAutoConfigFallback = CommAutoSyncConfigDto.builder()
                     .syncAfterScan(afterScan)
@@ -236,9 +248,9 @@ public class PlatformCommSyncService {
 
     /**
      * 筛选当前满足「后台静默自动拉取」条件的平台：
-     * 1. 仅限当前已在线热态平台（commFetcher.isPlatformLoggedIn == true），绝不强行唤醒待命休眠平台；
-     * 2. 跳过 RISK_PAUSED 或处于失败短冷却的平台；
-     * 3. 距上次成功同步须超过 minIntervalMinutes 分钟。
+     * 1. 仅限当前已在线热态平台。
+     * 2. 跳过沟通同步暂停或共享风控冷却中的平台。
+     * 3. 自动尝试之间至少间隔 minIntervalMinutes 分钟，成功的手动同步也计入间隔。
      */
     public List<String> findEligibleAutoSyncPlatforms(List<String> candidates, int minIntervalMinutes) {
         if (commFetcher == null || syncStateMapper == null) return List.of();
@@ -247,7 +259,9 @@ public class PlatformCommSyncService {
         long minSeconds = Math.max(cooldownSeconds, Math.max(5, minIntervalMinutes) * 60L);
         List<String> eligible = new ArrayList<>();
         for (String platform : targets) {
-            if (!commFetcher.isPlatformLoggedIn(platform)) continue;
+            if (!isAutoSyncPlatformAvailable(platform)) continue;
+            LocalDateTime lastAttempt = lastAutoAttemptAt.get(platform);
+            if (lastAttempt != null && Duration.between(lastAttempt, now).getSeconds() < minSeconds) continue;
             PlatformCommSyncStateEntity prev = syncStateMapper.selectById(platform);
             if (prev != null && PlatformCommFetcher.STATUS_RISK_PAUSED.equals(prev.getLastStatus())) continue;
             if (computeCooldownRemainingSeconds(prev, now) > 0) continue;
@@ -261,12 +275,12 @@ public class PlatformCommSyncService {
         return eligible;
     }
 
-    /**
-     * 静默后台自动只读拉取（顺风车 / 低频定时 / 进页补拉共用）：
-     * - 仅同步已在线平台，绝不唤醒休眠浏览器；
-     * - 正在同步时直接静默让路返回 null；
-     * - 正常完成后更新 lastAutoSyncAt / lastAutoSyncMessage。
-     */
+    private boolean isAutoSyncPlatformAvailable(String platform) {
+        return commFetcher.isPlatformHot(platform)
+                && (platformRiskCooldown == null || !platformRiskCooldown.isActive(platform, Instant.now()));
+    }
+
+    /** 给扫岗回调、定时任务和进页补拉使用的非唤醒同步入口。 */
     public PlatformCommSyncResultDto syncPlatformsQuietAuto(List<String> requestedPlatforms, int minIntervalMinutes, String triggerLabel) {
         if (snapshotMapper == null || syncStateMapper == null || commFetcher == null) return null;
         List<String> eligible = findEligibleAutoSyncPlatforms(requestedPlatforms, minIntervalMinutes);
@@ -280,12 +294,13 @@ public class PlatformCommSyncService {
             List<String> notes = new ArrayList<>();
 
             for (String platform : eligible) {
-                if (!commFetcher.isPlatformLoggedIn(platform)) continue;
+                if (!isAutoSyncPlatformAvailable(platform)) continue;
                 LocalDateTime now = LocalDateTime.now();
                 PlatformCommSyncStateEntity prevState = syncStateMapper.selectById(platform);
+                lastAutoAttemptAt.put(platform, now);
                 FetchedCommBatch batch;
                 try {
-                    batch = commFetcher.fetchPlatformComm(platform);
+                    batch = commFetcher.fetchPlatformCommHot(platform);
                 } catch (Exception ex) {
                     log.debug("自动只读同步 {} 进展异常（静默跳过）: {}", platform, ex.getMessage());
                     lastFailedAttempt.put(platform, LocalDateTime.now());
@@ -968,63 +983,52 @@ public class PlatformCommSyncService {
     public int batchDismissSnapshots(BatchDismissCommRequest req) {
         if (snapshotMapper == null || req == null) return 0;
         String mode = isBlank(req.getMode()) ? "IDS" : req.getMode().trim().toUpperCase(Locale.ROOT);
-        String platformFilter = null;
-        if (!isBlank(req.getPlatform()) && !"ALL".equalsIgnoreCase(req.getPlatform().trim())) {
-            String norm = ScoringModels.normalizePlatform(req.getPlatform());
-            if (ALL_PLATFORMS.contains(norm)) platformFilter = norm;
-        }
-        LocalDateTime now = LocalDateTime.now();
-
-        List<Long> targetIds = new ArrayList<>();
-        if ("IDS".equals(mode)) {
-            if (req.getIds() != null) {
-                for (Long id : req.getIds()) {
-                    if (id != null && id > 0) targetIds.add(id);
-                }
-            }
-        } else {
-            QueryWrapper<PlatformCommSnapshotEntity> qw = new QueryWrapper<PlatformCommSnapshotEntity>()
-                    .eq("claim_status", CLAIM_PENDING);
-            if (platformFilter != null) {
-                qw.eq("platform", platformFilter);
-            }
-            List<PlatformCommSnapshotEntity> pendingRows = snapshotMapper.selectList(qw);
-            TriageContext triage = "SUSPECTED_NOISE".equals(mode) ? loadTriageContext() : null;
-            int staleDays = req.getOlderThanDays() != null && req.getOlderThanDays() > 0 ? req.getOlderThanDays() : 14;
-            LocalDateTime staleCutoff = now.minusDays(staleDays);
-
-            for (PlatformCommSnapshotEntity row : pendingRows) {
-                if (row == null || row.getId() == null) continue;
-                if ("ALL_PENDING".equals(mode)) {
-                    targetIds.add(row.getId());
-                } else if ("SUSPECTED_NOISE".equals(mode)) {
-                    PlatformCommSnapshotDto dto = toDto(row);
-                    annotateTriage(dto, row, triage, now);
-                    if (dto.isSuspectedNoise()) {
+        String platformFilter = isBlank(req.getPlatform()) || "ALL".equalsIgnoreCase(req.getPlatform().trim())
+                ? null : ScoringModels.normalizePlatform(req.getPlatform());
+        return ScoringWriteLock.executeInWriteTransaction(transactionManager, this::primeSnapshotWriteLock, () -> {
+            LocalDateTime now = LocalDateTime.now();
+            List<Long> targetIds;
+            if ("IDS".equals(mode)) {
+                targetIds = req.getIds() == null ? List.of() : req.getIds().stream()
+                        .filter(id -> id != null && id > 0).distinct().toList();
+            } else {
+                List<PlatformCommSnapshotEntity> rows = snapshotMapper.selectList(
+                        new QueryWrapper<PlatformCommSnapshotEntity>()
+                                .eq("claim_status", CLAIM_PENDING)
+                                .eq(platformFilter != null, "platform", platformFilter));
+                TriageContext triage = "SUSPECTED_NOISE".equals(mode) ? loadTriageContext() : null;
+                int staleDays = req.getOlderThanDays() != null && req.getOlderThanDays() > 0 ? req.getOlderThanDays() : 14;
+                LocalDateTime staleCutoff = now.minusDays(staleDays);
+                targetIds = new ArrayList<>();
+                for (PlatformCommSnapshotEntity row : rows) {
+                    if (row == null || row.getId() == null) continue;
+                    if ("ALL_PENDING".equals(mode)) {
                         targetIds.add(row.getId());
-                    }
-                } else if ("STALE_PENDING".equals(mode)) {
-                    LocalDateTime act = row.getLastActivityAt() != null ? row.getLastActivityAt() : row.getLastSyncedAt();
-                    int unread = row.getUnreadCount() != null ? row.getUnreadCount() : 0;
-                    boolean isInterview = COMM_INTERVIEW_INVITED.equals(row.getCommStatus());
-                    if (!isInterview && unread == 0 && act != null && act.isBefore(staleCutoff)) {
-                        targetIds.add(row.getId());
+                    } else if ("SUSPECTED_NOISE".equals(mode)) {
+                        PlatformCommSnapshotDto dto = toDto(row);
+                        annotateTriage(dto, row, triage, now);
+                        if (dto.isSuspectedNoise()) targetIds.add(row.getId());
+                    } else if ("STALE_PENDING".equals(mode)) {
+                        LocalDateTime activity = row.getLastActivityAt() != null ? row.getLastActivityAt() : row.getLastSyncedAt();
+                        int unread = row.getUnreadCount() != null ? row.getUnreadCount() : 0;
+                        if (!COMM_INTERVIEW_INVITED.equals(row.getCommStatus()) && unread == 0
+                                && activity != null && activity.isBefore(staleCutoff)) {
+                            targetIds.add(row.getId());
+                        }
                     }
                 }
             }
-        }
-
-        if (targetIds.isEmpty()) return 0;
-        List<Long> distinctIds = new ArrayList<>(new LinkedHashSet<>(targetIds));
-        return ScoringWriteLock.executeInWriteTransaction(
-                transactionManager,
-                this::primeSnapshotWriteLock,
-                () -> snapshotMapper.update(null, new UpdateWrapper<PlatformCommSnapshotEntity>()
-                        .in("id", distinctIds)
-                        .ne("claim_status", CLAIM_DISMISSED)
+            int dismissed = 0;
+            for (int offset = 0; offset < targetIds.size(); offset += 500) {
+                dismissed += snapshotMapper.update(null, new UpdateWrapper<PlatformCommSnapshotEntity>()
+                        .in("id", targetIds.subList(offset, Math.min(offset + 500, targetIds.size())))
+                        .eq("claim_status", CLAIM_PENDING)
+                        .eq(platformFilter != null, "platform", platformFilter)
                         .set("claim_status", CLAIM_DISMISSED)
-                        .set("updated_at", now))
-        );
+                        .set("updated_at", now));
+            }
+            return dismissed;
+        });
     }
 
     /**
@@ -1046,6 +1050,8 @@ public class PlatformCommSyncService {
             TriageContext triage = loadTriageContext();
             Set<String> activeTrackerKeys = trackerService != null
                     ? trackerService.listActiveCompositeKeys() : Collections.emptySet();
+            Set<String> handledInviteKeys = trackerService != null
+                    ? trackerService.listHandledInterviewInviteKeys() : Collections.emptySet();
             List<PlatformCommSnapshotEntity> rows = snapshotMapper.selectList(
                     new QueryWrapper<PlatformCommSnapshotEntity>()
                             .ne("claim_status", CLAIM_DISMISSED)
@@ -1055,8 +1061,8 @@ public class PlatformCommSyncService {
                 String p = ScoringModels.normalizePlatform(row.getPlatform());
                 PlatformCommSnapshotDto dto = toDto(row);
                 boolean linked = CLAIM_AUTO_LINKED.equals(dto.getClaimStatus()) || CLAIM_CLAIMED.equals(dto.getClaimStatus());
+                String ck = !isBlank(dto.getMatchedJobKey()) ? (p + ":" + dto.getMatchedJobKey().trim()) : null;
                 if (linked && trackerService != null) {
-                    String ck = !isBlank(dto.getMatchedJobKey()) ? (p + ":" + dto.getMatchedJobKey().trim()) : null;
                     if (ck == null || !activeTrackerKeys.contains(ck)) {
                         continue; // 已手动移出跟进，不再计入活跃提醒
                     }
@@ -1070,7 +1076,8 @@ public class PlatformCommSyncService {
                 }
 
                 boolean hasUnread = dto.getUnreadCount() > 0 && !dto.isSuspectedNoise();
-                boolean isInvite = COMM_INTERVIEW_INVITED.equals(dto.getCommStatus());
+                boolean isInvite = COMM_INTERVIEW_INVITED.equals(dto.getCommStatus())
+                        && (ck == null || !handledInviteKeys.contains(ck));
                 if (hasUnread) {
                     unreadThreads++;
                     unreadMessages += dto.getUnreadCount();
@@ -1311,7 +1318,12 @@ public class PlatformCommSyncService {
         }
 
         // 2. 保护：本地已采岗、面试邀请、已关联跟进绝不误标噪音
-        boolean protectedItem = dto.isMatchedLocalJob()
+        boolean explicitSpam = !preview.isEmpty() && SPAM_OUTREACH_PATTERN.matcher(preview).find();
+        boolean recentProgress = row != null && row.getLastActivityAt() != null
+                && !row.getLastActivityAt().isBefore(now.minusDays(7))
+                && isStrongProgress(dto.getCommStatus()) && !explicitSpam;
+        boolean protectedItem = dto.getUnreadCount() > 0 || recentProgress
+                || dto.isMatchedLocalJob()
                 || COMM_INTERVIEW_INVITED.equals(dto.getCommStatus())
                 || CLAIM_AUTO_LINKED.equals(dto.getClaimStatus())
                 || CLAIM_CLAIMED.equals(dto.getClaimStatus());
@@ -1330,7 +1342,7 @@ public class PlatformCommSyncService {
         if (dto.isMatchesTrackKeyword()) return;
 
         // 5. 明显群发推广话术（如不露脸语音主播/零基础可培训/电销等）
-        if (!preview.isEmpty() && SPAM_OUTREACH_PATTERN.matcher(preview).find()) {
+        if (explicitSpam) {
             dto.setSuspectedNoise(true);
             dto.setNoiseReason("疑似群发推广");
             return;

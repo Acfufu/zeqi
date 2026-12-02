@@ -556,6 +556,10 @@ public final class M3DecisionModels {
         private String lastAutoSyncMessage;
     }
 
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record CommAutoSyncConfigPatch(Boolean syncAfterScan, Boolean syncOnPageOpen, Boolean periodicEnabled,
+                                          Integer intervalMinutes, String activeHours) {}
+
     /**
      * 待认领动态批量忽略请求。
      */

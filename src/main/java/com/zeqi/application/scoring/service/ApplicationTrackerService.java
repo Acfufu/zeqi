@@ -720,6 +720,25 @@ public class ApplicationTrackerService implements ApplicationRunner {
         return out;
     }
 
+    public Set<String> listHandledInterviewInviteKeys() {
+        if (trackerMapper == null) return Collections.emptySet();
+        List<JobApplicationTrackerEntity> rows = trackerMapper.selectList(
+                new QueryWrapper<JobApplicationTrackerEntity>()
+                        .select("platform", "job_key", "stage", "next_action_at")
+                        .isNull("removed_at")
+                        .in("stage", List.of(STAGE_INTERVIEW_SCHEDULED, STAGE_INTERVIEWING,
+                                STAGE_OFFER, STAGE_REJECTED, STAGE_WITHDRAWN)));
+        Set<String> handled = new HashSet<>();
+        for (JobApplicationTrackerEntity row : rows) {
+            if (row == null || row.getJobKey() == null || row.getJobKey().isBlank()) continue;
+            if (STAGE_INTERVIEW_SCHEDULED.equals(row.getStage()) && parseFlexibleDateTime(row.getNextActionAt()) == null) {
+                continue;
+            }
+            handled.add(ScoringModels.normalizePlatform(row.getPlatform()) + ":" + row.getJobKey().trim());
+        }
+        return handled;
+    }
+
     /**
      * 统计未来 withinHours 小时内已排期面试的数量（含过去 2 小时内的进行中面试），供侧边栏红点提醒使用。
      */

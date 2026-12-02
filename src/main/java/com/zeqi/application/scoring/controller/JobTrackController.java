@@ -375,7 +375,11 @@ public class JobTrackController {
             for (Long tid : res.getUpdatedTrackIds()) {
                 PreferenceProfileDto prof = jobTrackService.getProfileForTrack(tid);
                 if (prof != null) {
-                    preScreenScoringService.markAiDeepReportsStale(prof, tid);
+                    if (res.getResumeBindingChangedTrackIds().contains(tid)) {
+                        preScreenScoringService.markAiDeepReportsStaleForTrack(tid);
+                    } else {
+                        preScreenScoringService.markAiDeepReportsStale(prof, tid);
+                    }
                     totalRescored += preScreenScoringService.rescoreAllPlatforms(prof, tid);
                 }
             }
@@ -407,8 +411,13 @@ public class JobTrackController {
             for (Long tid : res.getUpdatedTrackIds()) {
                 PreferenceProfileDto prof = jobTrackService.getProfileForTrack(tid);
                 if (prof != null) {
-                    preScreenScoringService.markAiDeepReportsStale(prof, tid);
-                    totalRescored += preScreenScoringService.rescoreAllPlatforms(prof, tid);
+                    if (res.getWeightsOnlyTrackIds().contains(tid)) {
+                        int reweighted = preScreenScoringService.recalculateWeightsOnly(prof, tid);
+                        totalRescored += reweighted > 0 ? reweighted : preScreenScoringService.rescoreAllPlatforms(prof, tid);
+                    } else {
+                        preScreenScoringService.markAiDeepReportsStale(prof, tid);
+                        totalRescored += preScreenScoringService.rescoreAllPlatforms(prof, tid);
+                    }
                 }
             }
             Map<String, Object> body = new LinkedHashMap<>();

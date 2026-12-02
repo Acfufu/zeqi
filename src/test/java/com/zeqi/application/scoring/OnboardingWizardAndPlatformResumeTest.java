@@ -2,7 +2,10 @@ package com.zeqi.application.scoring;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
+import com.zeqi.application.config.CorsConfig;
 import com.zeqi.application.config.ZeQiRuntimeProperties;
+import com.zeqi.application.scoring.controller.ResumeController;
 import com.zeqi.application.scoring.dto.JobTrackModels.*;
 import com.zeqi.application.scoring.dto.PlatformResumeModels;
 import com.zeqi.application.scoring.dto.PlatformResumeModels.PlatformResumeFetchResult;
@@ -31,8 +34,14 @@ import org.sqlite.SQLiteDataSource;
 
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
  * 新手 5 步上手向导 & 平台在线简历同步全链路单测：
@@ -56,6 +65,10 @@ class OnboardingWizardAndPlatformResumeTest {
     ) {}
 
     private Env createEnv(String dbName) {
+        return createEnv(dbName, new ResumeParserService(null, null));
+    }
+
+    private Env createEnv(String dbName, ResumeParserService parserService) {
         Path dbFile = tempDir.resolve(dbName);
         SQLiteDataSource ds = new SQLiteDataSource();
         ds.setUrl("jdbc:sqlite:" + dbFile);
@@ -87,7 +100,6 @@ class OnboardingWizardAndPlatformResumeTest {
         runtimeProps.setDataDir(tempDir.resolve("data-" + dbName).toString());
         BossResumeImageService bossImageService = new BossResumeImageService(runtimeProps);
         ResumeDocumentExtractor extractor = new ResumeDocumentExtractor();
-        ResumeParserService parserService = new ResumeParserService(null, null);
 
         UserResumeService resumeService = new UserResumeService(
                 resumeMapper, profileMapper, extractor, parserService, runtimeProps
@@ -222,7 +234,7 @@ class OnboardingWizardAndPlatformResumeTest {
     }
 
     @Test
-    void onboardingPreferencesPersistPresetAndNewTracksAutomaticallyInheritIt() {
+    void onboardingPreferencesPersistPresetAndNewTracksAutomaticallyInheritIt() throws Exception {
         Env env = createEnv("onboarding_preset_inherit.db");
         var defaultTrack = env.trackService.ensureDefaultTrackExists();
         var opsTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
@@ -261,9 +273,13 @@ class OnboardingWizardAndPlatformResumeTest {
         assertEquals(18, opsProfile.getHardFloorSalaryK());
         assertTrue(opsProfile.getHardVetoRules().isVetoSingleRest());
 
-        // 之后平台再同步导入或新建一个新方向（inheritBaseline=true），必须自动继承 HIGH_PAY 而不再重置为 BALANCED
+        var master = env.resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()
+                .title("新方向母版").structuredMarkdown("# 新方向母版\n负责拼多多运营").build()).resume();
+        // 同时套用简历草稿也应保留继承的底薪红线。
         JobTrackDto laterImported = env.trackService.createTrack(CreateJobTrackRequest.builder()
                 .name("拼多多运营")
+                .resumeId(master.getId())
+                .applyResumeDraft(true)
                 .platforms(List.of("boss"))
                 .searchKeywords(List.of("拼多多运营"))
                 .inheritBaseline(true)
@@ -272,6 +288,7 @@ class OnboardingWizardAndPlatformResumeTest {
         assertEquals("HIGH_PAY", laterProfile.getPresetMode(), "新方向应自动继承已选定的求职倾向");
         assertEquals(10, laterProfile.getDimensionStars().get(ScoringModels.DIM_SALARY_FIT));
         assertEquals("本科", laterProfile.getUserDegree());
+        assertEquals(18, laterProfile.getHardFloorSalaryK());
         assertEquals(defaultTrack.getId(), env.trackService.resolveTrackIdOrDefault(null));
     }
 
@@ -339,7 +356,7 @@ class OnboardingWizardAndPlatformResumeTest {
         env.trackService.setLlmCallerForTesting((sys, user, expectJson, timeout) -> new AiService.AiChatResult(
                 String.format("""
                         {"tracks":[
-                          {"trackId":%d,"relevance":"HIGH","coreSkills":["电商运营","数据分析"],"bonusSkills":["私域运营"],"targetLevels":["SENIOR"],"reason":"6年电商实战完全契合"},
+                          {"trackId":%d,"relevance":"HIGH","coreSkills":["电商运营","数据分析","伪造K8s"],"bonusSkills":["私域运营"],"targetLevels":["SENIOR"],"reason":"6年电商实战完全契合"},
                           {"trackId":%d,"relevance":"LOW","coreSkills":["伪造K8s"],"bonusSkills":[],"targetLevels":[],"reason":"简历为电商背景，跨度较大"}
                         ]}
                         """, ecomTrack.getId(), opsTrack.getId()),
@@ -363,6 +380,164 @@ class OnboardingWizardAndPlatformResumeTest {
         assertEquals(List.of("电商运营", "数据分析"), env.trackService.getProfileForTrack(ecomTrack.getId()).getCoreSkills());
         // 即使模型在 LOW 相关性下带出了技能词，服务端硬规则也强制清空，守住零编造底线
         assertTrue(env.trackService.getProfileForTrack(opsTrack.getId()).getCoreSkills().isEmpty());
+    }
+
+    @Test
+    void onlineResumeSourceDoesNotDependOnAUserEditableFileName() throws Exception {
+        Env env = createEnv("platform-source.db");
+        var local = env.resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()
+                .title("boss-online-resume").structuredMarkdown("# 本地母版\n用户本地文档").build()).resume();
+        var other = env.resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()
+                .title("personal-online-resume").structuredMarkdown("# 另一份本地母版\n用户本地文档").build()).resume();
+        env.resumeService.setPlatformResumeProvidersForTesting(List.of(onlineProvider()));
+
+        var online = env.resumeService.syncPlatformOnlineResume("boss", false).resume();
+        assertNotEquals(local.getId(), online.getId());
+        assertEquals("boss", online.getPlatformSyncSource());
+        assertNull(env.resumeService.getResumeDetail(local.getId()).resume().getPlatformSyncSource());
+        assertNull(env.resumeService.getResumeDetail(other.getId()).resume().getPlatformSyncSource());
+        assertEquals(3, env.resumeService.listResumes().size());
+    }
+
+    @Test
+    void concurrentFirstSyncsReuseOneOnlineResumeAndOneActiveFlag() throws Exception {
+        ResumeParserService actual = new ResumeParserService(null, null);
+        ResumeParserService blocked = mock(ResumeParserService.class);
+        CyclicBarrier bothParsed = new CyclicBarrier(2);
+        when(blocked.parse(anyString(), eq(false))).thenAnswer(call -> {
+            bothParsed.await(10, TimeUnit.SECONDS);
+            return actual.parse(call.getArgument(0), false);
+        });
+        Env env = createEnv("platform-source-race.db", blocked);
+        env.resumeService.setPlatformResumeProvidersForTesting(List.of(onlineProvider()));
+
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var first = executor.submit(() -> env.resumeService.syncPlatformOnlineResume("boss", false));
+            var second = executor.submit(() -> env.resumeService.syncPlatformOnlineResume("boss", false));
+            assertEquals(first.get(15, TimeUnit.SECONDS).resume().getId(),
+                    second.get(15, TimeUnit.SECONDS).resume().getId());
+        }
+        assertEquals(1, env.resumeService.countMasterResumes());
+        assertEquals(1, env.resumeService.listResumes().stream().filter(ResumeModels.ResumeSummaryDto::isActive).count());
+    }
+
+    @Test
+    void onlineImportRejectsUntrustedOriginAndRequiresAnExplicitAiOptIn() throws Exception {
+        UserResumeService resumeService = mock(UserResumeService.class);
+        var unavailable = new UserResumeService.PlatformResumeSyncResult(false, "boss", PlatformResumeModels.STATUS_EMPTY,
+                "empty", null, null, null, null, null, List.of(), false, List.of(), 0);
+        when(resumeService.syncPlatformOnlineResume("boss", false)).thenReturn(unavailable);
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(new ResumeController(resumeService))
+                .addFilters(new CorsConfig().corsFilter(new ZeQiRuntimeProperties())).build();
+
+        mvc.perform(post("/api/resumes/sync-platform/boss").header("Origin", "https://untrusted.invalid"))
+                .andExpect(status().isForbidden());
+        verifyNoInteractions(resumeService);
+        mvc.perform(post("/api/resumes/sync-platform/boss")).andExpect(status().isOk());
+        verify(resumeService).syncPlatformOnlineResume("boss", false);
+    }
+
+    @Test
+    void smartFillPreservesExplicitResumeAndSkipsASingleUnrelatedTrack() throws Exception {
+        Env env = createEnv("smart-fill-guards.db");
+        var bound = env.resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()
+                .title("运营专属").structuredMarkdown("# 运营专属\n投递用").build()).resume();
+        var other = env.resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()
+                .title("电商运营").structuredMarkdown("# 电商运营\n负责电商运营和短视频投放").build()).resume();
+        var operations = env.trackService.createTrack(CreateJobTrackRequest.builder().name("电商运营")
+                .resumeId(bound.getId()).applyResumeDraft(false).build());
+        var engineering = env.trackService.createTrack(CreateJobTrackRequest.builder().name("基建施工")
+                .searchKeywords(List.of("工程制图", "土建预算")).build());
+
+        var guarded = env.trackService.smartFillTracksFromResume(SmartFillTracksFromResumeRequest.builder()
+                .trackIds(List.of(operations.getId())).resumeId(other.getId()).useAi(false).build());
+        assertEquals(1, guarded.getKeptExistingCount());
+        assertEquals(bound.getId(), env.trackService.getTrackDto(operations.getId()).getResumeId());
+
+        var unrelated = env.trackService.smartFillTracksFromResume(SmartFillTracksFromResumeRequest.builder()
+                .trackIds(List.of(engineering.getId())).resumeId(other.getId()).useAi(false).build());
+        assertEquals(1, unrelated.getSkippedCrossDomainCount());
+        assertNull(env.trackService.getTrackDto(engineering.getId()).getResumeId());
+    }
+
+    @Test
+    void questionnaireRejectsExplicitEmptyAndPreservesAnotherCityAndExistingRedLines() {
+        Env env = createEnv("onboarding-scope.db");
+        var track = env.trackService.createTrack(CreateJobTrackRequest.builder().name("运营").build());
+        var profile = env.trackService.getProfileForTrack(track.getId());
+        profile.setHomeCity("上海");
+        profile.setPreferredDistricts(List.of());
+        profile.setHardFloorSalaryK(12);
+        profile.setHardVetoRules(HardVetoRules.builder().vetoBlacklist(false).build());
+        env.profileService.saveProfileById(track.getProfileId(), profile, false);
+
+        assertThrows(IllegalArgumentException.class, () -> env.trackService.applyOnboardingPreferences(
+                ApplyOnboardingPreferencesRequest.builder().trackIds(List.of()).presetMode("HIGH_PAY").build()));
+        env.trackService.applyOnboardingPreferences(ApplyOnboardingPreferencesRequest.builder()
+                .trackIds(List.of(track.getId())).homeCity("北京").preferredDistricts(List.of("朝阳区"))
+                .vetoPatch(new OnboardingVetoPatch(true, null, null, null)).build());
+
+        var saved = env.trackService.getProfileForTrack(track.getId());
+        assertEquals("上海", saved.getHomeCity());
+        assertFalse(saved.getPreferredDistricts().contains("朝阳区"));
+        assertEquals(12, saved.getHardFloorSalaryK());
+        assertFalse(saved.getHardVetoRules().isVetoBlacklist());
+        assertTrue(saved.getHardVetoRules().isVetoOutsource());
+    }
+
+    @Test
+    void resumeSourceMigrationRecoversOnlyPreviouslyMarkedPlatformMasters() throws Exception {
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + tempDir.resolve("resume-source-migration.db"));
+        var schema = new ScoringSchemaInitializer(ds);
+        schema.ensureSchema();
+        try (var conn = ds.getConnection(); var sql = conn.createStatement()) {
+            sql.executeUpdate("ALTER TABLE user_resume DROP COLUMN platform_sync_source");
+            sql.executeUpdate("""
+                    INSERT INTO user_resume (title, file_name, file_ext, file_sha256, relative_path, target_platform)
+                    VALUES ('同步母版','boss-online-resume.md','md','one','1/source.md','boss'),
+                           ('本地母版','boss-online-resume.md','md','two','2/source.md',NULL)
+                    """);
+        }
+        schema.ensureSchema();
+        schema.ensureSchema();
+        try (var conn = ds.getConnection(); var sql = conn.createStatement();
+             var rows = sql.executeQuery("SELECT platform_sync_source FROM user_resume ORDER BY id")) {
+            assertTrue(rows.next());
+            assertEquals("boss", rows.getString(1));
+            assertTrue(rows.next());
+            assertNull(rows.getString(1));
+        }
+    }
+
+    @Test
+    void comparisonRequiresTextAndLocalAdvantageDoesNotInventExperience() throws Exception {
+        Env env = createEnv("resume-evidence.db");
+        var local = env.resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()
+                .title("应届求职").structuredMarkdown("# 应届求职\n只有学历信息")
+                .draft(ResumeModels.ParsedResumeDraftDto.builder().userDegree("本科").yearsOfExperience(0).build())
+                .build()).resume();
+        var result = env.resumeService.optimizeOnlineAdvantage(local.getId(),
+                ResumeModels.OptimizeAdvantageRequest.builder().useAi(false).build());
+        var text = result.getVersions().getFirst().getText();
+        assertTrue(text.contains("本科"));
+        assertFalse(text.contains("多年") || text.contains("全链路") || text.contains("跨团队"));
+
+        env.resumeService.setPlatformResumeProvidersForTesting(List.of(onlineProvider()));
+        var online = env.resumeService.syncPlatformOnlineResume("boss", false).resume();
+        env.resumeMapper.update(null, new UpdateWrapper<com.zeqi.application.scoring.entity.UserResumeEntity>()
+                .eq("id", local.getId()).set("structured_markdown", "").set("sanitized_text", ""));
+        assertThrows(IllegalArgumentException.class, () -> env.resumeService.compareOnlineResumeWithMaster(
+                ResumeModels.OnlineResumeCompareRequest.builder().onlineResumeId(online.getId())
+                        .localMasterResumeId(local.getId()).useAi(false).build()));
+    }
+
+    private static PlatformResumeProvider onlineProvider() {
+        PlatformResumeProvider provider = mock(PlatformResumeProvider.class);
+        when(provider.supportsResumeSync("boss")).thenReturn(true);
+        when(provider.fetchOnlineResume("boss")).thenReturn(PlatformResumeFetchResult.success(
+                "boss", "ok", "在线简历", "# 在线简历\n负责电商运营、用户研究及效果追踪", List.of()));
+        return provider;
     }
 
     @Test

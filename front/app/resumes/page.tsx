@@ -537,7 +537,7 @@ export default function ResumesCenterPage() {
       setDetailSubTab('profile')
       const attachNote =
         Array.isArray(data.detectedAttachments) && data.detectedAttachments.length > 0
-          ? `（同时检测到平台附件：${data.detectedAttachments.slice(0, 2).join('、')}，如需原版排版可直接导入本地 PDF）`
+          ? `（检测到 ${data.detectedAttachments.length} 份平台附件。如需原版排版，可导入本地 PDF。）`
           : ''
       setNotice({
         type: 'success',

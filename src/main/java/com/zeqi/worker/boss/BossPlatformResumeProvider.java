@@ -69,9 +69,11 @@ public class BossPlatformResumeProvider implements PlatformResumeProvider {
         List<String> capturedResumeBodies = new CopyOnWriteArrayList<>();
         List<String> capturedAttachmentBodies = new CopyOnWriteArrayList<>();
 
-        page.onResponse((Response resp) -> {
+        // 只在请求完成后读取正文，避免等待尚未结束的响应占用共享浏览器线程。
+        page.onRequestFinished(request -> {
             try {
-                if (resp.status() != 200) return;
+                Response resp = request.response();
+                if (resp == null || resp.status() != 200) return;
                 String url = resp.url();
                 if (url == null) return;
                 String lower = url.toLowerCase(Locale.ROOT);
@@ -161,7 +163,7 @@ public class BossPlatformResumeProvider implements PlatformResumeProvider {
         if (markdown == null || countEffectiveChars(markdown) < MIN_USABLE_RESUME_CHARS) {
             String hint = attachmentNames.isEmpty()
                     ? "未在 Boss 直聘读取到完整的在线简历内容，请先完善 Boss 在线简历或直接拖入本地 PDF / Word 简历"
-                    : "Boss 在线简历正文较空（检测到附件：" + String.join("、", attachmentNames) + "），建议直接上传本地 PDF / Word 简历原件";
+                    : "Boss 在线简历正文较空（检测到 " + attachmentNames.size() + " 份平台附件），建议直接上传本地 PDF / Word 简历原件";
             return new PlatformResumeFetchResult(
                     ScoringModels.PLATFORM_BOSS,
                     PlatformResumeModels.STATUS_EMPTY,
@@ -453,12 +455,16 @@ public class BossPlatformResumeProvider implements PlatformResumeProvider {
             try {
                 Object result = page.evaluate("""
                         async (url) => {
+                          const controller = new AbortController();
+                          const timer = setTimeout(() => controller.abort(), 6000);
                           try {
-                            const res = await fetch(url, { credentials: 'include' });
+                            const res = await fetch(url, { credentials: 'include', signal: controller.signal });
                             if (!res.ok) return null;
                             return await res.text();
                           } catch (e) {
                             return null;
+                          } finally {
+                            clearTimeout(timer);
                           }
                         }
                         """, path);
