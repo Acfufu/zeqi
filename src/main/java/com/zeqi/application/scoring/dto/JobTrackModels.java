@@ -64,6 +64,30 @@ public final class JobTrackModels {
         private Integer expectedSalaryMaxK;
         private String homeCity;
         private String presetMode;
+
+        /**
+         * 关联的平台自选求职期望来源摘要（按平台无关结构返回；空列表表示纯关键词搜索的自定义方向）。
+         */
+        @Builder.Default
+        private List<TrackSyncedExpectationDto> syncedExpectations = new ArrayList<>();
+    }
+
+    /**
+     * 求职方向关联的平台自选职位元信息（只读展示来源，辅助区分平台自选推荐流与纯关键词方向）。
+     */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class TrackSyncedExpectationDto {
+        private String platform;
+        private String expectId;
+        private String expectLabel;
+        private String positionName;
+        private String cityName;
+        private String salaryDesc;
+        private boolean enabled;
+        private boolean removedOnPlatform;
     }
 
     @Data
@@ -140,6 +164,103 @@ public final class JobTrackModels {
         /** 是否同步更新全部求职岗位的默认城市（默认 true；若为 false 仅更新学历/通用红线/沉降天数） */
         @Builder.Default
         private boolean applyCityToAllTracks = true;
+    }
+
+    /**
+     * 新手向导 / 批量定向智能填充请求：根据指定简历母版（脱敏后）定向匹配并填充所选求职方向。
+     */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class SmartFillTracksFromResumeRequest {
+        /** 可选；为空时自动取全局默认母版简历 */
+        private Long resumeId;
+        /** 目标求职方向 ID 列表；为空时默认处理全部启用方向 */
+        private List<Long> trackIds;
+        /** 是否优先使用大模型按方向做零编造定向提取（0-Key 时自动降级本地规则匹配） */
+        @Builder.Default
+        private boolean useAi = true;
+        /** 是否覆盖已有非空核心技能与经历（默认 false：仅补齐空白方向，不破坏用户已精调内容） */
+        @Builder.Default
+        private boolean overwriteExisting = false;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class SmartFillTrackItemDto {
+        private Long trackId;
+        private String trackName;
+        /** FILLED | KEPT_EXISTING | SKIPPED_CROSS_DOMAIN */
+        private String status;
+        /** HIGH | MEDIUM | LOW */
+        private String relevance;
+        @Builder.Default
+        private List<String> appliedCoreSkills = new ArrayList<>();
+        @Builder.Default
+        private List<String> appliedBonusSkills = new ArrayList<>();
+        private boolean boundResume;
+        private String reason;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class SmartFillTracksFromResumeResponse {
+        private Long resumeId;
+        private String resumeTitle;
+        /** AI_MATCHED | LOCAL_MATCHED */
+        private String mode;
+        private String modelUsed;
+        private int filledCount;
+        private int keptExistingCount;
+        private int skippedCrossDomainCount;
+        @Builder.Default
+        private List<SmartFillTrackItemDto> items = new ArrayList<>();
+        @Builder.Default
+        private List<Long> updatedTrackIds = new ArrayList<>();
+        private String message;
+    }
+
+    /**
+     * 15 秒偏好问卷批量应用请求：一次定调求职倾向（5 选 1）、避坑底线与基础城市/学历/底薪，并同步应用至所选方向与默认基线。
+     */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class ApplyOnboardingPreferencesRequest {
+        private String presetMode;
+        /** 目标方向 ID 列表；为空时应用到全部方向 */
+        private List<Long> trackIds;
+        private String homeCity;
+        private List<String> preferredDistricts;
+        private String userDegree;
+        private Integer hardFloorSalaryK;
+        private Integer expectedSalaryMinK;
+        private Integer expectedSalaryMaxK;
+        private ScoringModels.HardVetoRules hardVetoRules;
+        private Boolean filterDeadHr;
+        private List<String> excludeKeywords;
+        /** 是否同时把城市覆盖到已设城市的轨道（默认 false：仅填补空城市或统一新用户默认城市） */
+        @Builder.Default
+        private boolean overwriteTrackCity = false;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class ApplyOnboardingPreferencesResponse {
+        private String presetMode;
+        private String presetName;
+        private int updatedTrackCount;
+        @Builder.Default
+        private List<Long> updatedTrackIds = new ArrayList<>();
+        private String message;
     }
 
     /**

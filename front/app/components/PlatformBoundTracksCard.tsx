@@ -9,6 +9,7 @@ import { usePrivacy } from '@/app/components/PrivacyProvider'
 import {
   JobTrack,
   getTrackColorStyle,
+  summarizeTrackSource,
 } from '@/app/preferences/components/job-track-types'
 
 type Props = {
@@ -157,15 +158,21 @@ export default function PlatformBoundTracksCard({
         {tracks.map((t) => {
           const selected = boundIdSet.has(t.id)
           const color = getTrackColorStyle(t.colorTag)
+          const source = summarizeTrackSource(t)
           const kws = (t.searchKeywords || []).slice(0, 5)
           const resumeLabel = t.resumeTitle
             ? (privacyMode ? '已隐藏简历名称' : t.resumeTitle)
             : '跟随全局默认简历'
+          const sourceText =
+            source.kind === 'platform_synced'
+              ? `来源：${source.badgeLabel}（在 ${platformLabel} 按关键词搜索）`
+              : `来源：${source.badgeLabel}`
           const tooltipText = [
+            sourceText,
             `简历：${resumeLabel}`,
             `关键词：${kws.length > 0 ? kws.join('、') : '未设置'}`,
             t.quotaWeight > 1 ? `采集比重：${t.quotaWeight}x` : null,
-            !t.enabled ? '状态：已暂停（可在求职岗位页恢复）' : null,
+            !t.enabled ? '状态：已暂停（可在「求职意向」恢复）' : null,
             isRunning
               ? '采集运行中，暂不可切换'
               : selected
@@ -274,7 +281,7 @@ export default function PlatformBoundTracksCard({
           <span>
             {selectedCount === 0
               ? `当前未选择参与 ${platformLabel} 采集的岗位，直接点「增量快扫」或开定时监控将不会执行；请点击上方岗位胶囊勾选，或点岗位右侧 ▷ 仅扫单岗。`
-              : `当前勾选的岗位均处于暂停状态，请勾选其他启用岗位或前往「求职岗位」恢复。`}
+              : `当前勾选的岗位均处于暂停状态，请勾选其他启用岗位或前往「求职意向」恢复。`}
           </span>
         </div>
       )}

@@ -51,6 +51,9 @@ public class Job51MonitorScheduler {
     @Autowired(required = false)
     private com.zeqi.application.notification.service.NotificationRhythmService notificationRhythmService;
 
+    @Autowired(required = false)
+    private PlatformCommAutoSyncScheduler commAutoSyncScheduler;
+
     private volatile boolean pausedByRisk = false;
     private volatile String pauseReason = null;
     private volatile LocalDateTime lastScanAt = null;
@@ -396,6 +399,9 @@ public class Job51MonitorScheduler {
                     } catch (Exception ex) {
                         log.warn("51job 扫描结束后触发 AI 参谋自动入池异常: {}", ex.getMessage());
                     }
+                }
+                if (commAutoSyncScheduler != null) {
+                    commAutoSyncScheduler.notifyScanCompleted(SCORING_PLATFORM);
                 }
             } else {
                 lastMessage = "本轮 51job 扫描未返回结果（可能未登录或浏览器正忙）";

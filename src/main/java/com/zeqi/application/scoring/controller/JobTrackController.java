@@ -360,6 +360,72 @@ public class JobTrackController {
         return ResponseEntity.ok(resp);
     }
 
+    /**
+     * 新手向导 / 批量定向智能填充：基于所选母版简历（脱敏后）按方向做 AI 零编造定向提取或 0-Key 本地提取，并即时重算初筛分。
+     */
+    @PostMapping("/smart-fill-from-resume")
+    public ResponseEntity<Map<String, Object>> smartFillTracksFromResume(
+            @RequestBody(required = false) SmartFillTracksFromResumeRequest req
+    ) {
+        try {
+            SmartFillTracksFromResumeResponse res = jobTrackService.smartFillTracksFromResume(
+                    req != null ? req : SmartFillTracksFromResumeRequest.builder().build()
+            );
+            int totalRescored = 0;
+            for (Long tid : res.getUpdatedTrackIds()) {
+                PreferenceProfileDto prof = jobTrackService.getProfileForTrack(tid);
+                if (prof != null) {
+                    preScreenScoringService.markAiDeepReportsStale(prof, tid);
+                    totalRescored += preScreenScoringService.rescoreAllPlatforms(prof, tid);
+                }
+            }
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("success", true);
+            body.put("result", res);
+            body.put("tracks", jobTrackService.listTracks(null));
+            body.put("recalculatedCount", totalRescored);
+            body.put("message", res.getMessage());
+            return ResponseEntity.ok(body);
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        } catch (Exception e) {
+            log.error("智能分析简历填充求职方向失败", e);
+            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "智能填充失败：" + e.getMessage()));
+        }
+    }
+
+    /**
+     * 15 秒偏好问卷批量应用：一次定调 5 选 1 求职倾向、避坑红线与基础城市/学历/底薪，并即时重算全平台初筛分。
+     */
+    @PostMapping("/onboarding/apply-preferences")
+    public ResponseEntity<Map<String, Object>> applyOnboardingPreferences(
+            @RequestBody ApplyOnboardingPreferencesRequest req
+    ) {
+        try {
+            ApplyOnboardingPreferencesResponse res = jobTrackService.applyOnboardingPreferences(req);
+            int totalRescored = 0;
+            for (Long tid : res.getUpdatedTrackIds()) {
+                PreferenceProfileDto prof = jobTrackService.getProfileForTrack(tid);
+                if (prof != null) {
+                    preScreenScoringService.markAiDeepReportsStale(prof, tid);
+                    totalRescored += preScreenScoringService.rescoreAllPlatforms(prof, tid);
+                }
+            }
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("success", true);
+            body.put("result", res);
+            body.put("tracks", jobTrackService.listTracks(null));
+            body.put("recalculatedCount", totalRescored);
+            body.put("message", res.getMessage());
+            return ResponseEntity.ok(body);
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        } catch (Exception e) {
+            log.error("应用新手偏好问卷失败", e);
+            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "保存偏好问卷失败：" + e.getMessage()));
+        }
+    }
+
     @PostMapping("/{id}/default")
     public ResponseEntity<Map<String, Object>> setDefaultTrack(@PathVariable Long id) {
         try {

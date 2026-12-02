@@ -10,25 +10,31 @@ import {
   MoreHorizontal,
   Pencil,
   Power,
+  Search,
   Sparkles,
   Star,
   Trash2,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Select } from '@/components/ui/select'
-import { InfoTip } from '@/components/ui/tooltip'
+import { InfoTip, Tooltip } from '@/components/ui/tooltip'
+import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
+import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { ResumeSummary, formatParseModeLabel } from './resume-types'
 import {
   JobTrack,
   TRACK_PLATFORM_OPTIONS,
+  formatPlatformLabel,
+  formatPlatformShort,
+  getPlatformConfigHref,
+  normalizePlatformCode,
+  summarizeTrackSource,
 } from './job-track-types'
 
 export type TrackMetaDraft = {
   name: string
   colorTag: string
   resumeId: number | null
-  platforms: string[]
-  quotaWeight: number
   sayHiOverride: string
 }
 
@@ -36,14 +42,10 @@ type Props = {
   track: JobTrack
   trackCount: number
   resumes: ResumeSummary[]
-  platforms: string[]
   resumeId: number | null
-  quotaWeight: number
   busyAction?: string | null
   loadingResumeDraft: boolean
-  onChangePlatforms: (next: string[]) => void
   onChangeResumeId: (resumeId: number | null) => void
-  onChangeQuotaWeight: (weight: number) => void
   onOpenRename: () => void
   onOpenResumeReview: (resumeId: number) => void
   onDuplicateTrack: (track: JobTrack) => void
@@ -53,20 +55,18 @@ type Props = {
 }
 
 /**
- * 顶部一体头卡的第二行：紧凑展示当前岗位的平台开关、简历母版绑定与更多菜单。
+ * 顶部一体头卡的第二行：
+ * - 左侧只读展示当前方向的「来源身份」（平台自选职位 vs 纯关键词搜索）与「已开启采集平台」快捷跳转；
+ * - 右侧聚焦简历母版绑定、从简历自动填充与更多方向操作（采集开关统一收口在各招聘平台「平台配置」中管理）。
  */
 export default function TrackBindingBar({
   track,
   trackCount,
   resumes,
-  platforms,
   resumeId,
-  quotaWeight,
   busyAction,
   loadingResumeDraft,
-  onChangePlatforms,
   onChangeResumeId,
-  onChangeQuotaWeight,
   onOpenRename,
   onOpenResumeReview,
   onDuplicateTrack,
@@ -74,6 +74,7 @@ export default function TrackBindingBar({
   onToggleEnabled,
   onDeleteTrack,
 }: Props) {
+  const { privacyMode } = usePrivacy()
   const masterResumes = resumes.filter((r) => (r.resumeKind || 'MASTER').toUpperCase() !== 'TAILORED')
   const [showActionsMenu, setShowActionsMenu] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
@@ -94,68 +95,120 @@ export default function TrackBindingBar({
   }, [showActionsMenu])
 
   const selectedResume = masterResumes.find((r) => r.id === resumeId) ?? null
+  const defaultMasterResume =
+    masterResumes.find((r) => r.active && r.extractionStatus === 'OK') ??
+    masterResumes.find((r) => r.extractionStatus === 'OK') ??
+    null
+  const fillableResume =
+    selectedResume && selectedResume.extractionStatus === 'OK'
+      ? selectedResume
+      : selectedResume == null
+      ? defaultMasterResume
+      : null
+  const fillingFromGlobalDefault = selectedResume == null && fillableResume != null
+  const source = summarizeTrackSource(track)
 
-  const togglePlatform = (code: string) => {
-    if (platforms.includes(code)) {
-      onChangePlatforms(platforms.filter((p) => p !== code))
-    } else {
-      onChangePlatforms([...platforms, code])
-    }
-  }
+  const activePlatformCodes = TRACK_PLATFORM_OPTIONS
+    .map((p) => p.code)
+    .filter((code) => (track.platforms || []).some((raw) => normalizePlatformCode(raw) === code))
+
+  const expectationDetailText = source.activeExpectations
+    .map((item) => {
+      const parts = [
+        formatPlatformLabel(item.platform),
+        item.positionName || item.expectLabel || '',
+        item.cityName || '',
+        !privacyMode && item.salaryDesc ? item.salaryDesc : '',
+      ].filter(Boolean)
+      return parts.join(' · ')
+    })
+    .filter(Boolean)
+    .join('；')
+
+  const sourceTipContent =
+    source.kind === 'platform_synced'
+      ? `同步自平台自选求职期望（${expectationDetailText || source.badgeLabel}）。在对应平台优先抓取平台自选推荐流，下方关键词用于扩展补搜与其他平台搜索；各平台采集开关请前往左侧对应招聘平台的「平台配置」统一管理。`
+      : source.kind === 'platform_removed'
+      ? `原同步自 ${source.sourcePlatforms.map(formatPlatformLabel).join(' / ')} 自选求职期望，但原平台已删除该期望（本地画像与历史岗位已保留），当前将按下方搜索关键词采集。`
+      : '择栖自定义求职方向，未绑定平台自选职位；各招聘平台将按下方填写的搜索关键词、城市与薪资筛选条件采集。采集开关请前往左侧对应招聘平台的「平台配置」统一管理。'
 
   return (
-    <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-x-3 gap-y-2 border-t border-slate-100 dark:border-white/[0.08] bg-slate-50/55 dark:bg-white/[0.015] px-4 py-2 rounded-b-2xl min-h-[44px]">
-      {/* 左侧：投放平台 (+ 多岗采集比重)，保持单行不折断 */}
-      <div className="flex items-center gap-2 shrink-0 flex-nowrap">
-        <span className="text-[11px] font-medium text-muted-foreground shrink-0 whitespace-nowrap">平台</span>
-        <div className="flex items-center gap-1 flex-nowrap shrink-0">
-          {TRACK_PLATFORM_OPTIONS.map((p) => {
-            const active = platforms.includes(p.code)
-            return (
-              <button
-                key={p.code}
-                type="button"
-                onClick={() => togglePlatform(p.code)}
-                className={`rounded-full px-2 py-0.5 text-[11px] font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  active
-                    ? 'border-teal-600 bg-teal-600 text-white'
-                    : 'border-slate-200 dark:border-white/15 bg-white dark:bg-white/5 text-muted-foreground hover:border-teal-400'
-                }`}
-              >
-                {p.short}
-              </button>
-            )
-          })}
+    <div className="flex flex-wrap xl:flex-nowrap items-center justify-between gap-x-3 gap-y-2 border-t border-slate-100 dark:border-white/[0.08] bg-slate-50/55 dark:bg-white/[0.015] px-4 py-2 rounded-b-2xl min-h-[44px]">
+      {/* 左侧：只读方向来源标识 + 当前已开采集平台直达（采集总控归属各招聘平台页） */}
+      <div className="flex flex-wrap items-center gap-2 min-w-0">
+        <div className="inline-flex items-center gap-1.5 shrink-0">
+          <span
+            title={source.badgeLabel}
+            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap ${
+              source.kind === 'platform_synced'
+                ? 'border-[#00BEBD]/35 bg-[#00BEBD]/10 text-[#007a79] dark:text-[#2dd4bf]'
+                : source.kind === 'platform_removed'
+                ? 'border-amber-400/40 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                : 'border-slate-200/90 dark:border-white/15 bg-white dark:bg-white/[0.05] text-foreground/80'
+            }`}
+          >
+            {source.kind === 'platform_synced' ? (
+              <span className="inline-flex items-center gap-0.5 shrink-0">
+                {source.sourcePlatforms.map((plat) => (
+                  <PlatformBrandLogo
+                    key={plat}
+                    platform={plat}
+                    className="h-3.5 w-3.5 rounded-[3px] shrink-0"
+                  />
+                ))}
+              </span>
+            ) : (
+              <Search className="h-3 w-3 shrink-0 text-muted-foreground" />
+            )}
+            <span>{source.kind === 'platform_synced' ? '自选职位' : source.badgeLabel}</span>
+          </span>
+          <InfoTip maxWidth={360} content={sourceTipContent} />
         </div>
 
-        {trackCount > 1 && (
-          <>
-            <div className="h-3.5 w-px bg-slate-200 dark:bg-white/15 shrink-0" />
-            <div className="flex items-center gap-1 shrink-0 flex-nowrap">
-              <span className="text-[11px] text-muted-foreground whitespace-nowrap shrink-0">比重</span>
-              <div className="w-[84px] shrink-0">
-                <Select
-                  aria-label="采集配额比重"
-                  value={String(quotaWeight)}
-                  onChange={(e) => onChangeQuotaWeight(Number(e.target.value) || 1)}
-                  className="h-7 rounded-lg border-slate-200 dark:border-white/15 bg-white dark:bg-white/5 px-2 pr-6 text-[11px] font-medium text-foreground bg-[length:14px_14px] bg-[position:right_6px_center]"
+        <div className="hidden sm:block h-3.5 w-px bg-slate-200 dark:bg-white/15 shrink-0" />
+
+        {!track.enabled ? (
+          <Tooltip content="该方向已被全局暂停，暂不参与各平台采集；可在右侧「更多」菜单恢复">
+            <span className="inline-flex items-center rounded-full bg-amber-500/12 text-amber-800 dark:text-amber-300 px-2 py-0.5 text-[11px] font-medium whitespace-nowrap">
+              已暂停采集
+            </span>
+          </Tooltip>
+        ) : activePlatformCodes.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-1 min-w-0">
+            <span className="text-[11px] text-muted-foreground whitespace-nowrap shrink-0">已开采集</span>
+            {activePlatformCodes.map((code) => (
+              <Tooltip
+                key={code}
+                content={`已在 ${formatPlatformLabel(code)} 开启此方向采集 · 点击前往该平台「平台配置」统一开关或单扫`}
+              >
+                <Link
+                  href={getPlatformConfigHref(code)}
+                  className="inline-flex items-center gap-1 rounded-full border border-slate-200/85 dark:border-white/12 bg-white/85 dark:bg-white/[0.04] pl-1.5 pr-2 py-0.5 text-[11px] font-medium text-foreground/80 hover:border-teal-500/50 hover:text-teal-700 dark:hover:text-teal-300 transition-colors whitespace-nowrap"
                 >
-                  <option value="1">1x 均衡</option>
-                  <option value="2">2x 重点</option>
-                  <option value="3">3x 主攻</option>
-                </Select>
-              </div>
-            </div>
-          </>
+                  <PlatformBrandLogo platform={code} className="h-3.5 w-3.5 rounded-[3px] shrink-0" />
+                  <span>{formatPlatformShort(code)}</span>
+                  <ArrowUpRight className="h-2.5 w-2.5 opacity-65" />
+                </Link>
+              </Tooltip>
+            ))}
+          </div>
+        ) : (
+          <div className="inline-flex items-center gap-1 text-[11px] text-muted-foreground whitespace-nowrap">
+            <span>暂未开启平台采集</span>
+            <InfoTip
+              maxWidth={320}
+              content="各招聘平台的采集开关统一在左侧对应平台的「平台配置」中管理；前往对应平台开启本方向后即可参与采集。"
+            />
+          </div>
         )}
       </div>
 
-      {/* 右侧：简历母版 + 从简历填充 + 更多操作（弹性压缩简历名宽度，不挤换行） */}
-      <div className="flex items-center justify-end gap-1.5 min-w-0 flex-1 flex-nowrap">
+      {/* 右侧：简历母版 + 从简历填充 + 更多操作（窄屏时自然折到第二行右对齐，绝不与左侧重叠） */}
+      <div className="flex items-center justify-end gap-1.5 min-w-0 w-full xl:w-auto xl:flex-1 flex-nowrap">
         <div className="flex items-center justify-end gap-1.5 min-w-0 flex-1">
           <FileText className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
           {masterResumes.length > 0 ? (
-            <div className="w-full min-w-[110px] max-w-[200px] xl:max-w-[260px]">
+            <div className="w-full min-w-[140px] max-w-[240px] xl:max-w-[260px]">
               <Select
                 aria-label="绑定简历母版"
                 value={resumeId != null ? String(resumeId) : ''}
@@ -182,14 +235,18 @@ export default function TrackBindingBar({
           <InfoTip content="打招呼与发图片简历时优先使用本岗位绑定的简历母版，保证不同求职方向不会发错版本。" />
         </div>
 
-        {selectedResume && selectedResume.extractionStatus === 'OK' && (
+        {fillableResume && (
           <Button
             type="button"
             size="sm"
             variant="outline"
             disabled={loadingResumeDraft}
-            onClick={() => onOpenResumeReview(selectedResume.id)}
-            title="从已绑定简历自动提取并填充岗位技能与背景"
+            onClick={() => onOpenResumeReview(fillableResume.id)}
+            title={
+              fillingFromGlobalDefault
+                ? '从全局默认母版简历自动提取并填充本方向技能与经历'
+                : '从已绑定简历自动提取并填充岗位技能与背景'
+            }
             className="h-7 rounded-lg px-2 xl:px-2.5 text-[11px] border-emerald-500/40 text-emerald-700 dark:text-emerald-300 bg-white dark:bg-white/5 hover:bg-emerald-500/10 whitespace-nowrap shrink-0"
           >
             {loadingResumeDraft ? (
@@ -197,7 +254,9 @@ export default function TrackBindingBar({
             ) : (
               <Sparkles className="mr-1 h-3 w-3" />
             )}
-            <span className="hidden xl:inline">从简历自动填充</span>
+            <span className="hidden xl:inline">
+              {fillingFromGlobalDefault ? '从默认简历填充' : '从简历自动填充'}
+            </span>
             <span className="xl:hidden">简历填充</span>
           </Button>
         )}

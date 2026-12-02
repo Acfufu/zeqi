@@ -11,8 +11,6 @@ import {
   AlertCircle,
   CheckCircle2,
   Star,
-  Search,
-  MapPin,
   ChevronDown,
   ShieldCheck,
   FileText,
@@ -30,6 +28,7 @@ import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { FloatingTabBar, FloatingTopBar, floatingTabButtonClass } from '@/app/components/FloatingTopBar'
 import { JobIntentBrandIcon } from '@/app/components/PageBrandIcons'
+import { SearchableCitySelect, SearchableDistrictSelect } from '@/app/components/CityDistrictPicker'
 import { API_BASE } from '@/lib/api'
 import { isImeSafeEnter } from '@/lib/utils'
 import ResumeParseReviewModal, { AppliedResumeChanges } from './components/ResumeParseReviewModal'
@@ -571,128 +570,6 @@ function InlineChipInput({
   )
 }
 
-function SearchableCityCombobox({
-  value,
-  cities,
-  required = false,
-  hasError = false,
-  onChange,
-}: {
-  value: string
-  cities: string[]
-  required?: boolean
-  hasError?: boolean
-  onChange: (city: string) => void
-}) {
-  const [open, setOpen] = useState(false)
-  const [query, setQuery] = useState(value)
-  const boxRef = useRef<HTMLDivElement | null>(null)
-
-  useEffect(() => {
-    setQuery(value)
-  }, [value])
-
-  useEffect(() => {
-    const onDocClick = (e: MouseEvent) => {
-      if (boxRef.current && !boxRef.current.contains(e.target as Node)) {
-        setOpen(false)
-      }
-    }
-    document.addEventListener('mousedown', onDocClick)
-    return () => document.removeEventListener('mousedown', onDocClick)
-  }, [])
-
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    if (!q) return cities.slice(0, 36)
-    return cities.filter((c) => c.toLowerCase().includes(q)).slice(0, 36)
-  }, [cities, query])
-
-  const selectCity = (city: string) => {
-    setQuery(city)
-    onChange(city)
-    setOpen(false)
-  }
-
-  return (
-    <div className="space-y-1.5 relative" ref={boxRef}>
-      <div className="flex h-5 items-center justify-between gap-2">
-        <Label className="text-xs font-semibold text-foreground/90 leading-none">
-          常住 / 目标城市
-          {required && <span className="ml-1 text-red-500">*</span>}
-        </Label>
-      </div>
-      <div className="relative">
-        <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-        <input
-          autoComplete="off"
-          value={query}
-          onFocus={() => setOpen(true)}
-          onChange={(e) => {
-            const v = e.target.value
-            setQuery(v)
-            onChange(v.trim())
-            setOpen(true)
-          }}
-          onKeyDown={(e) => {
-            if (isImeSafeEnter(e) && filtered.length > 0) {
-              e.preventDefault()
-              selectCity(filtered[0])
-            } else if (e.key === 'Escape') {
-              setOpen(false)
-            }
-          }}
-          placeholder="输入城市名筛选..."
-          className={`h-[40px] w-full rounded-xl border bg-white dark:bg-white/5 pl-9 pr-8 text-sm shadow-sm outline-none transition-all focus:ring-2 ${
-            hasError
-              ? 'border-red-500 ring-2 ring-red-400/25 focus:border-red-500 focus:ring-red-400/30'
-              : 'border-slate-300/80 dark:border-white/15 focus:border-emerald-500 focus:ring-emerald-400/25'
-          }`}
-        />
-        {query && (
-          <button
-            type="button"
-            onClick={() => selectCity('')}
-            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-            aria-label="清空城市"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        )}
-      </div>
-      {open && (
-        <div className="absolute z-40 mt-1 w-full rounded-xl border border-slate-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 shadow-xl p-2 max-h-56 overflow-y-auto">
-          {filtered.length === 0 ? (
-            <div className="px-2 py-1.5 text-xs text-muted-foreground">
-              将直接使用输入城市「{query}」
-            </div>
-          ) : (
-            <div className="grid grid-cols-3 gap-1">
-              {filtered.map((c) => {
-                const active = value === c
-                return (
-                  <button
-                    key={c}
-                    type="button"
-                    onClick={() => selectCity(c)}
-                    className={`rounded-lg px-2 py-1.5 text-xs text-left truncate transition-colors ${
-                      active
-                        ? 'bg-emerald-500 text-white font-semibold'
-                        : 'hover:bg-slate-100 dark:hover:bg-neutral-800 text-foreground'
-                    }`}
-                  >
-                    {c}
-                  </button>
-                )
-              })}
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  )
-}
-
 function TenStarRating({
   dimKey,
   value,
@@ -772,18 +649,11 @@ function TenStarRating({
   )
 }
 
-function normalizeTrackPlatforms(list?: string[] | null): string[] {
-  if (!list || list.length === 0) return []
-  return Array.from(new Set(list.map((p) => (p === '51job' ? 'job51' : p.toLowerCase()))))
-}
-
 function buildTrackDraft(track: JobTrack): TrackMetaDraft {
   return {
     name: track.name || '',
     colorTag: track.colorTag || 'celadon',
     resumeId: track.resumeId ?? null,
-    platforms: normalizeTrackPlatforms(track.platforms),
-    quotaWeight: track.quotaWeight || 1,
     sayHiOverride: track.sayHiOverride || '',
   }
 }
@@ -870,15 +740,11 @@ export default function PreferencesPage() {
 
   const hasDirtyTrackMeta = useMemo(() => {
     if (!selectedTrack || !trackDraft) return false
-    const origPlatforms = [...normalizeTrackPlatforms(selectedTrack.platforms)].sort()
-    const nextPlatforms = [...normalizeTrackPlatforms(trackDraft.platforms)].sort()
     return (
       trackDraft.name.trim() !== (selectedTrack.name || '').trim() ||
       trackDraft.colorTag !== (selectedTrack.colorTag || 'celadon') ||
       (trackDraft.resumeId ?? null) !== (selectedTrack.resumeId ?? null) ||
-      (trackDraft.quotaWeight || 1) !== (selectedTrack.quotaWeight || 1) ||
-      (trackDraft.sayHiOverride || '').trim() !== (selectedTrack.sayHiOverride || '').trim() ||
-      JSON.stringify(nextPlatforms) !== JSON.stringify(origPlatforms)
+      (trackDraft.sayHiOverride || '').trim() !== (selectedTrack.sayHiOverride || '').trim()
     )
   }, [selectedTrack, trackDraft])
 
@@ -1166,10 +1032,6 @@ export default function PreferencesPage() {
         errors.push('期望职级（至少选择 1 项）')
         fieldKeys.push('targetLevels')
       }
-      if (!p.coreSkills || p.coreSkills.length === 0) {
-        errors.push('核心技能栈（至少填写 1 项）')
-        fieldKeys.push('coreSkills')
-      }
     } else if (tab === 'filters') {
       if (!p.expectedSalaryMinK || p.expectedSalaryMinK <= 0) {
         errors.push('期望月薪下限需大于 0')
@@ -1355,7 +1217,10 @@ export default function PreferencesPage() {
       }
       if (Array.isArray(data.tracks)) setTracks(data.tracks)
       setCreateModalOpen(false)
-      setSaveNotice({ success: true, text: data.message || `已创建求职岗位「${data.track.name}」` })
+      setSaveNotice({
+        success: true,
+        text: `已创建求职方向「${data.track.name}」（纯关键词搜索），如需采集请前往左侧对应招聘平台的「平台配置」开启`,
+      })
       await loadTrackDetail(data.track.id, false)
     } catch {
       setSaveNotice({ success: false, text: '创建求职岗位失败，请检查后端连接' })
@@ -1486,8 +1351,6 @@ export default function PreferencesPage() {
           name: draft.name,
           colorTag: draft.colorTag,
           ...(bindingChanged ? { resumeId: draft.resumeId, clearResume: draft.resumeId === null } : {}),
-          platforms: draft.platforms,
-          quotaWeight: draft.quotaWeight,
           sayHiOverride: draft.sayHiOverride,
         }),
       })
@@ -1503,7 +1366,7 @@ export default function PreferencesPage() {
           setProfileState((prev) => prev ? { ...prev, activeResumeId: draft.resumeId } : prev)
         }
         if (!silent) {
-          setSaveNotice({ success: true, text: `已更新「${draft.name}」的简历绑定与平台设置` })
+          setSaveNotice({ success: true, text: `已更新「${draft.name}」的简历绑定与基础设置` })
         }
         return true
       }
@@ -1821,7 +1684,7 @@ export default function PreferencesPage() {
         }
       />
 
-      {/* 双层一体化方向控台卡（与 Boss 控台卡镜像对称：上层切换方向，下层配置平台/比重/简历） */}
+      {/* 双层一体化方向控台卡（上层切换方向与来源标识，下层展示来源/采集状态并绑定简历母版） */}
       {tracks.length > 0 && (
         <div className="relative rounded-2xl bg-white dark:bg-[#171d29] border border-[#d7e0ec] dark:border-white/[0.11] shadow-[0_1px_2px_rgba(15,23,42,0.06),0_4px_12px_rgba(15,23,42,0.03)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)]">
           <div className="px-3.5 py-2 bg-slate-50/45 dark:bg-white/[0.015] rounded-t-2xl">
@@ -1849,14 +1712,10 @@ export default function PreferencesPage() {
               track={selectedTrack}
               trackCount={tracks.length}
               resumes={resumes}
-              platforms={activeDraft.platforms}
               resumeId={activeDraft.resumeId}
-              quotaWeight={activeDraft.quotaWeight}
               busyAction={busyTrackAction ?? (!trackProfileReady ? 'switch' : null)}
               loadingResumeDraft={loadingResumeDraft || !trackProfileReady}
-              onChangePlatforms={(platforms) => updateTrackDraft({ platforms })}
               onChangeResumeId={(resumeId) => updateTrackDraft({ resumeId })}
-              onChangeQuotaWeight={(quotaWeight) => updateTrackDraft({ quotaWeight })}
               onOpenRename={() => setRenamePopoverOpen(true)}
               onOpenResumeReview={(rid) => {
                 if (!trackProfileReady) return
@@ -1942,10 +1801,24 @@ export default function PreferencesPage() {
 
           <Card>
             <CardHeader className="pb-3">
-              <CardTitle className="text-base flex items-center gap-1.5">
-                <span>搜索关键词与期望职级</span>
-                <InfoTip content="本求职岗位在所属平台采集时将直接使用这些搜索关键词，并结合期望职级计算匹配度。" />
-              </CardTitle>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <CardTitle className="text-base flex items-center gap-1.5">
+                  <span>搜索关键词与期望职级</span>
+                  <InfoTip content="本求职岗位在所属平台采集时将直接使用这些搜索关键词，并结合期望职级计算匹配度。" />
+                </CardTitle>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('weights')}
+                  title="点击前往「评分权重」切换求职倾向或微调 10 维打星"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/35 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-800 dark:text-amber-200 hover:bg-amber-500/15 transition-colors cursor-pointer"
+                >
+                  <Star className="h-3 w-3 text-amber-500" fill="currentColor" />
+                  <span>
+                    评分倾向：{presets.find((p) => p.code === profile.presetMode)?.name || (profile.presetMode === 'CUSTOM' ? '自定义打星' : '长期蹲好岗（均衡）')}
+                  </span>
+                  <span className="opacity-70">切换 →</span>
+                </button>
+              </div>
             </CardHeader>
             <CardContent className="space-y-4">
               <InlineChipInput
@@ -2008,11 +1881,17 @@ export default function PreferencesPage() {
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-4">
+              {profile.coreSkills.length === 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-teal-500/25 bg-teal-500/[0.06] px-3.5 py-2 text-xs text-teal-900 dark:text-teal-200">
+                  <span>
+                    当前方向暂未填写核心技能（不影响正常保存与采集）；补充核心技能或点击上方右侧的简历填充按钮，可让初筛排序更精准。
+                  </span>
+                </div>
+              )}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <InlineChipInput
-                  label="核心技能 / 能力标签"
+                  label="核心技能 / 能力标签（推荐）"
                   tip="重点计分项；命中率直接影响岗位匹配分与 JD 高亮，点击输入框可切换行业词库点选或自由回车添加。"
-                  required
                   hasError={missingFieldKeys.includes('coreSkills')}
                   values={profile.coreSkills}
                   placeholder="点击选择行业常用能力，或输入回车添加..."
@@ -2232,24 +2111,23 @@ export default function PreferencesPage() {
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-start">
-                <SearchableCityCombobox
+                <SearchableCitySelect
                   value={profile.homeCity}
                   cities={catalog.cities}
                   required
                   hasError={missingFieldKeys.includes('homeCity')}
+                  size="md"
                   onChange={(city) => {
                     setProfile({ ...profile, homeCity: city })
                     if (city.trim()) setMissingFieldKeys((prev) => prev.filter((k) => k !== 'homeCity'))
                   }}
                 />
-                <InlineChipInput
-                  label="意向商圈 / 行政区"
+                <SearchableDistrictSelect
+                  city={profile.homeCity}
                   values={profile.preferredDistricts}
-                  placeholder={profile.homeCity ? `筛选 ${profile.homeCity} 商圈...` : '先选城市展开商圈...'}
-                  options={catalog.districts}
-                  optionsHeader={profile.homeCity ? `${profile.homeCity} 常见区/商圈（含已抓岗位提取）：` : '候选商圈：'}
+                  districts={catalog.districts}
                   maxVisibleChips={2}
-                  icon={<MapPin className="h-4 w-4" />}
+                  size="md"
                   onChange={(next) => setProfile({ ...profile, preferredDistricts: next })}
                 />
                 <div className="space-y-1.5">

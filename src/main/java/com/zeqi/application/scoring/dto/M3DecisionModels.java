@@ -483,6 +483,95 @@ public final class M3DecisionModels {
         private String claimStatus;
         private String rawSource;
         private String lastSyncedAt;
+        /** 0-Key 轻度降噪：是否命中疑似群发/久远模板问候/用户排除词 */
+        private boolean suspectedNoise;
+        /** 疑似群发原因（如「疑似群发推广」「超 14 天模板问候」「命中排除词：保险」） */
+        private String noiseReason;
+        /** 是否命中用户任一活跃求职方向关键词 */
+        private boolean matchesTrackKeyword;
+        /** 命中的求职方向名（便于高亮置顶） */
+        private String matchedTrackName;
+    }
+
+    /**
+     * 侧边栏「面试与 Offer」双色分级气泡汇总（纯本地 SQLite 毫秒级聚合，0 浏览器开销）。
+     */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class OffersBadgeSummaryDto {
+        /** 未忽略动态中存在未读消息的会话数 */
+        private int unreadThreadCount;
+        /** 未忽略动态的未读消息总数 */
+        private int unreadMessageCount;
+        /** 未忽略动态中的面试邀请数 */
+        private int interviewInviteCount;
+        /** 未来 72 小时内的已排期面试数 */
+        private int upcomingInterviewCount;
+        /** 高优待处理总数（红气泡口径：未读/邀面试会话 + 近期面试） */
+        private int highPriorityCount;
+        /** 待认领动态总数 */
+        private int pendingCount;
+        /** 去除疑似群发后的有效待认领数 */
+        private int actionablePendingCount;
+        /** 待认领中的疑似群发数 */
+        private int suspectedNoiseCount;
+        /** urgent | normal | none */
+        private String badgeTone;
+        /** 气泡显示数字（urgent 时显示 highPriorityCount，normal 时显示 pendingCount） */
+        private int badgeNumber;
+        /** 悬停提示明细 */
+        private String tooltipSummary;
+        private boolean syncRunning;
+        private String lastAutoSyncAt;
+    }
+
+    /**
+     * 平台动态自动只读拉取策略配置（防风控克制模式：默认仅顺风车 + 进页补拉，绝不唤醒休眠平台）。
+     */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class CommAutoSyncConfigDto {
+        /** 扫岗完成后热态顺手拉取一次（默认开启） */
+        @Builder.Default
+        private boolean syncAfterScan = true;
+        /** 打开「面试与 Offer」页时对已在线平台静默补拉（默认开启） */
+        @Builder.Default
+        private boolean syncOnPageOpen = true;
+        /** 后台低频定时静默拉取（默认关闭；仅检查已在线平台，不唤醒待命平台） */
+        @Builder.Default
+        private boolean periodicEnabled = false;
+        /** 自动拉取最小间隔（分钟，15~240，默认 30） */
+        @Builder.Default
+        private int intervalMinutes = 30;
+        /** 自动定时拉取活跃时段（默认 08:00-23:00，避开深夜） */
+        @Builder.Default
+        private String activeHours = "08:00-23:00";
+        private String lastAutoSyncAt;
+        private String lastAutoSyncMessage;
+    }
+
+    /**
+     * 待认领动态批量忽略请求。
+     */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class BatchDismissCommRequest {
+        /** IDS | SUSPECTED_NOISE | STALE_PENDING | ALL_PENDING */
+        private String mode;
+        private List<Long> ids;
+        /** 可选平台过滤（ALL / boss / zhilian / liepin / job51） */
+        private String platform;
+        /** STALE_PENDING 模式的天数阈值（默认 14 天） */
+        private Integer olderThanDays;
     }
 
     @Data

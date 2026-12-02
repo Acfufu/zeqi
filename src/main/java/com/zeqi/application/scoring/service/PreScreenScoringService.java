@@ -319,6 +319,23 @@ public class PreScreenScoringService {
         });
     }
 
+    /**
+     * 当某方向绑定（或跟随默认）的母版简历内容更新时，直接将该方向未过期的 AI_DEEP 报告标记为 stale_flag = 1，
+     * 避免因 user_preference_profile 未变化导致 profile_input_hash 仍一致而漏标过期。
+     */
+    public int markAiDeepReportsStaleForTrack(long trackId) {
+        long effectiveTrackId = trackId > 0 ? trackId : resolveDefaultTrackId();
+        return runInWriteLockTransaction(() -> {
+            UpdateWrapper<JobEvaluationEntity> update = new UpdateWrapper<>();
+            update.eq("eval_stage", ScoringModels.STAGE_AI_DEEP)
+                    .eq("track_id", effectiveTrackId)
+                    .and(where -> where.isNull("stale_flag").or().ne("stale_flag", 1))
+                    .set("stale_flag", 1)
+                    .set("updated_at", LocalDateTime.now());
+            return evaluationMapper.update(null, update);
+        });
+    }
+
     public int rescoreAllBossJobs(PreferenceProfileDto profile) {
         return rescoreAllJobs(ScoringModels.PLATFORM_BOSS, profile, resolveDefaultTrackId());
     }

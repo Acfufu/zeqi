@@ -19,8 +19,10 @@ import com.zeqi.application.scoring.dto.ScoringModels.HardVetoRules;
 import com.zeqi.application.scoring.dto.ScoringModels.PreferenceProfileDto;
 import com.zeqi.application.scoring.entity.JobEvaluationEntity;
 import com.zeqi.application.scoring.entity.JobTrackEntity;
+import com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity;
 import com.zeqi.application.scoring.mapper.JobEvaluationMapper;
 import com.zeqi.application.scoring.mapper.JobTrackMapper;
+import com.zeqi.application.scoring.mapper.PlatformExpectationBindingMapper;
 import com.zeqi.application.scoring.mapper.UserPreferenceProfileMapper;
 import com.zeqi.application.scoring.mapper.UserResumeMapper;
 import com.zeqi.application.scoring.service.JobTrackService;
@@ -88,6 +90,7 @@ class JobTrackMultiDirectionTest {
             UserResumeMapper resumeMapper,
             JobTrackMapper trackMapper,
             JobEvaluationMapper evaluationMapper,
+            PlatformExpectationBindingMapper expectationBindingMapper,
             PreferenceProfileService profileService,
             JobTrackService trackService,
             PreScreenScoringService scoringService,
@@ -111,6 +114,7 @@ class JobTrackMultiDirectionTest {
         cfg.addMapper(UserResumeMapper.class);
         cfg.addMapper(JobTrackMapper.class);
         cfg.addMapper(JobEvaluationMapper.class);
+        cfg.addMapper(PlatformExpectationBindingMapper.class);
         cfg.setEnvironment(new Environment("test", new SpringManagedTransactionFactory(), ds));
         var sessionFactory = new MybatisSqlSessionFactoryBuilder().build(cfg);
         SqlSessionTemplate sqlSessionTemplate = new SqlSessionTemplate(sessionFactory);
@@ -119,6 +123,7 @@ class JobTrackMultiDirectionTest {
         UserResumeMapper resumeMapper = sqlSessionTemplate.getMapper(UserResumeMapper.class);
         JobTrackMapper trackMapper = sqlSessionTemplate.getMapper(JobTrackMapper.class);
         JobEvaluationMapper evaluationMapper = sqlSessionTemplate.getMapper(JobEvaluationMapper.class);
+        PlatformExpectationBindingMapper expectationBindingMapper = sqlSessionTemplate.getMapper(PlatformExpectationBindingMapper.class);
 
         DataSourceTransactionManager txManager = new DataSourceTransactionManager(ds);
 
@@ -142,6 +147,7 @@ class JobTrackMultiDirectionTest {
         ReflectionTestUtils.setField(trackService, "userResumeMapper", resumeMapper);
         ReflectionTestUtils.setField(trackService, "userResumeService", resumeService);
         ReflectionTestUtils.setField(trackService, "evaluationMapper", evaluationMapper);
+        ReflectionTestUtils.setField(trackService, "expectationBindingMapper", expectationBindingMapper);
         ReflectionTestUtils.setField(trackService, "transactionManager", txManager);
 
         BossConfigEntity bossCfgEntity = new BossConfigEntity();
@@ -164,7 +170,7 @@ class JobTrackMultiDirectionTest {
         resolutionService.setJobTrackMapperForTesting(trackMapper);
 
         return new TestEnv(
-                ds, profileMapper, resumeMapper, trackMapper, evaluationMapper,
+                ds, profileMapper, resumeMapper, trackMapper, evaluationMapper, expectationBindingMapper,
                 profileService, trackService, scoringService, resumeService,
                 resolutionService, mockBossService, bossCfgEntity
         );
@@ -938,5 +944,95 @@ class JobTrackMultiDirectionTest {
                 .findFirst()
                 .orElseThrow();
         assertEquals(List.of("boss"), reboundDto.getPlatforms());
+    }
+
+    @Test
+    void trackDtoExposesSyncedPlatformExpectationSourcesAndSyncsEnabledOnPlatformUpdate() {
+        TestEnv env = createTestEnv("track_synced_sources.db");
+
+        JobTrackDto customTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("ai")
+                .platforms(List.of())
+                .searchKeywords(List.of("ai", "ai视频"))
+                .build());
+        JobTrackDto opsTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("运维工程师")
+                .platforms(List.of("boss"))
+                .searchKeywords(List.of("运维工程师"))
+                .build());
+
+        LocalDateTime now = LocalDateTime.now();
+        PlatformExpectationBindingEntity activeBoss = new PlatformExpectationBindingEntity();
+        activeBoss.setPlatform("boss");
+        activeBoss.setExpectId("exp_ops_1");
+        activeBoss.setExpectLabel("运维工程师 · 上海 · 15-25K");
+        activeBoss.setPositionName("运维工程师");
+        activeBoss.setCityName("上海");
+        activeBoss.setSalaryDesc("15-25K");
+        activeBoss.setTrackId(opsTrack.getId());
+        activeBoss.setEnabled(1);
+        activeBoss.setRemovedOnPlatform(0);
+        activeBoss.setDismissed(0);
+        activeBoss.setCreatedAt(now);
+        activeBoss.setUpdatedAt(now);
+        env.expectationBindingMapper.insert(activeBoss);
+
+        PlatformExpectationBindingEntity removedBoss = new PlatformExpectationBindingEntity();
+        removedBoss.setPlatform("boss");
+        removedBoss.setExpectId("exp_ops_removed");
+        removedBoss.setExpectLabel("旧运维 · 上海");
+        removedBoss.setPositionName("旧运维");
+        removedBoss.setTrackId(opsTrack.getId());
+        removedBoss.setEnabled(0);
+        removedBoss.setRemovedOnPlatform(1);
+        removedBoss.setDismissed(0);
+        removedBoss.setCreatedAt(now);
+        removedBoss.setUpdatedAt(now);
+        env.expectationBindingMapper.insert(removedBoss);
+
+        PlatformExpectationBindingEntity dismissedBoss = new PlatformExpectationBindingEntity();
+        dismissedBoss.setPlatform("boss");
+        dismissedBoss.setExpectId("exp_ops_dismissed");
+        dismissedBoss.setExpectLabel("已忽略期望");
+        dismissedBoss.setTrackId(opsTrack.getId());
+        dismissedBoss.setEnabled(0);
+        dismissedBoss.setRemovedOnPlatform(0);
+        dismissedBoss.setDismissed(1);
+        dismissedBoss.setCreatedAt(now);
+        dismissedBoss.setUpdatedAt(now);
+        env.expectationBindingMapper.insert(dismissedBoss);
+
+        List<JobTrackDto> listed = env.trackService.listTracks(null);
+        JobTrackDto customDto = listed.stream().filter(d -> d.getId().equals(customTrack.getId())).findFirst().orElseThrow();
+        JobTrackDto opsDto = listed.stream().filter(d -> d.getId().equals(opsTrack.getId())).findFirst().orElseThrow();
+
+        // 纯关键词自定义方向无平台自选期望来源，且显式空平台列表保留为空
+        assertTrue(customDto.getSyncedExpectations().isEmpty());
+        assertTrue(customDto.getPlatforms().isEmpty());
+
+        // 平台导入方向返回非 dismissed 期望，活跃期望排在已删除期望之前
+        assertEquals(2, opsDto.getSyncedExpectations().size());
+        assertEquals("boss", opsDto.getSyncedExpectations().get(0).getPlatform());
+        assertEquals("exp_ops_1", opsDto.getSyncedExpectations().get(0).getExpectId());
+        assertEquals("运维工程师", opsDto.getSyncedExpectations().get(0).getPositionName());
+        assertTrue(opsDto.getSyncedExpectations().get(0).isEnabled());
+        assertFalse(opsDto.getSyncedExpectations().get(0).isRemovedOnPlatform());
+        assertTrue(opsDto.getSyncedExpectations().get(1).isRemovedOnPlatform());
+        assertFalse(opsDto.getSyncedExpectations().get(1).isEnabled());
+
+        // 通过 updateTrack 取消 boss 挂载应同步关闭活跃自选期望；再次启用应恢复，但不误开 removed/dismissed 条目
+        env.trackService.updateTrack(opsTrack.getId(), UpdateJobTrackRequest.builder()
+                .platforms(List.of())
+                .build());
+        assertEquals(0, env.expectationBindingMapper.selectById(activeBoss.getId()).getEnabled());
+        assertEquals(0, env.expectationBindingMapper.selectById(removedBoss.getId()).getEnabled());
+        assertEquals(0, env.expectationBindingMapper.selectById(dismissedBoss.getId()).getEnabled());
+
+        env.trackService.updateTrack(opsTrack.getId(), UpdateJobTrackRequest.builder()
+                .platforms(List.of("boss"))
+                .build());
+        assertEquals(1, env.expectationBindingMapper.selectById(activeBoss.getId()).getEnabled());
+        assertEquals(0, env.expectationBindingMapper.selectById(removedBoss.getId()).getEnabled());
+        assertEquals(0, env.expectationBindingMapper.selectById(dismissedBoss.getId()).getEnabled());
     }
 }

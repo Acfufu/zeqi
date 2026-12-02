@@ -448,7 +448,7 @@ export default function PlatformExpectationsCard({
                       {track ? (
                         <>
                           <Link
-                            href="/preferences"
+                            href={`/preferences?trackId=${track.id}`}
                             className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/12 px-2 py-1 text-[11px] font-medium text-muted-foreground hover:text-foreground hover:border-teal-400 transition-colors"
                             title="前往「求职意向」微调该方向的简历、期望薪资与评分权重"
                           >
@@ -605,7 +605,7 @@ export default function PlatformExpectationsCard({
 
                     <div className="flex items-center gap-2 shrink-0">
                       <Link
-                        href="/preferences"
+                        href={`/preferences?trackId=${track.id}`}
                         className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/12 px-2 py-1 text-[11px] font-medium text-muted-foreground hover:text-foreground hover:border-teal-400 transition-colors"
                       >
                         <Settings2 className="h-3 w-3" />

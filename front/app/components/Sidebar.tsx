@@ -35,6 +35,7 @@ import {
   formatVersionTag,
 } from '@/lib/brand'
 import { createSSEWithBackoff } from '@/lib/sse'
+import { OFFERS_BADGE_REFRESH_EVENT, type OffersBadgeSummary } from '@/lib/offers-badge'
 import { fetchUpdateStatus, latestUpdateStatus, type UpdateStatusDto } from '@/lib/updater'
 
 type LoginInfo = { isLoggedIn: boolean; checked: boolean; savedSession?: boolean }
@@ -101,6 +102,33 @@ export default function Sidebar({
 
   // Phase 3 AI 深度分析队列实时状态（复用任务队列 SSE，仅在有活跃任务时浮现）
   const [aiQueue, setAiQueue] = useState<ActiveAiInfo>({ activeTotal: 0, runningLabel: '' })
+
+  // 面试与 Offer 双色分级气泡（纯本地 SQLite 毫秒聚合，随 30 秒心跳与前端事件即时刷新）
+  const [offersBadge, setOffersBadge] = useState<OffersBadgeSummary | null>(null)
+  const fetchOffersBadge = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/scoring/offers/badge-summary`, {
+        cache: 'no-store',
+        signal: AbortSignal.timeout(3000),
+      })
+      if (!res.ok) return
+      const data = await res.json().catch(() => ({}))
+      if (data.success && data.badge) {
+        setOffersBadge(data.badge as OffersBadgeSummary)
+      }
+    } catch {
+      // 静默忽略网络抖动
+    }
+  }, [])
+
+  useEffect(() => {
+    void fetchOffersBadge()
+    const onRefresh = () => {
+      void fetchOffersBadge()
+    }
+    window.addEventListener(OFFERS_BADGE_REFRESH_EVENT, onRefresh)
+    return () => window.removeEventListener(OFFERS_BADGE_REFRESH_EVENT, onRefresh)
+  }, [fetchOffersBadge, pathname])
 
   useEffect(() => {
     setMounted(true)
@@ -170,6 +198,7 @@ export default function Sidebar({
         if (upd) {
           syncUpdateStatus(upd)
         }
+        void fetchOffersBadge()
       } catch {
         setHealth('unknown')
       } finally {
@@ -503,29 +532,63 @@ export default function Sidebar({
             </Link>
           </Tooltip>
 
-          <Tooltip content={collapsed ? '面试与 Offer（一手情报、谈薪与多 Offer 决策）' : undefined} side="right" asBlock>
-            <Link
-              href="/offers"
-              aria-label={collapsed ? '面试与 Offer' : undefined}
-              className={`group relative flex items-center rounded-xl transition-all duration-150 ${
-                collapsed ? 'justify-center h-10 w-full' : 'gap-2.5 px-3 py-2'
-              } ${
-                isOffersActive
-                  ? 'bg-primary/10 text-primary font-semibold shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]'
-                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100/90 dark:hover:bg-white/[0.06] font-medium'
-              }`}
-            >
-              {isOffersActive && !collapsed && (
-                <span className="celadon-nav-bar absolute left-0 top-1/2 -translate-y-1/2 h-5 w-[3px] rounded-r-full bg-primary" />
-              )}
-              <Scale
-                className={`h-[18px] w-[18px] shrink-0 transition-transform group-hover:scale-105 ${
-                  isOffersActive ? 'text-primary' : 'text-slate-500 dark:text-slate-400'
-                }`}
-              />
-              {!collapsed && <span className="truncate text-[13.5px]">面试与 Offer</span>}
-            </Link>
-          </Tooltip>
+          {(() => {
+            const badgeNum = offersBadge?.badgeNumber ?? 0
+            const badgeTone = offersBadge?.badgeTone ?? 'none'
+            const isUrgent = badgeTone === 'urgent' && badgeNum > 0
+            const isNormal = badgeTone === 'normal' && badgeNum > 0
+            const badgeTip =
+              offersBadge?.tooltipSummary || '面试与 Offer（一手情报、谈薪与多 Offer 决策）'
+            const badgeText = badgeNum > 99 ? '99+' : String(badgeNum)
+            return (
+              <Tooltip content={collapsed || badgeNum > 0 ? badgeTip : undefined} side="right" asBlock>
+                <Link
+                  href="/offers"
+                  aria-label={collapsed ? badgeTip : undefined}
+                  className={`group relative flex items-center rounded-xl transition-all duration-150 ${
+                    collapsed ? 'justify-center h-10 w-full' : 'gap-2.5 px-3 py-2'
+                  } ${
+                    isOffersActive
+                      ? 'bg-primary/10 text-primary font-semibold shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]'
+                      : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100/90 dark:hover:bg-white/[0.06] font-medium'
+                  }`}
+                >
+                  {isOffersActive && !collapsed && (
+                    <span className="celadon-nav-bar absolute left-0 top-1/2 -translate-y-1/2 h-5 w-[3px] rounded-r-full bg-primary" />
+                  )}
+                  <span className="relative inline-flex shrink-0">
+                    <Scale
+                      className={`h-[18px] w-[18px] transition-transform group-hover:scale-105 ${
+                        isOffersActive ? 'text-primary' : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    />
+                    {collapsed && (isUrgent || isNormal) && (
+                      <span
+                        className={`absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full ring-2 ring-white dark:ring-[#121722] ${
+                          isUrgent ? 'bg-rose-500' : 'bg-amber-500'
+                        }`}
+                      />
+                    )}
+                  </span>
+                  {!collapsed && (
+                    <>
+                      <span className="flex-1 truncate text-[13.5px]">面试与 Offer</span>
+                      {isUrgent && (
+                        <span className="shrink-0 rounded-full bg-rose-500 px-1.5 py-0.2 text-[10.5px] font-bold leading-4 text-white tabular-nums shadow-xs">
+                          {badgeText}
+                        </span>
+                      )}
+                      {!isUrgent && isNormal && (
+                        <span className="shrink-0 rounded-full border border-amber-500/25 bg-amber-500/15 px-1.5 py-0.2 text-[10.5px] font-semibold leading-4 text-amber-800 dark:text-amber-300 tabular-nums">
+                          {badgeText}
+                        </span>
+                      )}
+                    </>
+                  )}
+                </Link>
+              </Tooltip>
+            )
+          })()}
         </div>
 
         {/* 招聘平台分组 */}

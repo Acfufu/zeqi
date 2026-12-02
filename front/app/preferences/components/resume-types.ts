@@ -59,6 +59,7 @@ export type ResumeSummary = {
   resumeKind?: 'MASTER' | 'TAILORED' | string
   parentResumeId?: number | null
   targetPlatform?: string | null
+  platformSyncSource?: string | null
   targetJobId?: number | null
   targetTrackId?: number | null
   targetJobTitle?: string | null
@@ -211,4 +212,48 @@ export function formatParseModeLabel(parseMode?: string, extractionStatus?: stri
   if (parseMode === 'AI_STRUCTURED') return 'AI 已识别'
   if (parseMode === 'LOCAL_RULE') return '本地提取'
   return '仅存原件'
+}
+
+export type OnlineSyncCheckItem = {
+  section: string
+  severity: 'HIGH' | 'MEDIUM' | 'INFO' | string
+  gap: string
+  suggestedCopy: string
+}
+
+export type OnlineResumeCompareReport = {
+  onlineResumeId: number
+  onlineResumeTitle: string
+  onlinePlatform: string
+  localMasterResumeId: number
+  localMasterResumeTitle: string
+  mode: 'AI_ENHANCED' | 'LOCAL_DIFF' | string
+  modelUsed?: string | null
+  consistencyScore: number
+  executiveSummary: string
+  missingCoreSkills: string[]
+  missingBonusSkills: string[]
+  missingQuantifiedHighlights: string[]
+  profileMismatches: string[]
+  checklist: OnlineSyncCheckItem[]
+}
+
+export type AdvantageVersion = {
+  label: string
+  styleTag: string
+  text: string
+  charCount: number
+  highlights: string[]
+}
+
+export type OptimizeAdvantageResult = {
+  resumeId: number
+  resumeTitle: string
+  targetTrackName?: string | null
+  mode: 'AI_POLISHED' | 'LOCAL_RULE' | string
+  modelUsed?: string | null
+  currentAdvantage: string
+  currentCharCount: number
+  diagnosticChecks: string[]
+  versions: AdvantageVersion[]
 }

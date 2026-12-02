@@ -22,7 +22,9 @@ import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 
+import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
 
 /**
@@ -716,6 +718,54 @@ public class ApplicationTrackerService implements ApplicationRunner {
             }
         }
         return out;
+    }
+
+    /**
+     * 统计未来 withinHours 小时内已排期面试的数量（含过去 2 小时内的进行中面试），供侧边栏红点提醒使用。
+     */
+    public int countUpcomingInterviews(int withinHours) {
+        if (trackerMapper == null) return 0;
+        List<JobApplicationTrackerEntity> rows = trackerMapper.selectList(
+                new QueryWrapper<JobApplicationTrackerEntity>()
+                        .select("stage", "next_action_at")
+                        .isNull("removed_at")
+                        .in("stage", INTERVIEW_STAGES)
+                        .isNotNull("next_action_at")
+                        .ne("next_action_at", "")
+        );
+        if (rows == null || rows.isEmpty()) return 0;
+        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime lower = now.minusHours(2);
+        LocalDateTime upper = now.plusHours(Math.max(1, withinHours));
+        int count = 0;
+        for (JobApplicationTrackerEntity row : rows) {
+            LocalDateTime scheduled = parseFlexibleDateTime(row != null ? row.getNextActionAt() : null);
+            if (scheduled != null && !scheduled.isBefore(lower) && !scheduled.isAfter(upper)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static LocalDateTime parseFlexibleDateTime(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String clean = raw.trim().replace('/', '-').replace('T', ' ');
+        List<DateTimeFormatter> dtFormats = List.of(
+                DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"),
+                DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"),
+                DateTimeFormatter.ofPattern("yyyy-M-d H:mm")
+        );
+        for (DateTimeFormatter fmt : dtFormats) {
+            try {
+                return LocalDateTime.parse(clean, fmt);
+            } catch (Exception ignored) {}
+        }
+        try {
+            return LocalDate.parse(clean.length() >= 10 ? clean.substring(0, 10) : clean,
+                    DateTimeFormatter.ofPattern("yyyy-M-d")).atTime(10, 0);
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     public static int stageProgressRank(String stage) {

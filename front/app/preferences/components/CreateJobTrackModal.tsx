@@ -10,7 +10,6 @@ import { ResumeSummary, formatParseModeLabel } from './resume-types'
 import {
   IndustryTrackPreset,
   TRACK_COLOR_LIST,
-  TRACK_PLATFORM_OPTIONS,
   TrackColorKey,
 } from './job-track-types'
 
@@ -36,8 +35,6 @@ type Props = {
   onSubmit: (payload: CreateJobTrackPayload) => Promise<void>
 }
 
-const ALL_PLATFORM_CODES = TRACK_PLATFORM_OPTIONS.map((p) => p.code)
-
 export default function CreateJobTrackModal({ open, ...props }: Props) {
   return open ? <CreateJobTrackForm {...props} /> : null
 }
@@ -61,18 +58,10 @@ function CreateJobTrackForm({
   const resumeId = chosenResumeId === undefined
     ? masterResumes[0]?.id ?? null
     : masterResumes.find((resume) => resume.id === chosenResumeId)?.id ?? null
-  const [platforms, setPlatforms] = useState<string[]>([...ALL_PLATFORM_CODES])
   const [keywordsInput, setKeywordsInput] = useState('')
   const [inheritBaseline, setInheritBaseline] = useState(true)
   const [applyResumeDraft, setApplyResumeDraft] = useState(true)
-  const [quotaWeight, setQuotaWeight] = useState(1)
   const [error, setError] = useState<string | null>(null)
-
-  const togglePlatform = (code: string) => {
-    setPlatforms((prev) =>
-      prev.includes(code) ? prev.filter((p) => p !== code) : [...prev, code]
-    )
-  }
 
   const handleSelectPreset = (preset: IndustryTrackPreset) => {
     setIndustryPreset(preset.code)
@@ -100,12 +89,12 @@ function CreateJobTrackForm({
       name: trimmedName,
       colorTag,
       resumeId,
-      platforms,
+      platforms: [],
       searchKeywords: parsedKeywords.length > 0 ? parsedKeywords : [trimmedName],
       industryPreset: industryPreset || null,
       inheritBaseline,
       applyResumeDraft: Boolean(resumeId && applyResumeDraft),
-      quotaWeight,
+      quotaWeight: 1,
     })
   }
 
@@ -144,7 +133,7 @@ function CreateJobTrackForm({
             <div>
               <h2 className="text-sm font-semibold text-foreground">新建求职岗位</h2>
               <p className="text-[11px] text-muted-foreground">
-                30 秒配置新求职方向，自动继承通用个人设置并独立绑定简历与平台
+                30 秒配置新求职方向，自动继承通用个人设置并独立绑定简历
               </p>
             </div>
           </div>
@@ -282,54 +271,8 @@ function CreateJobTrackForm({
             )}
           </div>
 
-          {/* 5. 投放平台与轮转权重 */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div className="sm:col-span-2 space-y-1.5">
-              <Label className="text-xs font-semibold">绑定招聘平台（定时监控将按选中平台串行轮转采集）</Label>
-              <div className="flex flex-wrap gap-2">
-                {TRACK_PLATFORM_OPTIONS.map((p) => {
-                  const active = platforms.includes(p.code)
-                  return (
-                    <button
-                      key={p.code}
-                      type="button"
-                      onClick={() => togglePlatform(p.code)}
-                      className={`rounded-full px-3 py-1.5 text-xs font-medium border transition-colors ${
-                        active
-                          ? 'border-teal-600 bg-teal-600 text-white'
-                          : 'border-slate-300 dark:border-neutral-700 hover:border-teal-400 text-foreground'
-                      }`}
-                    >
-                      {active ? '✓ ' : '+ '}
-                      {p.label}
-                    </button>
-                  )
-                })}
-              </div>
-            </div>
-            <div className="space-y-1.5">
-              <Label className="text-xs font-semibold">采集比重</Label>
-              <div className="flex items-center gap-1.5">
-                {[
-                  { v: 1, label: '1x 均衡' },
-                  { v: 2, label: '2x 重点' },
-                  { v: 3, label: '3x 主攻' },
-                ].map((opt) => (
-                  <button
-                    key={opt.v}
-                    type="button"
-                    onClick={() => setQuotaWeight(opt.v)}
-                    className={`flex-1 rounded-lg border py-1.5 text-xs font-medium transition-colors ${
-                      quotaWeight === opt.v
-                        ? 'border-teal-600 bg-teal-600/10 text-teal-700 dark:text-teal-300'
-                        : 'border-slate-200 dark:border-neutral-800 text-muted-foreground hover:border-teal-400'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </div>
+          <div className="rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.03] px-3.5 py-2.5 text-[11.5px] text-muted-foreground">
+            新建方向将作为「纯关键词搜索」方向保存；创建完成后，请前往左侧对应招聘平台的「平台配置」中按需开启采集。
           </div>
 
           <label className="flex items-center gap-2 rounded-xl border border-slate-200/80 dark:border-neutral-800 px-3.5 py-2.5 text-xs text-foreground/85 cursor-pointer select-none">

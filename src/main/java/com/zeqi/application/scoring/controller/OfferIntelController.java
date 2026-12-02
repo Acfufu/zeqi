@@ -9,6 +9,7 @@ import com.zeqi.application.scoring.service.JobIntelService;
 import com.zeqi.application.scoring.service.OfferDecisionService;
 import com.zeqi.application.scoring.service.PlatformCommSyncService;
 import com.zeqi.application.util.UserFriendlyErrorTranslator;
+import com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -41,6 +42,9 @@ public class OfferIntelController {
     private final JobAnalysisQueueService analysisQueueService;
     private final ApplicationTrackerService applicationTrackerService;
     private final PlatformCommSyncService platformCommSyncService;
+
+    @Autowired(required = false)
+    private PlatformCommAutoSyncScheduler commAutoSyncScheduler;
 
     @Autowired
     public OfferIntelController(
@@ -372,6 +376,97 @@ public class OfferIntelController {
     }
 
     // ==================== T-16：跨平台只读沟通与投递进展同步 ====================
+
+    @GetMapping("/offers/badge-summary")
+    public ResponseEntity<Map<String, Object>> getOffersBadgeSummary() {
+        if (platformCommSyncService == null) {
+            return ResponseEntity.ok(Map.of(
+                    "success", true,
+                    "badge", OffersBadgeSummaryDto.builder()
+                            .badgeTone("none")
+                            .badgeNumber(0)
+                            .tooltipSummary("面试与 Offer")
+                            .build()
+            ));
+        }
+        try {
+            return ResponseEntity.ok(Map.of(
+                    "success", true,
+                    "badge", platformCommSyncService.getBadgeSummary()
+            ));
+        } catch (Exception e) {
+            log.debug("读取面试与 Offer 气泡汇总失败: {}", e.getMessage());
+            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "读取提醒统计失败"));
+        }
+    }
+
+    @GetMapping("/offers/comm/auto-sync/config")
+    public ResponseEntity<Map<String, Object>> getCommAutoSyncConfig() {
+        if (platformCommSyncService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("success", false, "message", "跨平台沟通同步服务未就绪"));
+        }
+        return ResponseEntity.ok(Map.of(
+                "success", true,
+                "config", platformCommSyncService.loadAutoSyncConfig()
+        ));
+    }
+
+    @PutMapping("/offers/comm/auto-sync/config")
+    public ResponseEntity<Map<String, Object>> saveCommAutoSyncConfig(
+            @RequestBody(required = false) CommAutoSyncConfigDto req
+    ) {
+        if (platformCommSyncService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("success", false, "message", "跨平台沟通同步服务未就绪"));
+        }
+        try {
+            CommAutoSyncConfigDto saved = platformCommSyncService.saveAutoSyncConfig(req);
+            return ResponseEntity.ok(Map.of(
+                    "success", true,
+                    "config", saved,
+                    "message", "已保存自动拉取策略"
+            ));
+        } catch (Exception e) {
+            log.error("保存平台动态自动拉取策略失败", e);
+            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "保存自动拉取策略失败"));
+        }
+    }
+
+    @PostMapping("/offers/comm/auto-sync/trigger")
+    public ResponseEntity<Map<String, Object>> triggerCommAutoSyncOnPageOpen() {
+        if (platformCommSyncService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("success", false, "message", "跨平台沟通同步服务未就绪"));
+        }
+        boolean triggered = commAutoSyncScheduler != null && commAutoSyncScheduler.triggerOnPageOpenAsync();
+        return ResponseEntity.ok(Map.of(
+                "success", true,
+                "triggered", triggered,
+                "syncRunning", platformCommSyncService.isSyncRunning()
+        ));
+    }
+
+    @PostMapping("/offers/comm/snapshots/batch-dismiss")
+    public ResponseEntity<Map<String, Object>> batchDismissCommSnapshots(
+            @RequestBody(required = false) BatchDismissCommRequest req
+    ) {
+        if (platformCommSyncService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("success", false, "message", "跨平台沟通同步服务未就绪"));
+        }
+        try {
+            int dismissed = platformCommSyncService.batchDismissSnapshots(req);
+            return ResponseEntity.ok(Map.of(
+                    "success", true,
+                    "dismissedCount", dismissed,
+                    "message", dismissed > 0 ? ("已批量忽略 " + dismissed + " 条待认领动态（可随时在「已忽略」找回）") : "暂无符合条件的待认领动态"
+            ));
+        } catch (Exception e) {
+            log.error("批量忽略平台沟通动态失败", e);
+            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "批量忽略失败"));
+        }
+    }
 
     @GetMapping("/offers/comm/status")
     public ResponseEntity<Map<String, Object>> getCommSyncStatus() {

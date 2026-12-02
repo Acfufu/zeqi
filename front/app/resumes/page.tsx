@@ -39,6 +39,8 @@ import {
   floatingTabButtonClass,
 } from '@/app/components/FloatingTopBar'
 import { ResumeCenterBrandIcon } from '@/app/components/PageBrandIcons'
+import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
+import { formatPlatformShort } from '@/app/preferences/components/job-track-types'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -63,6 +65,7 @@ import {
   formatParseModeLabel,
   formatResumeFileSize,
 } from '@/app/preferences/components/resume-types'
+import OnlineResumeToolsCard from './components/OnlineResumeToolsCard'
 import ResumeMarkdownPreview from './components/ResumeMarkdownPreview'
 import ResumeProfileEditor, { ProfileSavePayload } from './components/ResumeProfileEditor'
 import ResumeTrackBindingRow from './components/ResumeTrackBindingRow'
@@ -114,6 +117,7 @@ export default function ResumesCenterPage() {
 
   const [aiConfigured, setAiConfigured] = useState(false)
   const [useAi, setUseAi] = useState(true)
+  const [resumeSyncSupportedPlatforms, setResumeSyncSupportedPlatforms] = useState<string[]>(['boss'])
 
   const [loadedDetail, setDetail] = useState<ResumeDetailState | null>(null)
   const detailRequest = useRef(0)
@@ -259,6 +263,9 @@ export default function ResumesCenterPage() {
         setResumes(list)
         setActiveResumeId(actId)
         setAiConfigured(Boolean(resList.value.aiConfigured))
+        if (Array.isArray(resList.value.resumeSyncSupportedPlatforms)) {
+          setResumeSyncSupportedPlatforms(resList.value.resumeSyncSupportedPlatforms)
+        }
 
         const masters = list.filter((r) => (r.resumeKind || 'MASTER') !== 'TAILORED')
         const tailoreds = list.filter((r) => r.resumeKind === 'TAILORED')
@@ -502,6 +509,44 @@ export default function ResumesCenterPage() {
     } finally {
       setBusyStage(null)
       if (fileInputRef.current) fileInputRef.current.value = ''
+    }
+  }
+
+  const handleSyncPlatformResume = async (platform: string) => {
+    if (busyStage) return
+    setBusyStage(`正在从 ${formatPlatformShort(platform)} 只读同步在线简历并脱敏解析...`)
+    setNotice(null)
+    try {
+      const res = await fetch(`${API_BASE}/api/resumes/sync-platform/${platform}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ useAi }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || !data.success || !data.resume) {
+        setNotice({
+          type: 'warning',
+          text: data.message || `未能同步 ${formatPlatformShort(platform)} 在线简历，请确认已登录或直接导入本地 PDF/Word`,
+        })
+        return
+      }
+      const synced: ResumeSummary = data.resume
+      setTopTab('masters')
+      await loadList({ selectMasterId: synced.id })
+      await loadDetail(synced.id)
+      setDetailSubTab('profile')
+      const attachNote =
+        Array.isArray(data.detectedAttachments) && data.detectedAttachments.length > 0
+          ? `（同时检测到平台附件：${data.detectedAttachments.slice(0, 2).join('、')}，如需原版排版可直接导入本地 PDF）`
+          : ''
+      setNotice({
+        type: 'success',
+        text: `${data.message || '已同步平台在线简历'}${attachNote}`,
+      })
+    } catch {
+      setNotice({ type: 'error', text: '同步平台在线简历失败，请检查后端连接' })
+    } finally {
+      setBusyStage(null)
     }
   }
 
@@ -1650,6 +1695,25 @@ export default function ResumesCenterPage() {
                 </label>
               </Tooltip>
 
+              {resumeSyncSupportedPlatforms.map((plat) => (
+                <Tooltip
+                  key={plat}
+                  content={`登录后只读同步你在 ${formatPlatformShort(plat)} 维护的在线简历（经本地脱敏后存入简历中心）`}
+                >
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={Boolean(busyStage)}
+                    onClick={() => void handleSyncPlatformResume(plat)}
+                    className={`h-9 px-3 text-xs gap-1.5 ${FLOATING_SECONDARY_BTN_CLASS}`}
+                  >
+                    <PlatformBrandLogo platform={plat} className="h-3.5 w-3.5 rounded-[3px] shrink-0" />
+                    <span>同步在线简历</span>
+                  </Button>
+                </Tooltip>
+              ))}
+
               <Button
                 type="button"
                 size="sm"
@@ -1805,6 +1869,23 @@ export default function ResumesCenterPage() {
                       <Upload className="mr-1.5 h-3.5 w-3.5" />
                       选择本地文件上传
                     </Button>
+                    {resumeSyncSupportedPlatforms.map((plat) => (
+                      <Button
+                        key={plat}
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={Boolean(busyStage)}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void handleSyncPlatformResume(plat)
+                        }}
+                        className="rounded-xl px-4 h-9 text-xs gap-1.5 border-[#00BEBD]/45 text-[#007a79] dark:text-[#2dd4bf] hover:bg-[#00BEBD]/10"
+                      >
+                        <PlatformBrandLogo platform={plat} className="h-3.5 w-3.5 rounded-[3px] shrink-0" />
+                        <span>同步 {formatPlatformShort(plat)} 在线简历</span>
+                      </Button>
+                    ))}
                     <Button
                       type="button"
                       size="sm"
@@ -1931,11 +2012,25 @@ export default function ResumesCenterPage() {
                     >
                       <div className="flex items-start justify-between gap-1.5">
                         <div className="min-w-0 flex-1">
-                          <div className="truncate text-xs font-semibold text-foreground privacy-mask-strong">
-                            {r.title || r.fileName}
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            {r.platformSyncSource && (
+                              <PlatformBrandLogo
+                                platform={r.platformSyncSource}
+                                className="h-3.5 w-3.5 rounded-[3px] shrink-0"
+                              />
+                            )}
+                            <div className="truncate text-xs font-semibold text-foreground privacy-mask-strong">
+                              {r.title || r.fileName}
+                            </div>
                           </div>
                           <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10.5px] text-muted-foreground">
-                            <span className="uppercase font-medium">{r.fileExt}</span>
+                            {r.platformSyncSource ? (
+                              <span className="inline-flex items-center gap-1 rounded bg-[#00BEBD]/14 px-1.5 py-0.2 text-[10px] font-medium text-[#007a79] dark:text-[#2dd4bf]">
+                                {formatPlatformShort(r.platformSyncSource)}在线简历
+                              </span>
+                            ) : (
+                              <span className="uppercase font-medium">{r.fileExt}</span>
+                            )}
                             {r.hasImageResume && (
                               <span className="text-emerald-700 dark:text-emerald-300">· 含图</span>
                             )}
@@ -2089,6 +2184,17 @@ export default function ResumesCenterPage() {
                                   <Pencil className="h-3.5 w-3.5" />
                                 </button>
                               </Tooltip>
+                              {selectedResume.platformSyncSource && (
+                                <Tooltip content="只读同步自招聘平台在线简历并已本地脱敏；后续平台侧修改后再次同步会自动更新，并提醒刷新旧 AI 研判报告">
+                                  <span className="inline-flex items-center gap-1 rounded-full bg-teal-500/12 dark:bg-teal-500/20 border border-teal-500/25 px-2 py-0.5 text-[11px] font-medium text-teal-800 dark:text-teal-200 shrink-0 whitespace-nowrap">
+                                    <PlatformBrandLogo
+                                      platform={selectedResume.platformSyncSource}
+                                      className="h-3.5 w-3.5 rounded-[3px] shrink-0"
+                                    />
+                                    <span>{formatPlatformShort(selectedResume.platformSyncSource)} 在线简历</span>
+                                  </span>
+                                </Tooltip>
+                              )}
                               {(selectedResume.active || selectedResume.id === activeResumeId) && (
                                 <span className="inline-flex items-center gap-1 rounded-full bg-[#00BEBD]/14 dark:bg-[#00BEBD]/20 border border-[#00BEBD]/25 px-2 py-0.5 text-[11px] font-semibold text-[#007a79] dark:text-[#2dd4bf] shrink-0 whitespace-nowrap">
                                   <Star className="h-3 w-3 fill-current" />
@@ -2247,13 +2353,30 @@ export default function ResumesCenterPage() {
                   </Card>
 
                   {detailSubTab === 'profile' && (
-                    <ResumeProfileEditor
-                      resume={selectedResume}
-                      draft={detail.draft}
-                      summaryText={detail.summaryText}
-                      saving={savingContent}
-                      onSaveContent={handleSaveContent}
-                    />
+                    <>
+                      {!isPureImage && (
+                        <OnlineResumeToolsCard
+                          selectedResume={selectedResume}
+                          masterResumes={masterResumes}
+                          tracks={tracks}
+                          useAi={useAi}
+                          aiConfigured={aiConfigured}
+                          supportedSyncPlatforms={resumeSyncSupportedPlatforms}
+                          syncBusy={Boolean(busyStage)}
+                          onSyncPlatformResume={(plat) => void handleSyncPlatformResume(plat)}
+                          onJumpToEditor={() => setDetailSubTab('editor')}
+                          onJumpToAssets={() => setDetailSubTab('assets')}
+                          onImportLocalFile={() => fileInputRef.current?.click()}
+                        />
+                      )}
+                      <ResumeProfileEditor
+                        resume={selectedResume}
+                        draft={detail.draft}
+                        summaryText={detail.summaryText}
+                        saving={savingContent}
+                        onSaveContent={handleSaveContent}
+                      />
+                    </>
                   )}
                   {detailSubTab === 'editor' && renderMarkdownEditorCard(false)}
                   {detailSubTab === 'assets' && renderAssetsCard(true)}

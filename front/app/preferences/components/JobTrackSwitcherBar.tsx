@@ -1,13 +1,15 @@
 'use client'
 
 import { useEffect, useRef } from 'react'
-import { Check, Pencil, Plus } from 'lucide-react'
+import { Check, Pencil, Plus, Search } from 'lucide-react'
 import { Input } from '@/components/ui/input'
+import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { isImeSafeEnter } from '@/lib/utils'
 import {
   JobTrack,
   TRACK_COLOR_LIST,
   getTrackColorStyle,
+  summarizeTrackSource,
 } from './job-track-types'
 
 type Props = {
@@ -76,6 +78,8 @@ export default function JobTrackSwitcherBar({
         const effectiveColor = active && activeColorDraft ? activeColorDraft : track.colorTag
         const effectiveName = active && activeNameDraft !== undefined ? activeNameDraft : track.name
         const color = getTrackColorStyle(effectiveColor)
+        const source = summarizeTrackSource(track)
+        const isPlatformSynced = source.kind === 'platform_synced'
 
         if (active) {
           return (
@@ -95,6 +99,27 @@ export default function JobTrackSwitcherBar({
                 {track.matchedJobCount > 0 && (
                   <span className="rounded-full bg-white/80 dark:bg-white/10 px-1.5 py-0 text-[10px] font-medium tabular-nums text-muted-foreground">
                     {track.matchedJobCount}
+                  </span>
+                )}
+                {isPlatformSynced ? (
+                  <span
+                    title={source.badgeLabel}
+                    className="inline-flex items-center gap-0.5 shrink-0"
+                  >
+                    {source.sourcePlatforms.map((plat) => (
+                      <PlatformBrandLogo
+                        key={plat}
+                        platform={plat}
+                        className="h-3.5 w-3.5 rounded-[3px] shrink-0"
+                      />
+                    ))}
+                  </span>
+                ) : (
+                  <span
+                    title={source.badgeLabel}
+                    className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-white/75 dark:bg-white/10 text-muted-foreground shrink-0"
+                  >
+                    <Search className="h-2.5 w-2.5" />
                   </span>
                 )}
                 {tracks.length > 1 && track.isDefault && (
@@ -187,6 +212,27 @@ export default function JobTrackSwitcherBar({
                 {track.matchedJobCount}
               </span>
             )}
+            {isPlatformSynced ? (
+              <span
+                title={source.badgeLabel}
+                className="inline-flex items-center gap-0.5 shrink-0"
+              >
+                {source.sourcePlatforms.map((plat) => (
+                  <PlatformBrandLogo
+                    key={plat}
+                    platform={plat}
+                    className="h-3.5 w-3.5 rounded-[3px] shrink-0"
+                  />
+                ))}
+              </span>
+            ) : (
+              <span
+                title={source.badgeLabel}
+                className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-slate-200/70 dark:bg-white/10 text-muted-foreground shrink-0"
+              >
+                <Search className="h-2.5 w-2.5" />
+              </span>
+            )}
             {tracks.length > 1 && track.isDefault && (
               <span className="rounded bg-emerald-500/15 px-1 py-0 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
                 默认
@@ -205,7 +251,7 @@ export default function JobTrackSwitcherBar({
         type="button"
         onClick={onOpenCreateModal}
         disabled={Boolean(busyAction)}
-        title="支持建多个求职方向，各自绑定简历按比重轮转采集"
+        title="新建自定义求职方向（纯关键词搜索），独立配置画像与绑定简历"
         className="inline-flex h-8 items-center gap-1 rounded-full border border-dashed border-teal-500/45 bg-transparent hover:bg-teal-500/10 px-2.5 text-xs font-medium text-teal-700 dark:text-teal-300 transition-colors disabled:opacity-50"
       >
         <Plus className="h-3.5 w-3.5" />

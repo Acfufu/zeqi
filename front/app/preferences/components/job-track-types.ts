@@ -1,5 +1,16 @@
 export type TrackColorKey = 'celadon' | 'indigo' | 'amber' | 'plum' | 'slate'
 
+export type TrackSyncedExpectation = {
+  platform: string
+  expectId: string
+  expectLabel?: string | null
+  positionName?: string | null
+  cityName?: string | null
+  salaryDesc?: string | null
+  enabled: boolean
+  removedOnPlatform: boolean
+}
+
 export type JobTrack = {
   id: number
   name: string
@@ -26,6 +37,7 @@ export type JobTrack = {
   expectedSalaryMaxK?: number | null
   homeCity?: string | null
   presetMode?: string | null
+  syncedExpectations?: TrackSyncedExpectation[]
 }
 
 export type TrackScoreSummary = {
@@ -121,16 +133,94 @@ export function getTrackColorStyle(colorTag?: string | null): TrackColorStyle {
 }
 
 export const TRACK_PLATFORM_OPTIONS = [
-  { code: 'boss', label: 'Boss直聘', short: 'Boss' },
-  { code: 'liepin', label: '猎聘', short: '猎聘' },
-  { code: 'job51', label: '51job', short: '51job' },
-  { code: 'zhilian', label: '智联招聘', short: '智联' },
+  { code: 'boss', label: 'Boss直聘', short: 'Boss', href: '/boss?tab=config' },
+  { code: 'liepin', label: '猎聘', short: '猎聘', href: '/liepin?tab=config' },
+  { code: 'job51', label: '51job', short: '51job', href: '/51job?tab=config' },
+  { code: 'zhilian', label: '智联招聘', short: '智联', href: '/zhilian?tab=config' },
 ] as const
 
+export function normalizePlatformCode(code: string): string {
+  const lower = (code || '').trim().toLowerCase()
+  return lower === '51job' ? 'job51' : lower
+}
+
 export function formatPlatformShort(code: string): string {
-  const norm = code === '51job' ? 'job51' : code.toLowerCase()
+  const norm = normalizePlatformCode(code)
   const found = TRACK_PLATFORM_OPTIONS.find((p) => p.code === norm)
   return found ? found.short : code
+}
+
+export function formatPlatformLabel(code: string): string {
+  const norm = normalizePlatformCode(code)
+  const found = TRACK_PLATFORM_OPTIONS.find((p) => p.code === norm)
+  return found ? found.label : code
+}
+
+export function getPlatformConfigHref(code: string): string {
+  const norm = normalizePlatformCode(code)
+  const found = TRACK_PLATFORM_OPTIONS.find((p) => p.code === norm)
+  return found ? found.href : '/boss?tab=config'
+}
+
+export type TrackSourceKind = 'platform_synced' | 'platform_removed' | 'keyword_only'
+
+export type TrackSourceSummary = {
+  kind: TrackSourceKind
+  activeExpectations: TrackSyncedExpectation[]
+  removedExpectations: TrackSyncedExpectation[]
+  sourcePlatforms: string[]
+  /** 胶囊内短标签，例如「Boss自选」或「关键词」 */
+  pillTag: string
+  /** 详情条完整来源文案，例如「Boss直聘 自选职位」或「纯关键词搜索」 */
+  badgeLabel: string
+}
+
+export function summarizeTrackSource(
+  track?: Pick<JobTrack, 'syncedExpectations'> | null
+): TrackSourceSummary {
+  const list = Array.isArray(track?.syncedExpectations) ? track.syncedExpectations : []
+  const activeExpectations = list.filter((item) => !item.removedOnPlatform)
+  const removedExpectations = list.filter((item) => item.removedOnPlatform)
+
+  if (activeExpectations.length > 0) {
+    const sourcePlatforms = Array.from(
+      new Set(activeExpectations.map((item) => normalizePlatformCode(item.platform)).filter(Boolean))
+    )
+    const shortNames = sourcePlatforms.map(formatPlatformShort).join('·')
+    const fullNames = sourcePlatforms.map(formatPlatformLabel).join(' · ')
+    return {
+      kind: 'platform_synced',
+      activeExpectations,
+      removedExpectations,
+      sourcePlatforms,
+      pillTag: `${shortNames}自选`,
+      badgeLabel: `${fullNames} 自选职位`,
+    }
+  }
+
+  if (removedExpectations.length > 0) {
+    const sourcePlatforms = Array.from(
+      new Set(removedExpectations.map((item) => normalizePlatformCode(item.platform)).filter(Boolean))
+    )
+    const fullNames = sourcePlatforms.map(formatPlatformLabel).join(' · ')
+    return {
+      kind: 'platform_removed',
+      activeExpectations,
+      removedExpectations,
+      sourcePlatforms,
+      pillTag: '关键词',
+      badgeLabel: `原 ${fullNames} 自选（平台已删 · 按关键词）`,
+    }
+  }
+
+  return {
+    kind: 'keyword_only',
+    activeExpectations: [],
+    removedExpectations: [],
+    sourcePlatforms: [],
+    pillTag: '关键词',
+    badgeLabel: '纯关键词搜索',
+  }
 }
 
 export type IndustrySkillGroup = {

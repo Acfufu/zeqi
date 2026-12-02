@@ -1051,6 +1051,10 @@ public class AiDeepAnalysisService {
         Long linkedId = track != null && track.getResumeId() != null ? track.getResumeId()
                 : profile != null ? profile.getActiveResumeId() : null;
         Long resumeId = explicitResumeId != null ? explicitResumeId : linkedId;
+        if (resumeId == null && userResumeService != null) {
+            boolean profileTextBlank = profile == null || profile.getResumeText() == null || profile.getResumeText().isBlank();
+            resumeId = userResumeService.resolveGlobalDefaultMasterResumeId(profileTextBlank);
+        }
         var source = userResumeService != null ? userResumeService.readAiResumeSource(resumeId) : null;
         if (explicitResumeId != null) {
             if (source == null) throw new ResumeResolutionService.SelectedResumeMissingException();

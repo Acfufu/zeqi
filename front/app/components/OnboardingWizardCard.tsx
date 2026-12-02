@@ -1,0 +1,1750 @@
+'use client'
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import Link from 'next/link'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { InfoTip } from '@/components/ui/tooltip'
+import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
+import {
+  SearchableCitySelect,
+  SearchableDistrictSelect,
+  useCityDistrictOptions,
+} from '@/app/components/CityDistrictPicker'
+import { usePrivacy } from '@/app/components/PrivacyProvider'
+import { API_BASE } from '@/lib/api'
+import { isImeSafeEnter } from '@/lib/utils'
+import {
+  type JobTrack,
+  formatPlatformShort,
+  getTrackColorStyle,
+  normalizePlatformCode,
+  summarizeTrackSource,
+} from '@/app/preferences/components/job-track-types'
+import { type ResumeSummary, formatParseModeLabel } from '@/app/preferences/components/resume-types'
+import {
+  AlertTriangle,
+  ArrowRight,
+  Check,
+  CheckCircle2,
+  Compass,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  FileText,
+  KeyRound,
+  Loader2,
+  Play,
+  Plus,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  Upload,
+  X,
+} from 'lucide-react'
+
+export type WizardPlatformItem = {
+  code: string
+  name: string
+  href: string
+  isLoggedIn: boolean
+  savedSession?: boolean
+  isRunning: boolean
+  supportsQuickScan: boolean
+  supportsLoginTrigger: boolean
+}
+
+type ScoringPresetOption = {
+  code: string
+  name: string
+  description: string
+  subjectiveRatio: number
+}
+
+type SmartFillItemResult = {
+  trackId: number
+  trackName: string
+  status: 'FILLED' | 'KEPT_EXISTING' | 'SKIPPED_CROSS_DOMAIN' | string
+  relevance: string
+  appliedCoreSkills: string[]
+  appliedBonusSkills: string[]
+  boundResume: boolean
+  reason: string
+}
+
+type SmartFillResult = {
+  resumeId: number
+  resumeTitle: string
+  mode: string
+  modelUsed?: string | null
+  filledCount: number
+  keptExistingCount: number
+  skippedCrossDomainCount: number
+  items: SmartFillItemResult[]
+  message: string
+}
+
+type Props = {
+  /** focus: 0 岗新用户专注引导首屏；modal: 已有岗位用户居中弹框重开 */
+  mode: 'focus' | 'modal'
+  platforms: WizardPlatformItem[]
+  tracks: JobTrack[]
+  busyPlatform: string | null
+  defaultHomeCity?: string | null
+  defaultSalaryMinK?: number | null
+  onLoginPlatform: (code: string) => Promise<void> | void
+  onScanPlatform: (code: string) => Promise<void> | void
+  onRefreshOverview: () => Promise<void> | void
+  onClose: () => void
+}
+
+const LLM_PROVIDER_PRESETS = [
+  { id: 'deepseek', label: 'DeepSeek', baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat' },
+  { id: 'qwen', label: '通义千问', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
+  { id: 'zhipu', label: '智谱 GLM', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-plus' },
+  { id: 'moonshot', label: 'Kimi', baseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k' },
+] as const
+
+const FALLBACK_PRESETS: ScoringPresetOption[] = [
+  { code: 'BALANCED', name: '长期蹲好岗（均衡）', description: '主客观均衡兼顾，适合持续追踪高质量匹配岗位', subjectiveRatio: 0.55 },
+  { code: 'FRESH_GRAD', name: '应届生 / 校招实习', description: '放宽年限门槛，优先看团队成长与避坑稳定性', subjectiveRatio: 0.52 },
+  { code: 'HIGH_PAY', name: '冲刺高薪型', description: '突出薪资涨幅、核心盈利业务与技能变现能力', subjectiveRatio: 0.54 },
+  { code: 'STABLE', name: '稳健避雷型', description: '重点关注公司稳定性、办公地点与双休福利体验', subjectiveRatio: 0.56 },
+  { code: 'GROWTH', name: '成长镀金型', description: '重点押注个人履历复利、核心团队与赛道前景', subjectiveRatio: 0.52 },
+]
+
+const STEP_ITEMS = [
+  { id: 1, title: '大模型 API', desc: '可选，支持 0-Key 跳过' },
+  { id: 2, title: '登录与同步', desc: '拉取自选岗位与在线简历' },
+  { id: 3, title: '选岗与简历', desc: '勾选方向并一键智能填充' },
+  { id: 4, title: '偏好问卷', desc: '15 秒定调 10 维评分' },
+  { id: 5, title: '立即开扫', desc: '纯采集首轮好岗位' },
+] as const
+
+function isPlatformReady(p: WizardPlatformItem): boolean {
+  return Boolean(p.isLoggedIn || p.savedSession)
+}
+
+export default function OnboardingWizardCard({
+  mode,
+  platforms,
+  tracks,
+  busyPlatform,
+  defaultHomeCity,
+  defaultSalaryMinK,
+  onLoginPlatform,
+  onScanPlatform,
+  onRefreshOverview,
+  onClose,
+}: Props) {
+  const { privacyMode } = usePrivacy()
+  const [step, setStep] = useState<number>(1)
+
+  // Step 1: 大模型 API 配置（支持 0-Key 跳过）
+  const [baseUrl, setBaseUrl] = useState('')
+  const [apiKey, setApiKey] = useState('')
+  const [model, setModel] = useState('')
+  const [savedAiSnapshot, setSavedAiSnapshot] = useState<{ baseUrl: string; apiKey: string; model: string }>({
+    baseUrl: '',
+    apiKey: '',
+    model: '',
+  })
+  const [showApiKey, setShowApiKey] = useState(false)
+  const [aiConfigured, setAiConfigured] = useState(false)
+  const [aiSkipped, setAiSkipped] = useState(false)
+  const [savingAi, setSavingAi] = useState(false)
+  const [testingAi, setTestingAi] = useState(false)
+  const [fetchingModels, setFetchingModels] = useState(false)
+  const [availableModels, setAvailableModels] = useState<string[]>([])
+  const [step1Notice, setStep1Notice] = useState<{ ok: boolean; text: string } | null>(null)
+
+  // Step 2: 平台登录 + 自动拉取自选岗位 & 平台在线简历
+  const [syncingPlatform, setSyncingPlatform] = useState<string | null>(null)
+  const [supportedResumeSyncPlatforms, setSupportedResumeSyncPlatforms] = useState<string[]>(['boss'])
+  const [step2Notice, setStep2Notice] = useState<{ ok: boolean; text: string } | null>(null)
+
+  // Step 3: 选方向 + 简历分析智能填充
+  const [localTracks, setLocalTracks] = useState<JobTrack[]>(tracks)
+  const [selectedTrackIds, setSelectedTrackIds] = useState<number[]>([])
+  const [targetPlatformForBinding, setTargetPlatformForBinding] = useState<string>('boss')
+  const [quickTrackName, setQuickTrackName] = useState('')
+  const [creatingQuickTrack, setCreatingQuickTrack] = useState(false)
+  const [resumes, setResumes] = useState<ResumeSummary[]>([])
+  const [selectedResumeId, setSelectedResumeId] = useState<number | null>(null)
+  const [uploadingResume, setUploadingResume] = useState(false)
+  const [smartFilling, setSmartFilling] = useState(false)
+  const [smartFillResult, setSmartFillResult] = useState<SmartFillResult | null>(null)
+  const [step3Notice, setStep3Notice] = useState<{ ok: boolean; text: string } | null>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+
+  // Step 4: 15 秒偏好问卷
+  const [presets, setPresets] = useState<ScoringPresetOption[]>(FALLBACK_PRESETS)
+  const [presetMode, setPresetMode] = useState<string>('BALANCED')
+  const [vetoOutsource, setVetoOutsource] = useState(true)
+  const [vetoSingleRest, setVetoSingleRest] = useState(true)
+  const [vetoHeadhunter, setVetoHeadhunter] = useState(false)
+  const [vetoBelowFloorSalary, setVetoBelowFloorSalary] = useState(true)
+  const [filterDeadHr, setFilterDeadHr] = useState(true)
+  const [homeCity, setHomeCity] = useState(defaultHomeCity || '')
+  const [homeCityDirty, setHomeCityDirty] = useState(false)
+  const [preferredDistricts, setPreferredDistricts] = useState<string[]>([])
+  const [districtsDirty, setDistrictsDirty] = useState(false)
+  const [userDegree, setUserDegree] = useState('')
+  const [hardFloorSalaryK, setHardFloorSalaryK] = useState<string>(
+    defaultSalaryMinK && defaultSalaryMinK > 0 ? String(Math.max(1, Math.floor(defaultSalaryMinK * 0.85))) : ''
+  )
+  const [applyingPrefs, setApplyingPrefs] = useState(false)
+  const [prefsApplied, setPrefsApplied] = useState(false)
+  const [step4Notice, setStep4Notice] = useState<{ ok: boolean; text: string } | null>(null)
+  const { cities: cityOptions, districts: districtOptions } = useCityDistrictOptions(homeCity)
+
+  // 弹框模式下支持 Esc 关闭并锁定底层滚动
+  useEffect(() => {
+    if (mode !== 'modal') return
+    const prevOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.body.style.overflow = prevOverflow
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [mode, onClose])
+
+  useEffect(() => {
+    if (tracks.length > 0) setLocalTracks(tracks)
+  }, [tracks])
+
+  // 实时在线 OR 本地已存凭证（按需唤醒）均视为可同步/可开扫态
+  const readyPlatforms = useMemo(() => platforms.filter(isPlatformReady), [platforms])
+
+  useEffect(() => {
+    if (readyPlatforms.length > 0) {
+      const firstCode = normalizePlatformCode(readyPlatforms[0].code)
+      setTargetPlatformForBinding((prev) =>
+        readyPlatforms.some((p) => normalizePlatformCode(p.code) === prev) ? prev : firstCode
+      )
+    }
+  }, [readyPlatforms])
+
+  const masterResumes = useMemo(
+    () => resumes.filter((r) => (r.resumeKind || 'MASTER').toUpperCase() !== 'TAILORED'),
+    [resumes]
+  )
+
+  const refreshWizardData = useCallback(async () => {
+    try {
+      const [cfgRes, resumeRes, trackRes, profRes] = await Promise.allSettled([
+        fetch(`${API_BASE}/api/config`, { cache: 'no-store' }).then((r) => r.json()),
+        fetch(`${API_BASE}/api/resumes`, { cache: 'no-store' }).then((r) => r.json()),
+        fetch(`${API_BASE}/api/tracks`, { cache: 'no-store' }).then((r) => r.json()),
+        fetch(`${API_BASE}/api/scoring/profile`, { cache: 'no-store' }).then((r) => r.json()),
+      ])
+
+      if (cfgRes.status === 'fulfilled' && cfgRes.value?.success && cfgRes.value.data) {
+        const d = cfgRes.value.data as Record<string, string>
+        const b = (d.BASE_URL || '').trim()
+        const k = (d.API_KEY || '').trim()
+        const m = (d.MODEL || '').trim()
+        setBaseUrl(b)
+        setApiKey(k)
+        setModel(m)
+        setSavedAiSnapshot({ baseUrl: b, apiKey: k, model: m })
+        setAiConfigured(Boolean(b && k && m))
+      }
+
+      if (resumeRes.status === 'fulfilled' && resumeRes.value?.success) {
+        const list: ResumeSummary[] = Array.isArray(resumeRes.value.resumes) ? resumeRes.value.resumes : []
+        setResumes(list)
+        if (Array.isArray(resumeRes.value.resumeSyncSupportedPlatforms)) {
+          setSupportedResumeSyncPlatforms(resumeRes.value.resumeSyncSupportedPlatforms)
+        }
+        const masters = list.filter((r) => (r.resumeKind || 'MASTER').toUpperCase() !== 'TAILORED')
+        const activeId: number | null = resumeRes.value.activeResumeId ?? null
+        setSelectedResumeId((prev) => {
+          if (prev && masters.some((r) => r.id === prev)) return prev
+          const hit = masters.find((r) => r.active || r.id === activeId) ?? masters[0]
+          return hit?.id ?? null
+        })
+      }
+
+      if (trackRes.status === 'fulfilled' && trackRes.value?.success) {
+        const list: JobTrack[] = Array.isArray(trackRes.value.tracks) ? trackRes.value.tracks : []
+        if (list.length > 0) {
+          setLocalTracks(list)
+          setSelectedTrackIds((prev) => {
+            if (prev.length > 0) {
+              const valid = prev.filter((id) => list.some((t) => t.id === id))
+              if (valid.length > 0) return valid
+            }
+            const enabledBound = list.filter((t) => t.enabled && (t.platforms?.length ?? 0) > 0).map((t) => t.id)
+            return enabledBound.length > 0 ? enabledBound : list.filter((t) => t.enabled).map((t) => t.id)
+          })
+        }
+        if (Array.isArray(trackRes.value.scoringPresets) && trackRes.value.scoringPresets.length > 0) {
+          setPresets(trackRes.value.scoringPresets)
+        }
+      }
+
+      if (profRes.status === 'fulfilled' && profRes.value?.success && profRes.value.profile) {
+        const p = profRes.value.profile
+        if (p.presetMode && p.presetMode !== 'CUSTOM') setPresetMode(p.presetMode)
+        if (p.homeCity) setHomeCity((prev) => prev || p.homeCity)
+        if (Array.isArray(p.preferredDistricts) && p.preferredDistricts.length > 0) {
+          setPreferredDistricts((prev) => (prev.length > 0 ? prev : p.preferredDistricts))
+        }
+        if (p.userDegree) setUserDegree((prev) => prev || p.userDegree)
+        if (p.hardFloorSalaryK && p.hardFloorSalaryK > 0) {
+          setHardFloorSalaryK((prev) => prev || String(p.hardFloorSalaryK))
+        }
+        if (p.hardVetoRules) {
+          setVetoOutsource(Boolean(p.hardVetoRules.vetoOutsource))
+          setVetoSingleRest(Boolean(p.hardVetoRules.vetoSingleRest))
+          setVetoHeadhunter(Boolean(p.hardVetoRules.vetoHeadhunter))
+          setVetoBelowFloorSalary(Boolean(p.hardVetoRules.vetoBelowFloorSalary))
+        }
+        if (typeof p.filterDeadHr === 'boolean') setFilterDeadHr(p.filterDeadHr)
+      }
+    } catch {
+      // 忽略首次加载抖动
+    }
+  }, [])
+
+  useEffect(() => {
+    void refreshWizardData()
+  }, [refreshWizardData])
+
+  // Step 1 handlers
+  const handleFetchModels = async () => {
+    if (!baseUrl.trim() || !apiKey.trim()) {
+      setStep1Notice({ ok: false, text: '请先填写接口地址（Base URL）和 API Key' })
+      return
+    }
+    setFetchingModels(true)
+    setStep1Notice(null)
+    try {
+      const res = await fetch(`${API_BASE}/api/config/ai/models`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ baseUrl: baseUrl.trim(), apiKey: apiKey.trim() }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success && Array.isArray(data.models)) {
+        const ids = data.models
+          .map((m: { id?: string } | string) => (typeof m === 'string' ? m : m?.id || ''))
+          .filter(Boolean)
+          .slice(0, 12)
+        setAvailableModels(ids)
+        if (!model.trim() && ids.length > 0) setModel(ids[0])
+        setStep1Notice({ ok: true, text: `已获取 ${ids.length} 个可用模型，点击下方标签即可选用` })
+      } else {
+        setStep1Notice({ ok: false, text: data.message || '拉取模型列表失败，也可手动输入模型名' })
+      }
+    } catch {
+      setStep1Notice({ ok: false, text: '无法连接模型网关，请检查地址或网络' })
+    } finally {
+      setFetchingModels(false)
+    }
+  }
+
+  const handleTestAi = async () => {
+    if (!baseUrl.trim() || !apiKey.trim() || !model.trim()) {
+      setStep1Notice({ ok: false, text: '请完整填写接口地址、API Key 和模型名后再测试' })
+      return
+    }
+    setTestingAi(true)
+    setStep1Notice(null)
+    try {
+      const res = await fetch(`${API_BASE}/api/config/ai/test`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ baseUrl: baseUrl.trim(), apiKey: apiKey.trim(), model: model.trim() }),
+      })
+      const data = await res.json().catch(() => ({}))
+      setStep1Notice({
+        ok: Boolean(res.ok && data.success),
+        text: data.message || (res.ok && data.success ? '连通性测试通过！' : '连通性测试失败，请核对配置'),
+      })
+    } catch {
+      setStep1Notice({ ok: false, text: '测试连接失败，请检查后端服务状态' })
+    } finally {
+      setTestingAi(false)
+    }
+  }
+
+  const handleSaveAiAndNext = async () => {
+    if (!baseUrl.trim() || !apiKey.trim() || !model.trim()) {
+      setStep1Notice({ ok: false, text: '请填写完整的接口地址、API Key 与模型名，或点击「暂不配置，0-Key 跳过」' })
+      return
+    }
+    setSavingAi(true)
+    setStep1Notice(null)
+    try {
+      const res = await fetch(`${API_BASE}/api/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ BASE_URL: baseUrl.trim(), API_KEY: apiKey.trim(), MODEL: model.trim() }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success) {
+        const b = baseUrl.trim()
+        const k = apiKey.trim()
+        const m = model.trim()
+        setSavedAiSnapshot({ baseUrl: b, apiKey: k, model: m })
+        setAiConfigured(true)
+        setAiSkipped(false)
+        setStep1Notice(null)
+        setStep(2)
+      } else {
+        setStep1Notice({ ok: false, text: data.message || '保存 API 配置失败' })
+      }
+    } catch {
+      setStep1Notice({ ok: false, text: '保存配置失败，请检查后端连接' })
+    } finally {
+      setSavingAi(false)
+    }
+  }
+
+  // Step 2: 顺序同步自选岗位 + 平台在线简历（按需自动唤醒已存凭证）
+  const handleSyncPlatformAssets = async (platformCode: string) => {
+    const norm = normalizePlatformCode(platformCode)
+    setSyncingPlatform(norm)
+    setStep2Notice(null)
+    const parts: string[] = []
+    let anySuccess = false
+    try {
+      const expRes = await fetch(`${API_BASE}/api/platforms/${norm}/expectations/detect`, { method: 'POST' })
+      const expData = await expRes.json().catch(() => ({}))
+      if (expRes.ok && expData.supported) {
+        const count = Array.isArray(expData.expectations) ? expData.expectations.length : 0
+        if (count > 0) {
+          anySuccess = true
+          parts.push(`已同步 ${count} 个平台自选方向`)
+        } else if (expData.message) {
+          parts.push(expData.message)
+        }
+      }
+
+      if (supportedResumeSyncPlatforms.includes(norm)) {
+        const resRes = await fetch(`${API_BASE}/api/resumes/sync-platform/${norm}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ useAi: aiConfigured }),
+        })
+        const resData = await resRes.json().catch(() => ({}))
+        if (resRes.ok && resData.success && resData.resume) {
+          anySuccess = true
+          setSelectedResumeId(resData.resume.id)
+          const attachTip =
+            Array.isArray(resData.detectedAttachments) && resData.detectedAttachments.length > 0
+              ? `（另检测到附件：${resData.detectedAttachments[0]}）`
+              : ''
+          parts.push(`${resData.message || '已同步平台在线简历'}${attachTip}`)
+        } else if (resData.message) {
+          parts.push(resData.message)
+        }
+      }
+
+      await refreshWizardData()
+      await onRefreshOverview()
+      setStep2Notice({
+        ok: anySuccess,
+        text: parts.length > 0 ? parts.join('；') : `已完成 ${formatPlatformShort(norm)} 状态刷新`,
+      })
+    } catch {
+      setStep2Notice({ ok: false, text: '同步平台资产失败，请确认登录态与后端服务正常' })
+    } finally {
+      setSyncingPlatform(null)
+    }
+  }
+
+  // Step 3 handlers
+  const toggleTrackSelection = (id: number) => {
+    setSelectedTrackIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
+  }
+
+  const persistSelectedTracksToPlatform = async (ids: number[]) => {
+    if (readyPlatforms.length === 0) return
+    const targetPlat = normalizePlatformCode(targetPlatformForBinding || readyPlatforms[0].code)
+    try {
+      await fetch(`${API_BASE}/api/tracks/platform/${targetPlat}/bindings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ trackIds: ids }),
+      })
+    } catch {}
+  }
+
+  const handleQuickCreateTrack = async () => {
+    const trimmed = quickTrackName.trim()
+    if (!trimmed || creatingQuickTrack) return
+    setCreatingQuickTrack(true)
+    setStep3Notice(null)
+    try {
+      const bindPlatforms =
+        readyPlatforms.length > 0 ? [normalizePlatformCode(targetPlatformForBinding || readyPlatforms[0].code)] : []
+      const res = await fetch(`${API_BASE}/api/tracks`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: trimmed,
+          searchKeywords: [trimmed],
+          platforms: bindPlatforms,
+          inheritBaseline: true,
+          applyResumeDraft: false,
+          quotaWeight: 1,
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success && data.track) {
+        setQuickTrackName('')
+        if (Array.isArray(data.tracks)) setLocalTracks(data.tracks)
+        setSelectedTrackIds((prev) => (prev.includes(data.track.id) ? prev : [...prev, data.track.id]))
+        setStep3Notice({ ok: true, text: `已新建自定义关键词方向「${data.track.name}」并勾选` })
+        await onRefreshOverview()
+      } else {
+        setStep3Notice({ ok: false, text: data.message || '新建方向失败' })
+      }
+    } catch {
+      setStep3Notice({ ok: false, text: '新建方向失败，请检查后端连接' })
+    } finally {
+      setCreatingQuickTrack(false)
+    }
+  }
+
+  const handleUploadLocalResume = async (file: File) => {
+    setUploadingResume(true)
+    setStep3Notice(null)
+    try {
+      const fd = new FormData()
+      fd.append('file', file)
+      fd.append('useAi', String(aiConfigured))
+      const res = await fetch(`${API_BASE}/api/resumes/upload`, { method: 'POST', body: fd })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success && data.resume) {
+        setSelectedResumeId(data.resume.id)
+        await refreshWizardData()
+        setStep3Notice({
+          ok: true,
+          text: `已上传并脱敏解析「${data.resume.title || file.name}」，现在可点击下方一键填充所选方向`,
+        })
+      } else {
+        setStep3Notice({ ok: false, text: data.message || '上传简历失败，支持 PDF / Word(.docx) / Markdown / TXT' })
+      }
+    } catch {
+      setStep3Notice({ ok: false, text: '上传简历失败，请检查后端服务状态' })
+    } finally {
+      setUploadingResume(false)
+      if (fileInputRef.current) fileInputRef.current.value = ''
+    }
+  }
+
+  const handleSmartFillSelected = async () => {
+    if (selectedTrackIds.length === 0) {
+      setStep3Notice({ ok: false, text: '请先至少勾选 1 个求职方向' })
+      return
+    }
+    if (!selectedResumeId) {
+      setStep3Notice({ ok: false, text: '请先同步平台在线简历或上传一份本地 PDF / Word 简历' })
+      return
+    }
+    setSmartFilling(true)
+    setStep3Notice(null)
+    try {
+      await persistSelectedTracksToPlatform(selectedTrackIds)
+      const res = await fetch(`${API_BASE}/api/tracks/smart-fill-from-resume`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          resumeId: selectedResumeId,
+          trackIds: selectedTrackIds,
+          useAi: aiConfigured,
+          overwriteExisting: false,
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success && data.result) {
+        setSmartFillResult(data.result)
+        if (Array.isArray(data.tracks)) setLocalTracks(data.tracks)
+        setStep3Notice({ ok: true, text: data.message || '已完成简历智能分析与填充' })
+        await refreshWizardData()
+        await onRefreshOverview()
+      } else {
+        setStep3Notice({ ok: false, text: data.message || '一键智能填充失败' })
+      }
+    } catch {
+      setStep3Notice({ ok: false, text: '一键智能填充失败，请检查后端连接' })
+    } finally {
+      setSmartFilling(false)
+    }
+  }
+
+  // Step 4 handler
+  const handleApplyPreferences = async () => {
+    setApplyingPrefs(true)
+    setStep4Notice(null)
+    try {
+      if (selectedTrackIds.length > 0) await persistSelectedTracksToPlatform(selectedTrackIds)
+      const floorNum = Number(hardFloorSalaryK)
+      const res = await fetch(`${API_BASE}/api/tracks/onboarding/apply-preferences`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          presetMode,
+          trackIds: selectedTrackIds,
+          homeCity: homeCity.trim() || undefined,
+          preferredDistricts: districtsDirty || preferredDistricts.length > 0 ? preferredDistricts : undefined,
+          overwriteTrackCity: homeCityDirty,
+          userDegree: userDegree || undefined,
+          hardFloorSalaryK: Number.isFinite(floorNum) && floorNum > 0 ? Math.round(floorNum) : undefined,
+          hardVetoRules: {
+            vetoBlacklist: true,
+            vetoOutsource,
+            vetoSingleRest,
+            vetoHeadhunter,
+            vetoBelowFloorSalary,
+          },
+          filterDeadHr,
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success) {
+        setPrefsApplied(true)
+        if (Array.isArray(data.tracks)) setLocalTracks(data.tracks)
+        setStep4Notice({ ok: true, text: data.message || '已应用你的求职偏好与评分策略' })
+        await onRefreshOverview()
+        setStep(5)
+      } else {
+        setStep4Notice({ ok: false, text: data.message || '保存偏好问卷失败' })
+      }
+    } catch {
+      setStep4Notice({ ok: false, text: '保存偏好问卷失败，请检查后端连接' })
+    } finally {
+      setApplyingPrefs(false)
+    }
+  }
+
+  const stepDoneMap: Record<number, boolean> = {
+    1: aiConfigured || aiSkipped,
+    2: readyPlatforms.length > 0,
+    3: selectedTrackIds.length > 0 && (Boolean(smartFillResult) || masterResumes.length > 0),
+    4: prefsApplied,
+    5: false,
+  }
+  const doneCount = [1, 2, 3, 4].filter((id) => stepDoneMap[id]).length
+
+  const aiDirty =
+    !aiConfigured ||
+    baseUrl.trim() !== savedAiSnapshot.baseUrl ||
+    apiKey.trim() !== savedAiSnapshot.apiKey ||
+    model.trim() !== savedAiSnapshot.model
+
+  const activePresetMeta = presets.find((p) => p.code === presetMode) ?? presets[0]
+  const selectedResumeObj = masterResumes.find((r) => r.id === selectedResumeId) ?? null
+  const selectedTracksObj = localTracks.filter((t) => selectedTrackIds.includes(t.id))
+
+  const stepContent = (
+    <>
+      {/* ================= STEP 1: 大模型 API 配置 ================= */}
+      {step === 1 && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="space-y-0.5">
+              <h3 className="text-sm font-semibold text-foreground flex items-center gap-1.5">
+                <KeyRound className="h-4 w-4 text-teal-600 dark:text-teal-400" />
+                <span>配置大模型 API</span>
+                <span className="text-[11px] font-normal text-muted-foreground">（可选）</span>
+              </h3>
+              <p className="text-xs text-muted-foreground">
+                配好解锁 AI 深度解析与研判，不配可直接 0-Key 使用。
+              </p>
+            </div>
+            {aiConfigured && !aiDirty && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-800 dark:text-emerald-200">
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                <span>已配置 · {model}</span>
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] text-muted-foreground mr-1">常用服务商：</span>
+            {LLM_PROVIDER_PRESETS.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => {
+                  setBaseUrl(p.baseUrl)
+                  setModel(p.model)
+                  setStep1Notice(null)
+                }}
+                className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                  baseUrl.trim() === p.baseUrl
+                    ? 'border-teal-600 bg-teal-600/10 text-teal-800 dark:text-teal-200'
+                    : 'border-slate-200 dark:border-white/15 bg-slate-50/80 dark:bg-white/5 text-muted-foreground hover:border-teal-400'
+                }`}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-start">
+            <div className="space-y-1.5">
+              <div className="h-5 flex items-center">
+                <label className="text-[11.5px] font-medium text-foreground/85 leading-none">接口地址（Base URL）</label>
+              </div>
+              <Input
+                value={baseUrl}
+                onChange={(e) => {
+                  setBaseUrl(e.target.value)
+                  setStep1Notice(null)
+                }}
+                placeholder="https://api.deepseek.com"
+                className="h-9 text-xs"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <div className="h-5 flex items-center">
+                <label className="text-[11.5px] font-medium text-foreground/85 leading-none">API Key（仅存本机）</label>
+              </div>
+              <div className="relative">
+                <Input
+                  type={showApiKey ? 'text' : 'password'}
+                  value={apiKey}
+                  onChange={(e) => {
+                    setApiKey(e.target.value)
+                    setStep1Notice(null)
+                  }}
+                  placeholder="sk-..."
+                  className="h-9 pr-9 text-xs privacy-mask-strong"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowApiKey((v) => !v)}
+                  aria-label={showApiKey ? '隐藏 API Key' : '显示 API Key'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer"
+                >
+                  {showApiKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                </button>
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <div className="h-5 flex items-center justify-between gap-2">
+                <label className="text-[11.5px] font-medium text-foreground/85 leading-none">模型名称</label>
+                <button
+                  type="button"
+                  disabled={fetchingModels}
+                  onClick={() => void handleFetchModels()}
+                  className="text-[11px] leading-none font-medium text-teal-700 dark:text-teal-300 hover:underline disabled:opacity-50 cursor-pointer"
+                >
+                  {fetchingModels ? '拉取中…' : '自动拉取模型'}
+                </button>
+              </div>
+              <Input
+                value={model}
+                onChange={(e) => {
+                  setModel(e.target.value)
+                  setStep1Notice(null)
+                }}
+                placeholder="deepseek-chat / qwen-plus"
+                className="h-9 text-xs"
+              />
+            </div>
+          </div>
+
+          {availableModels.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-muted-foreground">可选模型：</span>
+              {availableModels.map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setModel(m)}
+                  className={`rounded-md border px-2 py-0.5 text-[11px] transition-colors cursor-pointer ${
+                    model === m
+                      ? 'border-teal-600 bg-teal-600 text-white'
+                      : 'border-slate-200 dark:border-white/15 bg-white dark:bg-white/5 text-foreground/80 hover:border-teal-400'
+                  }`}
+                >
+                  {m}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {step1Notice && (
+            <div
+              className={`rounded-xl border px-3 py-2 text-xs ${
+                step1Notice.ok
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                  : 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+              }`}
+            >
+              {step1Notice.text}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-white/[0.07]">
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={testingAi || savingAi}
+                onClick={() => void handleTestAi()}
+                className="h-8 rounded-full px-3.5 text-xs"
+              >
+                {testingAi && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
+                测试连通性
+              </Button>
+              {!aiConfigured && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAiSkipped(true)
+                    setStep(2)
+                  }}
+                  className="text-xs font-medium text-muted-foreground hover:text-foreground px-2 py-1 cursor-pointer"
+                >
+                  暂不配置，0-Key 跳过 →
+                </button>
+              )}
+            </div>
+            {aiConfigured && !aiDirty ? (
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => setStep(2)}
+                className="h-8 rounded-full bg-teal-600 hover:bg-teal-700 text-white px-4 text-xs"
+              >
+                下一步
+                <ArrowRight className="ml-1 h-3.5 w-3.5" />
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                size="sm"
+                disabled={savingAi}
+                onClick={() => void handleSaveAiAndNext()}
+                className="h-8 rounded-full bg-teal-600 hover:bg-teal-700 text-white px-4 text-xs"
+              >
+                {savingAi && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
+                保存并下一步
+                <ArrowRight className="ml-1 h-3.5 w-3.5" />
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ================= STEP 2: 扫码登录 & 同步自选岗位与在线简历 ================= */}
+      {step === 2 && (
+        <div className="space-y-4">
+          <div className="space-y-0.5">
+            <h3 className="text-sm font-semibold text-foreground flex items-center gap-1.5">
+              <Compass className="h-4 w-4 text-teal-600 dark:text-teal-400" />
+              <span>登录招聘平台与同步</span>
+              <InfoTip
+                maxWidth={340}
+                content="严格单向只读（平台 → 择栖），绝不反向修改平台账号；已调权重与本地母版简历不会被覆盖。目前 Boss直聘 率先接入自选岗位与在线简历同步，智联 / 猎聘 / 51job 走关键词采集（同步能力在后续计划中）。"
+              />
+            </h3>
+            <p className="text-xs text-muted-foreground">
+              单向只读拉取，本地脱敏、零打扰 HR；已存凭证的平台将按需自动唤醒。
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            {platforms.map((p) => {
+              const norm = normalizePlatformCode(p.code)
+              const ready = isPlatformReady(p)
+              const isSyncing = syncingPlatform === norm
+              const isLogging = busyPlatform === p.code
+              const supportsAutoSync = norm === 'boss' || supportedResumeSyncPlatforms.includes(norm)
+              return (
+                <div
+                  key={p.code}
+                  className={`rounded-xl border p-3.5 flex flex-col justify-between gap-3 transition-colors ${
+                    ready
+                      ? 'border-[#00BEBD]/40 bg-[#00BEBD]/[0.04]'
+                      : 'border-slate-200/85 dark:border-white/12 bg-slate-50/50 dark:bg-white/[0.02]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <PlatformBrandLogo platform={p.code} className="h-6 w-6 rounded-md shrink-0" />
+                      <span className="text-xs font-semibold text-foreground truncate">{p.name}</span>
+                    </div>
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium shrink-0 ${
+                        p.isLoggedIn
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          : p.savedSession
+                          ? 'bg-[#00BEBD]/15 text-[#007a79] dark:text-[#2dd4bf]'
+                          : 'bg-slate-200/75 dark:bg-white/10 text-muted-foreground'
+                      }`}
+                    >
+                      {p.isLoggedIn ? '已在线' : p.savedSession ? '已存凭证' : '未登录'}
+                    </span>
+                  </div>
+
+                  {!ready ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={isLogging || !p.supportsLoginTrigger}
+                      onClick={() => void onLoginPlatform(p.code)}
+                      className="w-full h-8 rounded-lg text-xs"
+                    >
+                      {isLogging ? (
+                        <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
+                      )}
+                      扫码登录
+                    </Button>
+                  ) : supportsAutoSync ? (
+                    <div className="space-y-1">
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={Boolean(syncingPlatform)}
+                        onClick={() => void handleSyncPlatformAssets(p.code)}
+                        className="w-full h-8 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs"
+                      >
+                        {isSyncing ? (
+                          <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
+                        )}
+                        {isSyncing ? '同步中…' : '同步自选与简历'}
+                      </Button>
+                      {!p.isLoggedIn && p.savedSession && (
+                        <div className="text-[10.5px] text-muted-foreground text-center">
+                          只读同步 · 约 20–60 秒
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="space-y-1">
+                      <div className="inline-flex items-center gap-1 text-[11px] font-medium text-teal-800 dark:text-teal-300">
+                        <Check className="h-3 w-3 shrink-0" />
+                        <span>关键词采集就绪</span>
+                      </div>
+                      <div className="text-[10.5px] text-muted-foreground">
+                        自选与简历同步后续接入
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+
+          {step2Notice && (
+            <div
+              className={`rounded-xl border px-3 py-2 text-xs ${
+                step2Notice.ok
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                  : 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+              }`}
+            >
+              {step2Notice.text}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-white/[0.07]">
+            <Button type="button" size="sm" variant="ghost" onClick={() => setStep(1)} className="h-8 rounded-full text-xs">
+              ← 上一步
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => setStep(3)}
+              className="h-8 rounded-full bg-teal-600 hover:bg-teal-700 text-white px-4 text-xs"
+            >
+              下一步
+              <ArrowRight className="ml-1 h-3.5 w-3.5" />
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* ================= STEP 3: 选定求职方向 + 一键分析简历智能填充 ================= */}
+      {step === 3 && (
+        <div className="space-y-4">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".pdf,.docx,.md,.txt"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0]
+              if (file) void handleUploadLocalResume(file)
+            }}
+          />
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div className="lg:col-span-7 space-y-2.5 rounded-xl border border-slate-200/80 dark:border-white/10 p-3.5 bg-slate-50/40 dark:bg-white/[0.015]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+                  <span>① 勾选本轮要找的岗位方向</span>
+                  <span className="rounded-full bg-[#00BEBD]/14 text-[#007a79] dark:text-[#2dd4bf] px-2 py-0 text-[10.5px] tabular-nums">
+                    已选 {selectedTrackIds.length} / {localTracks.length}
+                  </span>
+                </div>
+                {readyPlatforms.length > 1 && (
+                  <div className="flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
+                    <span>主采集平台：</span>
+                    {readyPlatforms.map((p) => {
+                      const code = normalizePlatformCode(p.code)
+                      const active = targetPlatformForBinding === code
+                      return (
+                        <button
+                          key={code}
+                          type="button"
+                          onClick={() => setTargetPlatformForBinding(code)}
+                          className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] cursor-pointer ${
+                            active
+                              ? 'border-teal-600 bg-teal-600 text-white'
+                              : 'border-slate-200 dark:border-white/15 bg-white dark:bg-white/5 text-foreground/80'
+                          }`}
+                        >
+                          <PlatformBrandLogo platform={code} className="h-3 w-3 rounded-[2px]" />
+                          <span>{formatPlatformShort(code)}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                {localTracks.map((track) => {
+                  const checked = selectedTrackIds.includes(track.id)
+                  const color = getTrackColorStyle(track.colorTag)
+                  const source = summarizeTrackSource(track)
+                  return (
+                    <button
+                      key={track.id}
+                      type="button"
+                      onClick={() => toggleTrackSelection(track.id)}
+                      className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium transition-all cursor-pointer ${
+                        checked
+                          ? 'border-teal-600 bg-teal-600/10 text-foreground shadow-xs'
+                          : 'border-slate-200 dark:border-white/12 bg-white dark:bg-white/[0.04] text-muted-foreground hover:border-teal-400/60'
+                      }`}
+                    >
+                      <span
+                        className={`inline-flex h-4 w-4 items-center justify-center rounded border shrink-0 ${
+                          checked
+                            ? 'border-teal-600 bg-teal-600 text-white'
+                            : 'border-slate-300 dark:border-white/25 bg-white dark:bg-transparent'
+                        }`}
+                      >
+                        {checked && <Check className="h-2.5 w-2.5 stroke-[3]" />}
+                      </span>
+                      <span className={`h-2 w-2 rounded-full shrink-0 ${color.dot}`} />
+                      <span>{track.name}</span>
+                      {source.kind === 'platform_synced' ? (
+                        <span title={source.badgeLabel} className="inline-flex items-center gap-0.5 shrink-0">
+                          {source.sourcePlatforms.map((plat) => (
+                            <PlatformBrandLogo key={plat} platform={plat} className="h-3.5 w-3.5 rounded-[3px]" />
+                          ))}
+                        </span>
+                      ) : (
+                        <Search className="h-3 w-3 opacity-60 shrink-0" />
+                      )}
+                      {track.homeCity && <span className="text-[10.5px] text-muted-foreground">· {track.homeCity}</span>}
+                    </button>
+                  )
+                })}
+              </div>
+
+              <div className="flex items-center gap-2 pt-1">
+                <Input
+                  value={quickTrackName}
+                  onChange={(e) => setQuickTrackName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (isImeSafeEnter(e)) {
+                      e.preventDefault()
+                      void handleQuickCreateTrack()
+                    }
+                  }}
+                  placeholder="还想扩搜自定义方向？输入岗位名回车，如：AI产品经理、新媒体运营"
+                  className="h-8 text-xs bg-white dark:bg-white/5"
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={!quickTrackName.trim() || creatingQuickTrack}
+                  onClick={() => void handleQuickCreateTrack()}
+                  className="h-8 rounded-lg px-3 text-xs shrink-0"
+                >
+                  {creatingQuickTrack ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5 mr-1" />}
+                  添加
+                </Button>
+              </div>
+            </div>
+
+            <div className="lg:col-span-5 space-y-2.5 rounded-xl border border-slate-200/80 dark:border-white/10 p-3.5 bg-slate-50/40 dark:bg-white/[0.015]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+                  <FileText className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                  <span>② 选择简历并一键分析填充</span>
+                </span>
+                <InfoTip
+                  maxWidth={340}
+                  content="简历先在本地脱敏再分析；高相关方向自动填充真实核心技能与经历，明显跨方向会诚实保留空白绝不编造。"
+                />
+              </div>
+
+              {masterResumes.length > 0 ? (
+                <div className="space-y-1.5 max-h-32 overflow-y-auto pr-0.5">
+                  {masterResumes.map((r) => {
+                    const picked = r.id === selectedResumeId
+                    return (
+                      <button
+                        key={r.id}
+                        type="button"
+                        onClick={() => setSelectedResumeId(r.id)}
+                        className={`w-full flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left text-xs transition-colors cursor-pointer ${
+                          picked
+                            ? 'border-teal-600 bg-teal-600/10 text-foreground'
+                            : 'border-slate-200/80 dark:border-white/12 bg-white dark:bg-white/[0.04] text-foreground/80 hover:border-teal-400/60'
+                        }`}
+                      >
+                        <span className="truncate font-medium privacy-mask-strong">{r.title || r.fileName}</span>
+                        <span className="text-[10.5px] text-muted-foreground shrink-0">
+                          {formatParseModeLabel(r.parseMode, r.extractionStatus)}
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+              ) : (
+                <div className="rounded-lg border border-dashed border-slate-300 dark:border-white/15 px-3 py-3 text-xs text-muted-foreground text-center">
+                  暂无本地简历，可从 Boss 同步在线简历或上传本地 PDF / Word
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={uploadingResume}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="h-8 rounded-lg px-2.5 text-xs flex-1"
+                >
+                  {uploadingResume ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Upload className="mr-1 h-3.5 w-3.5" />}
+                  上传本地 PDF/Word
+                </Button>
+                {readyPlatforms.some((p) => supportedResumeSyncPlatforms.includes(normalizePlatformCode(p.code))) && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={Boolean(syncingPlatform)}
+                    onClick={() => void handleSyncPlatformAssets('boss')}
+                    className="h-8 rounded-lg px-2.5 text-xs gap-1"
+                  >
+                    <PlatformBrandLogo platform="boss" className="h-3.5 w-3.5 rounded-[3px]" />
+                    <span>{syncingPlatform ? '同步中…' : '同步在线简历'}</span>
+                  </Button>
+                )}
+              </div>
+
+              <Button
+                type="button"
+                size="sm"
+                disabled={smartFilling || selectedTrackIds.length === 0 || !selectedResumeId}
+                onClick={() => void handleSmartFillSelected()}
+                className="w-full h-9 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-medium"
+              >
+                {smartFilling ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Sparkles className="mr-1.5 h-3.5 w-3.5" />}
+                {smartFilling
+                  ? aiConfigured
+                    ? 'AI 正在按方向零编造提取技能与经历…'
+                    : '本地规则正在分析简历并填充…'
+                  : `一键分析简历并填充已选 ${selectedTrackIds.length} 个方向`}
+              </Button>
+            </div>
+          </div>
+
+          {smartFillResult && smartFillResult.items.length > 0 && (
+            <div className="rounded-xl border border-slate-200/80 dark:border-white/10 bg-white dark:bg-white/[0.02] p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-foreground flex items-center gap-1.5">
+                  <ShieldCheck className="h-3.5 w-3.5 text-teal-600" />
+                  <span>{smartFillResult.message}</span>
+                </span>
+                <span className="text-[11px] text-muted-foreground">
+                  {smartFillResult.mode === 'AI_MATCHED'
+                    ? `AI 定向提取${smartFillResult.modelUsed ? ` · ${smartFillResult.modelUsed}` : ''}`
+                    : '0-Key 本地规则匹配'}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                {smartFillResult.items.map((item) => (
+                  <div
+                    key={item.trackId}
+                    className={`rounded-lg border px-2.5 py-2 text-[11.5px] space-y-1 ${
+                      item.status === 'FILLED'
+                        ? 'border-emerald-500/30 bg-emerald-500/[0.06]'
+                        : item.status === 'SKIPPED_CROSS_DOMAIN'
+                        ? 'border-amber-400/35 bg-amber-500/[0.06]'
+                        : 'border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.03]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-foreground">{item.trackName}</span>
+                      <span
+                        className={`rounded-full px-2 py-0 text-[10px] font-medium ${
+                          item.status === 'FILLED'
+                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            : item.status === 'SKIPPED_CROSS_DOMAIN'
+                            ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                            : 'bg-slate-200/80 dark:bg-white/10 text-muted-foreground'
+                        }`}
+                      >
+                        {item.status === 'FILLED'
+                          ? '已智能填充'
+                          : item.status === 'SKIPPED_CROSS_DOMAIN'
+                          ? '跨方向已留白'
+                          : '保留原配置'}
+                      </span>
+                    </div>
+                    <div className="text-muted-foreground">{item.reason}</div>
+                    {item.appliedCoreSkills.length > 0 && (
+                      <div className="flex flex-wrap gap-1 pt-0.5">
+                        {item.appliedCoreSkills.slice(0, 6).map((s) => (
+                          <span
+                            key={s}
+                            className="rounded bg-white/90 dark:bg-white/10 border border-slate-200/70 dark:border-white/10 px-1.5 py-0 text-[10px] text-foreground/85"
+                          >
+                            {s}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {step3Notice && !smartFillResult && (
+            <div
+              className={`rounded-xl border px-3 py-2 text-xs ${
+                step3Notice.ok
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                  : 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+              }`}
+            >
+              {step3Notice.text}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-white/[0.07]">
+            <Button type="button" size="sm" variant="ghost" onClick={() => setStep(2)} className="h-8 rounded-full text-xs">
+              ← 上一步
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              onClick={async () => {
+                if (selectedTrackIds.length > 0) await persistSelectedTracksToPlatform(selectedTrackIds)
+                setStep(4)
+              }}
+              className="h-8 rounded-full bg-teal-600 hover:bg-teal-700 text-white px-4 text-xs"
+            >
+              下一步
+              <ArrowRight className="ml-1 h-3.5 w-3.5" />
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* ================= STEP 4: 15 秒偏好问卷 ================= */}
+      {step === 4 && (
+        <div className="space-y-4">
+          <div className="space-y-0.5">
+            <h3 className="text-sm font-semibold text-foreground flex items-center gap-1.5">
+              <SlidersHorizontal className="h-4 w-4 text-teal-600 dark:text-teal-400" />
+              <span>偏好问卷</span>
+            </h3>
+            <p className="text-xs text-muted-foreground">
+              决定 10 维打分排位，套用至所选方向，后续可随时在「求职意向」细调。
+            </p>
+          </div>
+
+          <div className="space-y-2">
+            <div className="text-xs font-semibold text-foreground">Q1. 这次找工作，最看重什么？（单选）</div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+              {presets.map((p) => {
+                const active = presetMode === p.code
+                return (
+                  <button
+                    key={p.code}
+                    type="button"
+                    onClick={() => setPresetMode(p.code)}
+                    className={`rounded-xl border p-2.5 text-left transition-all cursor-pointer ${
+                      active
+                        ? 'border-teal-600 bg-teal-600/10 shadow-xs'
+                        : 'border-slate-200 dark:border-white/12 bg-white dark:bg-white/[0.03] hover:border-teal-400/60'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-xs font-semibold text-foreground">{p.name}</span>
+                      {active && <Check className="h-3.5 w-3.5 text-teal-600 shrink-0" />}
+                    </div>
+                    <p className="text-[11px] text-muted-foreground mt-1 leading-snug">{p.description}</p>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <div className="text-xs font-semibold text-foreground">Q2. 哪些情况直接排除？（多选）</div>
+            <div className="flex flex-wrap gap-2">
+              {[
+                { label: '不要外包 / 驻场', active: vetoOutsource, toggle: () => setVetoOutsource((v) => !v) },
+                { label: '不要单休', active: vetoSingleRest, toggle: () => setVetoSingleRest((v) => !v) },
+                { label: '拒绝猎头代招', active: vetoHeadhunter, toggle: () => setVetoHeadhunter((v) => !v) },
+                { label: '低于心理底薪直接淘汰', active: vetoBelowFloorSalary, toggle: () => setVetoBelowFloorSalary((v) => !v) },
+                { label: '过滤长期不活跃 HR', active: filterDeadHr, toggle: () => setFilterDeadHr((v) => !v) },
+              ].map((opt) => (
+                <button
+                  key={opt.label}
+                  type="button"
+                  onClick={opt.toggle}
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                    opt.active
+                      ? 'border-rose-500/45 bg-rose-500/10 text-rose-800 dark:text-rose-200'
+                      : 'border-slate-200 dark:border-white/15 bg-white dark:bg-white/5 text-muted-foreground hover:border-slate-300'
+                  }`}
+                >
+                  {opt.active ? <Check className="h-3 w-3" /> : <Plus className="h-3 w-3 opacity-60" />}
+                  <span>{opt.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-start pt-1">
+            <SearchableCitySelect
+              size="sm"
+              label="常驻 / 目标城市"
+              value={homeCity}
+              cities={cityOptions}
+              onChange={(city) => {
+                setHomeCity(city)
+                setHomeCityDirty(true)
+              }}
+            />
+            <SearchableDistrictSelect
+              size="sm"
+              label="意向商圈 / 行政区（选填）"
+              city={homeCity}
+              values={preferredDistricts}
+              districts={districtOptions}
+              maxVisibleChips={2}
+              onChange={(next) => {
+                setPreferredDistricts(next)
+                setDistrictsDirty(true)
+              }}
+            />
+            <div className="space-y-1.5">
+              <div className="h-5 flex items-center">
+                <label className="text-[11.5px] font-medium text-foreground/85 leading-none">本人学历</label>
+              </div>
+              <select
+                value={userDegree}
+                onChange={(e) => setUserDegree(e.target.value)}
+                className="h-9 w-full box-border rounded-lg border border-slate-300/80 dark:border-white/15 bg-white dark:bg-white/5 px-2.5 py-1 text-xs text-foreground shadow-xs outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-400/25"
+              >
+                <option value="">暂不填写</option>
+                <option value="大专">大专</option>
+                <option value="本科">本科</option>
+                <option value="硕士">硕士</option>
+                <option value="博士">博士</option>
+              </select>
+            </div>
+            <div className="space-y-1.5">
+              <div className="h-5 flex items-center">
+                <label className="text-[11.5px] font-medium text-foreground/85 leading-none">最低月薪底线（K，选填）</label>
+              </div>
+              <Input
+                type="number"
+                min={1}
+                max={200}
+                value={hardFloorSalaryK}
+                onChange={(e) => setHardFloorSalaryK(e.target.value)}
+                placeholder="如：12"
+                className="h-9 rounded-lg text-xs privacy-mask"
+              />
+            </div>
+          </div>
+
+          {step4Notice && (
+            <div
+              className={`rounded-xl border px-3 py-2 text-xs ${
+                step4Notice.ok
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                  : 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+              }`}
+            >
+              {step4Notice.text}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-white/[0.07]">
+            <Button type="button" size="sm" variant="ghost" onClick={() => setStep(3)} className="h-8 rounded-full text-xs">
+              ← 上一步
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={applyingPrefs}
+              onClick={() => void handleApplyPreferences()}
+              className="h-8 rounded-full bg-teal-600 hover:bg-teal-700 text-white px-4 text-xs"
+            >
+              {applyingPrefs && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
+              保存并去开扫
+              <ArrowRight className="ml-1 h-3.5 w-3.5" />
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* ================= STEP 5: 确认就绪，一键开扫 ================= */}
+      {step === 5 && (
+        <div className="space-y-4">
+          <div className="space-y-0.5">
+            <h3 className="text-sm font-semibold text-foreground flex items-center gap-1.5">
+              <Play className="h-4 w-4 text-teal-600 dark:text-teal-400 fill-current" />
+              <span>确认就绪，立即开扫</span>
+            </h3>
+            <p className="text-xs text-muted-foreground">
+              默认纯采集模式，绝不自动打招呼；任选下方平台即可开扫。
+            </p>
+          </div>
+
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
+            <div className="rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/60 dark:bg-white/[0.02] p-3 space-y-1">
+              <div className="text-[11px] text-muted-foreground">大模型</div>
+              <div className="font-semibold text-foreground truncate">
+                {aiConfigured ? model || '已配置' : '0-Key 模式'}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/60 dark:bg-white/[0.02] p-3 space-y-1">
+              <div className="text-[11px] text-muted-foreground">求职方向</div>
+              <div className="font-semibold text-foreground truncate">
+                {selectedTracksObj.length > 0
+                  ? `${selectedTracksObj.length} 个 · ${selectedTracksObj[0].name}${selectedTracksObj.length > 1 ? ' 等' : ''}`
+                  : `${localTracks.length} 个方向`}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/60 dark:bg-white/[0.02] p-3 space-y-1">
+              <div className="text-[11px] text-muted-foreground">关联简历</div>
+              <div className="font-semibold text-foreground truncate privacy-mask-strong">
+                {selectedResumeObj
+                  ? privacyMode
+                    ? '已隐藏简历名称'
+                    : selectedResumeObj.title || selectedResumeObj.fileName
+                  : '暂未上传'}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/60 dark:bg-white/[0.02] p-3 space-y-1">
+              <div className="text-[11px] text-muted-foreground">评分倾向</div>
+              <div className="font-semibold text-teal-700 dark:text-teal-300 truncate">
+                {activePresetMeta?.name || '长期蹲好岗（均衡）'}
+              </div>
+            </div>
+          </div>
+
+          {readyPlatforms.length === 0 ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200">
+              <span className="inline-flex items-center gap-1.5">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <span>尚未登录任何招聘平台，请先完成任一平台扫码登录。</span>
+              </span>
+              <Button type="button" size="sm" variant="outline" onClick={() => setStep(2)} className="h-7 rounded-lg text-xs">
+                去登录
+              </Button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              {platforms.map((p) => {
+                const ready = isPlatformReady(p)
+                const isBusy = busyPlatform === p.code || p.isRunning
+                return (
+                  <div
+                    key={p.code}
+                    className={`rounded-xl border p-3.5 flex flex-col justify-between gap-3 transition-colors ${
+                      ready
+                        ? 'border-[#00BEBD]/35 bg-[#00BEBD]/[0.035]'
+                        : 'border-slate-200/80 dark:border-white/10 bg-slate-50/50 dark:bg-white/[0.02] opacity-80'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <PlatformBrandLogo platform={p.code} className="h-5 w-5 rounded-[4px] shrink-0" />
+                        <span className="text-xs font-semibold text-foreground truncate">{p.name}</span>
+                      </div>
+                      <span
+                        className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium shrink-0 ${
+                          p.isLoggedIn
+                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            : p.savedSession
+                            ? 'bg-[#00BEBD]/15 text-[#007a79] dark:text-[#2dd4bf]'
+                            : 'bg-slate-200/75 dark:bg-white/10 text-muted-foreground'
+                        }`}
+                      >
+                        {p.isLoggedIn ? '已在线' : p.savedSession ? '已存凭证' : '未登录'}
+                      </span>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      {ready ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={isBusy || !p.supportsQuickScan}
+                          onClick={async () => {
+                            await onScanPlatform(p.code)
+                            if (mode === 'modal') onClose()
+                          }}
+                          className="w-full h-8 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-medium"
+                        >
+                          {isBusy ? (
+                            <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Play className="mr-1.5 h-3 w-3 fill-current" />
+                          )}
+                          <span>
+                            {p.isRunning ? '采集中…' : p.isLoggedIn ? '立即快扫' : '唤醒并快扫'}
+                          </span>
+                        </Button>
+                      ) : (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={busyPlatform === p.code || !p.supportsLoginTrigger}
+                          onClick={() => void onLoginPlatform(p.code)}
+                          className="w-full h-8 rounded-lg text-xs"
+                        >
+                          去登录
+                        </Button>
+                      )}
+                      <Link
+                        href={p.href}
+                        onClick={() => {
+                          if (mode === 'modal') onClose()
+                        }}
+                        className="block text-center text-[11px] font-medium text-muted-foreground hover:text-teal-700 dark:hover:text-teal-300 transition-colors"
+                      >
+                        进入工作台 →
+                      </Link>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-white/[0.07]">
+            <Button type="button" size="sm" variant="ghost" onClick={() => setStep(4)} className="h-8 rounded-full text-xs">
+              ← 上一步
+            </Button>
+            <Button type="button" size="sm" variant="outline" onClick={onClose} className="h-8 rounded-full px-3.5 text-xs">
+              完成并收起
+            </Button>
+          </div>
+        </div>
+      )}
+    </>
+  )
+
+  // ================= 形态 A：0 岗新用户专注首屏（大留白双栏，零空看板干扰） =================
+  if (mode === 'focus') {
+    return (
+      <div className="mx-auto max-w-5xl rounded-2xl border border-[#00BEBD]/30 dark:border-teal-500/30 bg-white dark:bg-[#171d29] shadow-[0_4px_24px_rgba(0,132,131,0.08)] dark:shadow-[0_8px_28px_rgba(0,0,0,0.45)] overflow-hidden">
+        <div className="grid grid-cols-1 md:grid-cols-12">
+          {/* 左侧纵向步骤导览 */}
+          <aside className="md:col-span-4 lg:col-span-3 border-b md:border-b-0 md:border-r border-slate-100 dark:border-white/[0.08] bg-gradient-to-b from-[#00BEBD]/[0.08] via-slate-50/50 to-white dark:from-teal-500/[0.08] dark:via-white/[0.015] dark:to-transparent p-5 flex flex-col justify-between gap-5">
+            <div className="space-y-4">
+              <div className="space-y-1.5">
+                <div className="inline-flex items-center gap-2">
+                  <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-teal-600 text-white shadow-xs">
+                    <Sparkles className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <h2 className="celadon-serif text-base font-bold text-foreground">欢迎来到择栖</h2>
+                    <div className="text-[11px] text-muted-foreground">良禽择善木而栖 · 90 秒开跑</div>
+                  </div>
+                </div>
+                <div className="space-y-1 pt-1">
+                  <div className="flex items-center justify-between text-[11px] text-muted-foreground tabular-nums">
+                    <span>冷启动进度</span>
+                    <span className="font-semibold text-teal-700 dark:text-teal-300">{doneCount} / 4 就绪</span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-slate-200/80 dark:bg-white/10 overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-teal-600 transition-all duration-300"
+                      style={{ width: `${Math.max(12, Math.round((doneCount / 4) * 100))}%` }}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <nav className="space-y-1.5" aria-label="冷启动步骤">
+                {STEP_ITEMS.map((item) => {
+                  const active = step === item.id
+                  const done = stepDoneMap[item.id]
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setStep(item.id)}
+                      className={`w-full flex items-start gap-2.5 rounded-xl px-3 py-2.5 text-left transition-all cursor-pointer ${
+                        active
+                          ? 'bg-white dark:bg-white/[0.08] border border-[#00BEBD]/45 shadow-xs'
+                          : 'border border-transparent hover:bg-white/70 dark:hover:bg-white/[0.04]'
+                      }`}
+                    >
+                      <span
+                        className={`mt-0.5 inline-flex h-5 w-5 items-center justify-center rounded-full text-[11px] font-bold shrink-0 ${
+                          active
+                            ? 'bg-teal-600 text-white'
+                            : done
+                            ? 'bg-emerald-500/18 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-slate-200/80 dark:bg-white/10 text-muted-foreground'
+                        }`}
+                      >
+                        {done && !active ? <Check className="h-3 w-3 stroke-[2.8]" /> : item.id}
+                      </span>
+                      <div className="min-w-0">
+                        <div className={`text-xs font-semibold ${active ? 'text-foreground' : 'text-foreground/80'}`}>
+                          {item.title}
+                        </div>
+                        <div className="text-[11px] text-muted-foreground truncate mt-0.5">{item.desc}</div>
+                      </div>
+                    </button>
+                  )
+                })}
+              </nav>
+            </div>
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="text-left text-[11.5px] font-medium text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+            >
+              跳过向导，先查看总览看板 →
+            </button>
+          </aside>
+
+          {/* 右侧单步专注工作区 */}
+          <div className="md:col-span-8 lg:col-span-9 p-6">{stepContent}</div>
+        </div>
+      </div>
+    )
+  }
+
+  // ================= 形态 B：已有岗位老用户居中弹框（不挤占下方看板） =================
+  if (typeof document === 'undefined') return null
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[9990] flex items-center justify-center bg-slate-950/45 dark:bg-black/65 backdrop-blur-[2px] p-4 animate-in fade-in duration-150"
+      role="dialog"
+      aria-modal="true"
+      aria-label="择栖快速上手向导"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose()
+      }}
+    >
+      <div
+        className="w-full max-w-4xl max-h-[88vh] flex flex-col rounded-2xl border border-[#00BEBD]/35 dark:border-white/[0.14] bg-white dark:bg-[#171d29] shadow-2xl overflow-hidden animate-in zoom-in-95 duration-150"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* 弹框头部 */}
+        <div className="flex items-center justify-between gap-3 border-b border-slate-100 dark:border-white/[0.08] bg-gradient-to-r from-[#00BEBD]/[0.06] via-transparent to-transparent px-5 py-3 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-teal-600 text-white shrink-0">
+              <Sparkles className="h-3.5 w-3.5" />
+            </div>
+            <div className="flex items-center gap-2 min-w-0">
+              <h2 className="text-sm font-bold text-foreground">择栖上手向导</h2>
+              <span className="rounded-full bg-[#00BEBD]/14 text-[#007a79] dark:text-[#2dd4bf] px-2 py-0.5 text-[10.5px] font-medium tabular-nums">
+                {doneCount}/4
+              </span>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭向导"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-slate-200 dark:border-white/15 bg-white/80 dark:bg-white/5 text-muted-foreground hover:text-foreground transition-colors cursor-pointer shrink-0"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        {/* 5 步横向进度条 */}
+        <div className="flex flex-wrap items-center gap-1.5 px-5 py-2.5 border-b border-slate-100 dark:border-white/[0.07] bg-slate-50/60 dark:bg-white/[0.02] shrink-0">
+          {STEP_ITEMS.map((item, idx) => {
+            const active = step === item.id
+            const done = stepDoneMap[item.id]
+            return (
+              <div key={item.id} className="inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setStep(item.id)}
+                  className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium border transition-all cursor-pointer ${
+                    active
+                      ? 'border-teal-600 bg-teal-600 text-white shadow-xs'
+                      : done
+                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200 hover:border-emerald-500/60'
+                      : 'border-slate-200 dark:border-white/12 bg-white dark:bg-white/[0.04] text-muted-foreground hover:text-foreground hover:border-teal-400/50'
+                  }`}
+                >
+                  {done && !active ? (
+                    <Check className="h-3 w-3 stroke-[2.8]" />
+                  ) : (
+                    <span
+                      className={`inline-flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold ${
+                        active ? 'bg-white/20 text-white' : 'bg-slate-100 dark:bg-white/10 text-muted-foreground'
+                      }`}
+                    >
+                      {item.id}
+                    </span>
+                  )}
+                  <span>{item.title}</span>
+                </button>
+                {idx < STEP_ITEMS.length - 1 && (
+                  <ArrowRight className="h-3 w-3 text-slate-300 dark:text-slate-600 hidden sm:inline shrink-0" />
+                )}
+              </div>
+            )
+          })}
+        </div>
+
+        {/* 可滚动主体 */}
+        <div className="overflow-y-auto p-5">{stepContent}</div>
+      </div>
+    </div>,
+    document.body
+  )
+}

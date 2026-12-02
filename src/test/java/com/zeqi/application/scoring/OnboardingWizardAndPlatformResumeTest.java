@@ -1,0 +1,616 @@
+package com.zeqi.application.scoring;
+
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
+import com.zeqi.application.config.ZeQiRuntimeProperties;
+import com.zeqi.application.scoring.dto.JobTrackModels.*;
+import com.zeqi.application.scoring.dto.PlatformResumeModels;
+import com.zeqi.application.scoring.dto.PlatformResumeModels.PlatformResumeFetchResult;
+import com.zeqi.application.scoring.dto.ResumeModels;
+import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.dto.ScoringModels.HardVetoRules;
+import com.zeqi.application.scoring.dto.ScoringModels.PreferenceProfileDto;
+import com.zeqi.application.scoring.entity.JobEvaluationEntity;
+import com.zeqi.application.scoring.mapper.JobEvaluationMapper;
+import com.zeqi.application.scoring.mapper.JobTrackMapper;
+import com.zeqi.application.scoring.mapper.PlatformExpectationBindingMapper;
+import com.zeqi.application.scoring.mapper.UserPreferenceProfileMapper;
+import com.zeqi.application.scoring.mapper.UserResumeMapper;
+import com.zeqi.application.scoring.service.*;
+import com.zeqi.application.service.AiService;
+import com.zeqi.application.service.BossResumeImageService;
+import com.zeqi.worker.boss.BossPlatformResumeProvider;
+import org.apache.ibatis.mapping.Environment;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.mybatis.spring.SqlSessionTemplate;
+import org.mybatis.spring.transaction.SpringManagedTransactionFactory;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.sqlite.SQLiteDataSource;
+
+import java.nio.file.Path;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * 新手 5 步上手向导 & 平台在线简历同步全链路单测：
+ * 1. Boss 在线简历结构化 JSON 解析与无关响应过滤；
+ * 2. 平台在线简历只读同步本地脱敏（手机号/邮箱屏蔽）、首次自动激活默认母版与幂等更新不重复建档；
+ * 3. 全局默认母版简历解析回退（修复「跟随全局默认简历」在 AI 研判中空跑的问题）；
+ * 4. 偏好问卷批量应用 + 新建方向自动继承基线求职倾向与 10 维权重（不再重置为 BALANCED）；
+ * 5. 一键分析简历智能填充（0-Key 本地规则 & AI 模式）：同方向精准填充 + 跨方向诚实留白零编造。
+ */
+class OnboardingWizardAndPlatformResumeTest {
+
+    @TempDir
+    Path tempDir;
+
+    private record Env(
+            UserResumeService resumeService,
+            JobTrackService trackService,
+            PreferenceProfileService profileService,
+            UserResumeMapper resumeMapper,
+            JobEvaluationMapper evaluationMapper
+    ) {}
+
+    private Env createEnv(String dbName) {
+        Path dbFile = tempDir.resolve(dbName);
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + dbFile);
+
+        new ScoringSchemaInitializer(ds).ensureSchema();
+
+        MybatisConfiguration cfg = new MybatisConfiguration();
+        cfg.setMapUnderscoreToCamelCase(true);
+        cfg.addMapper(UserPreferenceProfileMapper.class);
+        cfg.addMapper(UserResumeMapper.class);
+        cfg.addMapper(JobTrackMapper.class);
+        cfg.addMapper(JobEvaluationMapper.class);
+        cfg.addMapper(PlatformExpectationBindingMapper.class);
+        cfg.setEnvironment(new Environment("test", new SpringManagedTransactionFactory(), ds));
+        var sessionFactory = new MybatisSqlSessionFactoryBuilder().build(cfg);
+        SqlSessionTemplate sqlSessionTemplate = new SqlSessionTemplate(sessionFactory);
+
+        UserPreferenceProfileMapper profileMapper = sqlSessionTemplate.getMapper(UserPreferenceProfileMapper.class);
+        UserResumeMapper resumeMapper = sqlSessionTemplate.getMapper(UserResumeMapper.class);
+        JobTrackMapper trackMapper = sqlSessionTemplate.getMapper(JobTrackMapper.class);
+        JobEvaluationMapper evaluationMapper = sqlSessionTemplate.getMapper(JobEvaluationMapper.class);
+        PlatformExpectationBindingMapper bindingMapper = sqlSessionTemplate.getMapper(PlatformExpectationBindingMapper.class);
+        DataSourceTransactionManager txManager = new DataSourceTransactionManager(ds);
+
+        PreferenceProfileService profileService = new PreferenceProfileService(profileMapper, null, null);
+        ReflectionTestUtils.setField(profileService, "userResumeMapper", resumeMapper);
+
+        ZeQiRuntimeProperties runtimeProps = new ZeQiRuntimeProperties();
+        runtimeProps.setDataDir(tempDir.resolve("data-" + dbName).toString());
+        BossResumeImageService bossImageService = new BossResumeImageService(runtimeProps);
+        ResumeDocumentExtractor extractor = new ResumeDocumentExtractor();
+        ResumeParserService parserService = new ResumeParserService(null, null);
+
+        UserResumeService resumeService = new UserResumeService(
+                resumeMapper, profileMapper, extractor, parserService, runtimeProps
+        );
+        ReflectionTestUtils.setField(resumeService, "transactionManager", txManager);
+        ReflectionTestUtils.setField(resumeService, "bossResumeImageService", bossImageService);
+        ReflectionTestUtils.setField(resumeService, "jobTrackMapper", trackMapper);
+
+        JobTrackService trackService = new JobTrackService(trackMapper, profileService);
+        ReflectionTestUtils.setField(trackService, "userResumeMapper", resumeMapper);
+        ReflectionTestUtils.setField(trackService, "userResumeService", resumeService);
+        ReflectionTestUtils.setField(trackService, "evaluationMapper", evaluationMapper);
+        ReflectionTestUtils.setField(trackService, "expectationBindingMapper", bindingMapper);
+        ReflectionTestUtils.setField(trackService, "transactionManager", txManager);
+
+        PreScreenScoringService preScreenService = new PreScreenScoringService(null, evaluationMapper);
+        ReflectionTestUtils.setField(preScreenService, "profileMapper", profileMapper);
+        ReflectionTestUtils.setField(preScreenService, "transactionManager", txManager);
+        ReflectionTestUtils.setField(preScreenService, "jobTrackService", trackService);
+
+        ReflectionTestUtils.setField(resumeService, "preScreenScoringService", preScreenService);
+
+        return new Env(resumeService, trackService, profileService, resumeMapper, evaluationMapper);
+    }
+
+    @Test
+    void bossOnlineResumeJsonParserExtractsSectionsAndIgnoresUnrelatedPayloads() {
+        String sampleJson = """
+                {
+                  "code": 0,
+                  "zpData": {
+                    "geekBaseInfo": {
+                      "degreeCategory": "本科",
+                      "workYearsDesc": "6年",
+                      "cityName": "上海"
+                    },
+                    "advantage": "6年电商运营经验，主导天猫与拼多多店铺从0到1增长，擅长数据分析与推广投放。",
+                    "expectPositionList": [
+                      {"positionName": "电商运营", "cityName": "上海", "lowSalary": 15, "highSalary": 25}
+                    ],
+                    "skillList": [{"skillName": "电商运营"}, {"skillName": "数据分析"}],
+                    "workExpList": [
+                      {
+                        "company": "某品牌电商公司",
+                        "positionName": "电商运营主管",
+                        "startDate": "2022.03",
+                        "endDate": "至今",
+                        "responsibility": "负责淘宝天猫与拼多多店铺日常运营、活动策划及直通车投流优化。",
+                        "workPerformance": "年度 GMV 提升 140%，投产比稳定在 4.2 以上。"
+                      }
+                    ],
+                    "eduExpList": [
+                      {"school": "某大学", "major": "应用统计学", "degreeName": "本科", "startDate": "2015", "endDate": "2019"}
+                    ],
+                    "attachmentList": [
+                      {"origName": "电商运营简历-2026.pdf"}
+                    ]
+                  }
+                }
+                """;
+        var parsed = BossPlatformResumeProvider.parseResumeJsonSnapshot(sampleJson);
+        assertNotNull(parsed);
+        assertEquals("Boss直聘在线简历", parsed.title());
+        assertTrue(parsed.markdown().contains("电商运营主管"));
+        assertTrue(parsed.markdown().contains("应用统计学"));
+        assertTrue(parsed.markdown().contains("GMV 提升 140%"));
+        assertEquals(List.of("电商运营简历-2026.pdf"), parsed.attachments());
+
+        // 不相关小接口应返回 null，绝不误入库
+        assertNull(BossPlatformResumeProvider.parseResumeJsonSnapshot("{\"code\":0,\"zpData\":{\"unread\":3}}"));
+        assertNull(BossPlatformResumeProvider.parseResumeJsonSnapshot("{\"code\":37,\"message\":\"need verify\"}"));
+    }
+
+    @Test
+    void syncPlatformOnlineResumeSanitizesAutoActivatesAndUpdatesIdempotently() throws Exception {
+        Env env = createEnv("platform_online_resume.db");
+        final String[] currentText = {
+                """
+                # Boss直聘在线简历
+                联系方式：13812345678，邮箱：test_seeker@example.com
+                ## 个人优势
+                6年电商运营与数据分析实战经验，精通淘宝天猫运营、拼多多运营、活动策划与私域运营。
+                ## 工作经历
+                ### 某电商公司 · 电商运营主管（2021.05 - 至今）
+                负责国内电商运营、直通车投放、数据分析与团队管理。
+                ## 教育经历
+                - 某高校 · 应用统计学 · 本科（2015 - 2019）
+                """
+        };
+        PlatformResumeProvider stubProvider = new PlatformResumeProvider() {
+            @Override
+            public boolean supportsResumeSync(String platform) {
+                return ScoringModels.PLATFORM_BOSS.equals(platform);
+            }
+
+            @Override
+            public PlatformResumeFetchResult fetchOnlineResume(String platform) {
+                return PlatformResumeFetchResult.success(
+                        platform, "ok", "Boss直聘在线简历", currentText[0], List.of("我的简历.pdf")
+                );
+            }
+        };
+        env.resumeService.setPlatformResumeProvidersForTesting(List.of(stubProvider));
+
+        assertEquals(List.of("boss"), env.resumeService.listResumeSyncSupportedPlatforms());
+
+        // 1. 首次同步：完成手机号/邮箱脱敏 + 自动激活为全局默认母版
+        var first = env.resumeService.syncPlatformOnlineResume("boss", false);
+        assertTrue(first.success());
+        assertFalse(first.reusedExisting());
+        assertNotNull(first.resume());
+        assertFalse(first.sanitizedText().contains("13812345678"), "手机号必须脱敏");
+        assertFalse(first.sanitizedText().contains("test_seeker@example.com"), "邮箱必须脱敏");
+        assertEquals(first.resume().getId(), env.resumeService.resolveGlobalDefaultMasterResumeId(false),
+                "首次同步在线简历时若无默认母版，应自动激活为全局默认母版");
+
+        // 2. 内容不变再次同步：幂等复用，不重复建档
+        var second = env.resumeService.syncPlatformOnlineResume("boss", false);
+        assertTrue(second.success());
+        assertTrue(second.reusedExisting());
+        assertEquals(first.resume().getId(), second.resume().getId());
+        assertEquals(1, env.resumeService.countMasterResumes());
+
+        // 3. 平台侧更新在线简历内容后再次同步：原地更新同一条档案，不产生冗余副本
+        currentText[0] = currentText[0] + "\n补充掌握短视频剪辑与直播运营。";
+        var third = env.resumeService.syncPlatformOnlineResume("boss", false);
+        assertTrue(third.success());
+        assertFalse(third.reusedExisting());
+        assertEquals(first.resume().getId(), third.resume().getId());
+        assertEquals(1, env.resumeService.countMasterResumes());
+        assertTrue(third.sanitizedText().contains("直播运营"));
+    }
+
+    @Test
+    void onboardingPreferencesPersistPresetAndNewTracksAutomaticallyInheritIt() {
+        Env env = createEnv("onboarding_preset_inherit.db");
+        var defaultTrack = env.trackService.ensureDefaultTrackExists();
+        var opsTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("电商运营")
+                .platforms(List.of("boss"))
+                .searchKeywords(List.of("电商运营"))
+                .build());
+
+        // 应用 15 秒偏好问卷：选择「冲刺高薪型」+ 底线 + 城市学历底薪
+        var res = env.trackService.applyOnboardingPreferences(ApplyOnboardingPreferencesRequest.builder()
+                .presetMode("HIGH_PAY")
+                .trackIds(List.of(opsTrack.getId()))
+                .homeCity("上海")
+                .preferredDistricts(List.of("浦东新区", "张江"))
+                .userDegree("本科")
+                .hardFloorSalaryK(18)
+                .hardVetoRules(HardVetoRules.builder()
+                        .vetoBlacklist(true)
+                        .vetoOutsource(true)
+                        .vetoSingleRest(true)
+                        .vetoHeadhunter(false)
+                        .vetoBelowFloorSalary(true)
+                        .build())
+                .filterDeadHr(true)
+                .build());
+
+        assertEquals("HIGH_PAY", res.getPresetMode());
+        assertEquals(2, res.getUpdatedTrackCount()); // 默认基线 + 选中的电商运营方向
+
+        PreferenceProfileDto opsProfile = env.trackService.getProfileForTrack(opsTrack.getId());
+        assertEquals("HIGH_PAY", opsProfile.getPresetMode());
+        assertEquals(10, opsProfile.getDimensionStars().get(ScoringModels.DIM_SALARY_FIT));
+        assertEquals("上海", opsProfile.getHomeCity());
+        assertEquals(List.of("浦东新区", "张江"), opsProfile.getPreferredDistricts());
+        assertEquals("本科", opsProfile.getUserDegree());
+        assertEquals(18, opsProfile.getHardFloorSalaryK());
+        assertTrue(opsProfile.getHardVetoRules().isVetoSingleRest());
+
+        // 之后平台再同步导入或新建一个新方向（inheritBaseline=true），必须自动继承 HIGH_PAY 而不再重置为 BALANCED
+        JobTrackDto laterImported = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("拼多多运营")
+                .platforms(List.of("boss"))
+                .searchKeywords(List.of("拼多多运营"))
+                .inheritBaseline(true)
+                .build());
+        PreferenceProfileDto laterProfile = env.trackService.getProfileForTrack(laterImported.getId());
+        assertEquals("HIGH_PAY", laterProfile.getPresetMode(), "新方向应自动继承已选定的求职倾向");
+        assertEquals(10, laterProfile.getDimensionStars().get(ScoringModels.DIM_SALARY_FIT));
+        assertEquals("本科", laterProfile.getUserDegree());
+        assertEquals(defaultTrack.getId(), env.trackService.resolveTrackIdOrDefault(null));
+    }
+
+    @Test
+    void smartFillFromResumePopulatesRelevantTrackAndHonestlySkipsCrossDomainTrack() throws Exception {
+        Env env = createEnv("smart_fill_resume.db");
+        env.trackService.ensureDefaultTrackExists();
+
+        PlatformResumeProvider stub = new PlatformResumeProvider() {
+            @Override
+            public boolean supportsResumeSync(String platform) {
+                return ScoringModels.PLATFORM_BOSS.equals(platform);
+            }
+
+            @Override
+            public PlatformResumeFetchResult fetchOnlineResume(String platform) {
+                return PlatformResumeFetchResult.success(
+                        platform,
+                        "ok",
+                        "电商运营母版",
+                        """
+                        # 电商运营母版
+                        本科，上海，6年国内电商运营、拼多多运营、私域运营与数据分析经验。
+                        核心技能：电商运营、私域运营、数据分析、活动运营、内容运营、Excel。
+                        """,
+                        List.of()
+                );
+            }
+        };
+        env.resumeService.setPlatformResumeProvidersForTesting(List.of(stub));
+        var synced = env.resumeService.syncPlatformOnlineResume("boss", false);
+        Long resumeId = synced.resume().getId();
+
+        JobTrackDto ecomTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("国内电商运营")
+                .platforms(List.of("boss"))
+                .searchKeywords(List.of("电商运营"))
+                .build());
+        JobTrackDto opsTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("运维工程师")
+                .platforms(List.of("boss"))
+                .searchKeywords(List.of("运维工程师"))
+                .build());
+
+        // 1. 0-Key 本地规则智能填充：国内电商运营命中填充，运维工程师诚实判定为跨方向跳过
+        var localRes = env.trackService.smartFillTracksFromResume(SmartFillTracksFromResumeRequest.builder()
+                .resumeId(resumeId)
+                .trackIds(List.of(ecomTrack.getId(), opsTrack.getId()))
+                .useAi(false)
+                .build());
+
+        assertEquals("LOCAL_MATCHED", localRes.getMode());
+        assertEquals(1, localRes.getFilledCount());
+        assertEquals(1, localRes.getSkippedCrossDomainCount());
+
+        PreferenceProfileDto ecomProf = env.trackService.getProfileForTrack(ecomTrack.getId());
+        assertFalse(ecomProf.getCoreSkills().isEmpty(), "高度相关的电商运营方向应填入核心技能");
+        assertEquals(resumeId, env.trackService.getTrackDto(ecomTrack.getId()).getResumeId());
+
+        PreferenceProfileDto opsProf = env.trackService.getProfileForTrack(opsTrack.getId());
+        assertTrue(opsProf.getCoreSkills().isEmpty(), "跨方向运维工程师绝不应误填电商技能");
+        assertNull(env.trackService.getTrackDto(opsTrack.getId()).getResumeId(), "跨方向不应误绑定电商简历");
+
+        // 2. AI 模式验证（桩返回定向 JSON）：验证零编造解析与状态回写
+        env.trackService.setLlmCallerForTesting((sys, user, expectJson, timeout) -> new AiService.AiChatResult(
+                String.format("""
+                        {"tracks":[
+                          {"trackId":%d,"relevance":"HIGH","coreSkills":["电商运营","数据分析"],"bonusSkills":["私域运营"],"targetLevels":["SENIOR"],"reason":"6年电商实战完全契合"},
+                          {"trackId":%d,"relevance":"LOW","coreSkills":["伪造K8s"],"bonusSkills":[],"targetLevels":[],"reason":"简历为电商背景，跨度较大"}
+                        ]}
+                        """, ecomTrack.getId(), opsTrack.getId()),
+                "mock-model",
+                "chat/completions",
+                100,
+                50,
+                150,
+                200L
+        ));
+        var aiRes = env.trackService.smartFillTracksFromResume(SmartFillTracksFromResumeRequest.builder()
+                .resumeId(resumeId)
+                .trackIds(List.of(ecomTrack.getId(), opsTrack.getId()))
+                .useAi(true)
+                .overwriteExisting(true)
+                .build());
+        assertEquals("AI_MATCHED", aiRes.getMode());
+        assertEquals("mock-model", aiRes.getModelUsed());
+        assertEquals(1, aiRes.getFilledCount());
+        assertEquals(1, aiRes.getSkippedCrossDomainCount());
+        assertEquals(List.of("电商运营", "数据分析"), env.trackService.getProfileForTrack(ecomTrack.getId()).getCoreSkills());
+        // 即使模型在 LOW 相关性下带出了技能词，服务端硬规则也强制清空，守住零编造底线
+        assertTrue(env.trackService.getProfileForTrack(opsTrack.getId()).getCoreSkills().isEmpty());
+    }
+
+    @Test
+    void onlineResumeSyncMarksRelatedTrackAiDeepReportsStaleAndExposesPlatformSource() throws Exception {
+        Env env = createEnv("online_resume_stale_reports.db");
+        env.trackService.ensureDefaultTrackExists();
+
+        final String[] content = {
+                """
+                # Boss直聘在线简历
+                ## 个人优势
+                5年电商运营经验，熟悉淘宝与拼多多店铺日常运营。
+                """
+        };
+        PlatformResumeProvider stub = new PlatformResumeProvider() {
+            @Override
+            public boolean supportsResumeSync(String platform) {
+                return ScoringModels.PLATFORM_BOSS.equals(platform);
+            }
+
+            @Override
+            public PlatformResumeFetchResult fetchOnlineResume(String platform) {
+                return PlatformResumeFetchResult.success(platform, "ok", "Boss直聘在线简历", content[0], List.of());
+            }
+        };
+        env.resumeService.setPlatformResumeProvidersForTesting(List.of(stub));
+
+        var firstSync = env.resumeService.syncPlatformOnlineResume("boss", false);
+        assertTrue(firstSync.success());
+        assertEquals("boss", firstSync.resume().getPlatformSyncSource());
+        assertEquals(0, firstSync.staleAiReportsMarked());
+
+        // 克隆在线简历产生的副本应视为本地母版（platformSyncSource == null），避免后续同步误覆盖副本
+        var cloned = env.resumeService.duplicateResume(firstSync.resume().getId(), "在线简历自改版");
+        assertNull(cloned.resume().getPlatformSyncSource());
+
+        var localMaster = env.resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()
+                .title("本地专属简历")
+                .structuredMarkdown("# 本地专属简历\n专注后端架构设计。")
+                .build());
+        assertNull(localMaster.resume().getPlatformSyncSource());
+
+        JobTrackDto boundTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("电商运营方向")
+                .platforms(List.of("boss"))
+                .searchKeywords(List.of("电商运营"))
+                .resumeId(firstSync.resume().getId())
+                .build());
+        JobTrackDto unrelatedTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("后端开发方向")
+                .platforms(List.of("boss"))
+                .searchKeywords(List.of("Java"))
+                .resumeId(localMaster.resume().getId())
+                .build());
+
+        JobEvaluationEntity boundEval = new JobEvaluationEntity();
+        boundEval.setPlatform("boss");
+        boundEval.setSourceRowId(1001L);
+        boundEval.setJobKey("boss:1001");
+        boundEval.setTrackId(boundTrack.getId());
+        boundEval.setEvalStage(ScoringModels.STAGE_AI_DEEP);
+        boundEval.setStaleFlag(0);
+        env.evaluationMapper.insert(boundEval);
+
+        JobEvaluationEntity unrelatedEval = new JobEvaluationEntity();
+        unrelatedEval.setPlatform("boss");
+        unrelatedEval.setSourceRowId(1002L);
+        unrelatedEval.setJobKey("boss:1002");
+        unrelatedEval.setTrackId(unrelatedTrack.getId());
+        unrelatedEval.setEvalStage(ScoringModels.STAGE_AI_DEEP);
+        unrelatedEval.setStaleFlag(0);
+        env.evaluationMapper.insert(unrelatedEval);
+
+        // 平台侧更新在线简历内容并再次同步 -> 仅关联方向旧 AI 报告应被标为 stale_flag = 1
+        content[0] = content[0] + "\n新增抖音小店从0到1起盘经验，单月GMV突破180万。";
+        var updatedSync = env.resumeService.syncPlatformOnlineResume("boss", false);
+        assertTrue(updatedSync.success());
+        assertFalse(updatedSync.reusedExisting());
+        assertEquals(1, updatedSync.staleAiReportsMarked());
+        assertTrue(updatedSync.message().contains("待刷新"));
+
+        assertEquals(1, env.evaluationMapper.selectById(boundEval.getId()).getStaleFlag(),
+                "绑定了该在线简历的方向旧 AI 报告必须标为过期待刷新");
+        assertEquals(0, env.evaluationMapper.selectById(unrelatedEval.getId()).getStaleFlag(),
+                "绑定了其他本地简历的方向不应被误标过期");
+    }
+
+    @Test
+    void compareOnlineResumeWithMasterDetectsMissingSkillsMetricsMismatchesAndSupportsAiEnhancement() throws Exception {
+        Env env = createEnv("online_resume_compare.db");
+
+        PlatformResumeProvider stub = new PlatformResumeProvider() {
+            @Override
+            public boolean supportsResumeSync(String platform) {
+                return ScoringModels.PLATFORM_BOSS.equals(platform);
+            }
+
+            @Override
+            public PlatformResumeFetchResult fetchOnlineResume(String platform) {
+                return PlatformResumeFetchResult.success(
+                        platform,
+                        "ok",
+                        "Boss直聘在线简历",
+                        """
+                        # Boss直聘在线简历
+                        ## 个人优势
+                        4年电商运营经验，上海，期望薪资 10-15K，主要做淘宝店铺日常维护。
+                        ## 工作经历
+                        ### 某电商公司 · 运营专员
+                        负责商品上架与日常客服配合。
+                        """,
+                        List.of()
+                );
+            }
+        };
+        env.resumeService.setPlatformResumeProvidersForTesting(List.of(stub));
+        var online = env.resumeService.syncPlatformOnlineResume("boss", false);
+
+        var local = env.resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()
+                .title("最新本地母版简历")
+                .structuredMarkdown("""
+                        # 最新本地母版简历
+                        本科，上海，6年国内电商运营经验，期望薪资 18-25K。
+                        ## 核心技能
+                        电商运营、数据分析、直通车投放、私域运营、拼多多运营
+                        ## 项目成果
+                        - 主导旗舰店大促活动策划，实现年度 GMV 提升 140%，投产比稳定 4.2 倍。
+                        """)
+                .draft(ResumeModels.ParsedResumeDraftDto.builder()
+                        .userDegree("本科")
+                        .yearsOfExperience(6)
+                        .homeCity("上海")
+                        .expectedSalaryMinK(18)
+                        .expectedSalaryMaxK(25)
+                        .coreSkills(List.of("电商运营", "数据分析", "直通车投放", "私域运营"))
+                        .bonusSkills(List.of("直播运营"))
+                        .projects(List.of(ResumeModels.ParsedResumeProjectDto.builder()
+                                .name("旗舰店增长重构")
+                                .highlights(List.of("主导旗舰店大促活动策划，实现年度 GMV 提升 140%，投产比稳定 4.2 倍"))
+                                .build()))
+                        .build())
+                .build());
+
+        // 1. 0-Key 本地确定性差异比对
+        var localDiff = env.resumeService.compareOnlineResumeWithMaster(ResumeModels.OnlineResumeCompareRequest.builder()
+                .onlineResumeId(online.resume().getId())
+                .localMasterResumeId(local.resume().getId())
+                .useAi(false)
+                .build());
+
+        assertEquals("LOCAL_DIFF", localDiff.getMode());
+        assertTrue(localDiff.getConsistencyScore() < 100, "存在明显缺失时一致性分应低于 100");
+        assertTrue(localDiff.getMissingCoreSkills().contains("直通车投放"));
+        assertTrue(localDiff.getMissingCoreSkills().contains("数据分析"));
+        assertFalse(localDiff.getMissingQuantifiedHighlights().isEmpty(), "应检出在线简历缺失的量化成果");
+        assertFalse(localDiff.getProfileMismatches().isEmpty(), "应检出工作年限或薪资区间差异");
+        assertFalse(localDiff.getChecklist().isEmpty());
+
+        // 2. AI 增强体检模式（桩返回零编造清单）
+        env.resumeService.setLlmCallerForTesting((sys, user, expectJson, timeout) -> new AiService.AiChatResult(
+                """
+                {"executiveSummary":"Boss在线简历遗漏了140% GMV增长与直通车投放能力，建议优先补齐。",
+                 "checklist":[
+                   {"section":"个人优势","severity":"HIGH","gap":"缺少核心投流技能与年度GMV量化成果","suggestedCopy":"6年电商运营实战，精通数据分析与直通车投放，主导大促实现年度GMV提升140%。"}
+                 ]}
+                """,
+                "mock-compare-model",
+                "chat/completions",
+                120, 60, 180, 150L
+        ));
+        var aiDiff = env.resumeService.compareOnlineResumeWithMaster(ResumeModels.OnlineResumeCompareRequest.builder()
+                .onlineResumeId(online.resume().getId())
+                .localMasterResumeId(local.resume().getId())
+                .useAi(true)
+                .build());
+        assertEquals("AI_ENHANCED", aiDiff.getMode());
+        assertEquals("mock-compare-model", aiDiff.getModelUsed());
+        assertTrue(aiDiff.getExecutiveSummary().contains("140%"));
+        assertEquals(1, aiDiff.getChecklist().size());
+        assertEquals("HIGH", aiDiff.getChecklist().get(0).getSeverity());
+    }
+
+    @Test
+    void optimizeOnlineAdvantageDiagnosesGoldenZoneAndGeneratesZeroFabricationVersions() throws Exception {
+        Env env = createEnv("online_resume_advantage.db");
+        env.trackService.ensureDefaultTrackExists();
+
+        var track = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("电商运营主管")
+                .platforms(List.of("boss"))
+                .searchKeywords(List.of("电商运营", "直通车"))
+                .build());
+
+        var resume = env.resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()
+                .title("测试母版简历")
+                .structuredMarkdown("""
+                        # 测试母版简历
+                        ## 个人优势
+                        吃苦耐劳，学习能力强，性格开朗。
+                        ## 工作经历
+                        6年电商运营主管经验，主导天猫与拼多多店铺增长，年度 GMV 提升 140%。
+                        """)
+                .draft(ResumeModels.ParsedResumeDraftDto.builder()
+                        .userDegree("本科")
+                        .yearsOfExperience(6)
+                        .coreSkills(List.of("电商运营", "直通车投放", "数据分析"))
+                        .projects(List.of(ResumeModels.ParsedResumeProjectDto.builder()
+                                .name("天猫旗舰店增长")
+                                .highlights(List.of("主导大促活动使年度 GMV 提升 140%"))
+                                .build()))
+                        .build())
+                .build());
+
+        // 1. 0-Key 模式：4 项诊断 + 本地精炼版
+        var localRes = env.resumeService.optimizeOnlineAdvantage(
+                resume.resume().getId(),
+                ResumeModels.OptimizeAdvantageRequest.builder().trackId(track.getId()).useAi(false).build()
+        );
+        assertEquals("LOCAL_RULE", localRes.getMode());
+        assertEquals("电商运营主管", localRes.getTargetTrackName());
+        assertTrue(localRes.getDiagnosticChecks().stream().anyMatch(s -> s.contains("偏短")));
+        assertTrue(localRes.getDiagnosticChecks().stream().anyMatch(s -> s.contains("量化成果")));
+        assertTrue(localRes.getDiagnosticChecks().stream().anyMatch(s -> s.contains("空泛")));
+        assertEquals(1, localRes.getVersions().size());
+        assertEquals(localRes.getVersions().get(0).getText().length(), localRes.getVersions().get(0).getCharCount());
+        assertTrue(localRes.getVersions().get(0).getText().contains("140%"));
+
+        // 2. AI 双版本模式
+        env.resumeService.setLlmCallerForTesting((sys, user, expectJson, timeout) -> new AiService.AiChatResult(
+                """
+                {"versions":[
+                  {"label":"稳健实战版","styleTag":"全链路 · 靠谱落地","text":"本科，6年电商运营主管一线实战，精通直通车投放与数据分析，独立操盘天猫与拼多多店铺全链路增长，主导大促实现年度GMV提升140%。","highlights":["年限+方向首句前置","140%真实指标"]},
+                  {"label":"结果量化版","styleTag":"数据前置 · 高回复率","text":"6年电商运营主管，曾主导天猫旗舰店大促实现年度GMV提升140%；擅长直通车精细化投放与数据分析复盘，具备成熟店铺从0到1落地能力。","highlights":["结果先行抓HR眼球"]}
+                ]}
+                """,
+                "mock-adv-model",
+                "chat/completions",
+                140, 90, 230, 180L
+        ));
+        var aiRes = env.resumeService.optimizeOnlineAdvantage(
+                resume.resume().getId(),
+                ResumeModels.OptimizeAdvantageRequest.builder().trackId(track.getId()).useAi(true).build()
+        );
+        assertEquals("AI_POLISHED", aiRes.getMode());
+        assertEquals("mock-adv-model", aiRes.getModelUsed());
+        assertEquals(2, aiRes.getVersions().size());
+        assertEquals("稳健实战版", aiRes.getVersions().get(0).getLabel());
+        assertEquals("结果量化版", aiRes.getVersions().get(1).getLabel());
+        assertEquals(aiRes.getVersions().get(0).getText().length(), aiRes.getVersions().get(0).getCharCount());
+    }
+}

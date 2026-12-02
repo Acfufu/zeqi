@@ -6,13 +6,18 @@ import com.zeqi.application.entity.BossJobDataEntity;
 import com.zeqi.application.entity.Job51Entity;
 import com.zeqi.application.entity.LiepinEntity;
 import com.zeqi.application.entity.ZhilianJobDataEntity;
+import com.zeqi.application.scoring.dto.M3DecisionModels.BatchDismissCommRequest;
+import com.zeqi.application.scoring.dto.M3DecisionModels.CommAutoSyncConfigDto;
+import com.zeqi.application.scoring.dto.M3DecisionModels.OffersBadgeSummaryDto;
 import com.zeqi.application.scoring.dto.M3DecisionModels.PlatformCommSnapshotDto;
 import com.zeqi.application.scoring.dto.M3DecisionModels.PlatformCommSyncResultDto;
 import com.zeqi.application.scoring.dto.M3DecisionModels.PlatformCommSyncStateDto;
 import com.zeqi.application.scoring.dto.Phase3Models.ApplicationTrackerDto;
 import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.entity.JobTrackEntity;
 import com.zeqi.application.scoring.entity.PlatformCommSnapshotEntity;
 import com.zeqi.application.scoring.entity.PlatformCommSyncStateEntity;
+import com.zeqi.application.scoring.mapper.JobTrackMapper;
 import com.zeqi.application.scoring.mapper.PlatformCommSnapshotMapper;
 import com.zeqi.application.scoring.mapper.PlatformCommSyncStateMapper;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
@@ -20,6 +25,7 @@ import com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommBatch
 import com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommItem;
 import com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedJobDetail;
 import com.zeqi.application.service.BossService;
+import com.zeqi.application.service.ConfigService;
 import com.zeqi.application.service.Job51Service;
 import com.zeqi.application.service.LiepinService;
 import com.zeqi.application.service.ZhilianService;
@@ -35,6 +41,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
 /**
  * T-16：跨平台只读沟通与投递进展同步服务。
@@ -76,6 +83,19 @@ public class PlatformCommSyncService {
     private static final long FAILED_ATTEMPT_COOLDOWN_SECONDS = 30L;
     private static final DateTimeFormatter TS_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
 
+    public static final String CFG_AUTO_SYNC_AFTER_SCAN = "OFFERS_AUTO_SYNC_AFTER_SCAN";
+    public static final String CFG_AUTO_SYNC_ON_PAGE_OPEN = "OFFERS_AUTO_SYNC_ON_PAGE_OPEN";
+    public static final String CFG_AUTO_SYNC_PERIODIC = "OFFERS_AUTO_SYNC_PERIODIC";
+    public static final String CFG_AUTO_SYNC_INTERVAL_MIN = "OFFERS_AUTO_SYNC_INTERVAL_MIN";
+    public static final String CFG_AUTO_SYNC_ACTIVE_HOURS = "OFFERS_AUTO_SYNC_ACTIVE_HOURS";
+
+    private static final Pattern SPAM_OUTREACH_PATTERN = Pattern.compile(
+            "不露脸|语音主播|男主播|女主播|聊天员|陪玩|兼职日结|日结兼职|刷单|零基础可培训|包吃住.{0,6}培训|招生老师|保险代理|电销|电话销售|贷款专员|催收|网约车司机|带车加盟"
+    );
+    private static final Pattern GENERIC_COLD_GREETING_PATTERN = Pattern.compile(
+            "在考虑新的?工作机会吗|近期在看新的?工作机会|最近在看机会吗|考虑换工作吗|考虑看机会吗|了解一下吗|方便发份?简历吗|有兴趣聊聊吗"
+    );
+
     private final PlatformCommSnapshotMapper snapshotMapper;
     private final PlatformCommSyncStateMapper syncStateMapper;
     private final ApplicationTrackerService trackerService;
@@ -108,10 +128,19 @@ public class PlatformCommSyncService {
     @Autowired(required = false)
     private BossRecommendationService bossRecommendationService;
 
+    @Autowired(required = false)
+    private ConfigService configService;
+
+    @Autowired(required = false)
+    private JobTrackMapper jobTrackMapper;
+
     private final AtomicBoolean syncRunning = new AtomicBoolean(false);
     private final AtomicBoolean detailFetchRunning = new AtomicBoolean(false);
     private final Map<String, LocalDateTime> lastFailedAttempt = new ConcurrentHashMap<>();
     private volatile long cooldownSeconds = DEFAULT_COOLDOWN_SECONDS;
+    private volatile LocalDateTime lastAutoSyncAt;
+    private volatile String lastAutoSyncMessage;
+    private volatile CommAutoSyncConfigDto inMemoryAutoConfigFallback = CommAutoSyncConfigDto.builder().build();
 
     @Autowired
     public PlatformCommSyncService(
@@ -140,6 +169,200 @@ public class PlatformCommSyncService {
 
     public boolean isSyncRunning() {
         return syncRunning.get();
+    }
+
+    /**
+     * 读取自动拉取配置（持久化于 config 表；无 ConfigService 时回退内存配置供单测使用）。
+     */
+    public CommAutoSyncConfigDto loadAutoSyncConfig() {
+        if (configService == null) {
+            CommAutoSyncConfigDto c = inMemoryAutoConfigFallback;
+            return CommAutoSyncConfigDto.builder()
+                    .syncAfterScan(c.isSyncAfterScan())
+                    .syncOnPageOpen(c.isSyncOnPageOpen())
+                    .periodicEnabled(c.isPeriodicEnabled())
+                    .intervalMinutes(clampIntervalMinutes(c.getIntervalMinutes()))
+                    .activeHours(firstNonBlank(c.getActiveHours(), "08:00-23:00"))
+                    .lastAutoSyncAt(lastAutoSyncAt != null ? lastAutoSyncAt.format(TS_FMT) : null)
+                    .lastAutoSyncMessage(lastAutoSyncMessage)
+                    .build();
+        }
+        boolean afterScan = parseBoolConfig(configService.getConfigValue(CFG_AUTO_SYNC_AFTER_SCAN), true);
+        boolean onOpen = parseBoolConfig(configService.getConfigValue(CFG_AUTO_SYNC_ON_PAGE_OPEN), true);
+        boolean periodic = parseBoolConfig(configService.getConfigValue(CFG_AUTO_SYNC_PERIODIC), false);
+        int intervalMin = clampIntervalMinutes(parseIntConfig(configService.getConfigValue(CFG_AUTO_SYNC_INTERVAL_MIN), 30));
+        String activeHours = firstNonBlank(configService.getConfigValue(CFG_AUTO_SYNC_ACTIVE_HOURS), "08:00-23:00");
+        return CommAutoSyncConfigDto.builder()
+                .syncAfterScan(afterScan)
+                .syncOnPageOpen(onOpen)
+                .periodicEnabled(periodic)
+                .intervalMinutes(intervalMin)
+                .activeHours(activeHours)
+                .lastAutoSyncAt(lastAutoSyncAt != null ? lastAutoSyncAt.format(TS_FMT) : null)
+                .lastAutoSyncMessage(lastAutoSyncMessage)
+                .build();
+    }
+
+    /**
+     * 保存自动拉取配置（区间强制约束在 15~240 分钟，守住防风控底线）。
+     */
+    public CommAutoSyncConfigDto saveAutoSyncConfig(CommAutoSyncConfigDto req) {
+        CommAutoSyncConfigDto current = loadAutoSyncConfig();
+        boolean afterScan = req != null ? req.isSyncAfterScan() : current.isSyncAfterScan();
+        boolean onOpen = req != null ? req.isSyncOnPageOpen() : current.isSyncOnPageOpen();
+        boolean periodic = req != null ? req.isPeriodicEnabled() : current.isPeriodicEnabled();
+        int intervalMin = clampIntervalMinutes(req != null && req.getIntervalMinutes() > 0
+                ? req.getIntervalMinutes() : current.getIntervalMinutes());
+        String candidateHours = firstNonBlank(req != null ? req.getActiveHours() : null, current.getActiveHours(), "08:00-23:00");
+        String activeHours = normalizeActiveHours(candidateHours);
+
+        if (configService != null) {
+            configService.updateConfig(CFG_AUTO_SYNC_AFTER_SCAN, String.valueOf(afterScan));
+            configService.updateConfig(CFG_AUTO_SYNC_ON_PAGE_OPEN, String.valueOf(onOpen));
+            configService.updateConfig(CFG_AUTO_SYNC_PERIODIC, String.valueOf(periodic));
+            configService.updateConfig(CFG_AUTO_SYNC_INTERVAL_MIN, String.valueOf(intervalMin));
+            configService.updateConfig(CFG_AUTO_SYNC_ACTIVE_HOURS, activeHours);
+        } else {
+            inMemoryAutoConfigFallback = CommAutoSyncConfigDto.builder()
+                    .syncAfterScan(afterScan)
+                    .syncOnPageOpen(onOpen)
+                    .periodicEnabled(periodic)
+                    .intervalMinutes(intervalMin)
+                    .activeHours(activeHours)
+                    .build();
+        }
+        return loadAutoSyncConfig();
+    }
+
+    /**
+     * 筛选当前满足「后台静默自动拉取」条件的平台：
+     * 1. 仅限当前已在线热态平台（commFetcher.isPlatformLoggedIn == true），绝不强行唤醒待命休眠平台；
+     * 2. 跳过 RISK_PAUSED 或处于失败短冷却的平台；
+     * 3. 距上次成功同步须超过 minIntervalMinutes 分钟。
+     */
+    public List<String> findEligibleAutoSyncPlatforms(List<String> candidates, int minIntervalMinutes) {
+        if (commFetcher == null || syncStateMapper == null) return List.of();
+        List<String> targets = resolveTargetPlatforms(candidates);
+        LocalDateTime now = LocalDateTime.now();
+        long minSeconds = Math.max(cooldownSeconds, Math.max(5, minIntervalMinutes) * 60L);
+        List<String> eligible = new ArrayList<>();
+        for (String platform : targets) {
+            if (!commFetcher.isPlatformLoggedIn(platform)) continue;
+            PlatformCommSyncStateEntity prev = syncStateMapper.selectById(platform);
+            if (prev != null && PlatformCommFetcher.STATUS_RISK_PAUSED.equals(prev.getLastStatus())) continue;
+            if (computeCooldownRemainingSeconds(prev, now) > 0) continue;
+            if (prev != null && PlatformCommFetcher.STATUS_SUCCESS.equals(prev.getLastStatus())
+                    && prev.getLastSyncedAt() != null) {
+                long elapsed = Math.max(0L, Duration.between(prev.getLastSyncedAt(), now).getSeconds());
+                if (elapsed < minSeconds) continue;
+            }
+            eligible.add(platform);
+        }
+        return eligible;
+    }
+
+    /**
+     * 静默后台自动只读拉取（顺风车 / 低频定时 / 进页补拉共用）：
+     * - 仅同步已在线平台，绝不唤醒休眠浏览器；
+     * - 正在同步时直接静默让路返回 null；
+     * - 正常完成后更新 lastAutoSyncAt / lastAutoSyncMessage。
+     */
+    public PlatformCommSyncResultDto syncPlatformsQuietAuto(List<String> requestedPlatforms, int minIntervalMinutes, String triggerLabel) {
+        if (snapshotMapper == null || syncStateMapper == null || commFetcher == null) return null;
+        List<String> eligible = findEligibleAutoSyncPlatforms(requestedPlatforms, minIntervalMinutes);
+        if (eligible.isEmpty()) return null;
+        if (!syncRunning.compareAndSet(false, true)) return null;
+        try {
+            int syncedCount = 0;
+            int totalFetched = 0;
+            int totalAutoAdvanced = 0;
+            int totalNewPending = 0;
+            List<String> notes = new ArrayList<>();
+
+            for (String platform : eligible) {
+                if (!commFetcher.isPlatformLoggedIn(platform)) continue;
+                LocalDateTime now = LocalDateTime.now();
+                PlatformCommSyncStateEntity prevState = syncStateMapper.selectById(platform);
+                FetchedCommBatch batch;
+                try {
+                    batch = commFetcher.fetchPlatformComm(platform);
+                } catch (Exception ex) {
+                    log.debug("自动只读同步 {} 进展异常（静默跳过）: {}", platform, ex.getMessage());
+                    lastFailedAttempt.put(platform, LocalDateTime.now());
+                    continue;
+                }
+                if (batch == null) continue;
+                if (!PlatformCommFetcher.STATUS_SUCCESS.equals(batch.status())) {
+                    LocalDateTime completedAt = LocalDateTime.now();
+                    if (!PlatformCommFetcher.STATUS_NOT_LOGGED_IN.equals(batch.status())) {
+                        lastFailedAttempt.put(platform, completedAt);
+                    }
+                    int keptFetched = prevState != null && prevState.getFetchedCount() != null ? prevState.getFetchedCount() : 0;
+                    int keptUnread = prevState != null && prevState.getUnreadTotal() != null ? prevState.getUnreadTotal() : 0;
+                    saveSyncState(platform, prevState, batch.status(), batch.message(),
+                            keptFetched, keptUnread, 0, countPendingByPlatform(platform), completedAt, false);
+                    continue;
+                }
+
+                IngestStats stats = ingestPlatformBatch(platform, batch, now);
+                lastFailedAttempt.remove(platform);
+                syncedCount++;
+                totalFetched += stats.fetchedCount();
+                totalAutoAdvanced += stats.autoAdvancedCount();
+                totalNewPending += stats.newPendingCount();
+
+                String msg = buildPlatformSuccessMessage(stats);
+                saveSyncState(platform, prevState, PlatformCommFetcher.STATUS_SUCCESS, msg,
+                        stats.fetchedCount(), stats.unreadTotal(), stats.autoAdvancedCount(),
+                        countPendingByPlatform(platform), LocalDateTime.now(), true);
+                notes.add(ScoringModels.platformLabel(platform) + "：" + msg);
+            }
+
+            if (syncedCount > 0) {
+                lastAutoSyncAt = LocalDateTime.now();
+                String summary = buildOverallSummary(syncedCount, totalFetched, totalAutoAdvanced, totalNewPending, notes);
+                lastAutoSyncMessage = (triggerLabel != null && !triggerLabel.isBlank() ? "[" + triggerLabel + "] " : "") + summary;
+                List<PlatformCommSyncStateDto> states = loadSyncStates();
+                int unreadTotal = states.stream().mapToInt(PlatformCommSyncStateDto::getUnreadTotal).sum();
+                return PlatformCommSyncResultDto.builder()
+                        .syncedPlatformsCount(syncedCount)
+                        .totalFetchedCount(totalFetched)
+                        .totalAutoAdvancedCount(totalAutoAdvanced)
+                        .totalNewPendingCount(totalNewPending)
+                        .totalUnreadCount(unreadTotal)
+                        .summaryMessage(summary)
+                        .platformStates(states)
+                        .build();
+            }
+            return null;
+        } finally {
+            syncRunning.set(false);
+        }
+    }
+
+    private static int clampIntervalMinutes(int raw) {
+        if (raw <= 0) return 30;
+        return Math.max(15, Math.min(240, raw));
+    }
+
+    private static String normalizeActiveHours(String raw) {
+        if (isBlank(raw)) return "08:00-23:00";
+        String clean = raw.trim().replace('：', ':').replace('～', '-').replace('~', '-');
+        return clean.matches("^([01]?\\d|2[0-3]):[0-5]\\d-([01]?\\d|2[0-3]):[0-5]\\d$") ? clean : "08:00-23:00";
+    }
+
+    private static boolean parseBoolConfig(String raw, boolean defaultVal) {
+        if (raw == null || raw.isBlank()) return defaultVal;
+        return "true".equalsIgnoreCase(raw.trim()) || "1".equals(raw.trim());
+    }
+
+    private static int parseIntConfig(String raw, int defaultVal) {
+        if (raw == null || raw.isBlank()) return defaultVal;
+        try {
+            return Integer.parseInt(raw.trim());
+        } catch (NumberFormatException ignored) {
+            return defaultVal;
+        }
     }
 
     public static final class SyncInProgressException extends IllegalStateException {
@@ -740,7 +963,163 @@ public class PlatformCommSyncService {
     ) {}
 
     /**
-     * 面向「平台动态」独立视图的全量动态查询（支持按平台与认领分类筛选，并实时核对活跃跟进状态）。
+     * 批量忽略待认领动态（支持勾选 IDs / 一键忽略疑似群发 / 忽略超 N 天久远动态 / 清空当前平台待认领）。
+     */
+    public int batchDismissSnapshots(BatchDismissCommRequest req) {
+        if (snapshotMapper == null || req == null) return 0;
+        String mode = isBlank(req.getMode()) ? "IDS" : req.getMode().trim().toUpperCase(Locale.ROOT);
+        String platformFilter = null;
+        if (!isBlank(req.getPlatform()) && !"ALL".equalsIgnoreCase(req.getPlatform().trim())) {
+            String norm = ScoringModels.normalizePlatform(req.getPlatform());
+            if (ALL_PLATFORMS.contains(norm)) platformFilter = norm;
+        }
+        LocalDateTime now = LocalDateTime.now();
+
+        List<Long> targetIds = new ArrayList<>();
+        if ("IDS".equals(mode)) {
+            if (req.getIds() != null) {
+                for (Long id : req.getIds()) {
+                    if (id != null && id > 0) targetIds.add(id);
+                }
+            }
+        } else {
+            QueryWrapper<PlatformCommSnapshotEntity> qw = new QueryWrapper<PlatformCommSnapshotEntity>()
+                    .eq("claim_status", CLAIM_PENDING);
+            if (platformFilter != null) {
+                qw.eq("platform", platformFilter);
+            }
+            List<PlatformCommSnapshotEntity> pendingRows = snapshotMapper.selectList(qw);
+            TriageContext triage = "SUSPECTED_NOISE".equals(mode) ? loadTriageContext() : null;
+            int staleDays = req.getOlderThanDays() != null && req.getOlderThanDays() > 0 ? req.getOlderThanDays() : 14;
+            LocalDateTime staleCutoff = now.minusDays(staleDays);
+
+            for (PlatformCommSnapshotEntity row : pendingRows) {
+                if (row == null || row.getId() == null) continue;
+                if ("ALL_PENDING".equals(mode)) {
+                    targetIds.add(row.getId());
+                } else if ("SUSPECTED_NOISE".equals(mode)) {
+                    PlatformCommSnapshotDto dto = toDto(row);
+                    annotateTriage(dto, row, triage, now);
+                    if (dto.isSuspectedNoise()) {
+                        targetIds.add(row.getId());
+                    }
+                } else if ("STALE_PENDING".equals(mode)) {
+                    LocalDateTime act = row.getLastActivityAt() != null ? row.getLastActivityAt() : row.getLastSyncedAt();
+                    int unread = row.getUnreadCount() != null ? row.getUnreadCount() : 0;
+                    boolean isInterview = COMM_INTERVIEW_INVITED.equals(row.getCommStatus());
+                    if (!isInterview && unread == 0 && act != null && act.isBefore(staleCutoff)) {
+                        targetIds.add(row.getId());
+                    }
+                }
+            }
+        }
+
+        if (targetIds.isEmpty()) return 0;
+        List<Long> distinctIds = new ArrayList<>(new LinkedHashSet<>(targetIds));
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::primeSnapshotWriteLock,
+                () -> snapshotMapper.update(null, new UpdateWrapper<PlatformCommSnapshotEntity>()
+                        .in("id", distinctIds)
+                        .ne("claim_status", CLAIM_DISMISSED)
+                        .set("claim_status", CLAIM_DISMISSED)
+                        .set("updated_at", now))
+        );
+    }
+
+    /**
+     * 侧边栏「面试与 Offer」双色分级气泡汇总（纯本地 SQLite 聚合，0 浏览器开销）：
+     * - urgent（朱砂/玫瑰红）：存在未读 HR 动态、面试邀请或未来 72 小时内已排期面试；
+     * - normal（天青/琥珀柔色）：无高优未读，但存在待认领动态；
+     * - none：全部已清空。
+     */
+    public OffersBadgeSummaryDto getBadgeSummary() {
+        int unreadThreads = 0;
+        int unreadMessages = 0;
+        int interviewInvites = 0;
+        int urgentSnapshots = 0;
+        int pendingCount = 0;
+        int suspectedNoiseCount = 0;
+
+        if (snapshotMapper != null) {
+            LocalDateTime now = LocalDateTime.now();
+            TriageContext triage = loadTriageContext();
+            Set<String> activeTrackerKeys = trackerService != null
+                    ? trackerService.listActiveCompositeKeys() : Collections.emptySet();
+            List<PlatformCommSnapshotEntity> rows = snapshotMapper.selectList(
+                    new QueryWrapper<PlatformCommSnapshotEntity>()
+                            .ne("claim_status", CLAIM_DISMISSED)
+            );
+            for (PlatformCommSnapshotEntity row : rows) {
+                if (row == null) continue;
+                String p = ScoringModels.normalizePlatform(row.getPlatform());
+                PlatformCommSnapshotDto dto = toDto(row);
+                boolean linked = CLAIM_AUTO_LINKED.equals(dto.getClaimStatus()) || CLAIM_CLAIMED.equals(dto.getClaimStatus());
+                if (linked && trackerService != null) {
+                    String ck = !isBlank(dto.getMatchedJobKey()) ? (p + ":" + dto.getMatchedJobKey().trim()) : null;
+                    if (ck == null || !activeTrackerKeys.contains(ck)) {
+                        continue; // 已手动移出跟进，不再计入活跃提醒
+                    }
+                }
+                annotateTriage(dto, row, triage, now);
+
+                boolean isPending = CLAIM_PENDING.equals(dto.getClaimStatus());
+                if (isPending) {
+                    pendingCount++;
+                    if (dto.isSuspectedNoise()) suspectedNoiseCount++;
+                }
+
+                boolean hasUnread = dto.getUnreadCount() > 0 && !dto.isSuspectedNoise();
+                boolean isInvite = COMM_INTERVIEW_INVITED.equals(dto.getCommStatus());
+                if (hasUnread) {
+                    unreadThreads++;
+                    unreadMessages += dto.getUnreadCount();
+                }
+                if (isInvite) {
+                    interviewInvites++;
+                }
+                if (hasUnread || isInvite) {
+                    urgentSnapshots++;
+                }
+            }
+        }
+
+        int upcomingInterviews = trackerService != null ? trackerService.countUpcomingInterviews(72) : 0;
+        int highPriority = urgentSnapshots + upcomingInterviews;
+        int actionablePending = Math.max(0, pendingCount - suspectedNoiseCount);
+        String tone = highPriority > 0 ? "urgent" : (pendingCount > 0 ? "normal" : "none");
+        int badgeNum = highPriority > 0 ? highPriority : pendingCount;
+
+        List<String> tipParts = new ArrayList<>();
+        if (interviewInvites > 0) tipParts.add(interviewInvites + " 条面试邀请");
+        if (unreadThreads > 0) tipParts.add(unreadThreads + " 条 HR 未读");
+        if (upcomingInterviews > 0) tipParts.add(upcomingInterviews + " 场 72h 内面试");
+        if (pendingCount > 0) {
+            tipParts.add(suspectedNoiseCount > 0
+                    ? pendingCount + " 条待认领（含 " + suspectedNoiseCount + " 条疑似群发）"
+                    : pendingCount + " 条待认领动态");
+        }
+        String tooltip = tipParts.isEmpty() ? "面试与 Offer（暂无待处理动态）" : String.join(" · ", tipParts);
+
+        return OffersBadgeSummaryDto.builder()
+                .unreadThreadCount(unreadThreads)
+                .unreadMessageCount(unreadMessages)
+                .interviewInviteCount(interviewInvites)
+                .upcomingInterviewCount(upcomingInterviews)
+                .highPriorityCount(highPriority)
+                .pendingCount(pendingCount)
+                .actionablePendingCount(actionablePending)
+                .suspectedNoiseCount(suspectedNoiseCount)
+                .badgeTone(tone)
+                .badgeNumber(badgeNum)
+                .tooltipSummary(tooltip)
+                .syncRunning(syncRunning.get())
+                .lastAutoSyncAt(lastAutoSyncAt != null ? lastAutoSyncAt.format(TS_FMT) : null)
+                .build();
+    }
+
+    /**
+     * 面向「平台动态」独立视图的全量动态查询（支持按平台与认领分类筛选，并实时核对活跃跟进状态与 0-Key 轻度降噪）。
      */
     public SnapshotFeedResult loadSnapshotFeed(String rawPlatformFilter, String rawClaimFilter) {
         Map<String, Integer> statusCounts = new LinkedHashMap<>();
@@ -767,6 +1146,8 @@ public class PlatformCommSyncService {
         }
         String claimFilter = isBlank(rawClaimFilter) ? "PENDING" : rawClaimFilter.trim().toUpperCase(Locale.ROOT);
         Set<String> activeTrackerKeys = trackerService != null ? trackerService.listActiveCompositeKeys() : Collections.emptySet();
+        TriageContext triage = loadTriageContext();
+        LocalDateTime now = LocalDateTime.now();
 
         List<PlatformCommSnapshotEntity> rows = snapshotMapper.selectList(
                 new QueryWrapper<PlatformCommSnapshotEntity>()
@@ -788,6 +1169,8 @@ public class PlatformCommSyncService {
                 }
             }
 
+            annotateTriage(dto, row, triage, now);
+
             String bucket = linked ? "LINKED"
                     : CLAIM_PENDING.equals(dto.getClaimStatus()) ? "PENDING" : "DISMISSED";
 
@@ -806,8 +1189,12 @@ public class PlatformCommSyncService {
             }
         }
 
+        // 0-Key 智能排序：真机会（非群发 > 面试邀请/未读 > 匹配求职方向/本地 JD > 强进展 > 最新）置顶，疑似群发沉底
         filtered.sort(Comparator
-                .comparingInt((PlatformCommSnapshotDto d) -> -d.getUnreadCount())
+                .comparingInt((PlatformCommSnapshotDto d) -> d.isSuspectedNoise() ? 1 : 0)
+                .thenComparingInt(d -> COMM_INTERVIEW_INVITED.equals(d.getCommStatus()) ? 0 : 1)
+                .thenComparingInt(d -> -d.getUnreadCount())
+                .thenComparingInt(d -> (d.isMatchesTrackKeyword() || d.isMatchedLocalJob()) ? 0 : 1)
                 .thenComparingInt(d -> -commStatusRank(d.getCommStatus()))
                 .thenComparing(d -> d.getLastActivityAt() != null ? d.getLastActivityAt() : "", Comparator.reverseOrder())
                 .thenComparing(d -> d.getLastSyncedAt() != null ? d.getLastSyncedAt() : "", Comparator.reverseOrder()));
@@ -836,23 +1223,150 @@ public class PlatformCommSyncService {
     }
 
     /**
-     * 查询所有「待认领动态（PENDING）」，按强进展（邀面试 > HR已回复 > 有意向 > 查看 > 已投）与最近活跃时间排序。
+     * 查询所有「待认领动态（PENDING）」，非噪音高相关机会置顶，疑似群发沉底。
      */
     public List<PlatformCommSnapshotDto> loadPendingInboxItems() {
         if (snapshotMapper == null) return Collections.emptyList();
+        TriageContext triage = loadTriageContext();
+        LocalDateTime now = LocalDateTime.now();
         List<PlatformCommSnapshotEntity> rows = snapshotMapper.selectList(
                 new QueryWrapper<PlatformCommSnapshotEntity>()
                         .eq("claim_status", CLAIM_PENDING)
                         .orderByDesc("unread_count", "last_activity_at", "updated_at", "id"));
         List<PlatformCommSnapshotDto> list = new ArrayList<>();
         for (PlatformCommSnapshotEntity row : rows) {
-            list.add(toDto(row));
+            PlatformCommSnapshotDto dto = toDto(row);
+            annotateTriage(dto, row, triage, now);
+            list.add(dto);
         }
         list.sort(Comparator
-                .comparingInt((PlatformCommSnapshotDto d) -> -commStatusRank(d.getCommStatus()))
+                .comparingInt((PlatformCommSnapshotDto d) -> d.isSuspectedNoise() ? 1 : 0)
+                .thenComparingInt(d -> -commStatusRank(d.getCommStatus()))
                 .thenComparingInt(d -> -d.getUnreadCount())
+                .thenComparingInt(d -> (d.isMatchesTrackKeyword() || d.isMatchedLocalJob()) ? 0 : 1)
                 .thenComparing(d -> d.getLastActivityAt() != null ? d.getLastActivityAt() : "", Comparator.reverseOrder()));
         return list;
+    }
+
+    private record TrackKeywordGroup(String trackName, List<String> keywords) {}
+    private record TriageContext(List<TrackKeywordGroup> tracks, List<String> excludeKeywords) {}
+
+    private TriageContext loadTriageContext() {
+        List<TrackKeywordGroup> trackGroups = new ArrayList<>();
+        if (jobTrackMapper != null) {
+            try {
+                List<JobTrackEntity> entities = jobTrackMapper.selectList(
+                        new QueryWrapper<JobTrackEntity>().eq("enabled", 1)
+                );
+                if (entities != null) {
+                    for (JobTrackEntity t : entities) {
+                        if (t == null) continue;
+                        LinkedHashSet<String> kws = new LinkedHashSet<>();
+                        if (!isBlank(t.getName())) kws.add(t.getName().trim());
+                        kws.addAll(JobTrackService.parseStringList(t.getSearchKeywordsJson()));
+                        if (!kws.isEmpty()) {
+                            trackGroups.add(new TrackKeywordGroup(firstNonBlank(t.getName(), kws.iterator().next()), new ArrayList<>(kws)));
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        List<String> excludes = new ArrayList<>();
+        if (preferenceProfileService != null) {
+            try {
+                var prof = preferenceProfileService.getOrCreateActiveProfile();
+                if (prof != null && prof.getExcludeKeywords() != null) {
+                    for (String kw : prof.getExcludeKeywords()) {
+                        if (!isBlank(kw) && kw.trim().length() >= 2) {
+                            excludes.add(kw.trim());
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        return new TriageContext(trackGroups, excludes);
+    }
+
+    private static void annotateTriage(
+            PlatformCommSnapshotDto dto,
+            PlatformCommSnapshotEntity row,
+            TriageContext ctx,
+            LocalDateTime now
+    ) {
+        if (dto == null || ctx == null) return;
+        String preview = dto.getLastMessagePreview() != null ? dto.getLastMessagePreview().trim() : "";
+        String combined = ((dto.getJobName() != null ? dto.getJobName() : "") + " "
+                + preview + " " + (dto.getCompanyName() != null ? dto.getCompanyName() : "")).toLowerCase(Locale.ROOT);
+
+        // 1. 正向匹配用户求职方向关键词
+        for (TrackKeywordGroup group : ctx.tracks()) {
+            for (String kw : group.keywords()) {
+                if (matchesKeywordSmart(combined, kw)) {
+                    dto.setMatchesTrackKeyword(true);
+                    dto.setMatchedTrackName(group.trackName());
+                    break;
+                }
+            }
+            if (dto.isMatchesTrackKeyword()) break;
+        }
+
+        // 2. 保护：本地已采岗、面试邀请、已关联跟进绝不误标噪音
+        boolean protectedItem = dto.isMatchedLocalJob()
+                || COMM_INTERVIEW_INVITED.equals(dto.getCommStatus())
+                || CLAIM_AUTO_LINKED.equals(dto.getClaimStatus())
+                || CLAIM_CLAIMED.equals(dto.getClaimStatus());
+        if (protectedItem) return;
+
+        // 3. 命中用户自定义排除词
+        for (String ex : ctx.excludeKeywords()) {
+            if (matchesKeywordSmart(combined, ex)) {
+                dto.setSuspectedNoise(true);
+                dto.setNoiseReason("命中排除词：" + ex);
+                return;
+            }
+        }
+
+        // 4. 若已命中用户求职方向，不再按通用群发规则折叠
+        if (dto.isMatchesTrackKeyword()) return;
+
+        // 5. 明显群发推广话术（如不露脸语音主播/零基础可培训/电销等）
+        if (!preview.isEmpty() && SPAM_OUTREACH_PATTERN.matcher(preview).find()) {
+            dto.setSuspectedNoise(true);
+            dto.setNoiseReason("疑似群发推广");
+            return;
+        }
+
+        LocalDateTime act = row != null ? row.getLastActivityAt() : null;
+        boolean olderThan7d = act != null && act.isBefore(now.minusDays(7));
+        boolean olderThan14d = act != null && act.isBefore(now.minusDays(14));
+        boolean olderThan21d = act != null && act.isBefore(now.minusDays(21));
+
+        // 6. 通用模板冷问候（如「在考虑新的工作机会吗？」）
+        if (!preview.isEmpty() && preview.length() <= 80
+                && GENERIC_COLD_GREETING_PATTERN.matcher(preview).find()
+                && (olderThan7d || isBlank(dto.getJobName()))) {
+            dto.setSuspectedNoise(true);
+            dto.setNoiseReason(olderThan14d ? "超 14 天模板问候" : "疑似通用群发");
+            return;
+        }
+
+        // 7. 超 21 天未互动的库外久远消息
+        if (dto.getUnreadCount() == 0 && olderThan21d) {
+            dto.setSuspectedNoise(true);
+            dto.setNoiseReason("超 21 天久远动态");
+        }
+    }
+
+    private static boolean matchesKeywordSmart(String haystackLower, String rawKw) {
+        if (isBlank(haystackLower) || isBlank(rawKw)) return false;
+        String kw = rawKw.trim().toLowerCase(Locale.ROOT);
+        if (kw.length() < 2) return false;
+        boolean pureAsciiShort = kw.length() <= 3 && kw.chars().allMatch(c -> c < 128);
+        if (pureAsciiShort) {
+            return Pattern.compile("(?<![a-z0-9])" + Pattern.quote(kw) + "(?![a-z0-9])")
+                    .matcher(haystackLower).find();
+        }
+        return haystackLower.contains(kw);
     }
 
     /**

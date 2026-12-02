@@ -131,6 +131,8 @@ public final class ResumeModels {
         private String resumeKind;
         private Long parentResumeId;
         private String targetPlatform;
+        /** 若本母版由招聘平台在线简历只读同步而来，标识来源平台码（如 boss），否则为空 */
+        private String platformSyncSource;
         private Long targetJobId;
         private Long targetTrackId;
         private String targetJobTitle;
@@ -300,5 +302,106 @@ public final class ResumeModels {
         private SanitizeSummaryDto sanitizeSummary;
         @Builder.Default
         private List<String> warnings = new ArrayList<>();
+    }
+
+    /**
+     * 「平台在线简历 vs 本地母版简历」一致性体检请求。
+     */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class OnlineResumeCompareRequest {
+        /** 可选；为空时自动选取最新的平台同步在线简历 */
+        private Long onlineResumeId;
+        /** 可选；为空时自动选取活跃或最新的本地上传母版简历 */
+        private Long localMasterResumeId;
+        @Builder.Default
+        private boolean useAi = true;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class OnlineSyncCheckItemDto {
+        private String section;
+        /** HIGH | MEDIUM | INFO */
+        private String severity;
+        private String gap;
+        private String suggestedCopy;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class OnlineResumeCompareResponse {
+        private Long onlineResumeId;
+        private String onlineResumeTitle;
+        private String onlinePlatform;
+        private Long localMasterResumeId;
+        private String localMasterResumeTitle;
+        /** AI_ENHANCED | LOCAL_DIFF */
+        private String mode;
+        private String modelUsed;
+        private int consistencyScore;
+        private String executiveSummary;
+        @Builder.Default
+        private List<String> missingCoreSkills = new ArrayList<>();
+        @Builder.Default
+        private List<String> missingBonusSkills = new ArrayList<>();
+        @Builder.Default
+        private List<String> missingQuantifiedHighlights = new ArrayList<>();
+        @Builder.Default
+        private List<String> profileMismatches = new ArrayList<>();
+        @Builder.Default
+        private List<OnlineSyncCheckItemDto> checklist = new ArrayList<>();
+    }
+
+    /**
+     * HR 第一眼黄金区（150 字「个人优势」）定向改写请求。
+     */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class OptimizeAdvantageRequest {
+        /** 可选目标求职方向 ID（为空时按简历自身主方向优化） */
+        private Long trackId;
+        @Builder.Default
+        private boolean useAi = true;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class AdvantageVersionDto {
+        private String label;
+        private String styleTag;
+        private String text;
+        private int charCount;
+        @Builder.Default
+        private List<String> highlights = new ArrayList<>();
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class OptimizeAdvantageResponse {
+        private Long resumeId;
+        private String resumeTitle;
+        private String targetTrackName;
+        /** AI_POLISHED | LOCAL_RULE */
+        private String mode;
+        private String modelUsed;
+        private String currentAdvantage;
+        private int currentCharCount;
+        @Builder.Default
+        private List<String> diagnosticChecks = new ArrayList<>();
+        @Builder.Default
+        private List<AdvantageVersionDto> versions = new ArrayList<>();
     }
 }

@@ -103,7 +103,97 @@ public class ResumeController {
         resp.put("tailoredCount", userResumeService.countTailoredResumes());
         resp.put("syncedFromAdvisor", syncedFromAdvisor);
         resp.put("aiConfigured", userResumeService.isAiConfigured());
+        resp.put("resumeSyncSupportedPlatforms", userResumeService.listResumeSyncSupportedPlatforms());
         return ResponseEntity.ok(resp);
+    }
+
+    /**
+     * 查询已支持在线简历只读同步的平台能力清单。
+     */
+    @GetMapping("/platform-sync/capabilities")
+    public ResponseEntity<Map<String, Object>> getPlatformResumeSyncCapabilities() {
+        Map<String, Object> resp = new LinkedHashMap<>();
+        resp.put("success", true);
+        resp.put("supportedPlatforms", userResumeService.listResumeSyncSupportedPlatforms());
+        resp.put("aiConfigured", userResumeService.isAiConfigured());
+        return ResponseEntity.ok(resp);
+    }
+
+    /**
+     * 从指定招聘平台只读同步在线简历 -> 本地脱敏 -> AI/本地解析 -> 幂等入库为本地母版简历。
+     */
+    @PostMapping("/sync-platform/{platform}")
+    public ResponseEntity<Map<String, Object>> syncPlatformOnlineResume(
+            @PathVariable String platform,
+            @RequestBody(required = false) Map<String, Object> body
+    ) {
+        boolean useAi = body == null || !Boolean.FALSE.equals(body.get("useAi"));
+        try {
+            UserResumeService.PlatformResumeSyncResult res = userResumeService.syncPlatformOnlineResume(platform, useAi);
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("success", res.success());
+            resp.put("platform", res.platform());
+            resp.put("status", res.status());
+            resp.put("message", res.message());
+            resp.put("resume", res.resume());
+            resp.put("draft", res.draft());
+            resp.put("sanitizedText", res.sanitizedText());
+            resp.put("summaryText", res.summaryText());
+            resp.put("sanitizeSummary", res.sanitizeSummary());
+            resp.put("warnings", res.warnings());
+            resp.put("reusedExisting", res.reusedExisting());
+            resp.put("detectedAttachments", res.detectedAttachments());
+            resp.put("staleAiReportsMarked", res.staleAiReportsMarked());
+            return ResponseEntity.ok(resp);
+        } catch (Exception e) {
+            log.error("同步平台 {} 在线简历失败", platform, e);
+            return ResponseEntity.internalServerError().body(errorBody("同步平台在线简历失败：" + e.getMessage()));
+        }
+    }
+
+    /**
+     * 「平台在线简历 vs 本地母版简历」一致性体检与 1 分钟更新清单（0-Key 可用，配模型自动 AI 增强）。
+     */
+    @PostMapping("/compare-online")
+    public ResponseEntity<Map<String, Object>> compareOnlineResumeWithMaster(
+            @RequestBody(required = false) ResumeModels.OnlineResumeCompareRequest req
+    ) {
+        try {
+            ResumeModels.OnlineResumeCompareResponse result = userResumeService.compareOnlineResumeWithMaster(req);
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("success", true);
+            resp.put("report", result);
+            resp.put("message", result.getExecutiveSummary());
+            return ResponseEntity.ok(resp);
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(errorBody(e.getMessage()));
+        } catch (Exception e) {
+            log.error("在线简历一致性体检失败", e);
+            return ResponseEntity.internalServerError().body(errorBody("在线简历一致性体检失败：" + e.getMessage()));
+        }
+    }
+
+    /**
+     * HR 第一眼黄金区（150 字「个人优势」）诊断与定向改写（零编造，0-Key 可用，配模型出双版本）。
+     */
+    @PostMapping("/{id}/optimize-advantage")
+    public ResponseEntity<Map<String, Object>> optimizeOnlineAdvantage(
+            @PathVariable Long id,
+            @RequestBody(required = false) ResumeModels.OptimizeAdvantageRequest req
+    ) {
+        try {
+            ResumeModels.OptimizeAdvantageResponse result = userResumeService.optimizeOnlineAdvantage(id, req);
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("success", true);
+            resp.put("result", result);
+            resp.put("message", "已生成 HR 首屏「个人优势」优化方案");
+            return ResponseEntity.ok(resp);
+        } catch (IllegalArgumentException | NoSuchElementException e) {
+            return ResponseEntity.badRequest().body(errorBody(e.getMessage()));
+        } catch (Exception e) {
+            log.error("优化个人优势失败: id={}", id, e);
+            return ResponseEntity.internalServerError().body(errorBody("优化个人优势失败：" + e.getMessage()));
+        }
     }
 
     /**

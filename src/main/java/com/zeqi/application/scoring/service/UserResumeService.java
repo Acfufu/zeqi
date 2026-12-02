@@ -9,8 +9,14 @@ import com.zeqi.application.entity.BossConfigEntity;
 import com.zeqi.application.entity.BossJobDataEntity;
 import com.zeqi.application.mapper.BossConfigMapper;
 import com.zeqi.application.scoring.dto.ResumeModels;
+import com.zeqi.application.scoring.dto.ResumeModels.AdvantageVersionDto;
 import com.zeqi.application.scoring.dto.ResumeModels.CreateBlankResumeRequest;
 import com.zeqi.application.scoring.dto.ResumeModels.DuplicateResumeHintDto;
+import com.zeqi.application.scoring.dto.ResumeModels.OnlineResumeCompareRequest;
+import com.zeqi.application.scoring.dto.ResumeModels.OnlineResumeCompareResponse;
+import com.zeqi.application.scoring.dto.ResumeModels.OnlineSyncCheckItemDto;
+import com.zeqi.application.scoring.dto.ResumeModels.OptimizeAdvantageRequest;
+import com.zeqi.application.scoring.dto.ResumeModels.OptimizeAdvantageResponse;
 import com.zeqi.application.scoring.dto.ResumeModels.ParsedResumeDraftDto;
 import com.zeqi.application.scoring.dto.ResumeModels.ParsedResumeProjectDto;
 import com.zeqi.application.scoring.dto.ResumeModels.ResumeSummaryDto;
@@ -26,14 +32,18 @@ import com.zeqi.application.scoring.mapper.JobApplicationTrackerMapper;
 import com.zeqi.application.scoring.mapper.UserPreferenceProfileMapper;
 import com.zeqi.application.scoring.mapper.UserResumeMapper;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
+import com.zeqi.application.service.AiService;
 import com.zeqi.application.service.BossResumeImageService;
 import com.zeqi.application.service.BossService;
 import lombok.extern.slf4j.Slf4j;
+import org.json.JSONArray;
+import org.json.JSONObject;
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.rendering.ImageType;
 import org.apache.pdfbox.rendering.PDFRenderer;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.web.multipart.MultipartFile;
@@ -76,6 +86,7 @@ import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
@@ -120,6 +131,26 @@ public class UserResumeService {
     @Autowired(required = false)
     private PlatformJobAdapterRegistry adapterRegistry;
 
+    @Autowired(required = false)
+    private List<PlatformResumeProvider> platformResumeProviders = List.of();
+
+    @Autowired(required = false)
+    private AiService aiService;
+
+    @Autowired(required = false)
+    @Lazy
+    private PreScreenScoringService preScreenScoringService;
+
+    private ResumeParserService.LlmCaller llmCallerOverrideForTesting;
+
+    public void setPlatformResumeProvidersForTesting(List<PlatformResumeProvider> providers) {
+        this.platformResumeProviders = providers != null ? providers : List.of();
+    }
+
+    public void setLlmCallerForTesting(ResumeParserService.LlmCaller caller) {
+        this.llmCallerOverrideForTesting = caller;
+    }
+
     private static final int DEFAULT_RENDER_MAX_PAGES = 4;
     private static final float PDF_RENDER_DPI = 160f;
     private static final int PRIMARY_MAX_WIDTH_PX = 1400;
@@ -149,6 +180,22 @@ public class UserResumeService {
             SanitizeSummaryDto sanitizeSummary,
             List<String> warnings,
             ResumeModels.ResumeTailorWorkbenchDto tailorReport
+    ) {}
+
+    public record PlatformResumeSyncResult(
+            boolean success,
+            String platform,
+            String status,
+            String message,
+            ResumeSummaryDto resume,
+            ParsedResumeDraftDto draft,
+            String sanitizedText,
+            String summaryText,
+            SanitizeSummaryDto sanitizeSummary,
+            List<String> warnings,
+            boolean reusedExisting,
+            List<String> detectedAttachments,
+            int staleAiReportsMarked
     ) {}
 
     public record ResumeFileInfo(
@@ -740,6 +787,811 @@ public class UserResumeService {
     }
 
     /**
+     * 查询当前已接入「在线简历只读同步」的招聘平台列表（80/20 多平台能力探测）。
+     */
+    public List<String> listResumeSyncSupportedPlatforms() {
+        List<String> supported = new ArrayList<>();
+        if (platformResumeProviders == null || platformResumeProviders.isEmpty()) return supported;
+        for (String p : com.zeqi.application.scoring.dto.JobTrackModels.ALL_PLATFORMS) {
+            if (findPlatformResumeProvider(p) != null) {
+                supported.add(p);
+            }
+        }
+        return supported;
+    }
+
+    private PlatformResumeProvider findPlatformResumeProvider(String normPlatform) {
+        if (platformResumeProviders == null) return null;
+        for (PlatformResumeProvider provider : platformResumeProviders) {
+            if (provider != null && provider.supportsResumeSync(normPlatform)) {
+                return provider;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 只读同步招聘平台在线简历 -> 本地脱敏 -> AI/本地双轨结构化解析 -> 幂等落库为本地母版简历。
+     */
+    public PlatformResumeSyncResult syncPlatformOnlineResume(String rawPlatform, boolean useAi) throws IOException {
+        String platform = ScoringModels.normalizePlatform(rawPlatform);
+        PlatformResumeProvider provider = findPlatformResumeProvider(platform);
+        if (provider == null) {
+            return new PlatformResumeSyncResult(
+                    false, platform, com.zeqi.application.scoring.dto.PlatformResumeModels.STATUS_UNSUPPORTED,
+                    "该平台暂未接入在线简历自动同步，请直接上传本地 PDF / Word 简历",
+                    null, null, null, null, null, List.of(), false, List.of(), 0
+            );
+        }
+
+        var fetched = provider.fetchOnlineResume(platform);
+        if (fetched == null) {
+            return new PlatformResumeSyncResult(
+                    false, platform, com.zeqi.application.scoring.dto.PlatformResumeModels.STATUS_ERROR,
+                    "未能读取到平台在线简历，请稍后重试",
+                    null, null, null, null, null, List.of(), false, List.of(), 0
+            );
+        }
+        if (!com.zeqi.application.scoring.dto.PlatformResumeModels.STATUS_SUCCESS.equals(fetched.status())
+                || fetched.rawText() == null || fetched.rawText().isBlank()) {
+            return new PlatformResumeSyncResult(
+                    false, platform, fetched.status(),
+                    fetched.message() != null ? fetched.message() : "未读取到可用的平台在线简历内容",
+                    null, null, null, null, null, List.of(), false,
+                    fetched.detectedAttachments() != null ? fetched.detectedAttachments() : List.of(), 0
+            );
+        }
+
+        String syncFileName = platform + "-online-resume.md";
+        String cleanTitle = resolveTitle(fetched.title(), platformLabel(platform) + "在线简历");
+        ResumeSanitizer.SanitizeReport sanitizeReport = ResumeSanitizer.sanitizeResumeWithReport(fetched.rawText().trim());
+        String sanitizedMd = truncateLen(sanitizeReport.sanitizedText(), ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN);
+        byte[] mdBytes = sanitizedMd.getBytes(StandardCharsets.UTF_8);
+        String sha256 = computeSha256Bytes(mdBytes);
+
+        // 查找该平台历史同步记录（幂等覆盖更新，避免重复建一堆副本）
+        UserResumeEntity existingSynced = userResumeMapper.selectOne(
+                new QueryWrapper<UserResumeEntity>()
+                        .eq("file_name", syncFileName)
+                        .and(w -> w.isNull("resume_kind").or().ne("resume_kind", ResumeModels.KIND_TAILORED))
+                        .orderByDesc("updated_at", "id")
+                        .last("LIMIT 1")
+        );
+        boolean contentChanged = existingSynced != null && !sha256.equals(existingSynced.getFileSha256());
+        boolean wantsAiUpgrade = useAi && isAiConfigured()
+                && existingSynced != null
+                && !ResumeModels.PARSE_AI_STRUCTURED.equalsIgnoreCase(existingSynced.getParseMode());
+
+        if (existingSynced != null && !contentChanged && !wantsAiUpgrade) {
+            ResumeDetailResult detail = buildDetailResult(existingSynced, getCurrentProfileActiveResumeId());
+            return new PlatformResumeSyncResult(
+                    true, platform, com.zeqi.application.scoring.dto.PlatformResumeModels.STATUS_SUCCESS,
+                    "在线简历无变化，已复用现有「" + existingSynced.getTitle() + "」",
+                    detail.resume(), detail.draft(), detail.sanitizedText(), detail.summaryText(),
+                    detail.sanitizeSummary(), detail.warnings(), true,
+                    fetched.detectedAttachments() != null ? fetched.detectedAttachments() : List.of(), 0
+            );
+        }
+
+        ResumeParserService.ParseResult parseResult = parserService.parse(sanitizedMd, useAi);
+        ParsedResumeDraftDto draft = parseResult.draft();
+        if (draft.getStructuredMarkdown() == null || draft.getStructuredMarkdown().isBlank()) {
+            draft.setStructuredMarkdown(sanitizedMd);
+        }
+        String finalMd = truncateLen(draft.getStructuredMarkdown(), ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN);
+        String summaryText = truncateLen(draft.getSummaryText() != null ? draft.getSummaryText() : "", 500);
+        List<String> roleTags = normalizeRoleTags(draft.getSuggestedTargetRoles());
+        List<String> warnings = new ArrayList<>(parseResult.warnings());
+
+        StoredParsePayload payload = StoredParsePayload.builder()
+                .draft(draft)
+                .sanitizeSummary(sanitizeReport.summary())
+                .warnings(warnings)
+                .build();
+        String payloadJson = toJson(payload);
+
+        Path storageDir = resolveStorageDir();
+        Files.createDirectories(storageDir);
+        boolean autoActivate = resolveGlobalDefaultMasterResumeId(false) == null;
+
+        UserResumeEntity saved = ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::primeResumeWriteLock,
+                () -> {
+                    LocalDateTime now = LocalDateTime.now();
+                    UserResumeEntity entity;
+                    if (existingSynced != null) {
+                        entity = existingSynced;
+                        entity.setTitle(cleanTitle);
+                        entity.setFileSize((long) mdBytes.length);
+                        entity.setFileSha256(sha256);
+                        entity.setExtractionStatus(ResumeModels.EXTRACT_OK);
+                        entity.setParseMode(parseResult.parseMode());
+                        entity.setModelUsed(parseResult.modelUsed());
+                        entity.setRawText(sanitizedMd);
+                        entity.setSanitizedText(sanitizedMd);
+                        entity.setStructuredMarkdown(finalMd);
+                        entity.setSummaryText(summaryText);
+                        entity.setParsedProfileJson(payloadJson);
+                        entity.setMaskedCount(sanitizeReport.summary().getTotalMasked());
+                        entity.setRoleTagsJson(toJson(roleTags));
+                        entity.setTargetPlatform(platform);
+                        if (autoActivate) entity.setIsActive(1);
+                        entity.setUpdatedAt(now);
+                        userResumeMapper.updateById(entity);
+                    } else {
+                        entity = new UserResumeEntity();
+                        entity.setTitle(cleanTitle);
+                        entity.setFileName(syncFileName);
+                        entity.setFileExt(ResumeModels.EXT_MD);
+                        entity.setFileSize((long) mdBytes.length);
+                        entity.setPageCount(1);
+                        entity.setFileSha256(sha256);
+                        entity.setRelativePath("pending");
+                        entity.setRoleTagsJson(toJson(roleTags));
+                        entity.setResumeKind(ResumeModels.KIND_MASTER);
+                        entity.setTargetPlatform(platform);
+                        entity.setExtractionStatus(ResumeModels.EXTRACT_OK);
+                        entity.setParseMode(parseResult.parseMode());
+                        entity.setModelUsed(parseResult.modelUsed());
+                        entity.setRawText(sanitizedMd);
+                        entity.setSanitizedText(sanitizedMd);
+                        entity.setStructuredMarkdown(finalMd);
+                        entity.setSummaryText(summaryText);
+                        entity.setParsedProfileJson(payloadJson);
+                        entity.setMaskedCount(sanitizeReport.summary().getTotalMasked());
+                        entity.setIsActive(autoActivate ? 1 : 0);
+                        entity.setCreatedAt(now);
+                        entity.setUpdatedAt(now);
+                        userResumeMapper.insert(entity);
+                    }
+
+                    String relPath = entity.getId() + "/source.md";
+                    Path target = resolveSafePath(storageDir, relPath);
+                    try {
+                        Files.createDirectories(target.getParent());
+                        Files.write(target, mdBytes);
+                    } catch (IOException e) {
+                        throw new IllegalStateException("写入平台在线简历文件失败：" + e.getMessage(), e);
+                    }
+                    UserResumeEntity patch = new UserResumeEntity();
+                    patch.setId(entity.getId());
+                    patch.setRelativePath(relPath);
+                    userResumeMapper.updateById(patch);
+                    entity.setRelativePath(relPath);
+                    return entity;
+                }
+        );
+
+        // 能力 ④：在线简历内容确有更新时，自动标记关联方向的旧 AI 深度报告过期待刷新
+        int staleAiMarked = contentChanged ? markRelatedAiReportsStaleOnResumeChange(saved.getId()) : 0;
+
+        ResumeDetailResult detail = buildDetailResult(saved, getCurrentProfileActiveResumeId());
+        String msg = (existingSynced != null ? "已更新「" : "已同步并导入「") + saved.getTitle() + "」"
+                + (ResumeModels.PARSE_AI_STRUCTURED.equalsIgnoreCase(parseResult.parseMode()) ? "（AI 已结构化提取）" : "（已完成本地脱敏提取）");
+        if (staleAiMarked > 0) {
+            msg += "，并已标记 " + staleAiMarked + " 份旧 AI 研判报告待刷新";
+        }
+        log.info("平台 {} 在线简历同步完成: resumeId={}, parseMode={}, autoActive={}, staleAiMarked={}",
+                platform, saved.getId(), parseResult.parseMode(), autoActivate, staleAiMarked);
+        return new PlatformResumeSyncResult(
+                true, platform, com.zeqi.application.scoring.dto.PlatformResumeModels.STATUS_SUCCESS,
+                msg, detail.resume(), detail.draft(), detail.sanitizedText(), detail.summaryText(),
+                detail.sanitizeSummary(), detail.warnings(), false,
+                fetched.detectedAttachments() != null ? fetched.detectedAttachments() : List.of(),
+                staleAiMarked
+        );
+    }
+
+    private int markRelatedAiReportsStaleOnResumeChange(Long resumeId) {
+        if (resumeId == null || preScreenScoringService == null) return 0;
+        int totalMarked = 0;
+        try {
+            Long globalDefaultId = resolveGlobalDefaultMasterResumeId(false);
+            boolean isGlobalDefault = Objects.equals(resumeId, globalDefaultId);
+            if (jobTrackMapper != null) {
+                List<com.zeqi.application.scoring.entity.JobTrackEntity> tracks = jobTrackMapper.selectList(null);
+                if (tracks != null && !tracks.isEmpty()) {
+                    for (var t : tracks) {
+                        if (t == null || t.getId() == null) continue;
+                        boolean boundHere = Objects.equals(resumeId, t.getResumeId())
+                                || (t.getResumeId() == null && isGlobalDefault);
+                        if (!boundHere) continue;
+                        totalMarked += preScreenScoringService.markAiDeepReportsStaleForTrack(t.getId());
+                    }
+                    return totalMarked;
+                }
+            }
+            if (isGlobalDefault) {
+                totalMarked += preScreenScoringService.markAiDeepReportsStaleForTrack(0L);
+            }
+        } catch (Exception e) {
+            log.debug("在线简历更新后标记旧 AI 报告过期失败（忽略）: {}", e.getMessage());
+        }
+        return totalMarked;
+    }
+
+    // ==================== 在线简历进阶能力 ①：在线简历 vs 本地母版一致性体检 ====================
+
+    public OnlineResumeCompareResponse compareOnlineResumeWithMaster(OnlineResumeCompareRequest req) {
+        List<UserResumeEntity> allMasters = userResumeMapper.selectList(
+                new QueryWrapper<UserResumeEntity>()
+                        .and(w -> w.isNull("resume_kind").or().ne("resume_kind", ResumeModels.KIND_TAILORED))
+                        .orderByDesc("is_active", "updated_at", "id")
+        );
+        if (allMasters == null || allMasters.isEmpty()) {
+            throw new IllegalArgumentException("简历中心尚无母版简历，请先同步平台在线简历并上传一份本地 PDF / Word 母版");
+        }
+
+        UserResumeEntity onlineEntity = null;
+        if (req != null && req.getOnlineResumeId() != null) {
+            onlineEntity = requireResume(req.getOnlineResumeId());
+        } else {
+            for (UserResumeEntity r : allMasters) {
+                if (detectPlatformSyncSource(r) != null) {
+                    onlineEntity = r;
+                    break;
+                }
+            }
+        }
+        if (onlineEntity == null) {
+            throw new IllegalArgumentException("尚未同步平台在线简历，请先点击顶部「同步在线简历」");
+        }
+
+        UserResumeEntity localEntity = null;
+        if (req != null && req.getLocalMasterResumeId() != null) {
+            localEntity = requireResume(req.getLocalMasterResumeId());
+        } else {
+            for (UserResumeEntity r : allMasters) {
+                if (!Objects.equals(r.getId(), onlineEntity.getId()) && detectPlatformSyncSource(r) == null) {
+                    localEntity = r;
+                    break;
+                }
+            }
+        }
+        if (localEntity == null) {
+            throw new IllegalArgumentException("暂无可对照的本地母版简历，请先导入一份本地 PDF / Word 简历原件后再做一致性体检");
+        }
+
+        String onlineText = firstNonBlank(onlineEntity.getStructuredMarkdown(), onlineEntity.getSanitizedText(), "");
+        String localText = firstNonBlank(localEntity.getStructuredMarkdown(), localEntity.getSanitizedText(), "");
+        String onlineLower = onlineText.toLowerCase(Locale.ROOT);
+
+        ParsedResumeDraftDto onlineDraft = extractDraftSafe(onlineEntity);
+        ParsedResumeDraftDto localDraft = extractDraftSafe(localEntity);
+
+        // 1. 0-Key 本地确定性差异体检
+        List<String> missingCoreSkills = new ArrayList<>();
+        if (localDraft.getCoreSkills() != null) {
+            for (String skill : localDraft.getCoreSkills()) {
+                if (skill != null && !skill.isBlank()
+                        && !CrossIndustrySkillCatalog.matchesProfileSkill(onlineLower, skill.trim())) {
+                    missingCoreSkills.add(skill.trim());
+                }
+            }
+        }
+        List<String> missingBonusSkills = new ArrayList<>();
+        if (localDraft.getBonusSkills() != null) {
+            for (String skill : localDraft.getBonusSkills()) {
+                if (skill != null && !skill.isBlank()
+                        && !CrossIndustrySkillCatalog.matchesProfileSkill(onlineLower, skill.trim())) {
+                    missingBonusSkills.add(skill.trim());
+                }
+            }
+        }
+
+        List<String> missingQuantifiedHighlights = findMissingQuantifiedHighlights(localDraft, localText, onlineText);
+        List<String> profileMismatches = computeProfileMismatches(localDraft, onlineDraft);
+
+        int penalty = Math.min(35, missingCoreSkills.size() * 4)
+                + Math.min(12, missingBonusSkills.size() * 2)
+                + Math.min(28, missingQuantifiedHighlights.size() * 7)
+                + Math.min(20, profileMismatches.size() * 8);
+        int consistencyScore = Math.max(25, Math.min(100, 100 - penalty));
+
+        List<OnlineSyncCheckItemDto> checklist = buildLocalSyncChecklist(
+                missingCoreSkills, missingBonusSkills, missingQuantifiedHighlights, profileMismatches
+        );
+        String onlinePlatform = firstNonBlank(detectPlatformSyncSource(onlineEntity), onlineEntity.getTargetPlatform(), "boss");
+        String platName = platformLabel(onlinePlatform);
+        String executiveSummary = buildLocalCompareSummary(platName, consistencyScore, missingCoreSkills.size(),
+                missingQuantifiedHighlights.size(), profileMismatches.size());
+
+        String mode = "LOCAL_DIFF";
+        String modelUsed = null;
+        boolean wantAi = req == null || req.isUseAi();
+        if (wantAi && hasLlmAvailable()) {
+            try {
+                AiCompareEnhancement aiRes = runAiOnlineCompare(
+                        platName,
+                        ResumeSanitizer.sanitizeForExternalAi(onlineText),
+                        ResumeSanitizer.sanitizeForExternalAi(localText),
+                        missingCoreSkills,
+                        missingQuantifiedHighlights,
+                        profileMismatches
+                );
+                if (aiRes != null) {
+                    if (aiRes.executiveSummary() != null && !aiRes.executiveSummary().isBlank()) {
+                        executiveSummary = aiRes.executiveSummary();
+                    }
+                    if (!aiRes.checklist().isEmpty()) {
+                        checklist = aiRes.checklist();
+                    }
+                    mode = "AI_ENHANCED";
+                    modelUsed = aiRes.modelUsed();
+                }
+            } catch (Exception e) {
+                log.warn("AI 在线简历一致性深度体检失败，平滑回退本地 diff 清单: {}", e.getMessage());
+            }
+        }
+
+        return OnlineResumeCompareResponse.builder()
+                .onlineResumeId(onlineEntity.getId())
+                .onlineResumeTitle(onlineEntity.getTitle())
+                .onlinePlatform(onlinePlatform)
+                .localMasterResumeId(localEntity.getId())
+                .localMasterResumeTitle(localEntity.getTitle())
+                .mode(mode)
+                .modelUsed(modelUsed)
+                .consistencyScore(consistencyScore)
+                .executiveSummary(executiveSummary)
+                .missingCoreSkills(missingCoreSkills)
+                .missingBonusSkills(missingBonusSkills)
+                .missingQuantifiedHighlights(missingQuantifiedHighlights)
+                .profileMismatches(profileMismatches)
+                .checklist(checklist)
+                .build();
+    }
+
+    // ==================== 在线简历进阶能力 ③：HR 第一眼黄金区（150 字「个人优势」）优化 ====================
+
+    public OptimizeAdvantageResponse optimizeOnlineAdvantage(Long resumeId, OptimizeAdvantageRequest req) {
+        UserResumeEntity entity = requireResume(resumeId);
+        String sanitizedMd = ResumeSanitizer.sanitizeForExternalAi(
+                firstNonBlank(entity.getStructuredMarkdown(), entity.getSanitizedText(), "")
+        );
+        if (sanitizedMd.isBlank()) {
+            throw new IllegalArgumentException("当前简历暂无可用正文，请先上传或补充简历内容");
+        }
+        ParsedResumeDraftDto draft = extractDraftSafe(entity);
+        String currentAdvantage = extractCurrentAdvantageSection(sanitizedMd, entity.getSummaryText());
+
+        String targetTrackName = null;
+        List<String> targetKeywords = new ArrayList<>();
+        if (req != null && req.getTrackId() != null && req.getTrackId() > 0 && jobTrackMapper != null) {
+            var track = jobTrackMapper.selectById(req.getTrackId());
+            if (track != null) {
+                targetTrackName = track.getName();
+                targetKeywords.add(track.getName());
+                targetKeywords.addAll(JobTrackService.parseStringList(track.getSearchKeywordsJson()));
+            }
+        }
+        if (targetTrackName == null && draft.getSuggestedTargetRoles() != null && !draft.getSuggestedTargetRoles().isEmpty()) {
+            targetTrackName = draft.getSuggestedTargetRoles().get(0);
+            targetKeywords.addAll(draft.getSuggestedTargetRoles());
+        }
+
+        List<String> diagnostics = diagnoseGoldenAdvantage(currentAdvantage, targetKeywords);
+        List<AdvantageVersionDto> versions = buildLocalAdvantageVersions(draft, sanitizedMd, targetTrackName);
+        String mode = "LOCAL_RULE";
+        String modelUsed = null;
+
+        boolean wantAi = req == null || req.isUseAi();
+        if (wantAi && hasLlmAvailable()) {
+            try {
+                AiAdvantageResult aiRes = runAiOptimizeAdvantage(sanitizedMd, currentAdvantage, targetTrackName, targetKeywords);
+                if (aiRes != null && !aiRes.versions().isEmpty()) {
+                    versions = aiRes.versions();
+                    mode = "AI_POLISHED";
+                    modelUsed = aiRes.modelUsed();
+                }
+            } catch (Exception e) {
+                log.warn("AI 优化 HR 首屏个人优势失败，平滑回退本地精炼版: {}", e.getMessage());
+            }
+        }
+
+        return OptimizeAdvantageResponse.builder()
+                .resumeId(entity.getId())
+                .resumeTitle(entity.getTitle())
+                .targetTrackName(targetTrackName)
+                .mode(mode)
+                .modelUsed(modelUsed)
+                .currentAdvantage(currentAdvantage)
+                .currentCharCount(currentAdvantage.length())
+                .diagnosticChecks(diagnostics)
+                .versions(versions)
+                .build();
+    }
+
+    private boolean hasLlmAvailable() {
+        return llmCallerOverrideForTesting != null || (aiService != null && isAiConfigured());
+    }
+
+    private ParsedResumeDraftDto extractDraftSafe(UserResumeEntity entity) {
+        StoredParsePayload payload = parseStoredPayload(entity.getParsedProfileJson());
+        return (payload != null && payload.getDraft() != null)
+                ? payload.getDraft()
+                : ParsedResumeDraftDto.builder().build();
+    }
+
+    private static List<String> findMissingQuantifiedHighlights(
+            ParsedResumeDraftDto localDraft,
+            String localText,
+            String onlineText
+    ) {
+        Pattern quantPattern = Pattern.compile("\\d+(?:\\.\\d+)?\\s*(?:%|倍|万|亿|千|K|k|w|W|\\+|年|个|家|人)");
+        String onlineNorm = onlineText.replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
+        LinkedHashSet<String> candidates = new LinkedHashSet<>();
+
+        if (localDraft.getProjects() != null) {
+            for (ParsedResumeProjectDto proj : localDraft.getProjects()) {
+                if (proj.getHighlights() == null) continue;
+                for (String hl : proj.getHighlights()) {
+                    if (hl != null && quantPattern.matcher(hl).find()) {
+                        candidates.add(hl.trim());
+                    }
+                }
+            }
+        }
+        if (candidates.size() < 5 && localText != null) {
+            for (String line : localText.split("\\r?\\n")) {
+                String clean = line.replaceFirst("^[-*•\\d.、\\s]+", "").trim();
+                if (clean.length() >= 14 && clean.length() <= 140
+                        && !clean.startsWith("#")
+                        && !clean.contains("[已脱敏")
+                        && quantPattern.matcher(clean).find()) {
+                    candidates.add(clean);
+                }
+            }
+        }
+
+        List<String> missing = new ArrayList<>();
+        for (String item : candidates) {
+            var m = quantPattern.matcher(item);
+            boolean matchedInOnline = false;
+            while (m.find()) {
+                String metricToken = m.group().replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
+                if (metricToken.length() >= 2 && onlineNorm.contains(metricToken)) {
+                    matchedInOnline = true;
+                    break;
+                }
+            }
+            if (!matchedInOnline) {
+                missing.add(truncateLen(item, 120));
+                if (missing.size() >= 5) break;
+            }
+        }
+        return missing;
+    }
+
+    private static List<String> computeProfileMismatches(ParsedResumeDraftDto local, ParsedResumeDraftDto online) {
+        List<String> list = new ArrayList<>();
+        if (local.getYearsOfExperience() != null && online.getYearsOfExperience() != null
+                && !local.getYearsOfExperience().equals(online.getYearsOfExperience())) {
+            list.add(String.format("工作年限不一致：本地母版识别为 %d 年，在线简历为 %d 年",
+                    local.getYearsOfExperience(), online.getYearsOfExperience()));
+        }
+        if (local.getUserDegree() != null && !local.getUserDegree().isBlank()
+                && online.getUserDegree() != null && !online.getUserDegree().isBlank()
+                && !local.getUserDegree().trim().equalsIgnoreCase(online.getUserDegree().trim())) {
+            list.add(String.format("学历表述不一致：本地母版为「%s」，在线简历为「%s」",
+                    local.getUserDegree(), online.getUserDegree()));
+        }
+        if (local.getExpectedSalaryMinK() != null && online.getExpectedSalaryMinK() != null
+                && Math.abs(local.getExpectedSalaryMinK() - online.getExpectedSalaryMinK()) >= 2) {
+            list.add(String.format("期望月薪区间有差异：本地母版 %d-%sK，在线简历 %d-%sK",
+                    local.getExpectedSalaryMinK(),
+                    local.getExpectedSalaryMaxK() != null ? local.getExpectedSalaryMaxK() : "?",
+                    online.getExpectedSalaryMinK(),
+                    online.getExpectedSalaryMaxK() != null ? online.getExpectedSalaryMaxK() : "?"));
+        }
+        if (local.getHomeCity() != null && !local.getHomeCity().isBlank()
+                && online.getHomeCity() != null && !online.getHomeCity().isBlank()
+                && !local.getHomeCity().replace("市", "").equals(online.getHomeCity().replace("市", ""))) {
+            list.add(String.format("意向城市不一致：本地母版为「%s」，在线简历为「%s」",
+                    local.getHomeCity(), online.getHomeCity()));
+        }
+        return list;
+    }
+
+    private static List<OnlineSyncCheckItemDto> buildLocalSyncChecklist(
+            List<String> missingCoreSkills,
+            List<String> missingBonusSkills,
+            List<String> missingHighlights,
+            List<String> mismatches
+    ) {
+        List<OnlineSyncCheckItemDto> list = new ArrayList<>();
+        if (!missingCoreSkills.isEmpty()) {
+            String topSkills = String.join("、", missingCoreSkills.stream().limit(8).toList());
+            list.add(OnlineSyncCheckItemDto.builder()
+                    .section("核心技能 / 个人优势")
+                    .severity("HIGH")
+                    .gap("本地母版包含但在线简历未体现 " + missingCoreSkills.size() + " 项核心技能：" + topSkills)
+                    .suggestedCopy("核心能力涵盖：" + topSkills + "。")
+                    .build());
+        }
+        for (int i = 0; i < Math.min(3, missingHighlights.size()); i++) {
+            String hl = missingHighlights.get(i);
+            list.add(OnlineSyncCheckItemDto.builder()
+                    .section("工作 / 项目成果亮点")
+                    .severity("HIGH")
+                    .gap("本地母版中的一条关键量化成果未同步到平台在线简历")
+                    .suggestedCopy(hl)
+                    .build());
+        }
+        if (!mismatches.isEmpty()) {
+            list.add(OnlineSyncCheckItemDto.builder()
+                    .section("基础信息 / 求职期望")
+                    .severity("MEDIUM")
+                    .gap(String.join("；", mismatches))
+                    .suggestedCopy("建议在平台「在线简历 → 基本信息 / 求职期望」中统一核对年限与期望薪资。")
+                    .build());
+        }
+        if (!missingBonusSkills.isEmpty()) {
+            String bonus = String.join("、", missingBonusSkills.stream().limit(6).toList());
+            list.add(OnlineSyncCheckItemDto.builder()
+                    .section("加分技能补充")
+                    .severity("INFO")
+                    .gap("可顺手补充 " + missingBonusSkills.size() + " 项加分亮点：" + bonus)
+                    .suggestedCopy("附加特长：" + bonus + "。")
+                    .build());
+        }
+        if (list.isEmpty()) {
+            list.add(OnlineSyncCheckItemDto.builder()
+                    .section("整体一致性")
+                    .severity("INFO")
+                    .gap("平台在线简历与本地母版核心技能、量化成果与基础信息高度一致，无需大幅修改。")
+                    .suggestedCopy("")
+                    .build());
+        }
+        return list;
+    }
+
+    private static String buildLocalCompareSummary(
+            String platName, int score, int missingCore, int missingHl, int mismatchCnt
+    ) {
+        if (score >= 88 && missingCore == 0 && missingHl == 0) {
+            return platName + "在线简历与你的本地母版高度一致（一致性 " + score + "/100），可直接放心展示给 HR。";
+        }
+        return String.format("%s在线简历与本地母版一致性 %d/100：发现 %d 项核心技能、%d 条量化成果与 %d 处基础信息尚未同步，按下方清单 1 分钟即可补齐。",
+                platName, score, missingCore, missingHl, mismatchCnt);
+    }
+
+    private record AiCompareEnhancement(String modelUsed, String executiveSummary, List<OnlineSyncCheckItemDto> checklist) {}
+
+    private AiCompareEnhancement runAiOnlineCompare(
+            String platName,
+            String sanitizedOnline,
+            String sanitizedLocal,
+            List<String> missingCoreSkills,
+            List<String> missingHighlights,
+            List<String> mismatches
+    ) {
+        String sysPrompt = """
+                你是择栖（ZeQi）零编造简历体检助手。
+                请对比求职者的【平台在线简历】与【本地最新母版简历】，找出本地母版里更有说服力但平台在线简历遗漏/过时的内容，输出一份 1 分钟可直接复制粘贴更新平台在线简历的体检清单。
+                严格规则：
+                1. 严禁编造本地母版中不存在的任何数字、项目、技能或经历；suggestedCopy 必须 100% 源自本地母版真实事实！
+                2. 输出纯 JSON，不要 Markdown 代码块，格式：
+                {"executiveSummary":"不超过90字的总体诊断","checklist":[{"section":"建议修改模块","severity":"HIGH|MEDIUM|INFO","gap":"差异说明","suggestedCopy":"可直接复制到平台在线简历的精炼文案"}]}
+                3. checklist 最多 5 条，按对 HR 回复率影响从高到低排序。
+                """;
+        String userPrompt = "### 招聘平台\n" + platName
+                + "\n\n### 本地规则预检差异\n- 缺失核心技能：" + String.join("、", missingCoreSkills)
+                + "\n- 缺失量化成果：" + String.join("；", missingHighlights)
+                + "\n- 基础资料差异：" + String.join("；", mismatches)
+                + "\n\n### 平台在线简历（已脱敏）\n" + truncateLen(sanitizedOnline, 3800)
+                + "\n\n### 本地最新母版简历（已脱敏）\n" + truncateLen(sanitizedLocal, 3800);
+
+        AiService.AiChatResult res = llmCallerOverrideForTesting != null
+                ? llmCallerOverrideForTesting.call(sysPrompt, userPrompt, true, 60)
+                : aiService.sendChatCompletion(sysPrompt, userPrompt, true, 60);
+        JSONObject root = parseLenientJsonObject(res != null ? res.content() : null);
+        if (root == null) return null;
+        String summary = truncateLen(root.optString("executiveSummary", "").trim(), 220);
+        JSONArray arr = root.optJSONArray("checklist");
+        List<OnlineSyncCheckItemDto> items = new ArrayList<>();
+        if (arr != null) {
+            for (int i = 0; i < Math.min(6, arr.length()); i++) {
+                JSONObject obj = arr.optJSONObject(i);
+                if (obj == null) continue;
+                String gap = truncateLen(obj.optString("gap", "").trim(), 200);
+                if (gap.isBlank()) continue;
+                String sev = obj.optString("severity", "MEDIUM").trim().toUpperCase(Locale.ROOT);
+                if (!Set.of("HIGH", "MEDIUM", "INFO").contains(sev)) sev = "MEDIUM";
+                items.add(OnlineSyncCheckItemDto.builder()
+                        .section(truncateLen(obj.optString("section", "在线简历模块").trim(), 40))
+                        .severity(sev)
+                        .gap(gap)
+                        .suggestedCopy(truncateLen(obj.optString("suggestedCopy", "").trim(), 360))
+                        .build());
+            }
+        }
+        return new AiCompareEnhancement(res != null ? res.modelUsed() : null, summary, items);
+    }
+
+    private static String extractCurrentAdvantageSection(String md, String fallbackSummary) {
+        if (md != null && !md.isBlank()) {
+            Matcher m = Pattern.compile("(?m)^##\\s*(?:个人优势|个人概要|自我评价)[^\\n]*\\n([\\s\\S]*?)(?=^##\\s|\\z)").matcher(md);
+            if (m.find()) {
+                String body = m.group(1).replaceAll("(?m)^[-*•]\\s*", "").trim();
+                if (!body.isBlank()) return truncateLen(body, 600);
+            }
+        }
+        return fallbackSummary != null ? fallbackSummary.trim() : "";
+    }
+
+    private static List<String> diagnoseGoldenAdvantage(String advantage, List<String> targetKeywords) {
+        List<String> checks = new ArrayList<>();
+        int len = advantage != null ? advantage.trim().length() : 0;
+        if (len == 0) {
+            checks.add("当前缺少独立的「个人优势」摘要，HR 刷列表时第一眼难以抓住你的核心卖点");
+        } else if (len < 80) {
+            checks.add("当前「个人优势」偏短（" + len + " 字），建议扩充至 120–180 字黄金速读区");
+        } else if (len > 260) {
+            checks.add("当前「个人优势」偏长（" + len + " 字），移动端首屏容易被折叠，建议精炼至 150 字左右");
+        } else {
+            checks.add("篇幅落在 HR 首屏黄金速读区（" + len + " 字）");
+        }
+
+        boolean hasQuant = advantage != null && Pattern.compile("\\d+(?:\\.\\d+)?\\s*(?:%|倍|万|亿|年|K|k|w|W|\\+)").matcher(advantage).find();
+        checks.add(hasQuant ? "已包含量化数字成果，说服力较好" : "缺少具体量化成果（如业绩涨幅、带队规模或项目指标），建议把简历里的真实数字前置到前两行");
+
+        if (targetKeywords != null && !targetKeywords.isEmpty() && advantage != null) {
+            String lower = advantage.toLowerCase(Locale.ROOT);
+            boolean hitRole = targetKeywords.stream().filter(k -> k != null && k.length() >= 2)
+                    .anyMatch(k -> lower.contains(k.toLowerCase(Locale.ROOT)));
+            checks.add(hitRole ? "首屏已命中目标求职方向关键词" : "建议在开头第一句直接点出目标岗位关键词，方便 HR 3 秒匹配");
+        }
+
+        boolean hasCliche = advantage != null && Pattern.compile("吃苦耐劳|认真负责|抗压能力强|学习能力强|性格开朗").matcher(advantage).find();
+        if (hasCliche) {
+            checks.add("检测到偏空泛的形容词（如吃苦耐劳/学习能力强），建议替换为具体业务成果与核心工具");
+        }
+        return checks;
+    }
+
+    private static List<AdvantageVersionDto> buildLocalAdvantageVersions(
+            ParsedResumeDraftDto draft,
+            String sanitizedMd,
+            String targetTrackName
+    ) {
+        String yearsPart = draft.getYearsOfExperience() != null && draft.getYearsOfExperience() > 0
+                ? draft.getYearsOfExperience() + "年" : "多年";
+        String rolePart = targetTrackName != null && !targetTrackName.isBlank()
+                ? targetTrackName
+                : (draft.getSuggestedTargetRoles() != null && !draft.getSuggestedTargetRoles().isEmpty()
+                    ? draft.getSuggestedTargetRoles().get(0) : "相关领域");
+        String skillsPart = draft.getCoreSkills() != null && !draft.getCoreSkills().isEmpty()
+                ? String.join("、", draft.getCoreSkills().stream().limit(6).toList())
+                : "核心业务全链路实战";
+        String degreePart = draft.getUserDegree() != null && !draft.getUserDegree().isBlank()
+                ? draft.getUserDegree() + "学历，" : "";
+
+        String topHighlight = "";
+        if (draft.getProjects() != null) {
+            for (ParsedResumeProjectDto p : draft.getProjects()) {
+                if (p.getHighlights() != null && !p.getHighlights().isEmpty()) {
+                    topHighlight = p.getHighlights().get(0).trim();
+                    break;
+                }
+            }
+        }
+
+        String text = String.format("%s%s%s一线实战经验，擅长%s。%s具备独立推进核心业务与跨团队协同落地能力，期待与贵司高效沟通。",
+                degreePart, yearsPart, rolePart, skillsPart,
+                topHighlight.isBlank() ? "" : "代表成果：" + truncateLen(topHighlight, 72) + "。");
+        return List.of(AdvantageVersionDto.builder()
+                .label("0-Key 本地精炼版")
+                .styleTag("零编造直出")
+                .text(text)
+                .charCount(text.length())
+                .highlights(List.of("基于简历真实年限、技能与代表成果组装", "可直接复制到平台「个人优势」"))
+                .build());
+    }
+
+    private record AiAdvantageResult(String modelUsed, List<AdvantageVersionDto> versions) {}
+
+    private AiAdvantageResult runAiOptimizeAdvantage(
+            String sanitizedResume,
+            String currentAdvantage,
+            String targetTrackName,
+            List<String> targetKeywords
+    ) {
+        String sysPrompt = """
+                你是择栖（ZeQi）零编造求职文案顾问。
+                请基于求职者【已脱敏的真实简历】，为其在招聘平台（如 Boss直聘）的「个人优势」板块撰写 2 个不同侧重的 HR 第一眼黄金区版本（每版严格控制在 115–185 个汉字，便于移动端 3 秒看完不被折叠）。
+                严格规则：
+                1. 零编造底线：每一个年限、行业、工具、项目与量化指标都必须真实出自简历，绝不允许虚构任何数据或头衔！
+                2. 禁止出现“吃苦耐劳、性格开朗、学习能力强”等空洞套话，第一句即点出年限+主攻方向+硬核成果。
+                3. 输出纯 JSON，不要 Markdown 代码块，格式：
+                {"versions":[
+                  {"label":"稳健实战版","styleTag":"全链路 · 靠谱落地","text":"120-180字文案","highlights":["亮点1","亮点2"]},
+                  {"label":"结果量化版","styleTag":"数据前置 · 高回复率","text":"120-180字文案","highlights":["亮点1","亮点2"]}
+                ]}
+                """;
+        String userPrompt = "### 目标求职方向\n" + (targetTrackName != null ? targetTrackName : "结合简历主方向")
+                + (targetKeywords != null && !targetKeywords.isEmpty() ? "（关键词：" + String.join("、", targetKeywords) + "）" : "")
+                + "\n\n### 当前「个人优势」原文\n" + (currentAdvantage.isBlank() ? "（暂无）" : currentAdvantage)
+                + "\n\n### 求职者真实脱敏简历全文\n" + truncateLen(sanitizedResume, 5000);
+
+        AiService.AiChatResult res = llmCallerOverrideForTesting != null
+                ? llmCallerOverrideForTesting.call(sysPrompt, userPrompt, true, 60)
+                : aiService.sendChatCompletion(sysPrompt, userPrompt, true, 60);
+        JSONObject root = parseLenientJsonObject(res != null ? res.content() : null);
+        if (root == null) return null;
+        JSONArray arr = root.optJSONArray("versions");
+        if (arr == null || arr.isEmpty()) return null;
+
+        List<AdvantageVersionDto> versions = new ArrayList<>();
+        for (int i = 0; i < Math.min(3, arr.length()); i++) {
+            JSONObject obj = arr.optJSONObject(i);
+            if (obj == null) continue;
+            String text = obj.optString("text", "").trim();
+            if (text.isBlank()) continue;
+            List<String> hls = new ArrayList<>();
+            JSONArray hlArr = obj.optJSONArray("highlights");
+            if (hlArr != null) {
+                for (int j = 0; j < Math.min(3, hlArr.length()); j++) {
+                    String h = hlArr.optString(j, "").trim();
+                    if (!h.isBlank()) hls.add(h);
+                }
+            }
+            versions.add(AdvantageVersionDto.builder()
+                    .label(truncateLen(obj.optString("label", "优化版 " + (i + 1)).trim(), 24))
+                    .styleTag(truncateLen(obj.optString("styleTag", "HR 首屏优化").trim(), 24))
+                    .text(text)
+                    .charCount(text.length())
+                    .highlights(hls)
+                    .build());
+        }
+        return new AiAdvantageResult(res != null ? res.modelUsed() : null, versions);
+    }
+
+    private static JSONObject parseLenientJsonObject(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String trimmed = raw.trim();
+        if (trimmed.startsWith("```")) {
+            int firstNl = trimmed.indexOf('\n');
+            int lastFence = trimmed.lastIndexOf("```");
+            if (firstNl > 0 && lastFence > firstNl) {
+                trimmed = trimmed.substring(firstNl + 1, lastFence).trim();
+            }
+        }
+        int start = trimmed.indexOf('{');
+        int end = trimmed.lastIndexOf('}');
+        if (start < 0 || end <= start) return null;
+        return new JSONObject(trimmed.substring(start, end + 1));
+    }
+
+    public static String detectPlatformSyncSource(UserResumeEntity entity) {
+        if (entity == null || entity.getFileName() == null) return null;
+        String fn = entity.getFileName().trim().toLowerCase(Locale.ROOT);
+        if (fn.endsWith("-online-resume.md")) {
+            String prefix = fn.substring(0, fn.length() - "-online-resume.md".length());
+            if (!prefix.isBlank()) return ScoringModels.normalizePlatform(prefix);
+        }
+        return null;
+    }
+
+    private static String firstNonBlank(String... values) {
+        for (String v : values) {
+            if (v != null && !v.isBlank()) return v;
+        }
+        return "";
+    }
+
+    private static String platformLabel(String platform) {
+        return switch (ScoringModels.normalizePlatform(platform)) {
+            case ScoringModels.PLATFORM_BOSS -> "Boss直聘";
+            case ScoringModels.PLATFORM_LIEPIN -> "猎聘";
+            case ScoringModels.PLATFORM_JOB51 -> "51job";
+            case ScoringModels.PLATFORM_ZHILIAN -> "智联招聘";
+            default -> platform;
+        };
+    }
+
+    /**
      * 一键复制/派生已有简历版本（含画像、项目块、正文、打招呼简介、方向标签与配套图片，0 AI 消耗）。
      */
     public ResumeDetailResult duplicateResume(Long sourceId, String customTitle) throws IOException {
@@ -759,7 +1611,10 @@ public class UserResumeService {
                     LocalDateTime now = LocalDateTime.now();
                     UserResumeEntity entity = new UserResumeEntity();
                     entity.setTitle(newTitle);
-                    entity.setFileName(src.getFileName());
+                    String clonedFileName = detectPlatformSyncSource(src) != null
+                            ? src.getFileName().replace("-online-resume.md", "-resume-copy.md")
+                            : src.getFileName();
+                    entity.setFileName(clonedFileName);
                     entity.setFileExt(src.getFileExt());
                     entity.setFileSize(src.getFileSize());
                     entity.setPageCount(src.getPageCount());
@@ -1751,6 +2606,51 @@ public class UserResumeService {
     record AiResumeSource(Long id, String title, String kind, String text, String fileHash,
                           LocalDateTime updatedAt, ParsedResumeDraftDto draft) {}
 
+    /**
+     * 解析全局默认母版简历 ID（供「跟随全局默认简历」的多方向 AI 研判、精修与一键填充统一复用）：
+     * 优先级：活跃默认档案 active_resume_id(母版) > user_resume.is_active=1(母版) > （可选）最新有效母版兜底。
+     */
+    public Long resolveGlobalDefaultMasterResumeId(boolean fallbackToLatestMaster) {
+        if (userResumeMapper == null) return null;
+        Long activeProfileResumeId = getCurrentProfileActiveResumeId();
+        if (activeProfileResumeId != null && activeProfileResumeId > 0) {
+            UserResumeEntity linked = userResumeMapper.selectById(activeProfileResumeId);
+            if (linked != null && !ResumeModels.KIND_TAILORED.equalsIgnoreCase(linked.getResumeKind())) {
+                return linked.getId();
+            }
+        }
+        List<UserResumeEntity> activeList = userResumeMapper.selectList(
+                new QueryWrapper<UserResumeEntity>()
+                        .eq("is_active", 1)
+                        .orderByDesc("updated_at", "id")
+        );
+        if (activeList != null) {
+            for (UserResumeEntity r : activeList) {
+                if (r != null && !ResumeModels.KIND_TAILORED.equalsIgnoreCase(r.getResumeKind())) {
+                    return r.getId();
+                }
+            }
+        }
+        if (!fallbackToLatestMaster) {
+            return null;
+        }
+        List<UserResumeEntity> all = userResumeMapper.selectList(
+                new QueryWrapper<UserResumeEntity>().orderByDesc("updated_at", "id")
+        );
+        if (all != null) {
+            for (UserResumeEntity r : all) {
+                if (r != null && !ResumeModels.KIND_TAILORED.equalsIgnoreCase(r.getResumeKind())) {
+                    String txt = (r.getStructuredMarkdown() != null && !r.getStructuredMarkdown().isBlank())
+                            ? r.getStructuredMarkdown() : r.getSanitizedText();
+                    if (txt != null && !txt.isBlank()) {
+                        return r.getId();
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
     AiResumeSource readAiResumeSource(Long resumeId) {
         if (resumeId == null || resumeId <= 0) return null;
         UserResumeEntity entity = userResumeMapper.selectById(resumeId);
@@ -1975,6 +2875,7 @@ public class UserResumeService {
                 .resumeKind(kind)
                 .parentResumeId(entity.getParentResumeId())
                 .targetPlatform(entity.getTargetPlatform())
+                .platformSyncSource(detectPlatformSyncSource(entity))
                 .targetJobId(entity.getTargetJobId())
                 .targetTrackId(entity.getTargetTrackId())
                 .targetJobTitle(entity.getTargetJobTitle())

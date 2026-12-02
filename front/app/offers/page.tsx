@@ -14,6 +14,8 @@ import { API_BASE } from '@/lib/api'
 import { isImeSafeEnter } from '@/lib/utils'
 import { enqueueAnalysisGroups } from '@/lib/analysis-tasks'
 import { getPlatformDescriptor, type PlatformId } from '@/lib/platforms'
+import { notifyOffersBadgeRefresh, type CommAutoSyncConfig } from '@/lib/offers-badge'
+import CommAutoSyncPopover from './components/CommAutoSyncPopover'
 import { trackerStageMeta, TRACKER_STAGES, type ApplicationStage, type ApplicationTracker } from '@/app/boss/analysis/ApplicationTrackerBar'
 import JobIntelPanel, { type ScoreDiff } from '@/app/boss/analysis/JobIntelPanel'
 import NegotiationCard from '@/app/boss/analysis/NegotiationCard'
@@ -78,6 +80,10 @@ type PlatformCommSnapshot = {
   claimStatus: string
   rawSource?: string | null
   lastSyncedAt?: string | null
+  suspectedNoise?: boolean
+  noiseReason?: string | null
+  matchesTrackKeyword?: boolean
+  matchedTrackName?: string | null
 }
 
 type PlatformCommSyncState = {
@@ -381,6 +387,20 @@ function OffersWorkbenchInner() {
   const [commLoading, setCommLoading] = useState(false)
   const commReqSeq = useRef(0)
   const [commActionBusyId, setCommActionBusyId] = useState<number | null>(null)
+  const [selectedPendingIds, setSelectedPendingIds] = useState<number[]>([])
+  const [batchDismissBusy, setBatchDismissBusy] = useState(false)
+  const [showSuspectedNoise, setShowSuspectedNoise] = useState(false)
+  const [autoSyncConfig, setAutoSyncConfig] = useState<CommAutoSyncConfig>({
+    syncAfterScan: true,
+    syncOnPageOpen: true,
+    periodicEnabled: false,
+    intervalMinutes: 30,
+    activeHours: '08:00-23:00',
+    lastAutoSyncAt: null,
+    lastAutoSyncMessage: null,
+  })
+  const [savingAutoSync, setSavingAutoSync] = useState(false)
+  const pageOpenAutoSyncDoneRef = useRef(false)
   const [intelPrefill, setIntelPrefill] = useState<{ key: string; seq: number; sourceType?: string; content: string } | null>(null)
 
   // T-16 右侧滑出 JD 详情抽屉（库内岗直开 BossJobDetailDrawer；库外打招呼岗先展示全文与一键只读拉取 JD 并原地升级）
@@ -528,6 +548,7 @@ function OffersWorkbenchInner() {
       setEditingSchedule(false)
       setNotice({ ok: true, text: customSuccessMsg || data.message || '已更新跟进' })
       await loadWorkspace()
+      notifyOffersBadgeRefresh()
       return true
     } catch {
       setNotice({ ok: false, text: '更新跟进状态失败，请检查后端连接' })
@@ -540,13 +561,49 @@ function OffersWorkbenchInner() {
   const selectCommClaimFilter = (claimStatus: CommClaimFilter) => {
     if (commFiltersRef.current.claimStatus === claimStatus) return
     commFiltersRef.current = { ...commFiltersRef.current, claimStatus }
+    setSelectedPendingIds([])
     setCommClaimFilter(claimStatus)
   }
 
   const selectCommPlatformFilter = (platform: 'ALL' | PlatformId) => {
     if (commFiltersRef.current.platform === platform) return
     commFiltersRef.current = { ...commFiltersRef.current, platform }
+    setSelectedPendingIds([])
     setCommPlatformFilter(platform)
+  }
+
+  const loadAutoSyncConfig = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/scoring/offers/comm/auto-sync/config`, { cache: 'no-store' })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success && data.config) {
+        setAutoSyncConfig(data.config as CommAutoSyncConfig)
+      }
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  const handleSaveAutoSyncConfig = async (next: CommAutoSyncConfig) => {
+    setAutoSyncConfig(next)
+    setSavingAutoSync(true)
+    try {
+      const res = await fetch(`${API_BASE}/api/scoring/offers/comm/auto-sync/config`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(next),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success && data.config) {
+        setAutoSyncConfig(data.config as CommAutoSyncConfig)
+      } else {
+        setNotice({ ok: false, text: data.message || '保存自动拉取策略失败' })
+      }
+    } catch {
+      setNotice({ ok: false, text: '保存自动拉取策略失败，请检查后端连接' })
+    } finally {
+      setSavingAutoSync(false)
+    }
   }
 
   const loadCommFeed = useCallback(async () => {
@@ -567,15 +624,20 @@ function OffersWorkbenchInner() {
         return
       }
       const receivedAt = Date.now()
+      const items: PlatformCommSnapshot[] = data.items ?? []
       setCommClock(receivedAt)
       setCommFeed({
         receivedAt,
-        items: data.items ?? [],
+        items,
         statusCounts: data.statusCounts ?? {},
         platformCounts: data.platformCounts ?? {},
         platformStates: data.platformStates ?? [],
         totalUnreadCount: data.totalUnreadCount ?? 0,
         syncRunning: Boolean(data.syncRunning),
+      })
+      setSelectedPendingIds((prev) => {
+        const validIds = new Set(items.map((i) => i.id))
+        return prev.filter((id) => validIds.has(id))
       })
     } catch {
       if (isCurrent()) {
@@ -592,6 +654,37 @@ function OffersWorkbenchInner() {
     if (mainTab !== 'comm') return
     void loadCommFeed()
   }, [mainTab, commPlatformFilter, commClaimFilter, loadCommFeed])
+
+  // 进页加载自动同步策略，并在开启「进页静默补拉」时后台异步刷新已在线平台（绝不唤醒休眠平台）
+  useEffect(() => {
+    void loadAutoSyncConfig()
+    if (pageOpenAutoSyncDoneRef.current) return
+    pageOpenAutoSyncDoneRef.current = true
+    let cancelled = false
+    const runQuietAutoTrigger = async () => {
+      try {
+        const res = await fetch(`${API_BASE}/api/scoring/offers/comm/auto-sync/trigger`, { method: 'POST' })
+        const data = await res.json().catch(() => ({}))
+        if (cancelled || !res.ok || !data.triggered) return
+        for (let i = 0; i < 10; i++) {
+          await new Promise((r) => window.setTimeout(r, 2500))
+          if (cancelled) return
+          const stRes = await fetch(`${API_BASE}/api/scoring/offers/comm/status`, { cache: 'no-store' })
+          const stData = await stRes.json().catch(() => ({}))
+          if (!stData?.syncRunning) break
+        }
+        if (cancelled) return
+        await Promise.all([loadWorkspace(), loadCommFeed(), loadAutoSyncConfig()])
+        notifyOffersBadgeRefresh()
+      } catch {
+        // 静默忽略
+      }
+    }
+    void runQuietAutoTrigger()
+    return () => {
+      cancelled = true
+    }
+  }, [loadAutoSyncConfig, loadCommFeed, loadWorkspace])
 
   const handleSyncPlatformComm = async (platforms?: PlatformId[]) => {
     if (syncingComm) return
@@ -613,6 +706,7 @@ function OffersWorkbenchInner() {
         loadWorkspace(),
         loadCommFeed(),
       ])
+      notifyOffersBadgeRefresh()
     } catch {
       setNotice({ ok: false, text: '无法连接后端同步平台进展' })
     } finally {
@@ -639,6 +733,7 @@ function OffersWorkbenchInner() {
         stageFilterRef.current === 'ALL' ? loadWorkspace('ALL') : Promise.resolve(selectStageFilter('ALL')),
         loadCommFeed(),
       ])
+      notifyOffersBadgeRefresh()
     } catch {
       setNotice({ ok: false, text: '纳入跟进请求失败' })
     } finally {
@@ -661,10 +756,45 @@ function OffersWorkbenchInner() {
         loadWorkspace(),
         loadCommFeed(),
       ])
+      notifyOffersBadgeRefresh()
     } catch {
       setNotice({ ok: false, text: '忽略动态请求失败' })
     } finally {
       setCommActionBusyId(null)
+    }
+  }
+
+  const handleBatchDismiss = async (
+    mode: 'IDS' | 'SUSPECTED_NOISE' | 'STALE_PENDING' | 'ALL_PENDING',
+    ids?: number[]
+  ) => {
+    if (batchDismissBusy) return
+    if (mode === 'IDS' && (!ids || ids.length === 0)) return
+    setBatchDismissBusy(true)
+    try {
+      const res = await fetch(`${API_BASE}/api/scoring/offers/comm/snapshots/batch-dismiss`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode,
+          ids: mode === 'IDS' ? ids : undefined,
+          platform: commPlatformFilter,
+          olderThanDays: 14,
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || !data.success) {
+        setNotice({ ok: false, text: data.message || '批量忽略失败' })
+        return
+      }
+      setSelectedPendingIds([])
+      setNotice({ ok: true, text: data.message || '已完成批量忽略' })
+      await Promise.all([loadWorkspace(), loadCommFeed()])
+      notifyOffersBadgeRefresh()
+    } catch {
+      setNotice({ ok: false, text: '批量忽略请求失败，请检查后端连接' })
+    } finally {
+      setBatchDismissBusy(false)
     }
   }
 
@@ -683,6 +813,7 @@ function OffersWorkbenchInner() {
         loadWorkspace(),
         loadCommFeed(),
       ])
+      notifyOffersBadgeRefresh()
     } catch {
       setNotice({ ok: false, text: '移回待认领请求失败' })
     } finally {
@@ -943,6 +1074,7 @@ function OffersWorkbenchInner() {
       setPurgeOnRemove(false)
       setNotice({ ok: true, text: data.message || (purgeIntel ? '已清空笔记与情报并移出跟进' : '已移出跟进列表') })
       await loadWorkspace()
+      notifyOffersBadgeRefresh()
     } catch {
       setNotice({ ok: false, text: '移出跟进请求失败，请检查后端连接' })
     } finally {
@@ -1199,21 +1331,28 @@ function OffersWorkbenchInner() {
         }
         right={
           mainTab === 'comm' ? (
-            <Button
-              type="button"
-              size="sm"
-              disabled={syncingComm}
-              onClick={() => void handleSyncPlatformComm()}
-              title="只读拉取已登录平台的沟通与投递进展（绝不发消息、不消手机未读红点，单平台 3 分钟冷却）"
-              className="h-9 rounded-full px-4 text-xs whitespace-nowrap bg-primary hover:bg-primary/90 text-primary-foreground shadow-sm"
-            >
-              {syncingComm && syncingTarget === 'ALL' ? (
-                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
-              )}
-              <span>{syncingComm ? '同步进展中...' : '同步全部进展'}</span>
-            </Button>
+            <div className="flex items-center gap-2">
+              <CommAutoSyncPopover
+                config={autoSyncConfig}
+                saving={savingAutoSync}
+                onSave={handleSaveAutoSyncConfig}
+              />
+              <Button
+                type="button"
+                size="sm"
+                disabled={syncingComm}
+                onClick={() => void handleSyncPlatformComm()}
+                title="只读拉取已登录平台的沟通与投递进展（绝不发消息、不消手机未读红点，单平台 3 分钟冷却）"
+                className="h-9 rounded-full px-4 text-xs whitespace-nowrap bg-primary hover:bg-primary/90 text-primary-foreground shadow-sm"
+              >
+                {syncingComm && syncingTarget === 'ALL' ? (
+                  <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
+                )}
+                <span>{syncingComm ? '同步进展中...' : '同步全部进展'}</span>
+              </Button>
+            </div>
           ) : (
             <Button
               type="button"
@@ -2009,31 +2148,81 @@ function OffersWorkbenchInner() {
                 </div>
               )}
             </Card>
-          ) : (
-            <Card className="overflow-hidden divide-y divide-slate-100 dark:divide-white/[0.07]">
-              {commFeed.items.map((snap) => {
-                const busy = commActionBusyId === snap.id
-                const isLinked = snap.claimStatus === 'AUTO_LINKED' || snap.claimStatus === 'CLAIMED'
-                const isDismissed = snap.claimStatus === 'DISMISSED'
-                return (
-                  <div
-                    key={snap.id}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => void openCommSnapshotDrawer(snap)}
-                    onKeyDown={(e) => {
-                      if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-                        e.preventDefault()
-                        void openCommSnapshotDrawer(snap)
-                      }
-                    }}
-                    className={`group flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-6 px-4 sm:px-5 py-3.5 text-xs cursor-pointer transition-colors ${
-                      commDrawerSnapId === snap.id
-                        ? 'bg-primary/[0.06] dark:bg-primary/[0.12]'
-                        : 'hover:bg-slate-50/80 dark:hover:bg-white/[0.025]'
-                    }`}
-                  >
-                    <div className="min-w-0 flex-1 max-w-full space-y-1.5">
+          ) : (() => {
+            const isPendingTab = commClaimFilter === 'PENDING'
+            const allItems = commFeed.items
+            const actionableItems = isPendingTab ? allItems.filter((s) => !s.suspectedNoise) : allItems
+            const noiseItems = isPendingTab ? allItems.filter((s) => Boolean(s.suspectedNoise)) : []
+            const collapseNoiseByDefault = isPendingTab && noiseItems.length > 0 && actionableItems.length > 0
+            const visibleItems =
+              !collapseNoiseByDefault || showSuspectedNoise
+                ? allItems
+                : actionableItems
+            const visibleIds = visibleItems.map((i) => i.id)
+            const allVisibleSelected =
+              visibleIds.length > 0 && visibleIds.every((id) => selectedPendingIds.includes(id))
+
+            const toggleSelectOne = (id: number) => {
+              setSelectedPendingIds((prev) =>
+                prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+              )
+            }
+            const toggleSelectAllVisible = () => {
+              if (allVisibleSelected) {
+                setSelectedPendingIds((prev) => prev.filter((id) => !visibleIds.includes(id)))
+              } else {
+                setSelectedPendingIds((prev) => Array.from(new Set([...prev, ...visibleIds])))
+              }
+            }
+
+            const renderCommRow = (snap: PlatformCommSnapshot) => {
+              const busy = commActionBusyId === snap.id || batchDismissBusy
+              const isLinked = snap.claimStatus === 'AUTO_LINKED' || snap.claimStatus === 'CLAIMED'
+              const isDismissed = snap.claimStatus === 'DISMISSED'
+              const isPendingRow = snap.claimStatus === 'PENDING' && !isLinked
+              const isChecked = selectedPendingIds.includes(snap.id)
+              return (
+                <div
+                  key={snap.id}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => void openCommSnapshotDrawer(snap)}
+                  onKeyDown={(e) => {
+                    if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                      e.preventDefault()
+                      void openCommSnapshotDrawer(snap)
+                    }
+                  }}
+                  className={`group flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-5 px-4 sm:px-5 py-3.5 text-xs cursor-pointer transition-colors ${
+                    commDrawerSnapId === snap.id
+                      ? 'bg-primary/[0.06] dark:bg-primary/[0.12]'
+                      : snap.suspectedNoise
+                      ? 'bg-slate-50/45 dark:bg-white/[0.01] hover:bg-slate-50/90 dark:hover:bg-white/[0.025]'
+                      : 'hover:bg-slate-50/80 dark:hover:bg-white/[0.025]'
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5 min-w-0 flex-1 max-w-full">
+                    {isPendingTab && isPendingRow && (
+                      <button
+                        type="button"
+                        role="checkbox"
+                        aria-checked={isChecked}
+                        aria-label={`选择 ${snap.companyName || snap.jobName || '该动态'}`}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          toggleSelectOne(snap.id)
+                        }}
+                        className={`mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors cursor-pointer ${
+                          isChecked
+                            ? 'border-primary bg-primary text-primary-foreground'
+                            : 'border-slate-300 dark:border-white/25 bg-white dark:bg-transparent hover:border-primary/60'
+                        }`}
+                      >
+                        {isChecked && <Check className="h-3 w-3 stroke-[3]" />}
+                      </button>
+                    )}
+
+                    <div className={`min-w-0 flex-1 max-w-full space-y-1.5 ${snap.suspectedNoise ? 'opacity-80' : ''}`}>
                       <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                         <span className="rounded bg-slate-100 dark:bg-white/10 px-1.5 py-0.5 text-[10.5px] font-medium text-muted-foreground">
                           {snap.platformLabel}
@@ -2044,6 +2233,16 @@ function OffersWorkbenchInner() {
                         {snap.unreadCount > 0 && (
                           <span className="rounded-full bg-rose-500/15 px-2 py-0.5 text-[10.5px] font-semibold text-rose-600 dark:text-rose-400 tabular-nums">
                             未读 {snap.unreadCount}
+                          </span>
+                        )}
+                        {snap.matchesTrackKeyword && snap.matchedTrackName && (
+                          <span className="rounded-full border border-teal-500/30 bg-teal-500/10 px-2 py-0.2 text-[10px] font-medium text-teal-800 dark:text-teal-300">
+                            匹配 · {snap.matchedTrackName}
+                          </span>
+                        )}
+                        {snap.suspectedNoise && (
+                          <span className="rounded-full border border-slate-300/80 dark:border-white/15 bg-slate-100/90 dark:bg-white/[0.06] px-2 py-0.2 text-[10px] text-muted-foreground">
+                            {snap.noiseReason || '疑似群发'}
                           </span>
                         )}
                         <span className="text-[13px] font-semibold text-foreground group-hover:text-primary transition-colors truncate max-w-full">
@@ -2095,61 +2294,164 @@ function OffersWorkbenchInner() {
                         </span>
                       </div>
                     </div>
+                  </div>
 
-                    <div
-                      className="flex flex-wrap sm:flex-nowrap items-center sm:justify-end gap-2 shrink-0 max-w-full"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      {isLinked ? (
+                  <div
+                    className="flex flex-wrap sm:flex-nowrap items-center sm:justify-end gap-2 shrink-0 max-w-full"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {isLinked ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => handleOpenLinkedSnapshot(snap)}
+                        className="h-8 rounded-lg px-3 text-xs whitespace-nowrap border-primary/40 text-primary hover:bg-primary/10"
+                      >
+                        <span>查看跟进</span>
+                        <ArrowRight className="ml-1 h-3.5 w-3.5" />
+                      </Button>
+                    ) : (
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => void handleClaimCommSnapshot(snap)}
+                        className="h-8 rounded-lg px-3 text-xs whitespace-nowrap bg-primary hover:bg-primary/90 text-primary-foreground"
+                      >
+                        {busy ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Plus className="mr-1 h-3.5 w-3.5" />}
+                        纳入跟进
+                      </Button>
+                    )}
+
+                    {isDismissed ? (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleRestoreCommSnapshot(snap)}
+                        className="inline-flex items-center justify-center gap-1 h-8 rounded-lg border border-transparent px-2.5 text-xs whitespace-nowrap text-muted-foreground hover:border-primary/25 hover:text-primary hover:bg-primary/[0.07] transition-colors"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                        <span>移回待认领</span>
+                      </button>
+                    ) : !isLinked ? (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleDismissCommSnapshot(snap)}
+                        className="inline-flex items-center justify-center h-8 rounded-lg border border-transparent px-2.5 text-xs whitespace-nowrap text-muted-foreground hover:border-rose-500/20 hover:text-rose-600 hover:bg-rose-500/[0.07] transition-colors"
+                      >
+                        忽略
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              )
+            }
+
+            return (
+              <Card className="overflow-hidden">
+                {/* 待认领批量清理与 0-Key 降噪条 */}
+                {isPendingTab && allItems.length > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-5 py-2.5 border-b border-slate-100 dark:border-white/[0.07] bg-slate-50/70 dark:bg-white/[0.02] text-xs">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={toggleSelectAllVisible}
+                        className="inline-flex items-center gap-1.5 text-muted-foreground hover:text-foreground cursor-pointer"
+                      >
+                        <span
+                          className={`inline-flex h-4 w-4 items-center justify-center rounded border ${
+                            allVisibleSelected
+                              ? 'border-primary bg-primary text-primary-foreground'
+                              : 'border-slate-300 dark:border-white/25 bg-white dark:bg-transparent'
+                          }`}
+                        >
+                          {allVisibleSelected && <Check className="h-3 w-3 stroke-[3]" />}
+                        </span>
+                        <span>全选当前 ({visibleItems.length})</span>
+                      </button>
+
+                      {selectedPendingIds.length > 0 && (
                         <Button
                           type="button"
                           size="sm"
                           variant="outline"
-                          onClick={() => handleOpenLinkedSnapshot(snap)}
-                          className="h-8 rounded-lg px-3 text-xs whitespace-nowrap border-primary/40 text-primary hover:bg-primary/10"
+                          disabled={batchDismissBusy}
+                          onClick={() => void handleBatchDismiss('IDS', selectedPendingIds)}
+                          className="h-7 rounded-lg px-2.5 text-[11.5px] border-rose-500/35 text-rose-700 dark:text-rose-300 hover:bg-rose-500/10"
                         >
-                          <span>查看跟进</span>
-                          <ArrowRight className="ml-1 h-3.5 w-3.5" />
+                          {batchDismissBusy && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}
+                          批量忽略已选 ({selectedPendingIds.length})
                         </Button>
-                      ) : (
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {noiseItems.length > 0 && (
                         <Button
                           type="button"
                           size="sm"
-                          disabled={busy}
-                          onClick={() => void handleClaimCommSnapshot(snap)}
-                          className="h-8 rounded-lg px-3 text-xs whitespace-nowrap bg-primary hover:bg-primary/90 text-primary-foreground"
+                          variant="outline"
+                          disabled={batchDismissBusy}
+                          onClick={() => void handleBatchDismiss('SUSPECTED_NOISE')}
+                          className="h-7 rounded-lg px-2.5 text-[11.5px] border-slate-300/80 dark:border-white/15 text-muted-foreground hover:border-rose-500/35 hover:text-rose-600 dark:hover:text-rose-300"
                         >
-                          {busy ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Plus className="mr-1 h-3.5 w-3.5" />}
-                          纳入跟进
+                          {batchDismissBusy ? (
+                            <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                          ) : (
+                            <Ban className="mr-1 h-3 w-3" />
+                          )}
+                          一键忽略疑似群发 ({noiseItems.length})
                         </Button>
                       )}
-
-                      {isDismissed ? (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void handleRestoreCommSnapshot(snap)}
-                          className="inline-flex items-center justify-center gap-1 h-8 rounded-lg border border-transparent px-2.5 text-xs whitespace-nowrap text-muted-foreground hover:border-primary/25 hover:text-primary hover:bg-primary/[0.07] transition-colors"
-                        >
-                          <RotateCcw className="h-3.5 w-3.5 shrink-0" />
-                          <span>移回待认领</span>
-                        </button>
-                      ) : !isLinked ? (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void handleDismissCommSnapshot(snap)}
-                          className="inline-flex items-center justify-center h-8 rounded-lg border border-transparent px-2.5 text-xs whitespace-nowrap text-muted-foreground hover:border-rose-500/20 hover:text-rose-600 hover:bg-rose-500/[0.07] transition-colors"
-                        >
-                          忽略
-                        </button>
-                      ) : null}
                     </div>
                   </div>
-                )
-              })}
-            </Card>
-          )}
+                )}
+
+                <div className="divide-y divide-slate-100 dark:divide-white/[0.07]">
+                  {(collapseNoiseByDefault ? actionableItems : allItems).map(renderCommRow)}
+                </div>
+
+                {/* 折叠的疑似群发 / 久远模板问候分组（仅当上方存在正常待认领动态时默认收起） */}
+                {collapseNoiseByDefault && (
+                  <div className="border-t border-slate-100 dark:border-white/[0.07]">
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-5 py-2.5 bg-slate-50/55 dark:bg-white/[0.015] text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setShowSuspectedNoise((v) => !v)}
+                        className="inline-flex items-center gap-1.5 font-medium text-muted-foreground hover:text-foreground cursor-pointer"
+                      >
+                        {showSuspectedNoise ? (
+                          <ChevronUp className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {showSuspectedNoise
+                            ? `收起疑似群发 / 久远模板动态 (${noiseItems.length})`
+                            : `已自动折叠 ${noiseItems.length} 条疑似群发 / 久远模板动态（点击展开核对）`}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={batchDismissBusy}
+                        onClick={() => void handleBatchDismiss('SUSPECTED_NOISE')}
+                        className="text-[11.5px] font-medium text-rose-600 dark:text-rose-400 hover:underline disabled:opacity-50 cursor-pointer"
+                      >
+                        一键全部忽略
+                      </button>
+                    </div>
+                    {showSuspectedNoise && (
+                      <div className="divide-y divide-slate-100 dark:divide-white/[0.07] border-t border-slate-100 dark:border-white/[0.07]">
+                        {noiseItems.map(renderCommRow)}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </Card>
+            )
+          })()}
         </div>
       )}
 

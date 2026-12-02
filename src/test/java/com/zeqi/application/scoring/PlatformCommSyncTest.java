@@ -916,6 +916,172 @@ class PlatformCommSyncTest {
         verify(page).waitForTimeout(250);
     }
 
+    @Test
+    void badgeSummaryGradesUrgentVsNormalAndIncludesUpcomingInterviews(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        LocalDateTime now = LocalDateTime.now();
+
+        // 初始无动态 -> none
+        OffersBadgeSummaryDto empty = h.syncService.getBadgeSummary();
+        assertEquals("none", empty.getBadgeTone());
+        assertEquals(0, empty.getBadgeNumber());
+
+        // 1 条已读待认领 -> normal(1)
+        ingest(h, new FetchedCommItem("boss", "t-normal", "job-n", "青松家居", "拼多多运营", "8-12K",
+                "林女士", "HR", PlatformCommSyncService.COMM_REPLIED, "HR已回复", 0,
+                "你好，我们这边在招拼多多运营专员", true, now.minusHours(3), "今天", null, "BOSS_CHAT"), now);
+        OffersBadgeSummaryDto normal = h.syncService.getBadgeSummary();
+        assertEquals("normal", normal.getBadgeTone());
+        assertEquals(1, normal.getBadgeNumber());
+        assertEquals(1, normal.getPendingCount());
+
+        // 新增 1 条未读 HR 回复 + 1 条面试邀请 -> urgent(2)
+        ingest(h, new FetchedCommItem("boss", "t-unread", "job-u", "青禾互动", "电商主管", "15-20K",
+                "周先生", "HRBP", PlatformCommSyncService.COMM_REPLIED, "HR已回复", 2,
+                "方便发份最新简历吗", true, now.minusMinutes(20), "刚刚", null, "BOSS_CHAT"), now);
+        ingest(h, new FetchedCommItem("boss", "t-invite", "job-i", "星云数科", "运营经理", "18-25K",
+                "陈女士", "招聘负责人", PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试", 1,
+                "方便约一下明天下午面试吗", true, now.minusMinutes(5), "刚刚", null, "BOSS_CHAT"), now);
+
+        OffersBadgeSummaryDto urgent = h.syncService.getBadgeSummary();
+        assertEquals("urgent", urgent.getBadgeTone());
+        assertEquals(2, urgent.getHighPriorityCount());
+        assertEquals(2, urgent.getBadgeNumber());
+        assertEquals(1, urgent.getInterviewInviteCount());
+        assertEquals(2, urgent.getUnreadThreadCount());
+
+        // 再增加 1 场未来 24 小时内的已排期面试 -> highPriorityCount 增至 3
+        var tracker = h.trackerService.upsertOffDbTracker("boss", "comm:manual-iv", "远景科技", "高级运营",
+                ApplicationTrackerService.STAGE_INTERVIEW_SCHEDULED);
+        String tomorrow = now.plusHours(24).format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"));
+        h.trackerService.updateTrackerById(tracker.getId(), ApplicationTrackerService.STAGE_INTERVIEW_SCHEDULED,
+                "一面", tomorrow, null, null);
+
+        OffersBadgeSummaryDto withInterview = h.syncService.getBadgeSummary();
+        assertEquals(1, withInterview.getUpcomingInterviewCount());
+        assertEquals(3, withInterview.getHighPriorityCount());
+        assertEquals(3, withInterview.getBadgeNumber());
+        assertTrue(withInterview.getTooltipSummary().contains("72h 内面试"));
+    }
+
+    @Test
+    void noiseTriageBoostsTrackMatchedOpportunitiesAndBatchDismissClearsSpam(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        // 注入活跃求职方向「拼多多运营」
+        JobTrackMapper trackMapper = mock(JobTrackMapper.class);
+        var pddTrack = new com.zeqi.application.scoring.entity.JobTrackEntity();
+        pddTrack.setId(10L);
+        pddTrack.setName("拼多多运营");
+        pddTrack.setSearchKeywordsJson("[\"拼多多运营\",\"电商运营\"]");
+        pddTrack.setEnabled(1);
+        when(trackMapper.selectList(any())).thenReturn(List.of(pddTrack));
+        ReflectionTestUtils.setField(h.syncService, "jobTrackMapper", trackMapper);
+
+        LocalDateTime now = LocalDateTime.now();
+        // 1. 疑似群发：不露脸语音男主播
+        ingest(h, new FetchedCommItem("boss", "t-spam-host", null, "星海互娱科技", null, null,
+                "杜女士", "人事经理", PlatformCommSyncService.COMM_REPLIED, "HR已回复", 0,
+                "哈喽，我司正在招聘不露脸语音男主播，零基础可培训，包住日结", true, now.minusDays(5), "11月28日", null, "BOSS_CHAT"), now);
+        // 2. 疑似群发：18 天前通用模板问候
+        ingest(h, new FetchedCommItem("boss", "t-stale-cold", null, "云杉科技", null, null,
+                "陆女士", "人事专员", PlatformCommSyncService.COMM_REPLIED, "HR已回复", 0,
+                "你好，在考虑新的工作机会吗？[微笑]", true, now.minusDays(18), "11月13日", null, "BOSS_CHAT"), now);
+        // 3. 精准方向匹配机会：拼多多运营专员
+        ingest(h, new FetchedCommItem("boss", "t-real-pdd", null, "青松家居", null, null,
+                "林女士", "人力资源岗", PlatformCommSyncService.COMM_REPLIED, "HR已回复", 0,
+                "你好，我们这边正在招聘拼多多运营专员，非常希望能进一步沟通", true, now.minusDays(6), "11月26日", null, "BOSS_CHAT"), now);
+
+        var feed = h.syncService.loadSnapshotFeed("ALL", "PENDING");
+        assertEquals(3, feed.items().size());
+        // 精准匹配机会应自动置顶排第 1，且标出匹配方向
+        PlatformCommSnapshotDto first = feed.items().get(0);
+        assertEquals("青松家居", first.getCompanyName());
+        assertTrue(first.isMatchesTrackKeyword());
+        assertEquals("拼多多运营", first.getMatchedTrackName());
+        assertFalse(first.isSuspectedNoise());
+
+        // 其余两条应被识别为疑似群发并沉底
+        assertTrue(feed.items().get(1).isSuspectedNoise());
+        assertTrue(feed.items().get(2).isSuspectedNoise());
+
+        OffersBadgeSummaryDto badgeBefore = h.syncService.getBadgeSummary();
+        assertEquals(3, badgeBefore.getPendingCount());
+        assertEquals(1, badgeBefore.getActionablePendingCount());
+        assertEquals(2, badgeBefore.getSuspectedNoiseCount());
+
+        // 一键批量忽略疑似群发 -> 仅忽略 2 条噪音，保留「青松家居」
+        int dismissed = h.syncService.batchDismissSnapshots(BatchDismissCommRequest.builder()
+                .mode("SUSPECTED_NOISE")
+                .platform("ALL")
+                .build());
+        assertEquals(2, dismissed);
+
+        var afterFeed = h.syncService.loadSnapshotFeed("ALL", "PENDING");
+        assertEquals(1, afterFeed.items().size());
+        assertEquals("青松家居", afterFeed.items().get(0).getCompanyName());
+    }
+
+    @Test
+    void quietAutoSyncSkipsDormantSavedSessionsAndRespectsIntervalCooldown(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        AtomicInteger bossCalls = new AtomicInteger(0);
+        AtomicInteger zhilianCalls = new AtomicInteger(0);
+
+        // boss 热态在线，zhilian 仅保存凭证（待命休眠态）
+        h.syncService.setCommFetcher(new PlatformCommFetcher() {
+            @Override
+            public boolean isPlatformLoggedIn(String platform) {
+                return "boss".equals(ScoringModels.normalizePlatform(platform));
+            }
+
+            @Override
+            public boolean hasPlatformSavedSession(String platform) {
+                String p = ScoringModels.normalizePlatform(platform);
+                return "boss".equals(p) || "zhilian".equals(p);
+            }
+
+            @Override
+            public FetchedCommBatch fetchPlatformComm(String platform) {
+                String p = ScoringModels.normalizePlatform(platform);
+                if ("boss".equals(p)) {
+                    bossCalls.incrementAndGet();
+                    return new FetchedCommBatch("boss", STATUS_SUCCESS, "ok", 0, List.of());
+                }
+                if ("zhilian".equals(p)) {
+                    zhilianCalls.incrementAndGet();
+                    return new FetchedCommBatch("zhilian", STATUS_SUCCESS, "ok", 0, List.of());
+                }
+                return FetchedCommBatch.skippedNotLoggedIn(p, "未登录");
+            }
+
+            @Override
+            public FetchedJobDetail fetchSingleJobDetail(String platform, String jobUrl, String externalJobKey) {
+                return FetchedJobDetail.error("unused");
+            }
+        });
+
+        // 1. 首次自动拉取：只拉热态在线的 boss，绝不唤醒待命的 zhilian
+        var first = h.syncService.syncPlatformsQuietAuto(null, 30, "后台定时拉取");
+        assertNotNull(first);
+        assertEquals(1, first.getSyncedPlatformsCount());
+        assertEquals(1, bossCalls.get());
+        assertEquals(0, zhilianCalls.get(), "后台自动拉取绝不应唤醒待命休眠态平台");
+
+        // 2. 间隔内再次触发自动拉取：被 30 分钟最小间隔拦截
+        var second = h.syncService.syncPlatformsQuietAuto(null, 30, "进页自动补拉");
+        assertNull(second);
+        assertEquals(1, bossCalls.get());
+
+        // 3. 自动同步配置区间边界保护（15~240 分钟）
+        var clampedLow = h.syncService.saveAutoSyncConfig(CommAutoSyncConfigDto.builder()
+                .syncAfterScan(true).syncOnPageOpen(true).periodicEnabled(true).intervalMinutes(3).build());
+        assertEquals(15, clampedLow.getIntervalMinutes());
+        var clampedHigh = h.syncService.saveAutoSyncConfig(CommAutoSyncConfigDto.builder()
+                .syncAfterScan(true).syncOnPageOpen(false).periodicEnabled(false).intervalMinutes(999).build());
+        assertEquals(240, clampedHigh.getIntervalMinutes());
+        assertFalse(clampedHigh.isSyncOnPageOpen());
+    }
+
     private static Response response(String url, String body) {
         Response response = mock(Response.class);
         when(response.status()).thenReturn(200);

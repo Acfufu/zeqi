@@ -10,6 +10,7 @@ import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from '@/l
 import { createSSEWithBackoff } from '@/lib/sse'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
+import OnboardingWizardCard from '@/app/components/OnboardingWizardCard'
 import TrackFilterBar from '@/app/components/TrackFilterBar'
 import { getTrackColorStyle, type JobTrack } from '@/app/preferences/components/job-track-types'
 import BossGreetingConfirmModal, {
@@ -293,6 +294,17 @@ export default function HomeOverviewPage() {
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('jd')
   const [aiTasks, setAiTasks] = useState<AnalysisTask[]>([])
   const [aiReportRefreshKey, setAiReportRefreshKey] = useState(0)
+  // 总览主页内嵌 5 步上手向导：0 岗新用户默认展开，有岗后自动收起，老用户也可随时点右上角重开
+  const [wizardOpenOverride, setWizardOpenOverride] = useState<boolean | null>(null)
+  const [wizardDismissedInSession, setWizardDismissedInSession] = useState(false)
+
+  useEffect(() => {
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage.getItem('zeqi_onboarding_wizard_dismissed') === '1') {
+        setWizardDismissedInSession(true)
+      }
+    } catch {}
+  }, [])
 
 
   useEffect(() => {
@@ -826,6 +838,24 @@ export default function HomeOverviewPage() {
     return platforms.find((p) => p.scoringEnabled)?.href || '/boss'
   }, [platforms])
 
+  const isColdStartEmpty = !loading && data != null && (kpi?.activeTotalCount ?? 0) === 0
+  const showFocusWizard =
+    isColdStartEmpty && (wizardOpenOverride !== null ? wizardOpenOverride : !wizardDismissedInSession)
+  const showModalWizard = !isColdStartEmpty && wizardOpenOverride === true
+  const showOnboardingWizard = showFocusWizard || showModalWizard
+  const showSkippedColdStartStrip = isColdStartEmpty && !showFocusWizard
+
+  const handleToggleWizard = () => {
+    const next = !showOnboardingWizard
+    setWizardOpenOverride(next)
+    if (!next) {
+      setWizardDismissedInSession(true)
+      try {
+        window.sessionStorage.setItem('zeqi_onboarding_wizard_dismissed', '1')
+      } catch {}
+    }
+  }
+
   return (
     <div className="space-y-4">
       {/* 1. 极简顶部欢迎条（宋瓷天青下点缀淡墨青绿远山飞燕水墨画，留白处自然晕染） */}
@@ -865,9 +895,23 @@ export default function HomeOverviewPage() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <Button
+              type="button"
+              size="sm"
+              variant={showOnboardingWizard ? 'default' : 'outline'}
+              onClick={handleToggleWizard}
+              className={`h-8 rounded-full px-3.5 text-xs ${
+                showOnboardingWizard
+                  ? 'bg-teal-600 hover:bg-teal-700 text-white'
+                  : 'border-teal-500/40 text-teal-800 dark:text-teal-200 hover:bg-teal-500/10'
+              }`}
+            >
+              <Sparkles className="mr-1.5 h-3.5 w-3.5" />
+              {showOnboardingWizard ? '收起向导' : '上手向导'}
+            </Button>
             <Link href={selectedTrackId != null ? `/preferences?trackId=${selectedTrackId}` : '/preferences'}>
               <Button type="button" size="sm" variant="outline" className="h-8 rounded-full px-3.5 text-xs">
-                <SlidersHorizontal className="mr-1.5 h-3.5 w-3.5" /> 求职岗位
+                <SlidersHorizontal className="mr-1.5 h-3.5 w-3.5" /> 求职意向
               </Button>
             </Link>
             <Tooltip content="刷新总览">
@@ -952,6 +996,58 @@ export default function HomeOverviewPage() {
         )}
       </div>
 
+      {/* 1.2 形态 A/B 快速上手向导（0 岗新用户专注首屏 / 已有岗位老用户居中弹框） */}
+      {showOnboardingWizard && (
+        <OnboardingWizardCard
+          mode={showFocusWizard ? 'focus' : 'modal'}
+          platforms={platforms.map((p) => ({
+            code: p.code,
+            name: p.name,
+            href: p.href,
+            isLoggedIn: p.isLoggedIn,
+            savedSession: p.savedSession,
+            isRunning: p.isRunning,
+            supportsQuickScan: p.supportsQuickScan,
+            supportsLoginTrigger: p.supportsLoginTrigger,
+          }))}
+          tracks={data?.tracks ?? []}
+          busyPlatform={busyPlatform}
+          defaultHomeCity={profile?.homeCity}
+          defaultSalaryMinK={profile?.expectedSalaryMinK}
+          onLoginPlatform={async (code) => {
+            const target = platforms.find((p) => p.code === code)
+            if (target) await handlePlatformAction(target, 'login')
+          }}
+          onScanPlatform={async (code) => {
+            const target = platforms.find((p) => p.code === code)
+            if (target) await handlePlatformAction(target, 'scan')
+          }}
+          onRefreshOverview={async () => {
+            await fetchOverview(true)
+          }}
+          onClose={handleToggleWizard}
+        />
+      )}
+
+      {/* 形态 C：0 岗用户点跳过向导后顶部保留极简 1 行进度引导条 */}
+      {showSkippedColdStartStrip && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#00BEBD]/30 bg-[#00BEBD]/[0.06] px-4 py-2 text-xs text-teal-900 dark:text-teal-200">
+          <span className="inline-flex items-center gap-1.5">
+            <Sparkles className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
+            <span>尚未采到首批在招岗位，随时可继续 5 步快速上手向导（配模型 / 同步在线简历 / 偏好问卷 / 一键开扫）。</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setWizardOpenOverride(true)}
+            className="font-semibold text-teal-700 dark:text-teal-300 hover:underline shrink-0 cursor-pointer"
+          >
+            继续上手向导 →
+          </button>
+        </div>
+      )}
+
+      {!showFocusWizard && (
+        <>
       {/* 1.5 多方向求职岗位筛选胶囊（单岗位时精简，多岗位时支持一键切换单轨 / 全部视角） */}
       <TrackFilterBar
         tracks={data?.tracks ?? []}
@@ -1648,6 +1744,8 @@ export default function HomeOverviewPage() {
             </div>
           </CardContent>
         </Card>
+      )}
+        </>
       )}
 
       {/* 原地复用右侧滑出 JD 核对抽屉（支持全 4 平台上下文隔离） */}
