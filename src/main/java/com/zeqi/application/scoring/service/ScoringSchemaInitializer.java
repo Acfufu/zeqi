@@ -66,6 +66,7 @@ public class ScoringSchemaInitializer {
             ensureNotificationTables(conn, stmt);
             ensureM3IntelAndHistoryTables(stmt);
             ensurePlatformCommTables(stmt);
+            ensurePlatformExpectationTables(stmt);
         } catch (SQLException e) {
             throw new IllegalStateException("初始化评分与观测数据库表失败", e);
         }
@@ -196,6 +197,19 @@ public class ScoringSchemaInitializer {
             stmt.executeUpdate("ALTER TABLE boss_data ADD COLUMN track_ids_json TEXT");
             log.info("已为 boss_data 补充 track_ids_json 列（用于记录命中的求职岗位轨道 ID）");
         }
+        if (!cols.contains("source_type")) {
+            stmt.executeUpdate("ALTER TABLE boss_data ADD COLUMN source_type TEXT NOT NULL DEFAULT 'KEYWORD_SEARCH'");
+            log.info("已为 boss_data 补充 source_type 列（默认 KEYWORD_SEARCH）");
+        }
+        if (!cols.contains("source_expect_id")) {
+            stmt.executeUpdate("ALTER TABLE boss_data ADD COLUMN source_expect_id TEXT");
+        }
+        if (!cols.contains("source_expect_label")) {
+            stmt.executeUpdate("ALTER TABLE boss_data ADD COLUMN source_expect_label TEXT");
+        }
+        if (!cols.contains("is_platform_favorite")) {
+            stmt.executeUpdate("ALTER TABLE boss_data ADD COLUMN is_platform_favorite INTEGER NOT NULL DEFAULT 0");
+        }
     }
 
     /**
@@ -309,6 +323,10 @@ public class ScoringSchemaInitializer {
         addColumnIfMissing(stmt, cols, table, "closed_at", "TEXT");
         addColumnIfMissing(stmt, cols, table, "search_keywords", "TEXT");
         addColumnIfMissing(stmt, cols, table, "track_ids_json", "TEXT");
+        addColumnIfMissing(stmt, cols, table, "source_type", "TEXT NOT NULL DEFAULT 'KEYWORD_SEARCH'");
+        addColumnIfMissing(stmt, cols, table, "source_expect_id", "TEXT");
+        addColumnIfMissing(stmt, cols, table, "source_expect_label", "TEXT");
+        addColumnIfMissing(stmt, cols, table, "is_platform_favorite", "INTEGER NOT NULL DEFAULT 0");
         addColumnIfMissing(stmt, cols, table, "longitude", "REAL");
         addColumnIfMissing(stmt, cols, table, "latitude", "REAL");
         addColumnIfMissing(stmt, cols, table, "business_district", "TEXT");
@@ -333,6 +351,8 @@ public class ScoringSchemaInitializer {
         addColumnIfMissing(stmt, cols, table, "monitor_detail_cooldown_hours", "INTEGER NOT NULL DEFAULT 24");
         addColumnIfMissing(stmt, cols, table, "monitor_rescan_grades", "TEXT DEFAULT 'S,A'");
         addColumnIfMissing(stmt, cols, table, "daily_deliver_limit", "INTEGER NOT NULL DEFAULT 30");
+        addColumnIfMissing(stmt, cols, table, "enable_expect_feed", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing(stmt, cols, table, "enable_keyword_search", "INTEGER NOT NULL DEFAULT 1");
     }
 
     private void ensurePreferenceProfileTable(Statement stmt) throws SQLException {
@@ -1170,6 +1190,60 @@ public class ScoringSchemaInitializer {
                     unread_total INTEGER NOT NULL DEFAULT 0,
                     auto_advanced_count INTEGER NOT NULL DEFAULT 0,
                     pending_inbox_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                )
+                """);
+    }
+
+    /**
+     * T-18（P2）：初始化跨平台自选求职期望映射表（platform_expectation_binding）与同步状态表（platform_expectation_sync_state）。
+     * 均属个人业务表，BuildCleanTemplateDb 白名单机制会自动清零，绝不泄露隐私。
+     */
+    private void ensurePlatformExpectationTables(Statement stmt) throws SQLException {
+        // 同时确保 boss_config 也补齐来源通道开关列（兼容仅执行 ScoringSchemaInitializer 的测试库）
+        Set<String> bossCfgCols = loadTableColumns(stmt, "boss_config");
+        if (!bossCfgCols.isEmpty()) {
+            addColumnIfMissing(stmt, bossCfgCols, "boss_config", "enable_expect_feed", "INTEGER NOT NULL DEFAULT 0");
+            addColumnIfMissing(stmt, bossCfgCols, "boss_config", "enable_keyword_search", "INTEGER NOT NULL DEFAULT 1");
+        }
+
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS platform_expectation_binding (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    platform TEXT NOT NULL,
+                    expect_id TEXT NOT NULL,
+                    expect_label TEXT NOT NULL,
+                    position_name TEXT,
+                    position_code TEXT,
+                    city_name TEXT,
+                    city_code TEXT,
+                    salary_desc TEXT,
+                    salary_min_k INTEGER,
+                    salary_max_k INTEGER,
+                    track_id INTEGER,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    removed_on_platform INTEGER NOT NULL DEFAULT 0,
+                    dismissed INTEGER NOT NULL DEFAULT 0,
+                    last_detected_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """);
+        Set<String> bindingCols = loadTableColumns(stmt, "platform_expectation_binding");
+        if (!bindingCols.isEmpty()) {
+            addColumnIfMissing(stmt, bindingCols, "platform_expectation_binding", "dismissed", "INTEGER NOT NULL DEFAULT 0");
+        }
+        stmt.executeUpdate("CREATE UNIQUE INDEX IF NOT EXISTS uk_platform_expectation_binding ON platform_expectation_binding (platform, expect_id)");
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_platform_expectation_track ON platform_expectation_binding (platform, track_id, enabled)");
+
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS platform_expectation_sync_state (
+                    platform TEXT PRIMARY KEY,
+                    last_synced_at TEXT,
+                    last_status TEXT,
+                    last_message TEXT,
+                    detected_count INTEGER NOT NULL DEFAULT 0,
+                    auto_enabled_once INTEGER NOT NULL DEFAULT 0,
                     updated_at TEXT NOT NULL
                 )
                 """);

@@ -334,6 +334,10 @@ public final class ScoringModels {
         private String jobDescription;
         private List<String> jobLabels;
         private List<String> searchKeywords;
+        private String sourceType;
+        private String sourceExpectId;
+        private String sourceExpectLabel;
+        private boolean platformFavorite;
         @Builder.Default
         private List<Long> matchedTrackIds = new ArrayList<>();
         private Long activeTrackId;
@@ -432,6 +436,7 @@ public final class ScoringModels {
         private boolean rescoringInProgress;
         private long pendingScoreCount;
         private List<MarketInsightModels.NameCount> sourceKeywordCounts;
+        private Map<String, Long> sourceCounts;
         private Long activeTrackId;
         @Builder.Default
         private List<JobTrackModels.JobTrackDto> tracks = new ArrayList<>();

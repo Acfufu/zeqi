@@ -1259,7 +1259,7 @@ class AiDeepAnalysisPhase3Test {
             return stageOneResponse("旧画像结果");
         });
         assertTrue(assertThrows(IllegalStateException.class, () -> h.aiDeepService.analyzeBossJob(job, null))
-                .getMessage().contains("求职偏好已更新"));
+                .getMessage().contains("求职意向已更新"));
         when(h.profileService.getOrCreateActiveProfile()).thenReturn(h.profile);
 
         h.aiDeepService.setLlmCallerForTesting((s, u, j, t) -> {

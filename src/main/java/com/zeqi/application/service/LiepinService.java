@@ -676,6 +676,8 @@ public class LiepinService {
         config.setMonitorDetailCooldownHours(com.zeqi.worker.utils.CollectionLimitPolicy.clampDetailCooldownHours(entity.getMonitorDetailCooldownHours()));
         config.setMonitorRescanGrades(parseRescanGrades(entity.getMonitorRescanGrades()));
         config.setDailyDeliverLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(entity.getDailyDeliverLimit()));
+        config.setEnableExpectFeed(Integer.valueOf(1).equals(entity.getEnableExpectFeed()));
+        config.setEnableKeywordSearch(!Integer.valueOf(0).equals(entity.getEnableKeywordSearch()));
         return config;
     }
 
@@ -749,6 +751,8 @@ public class LiepinService {
         if (config.getMonitorDetailCooldownHours() != null) existing.setMonitorDetailCooldownHours(config.getMonitorDetailCooldownHours());
         if (config.getMonitorRescanGrades() != null) existing.setMonitorRescanGrades(config.getMonitorRescanGrades());
         if (config.getDailyDeliverLimit() != null) existing.setDailyDeliverLimit(config.getDailyDeliverLimit());
+        if (config.getEnableExpectFeed() != null) existing.setEnableExpectFeed(config.getEnableExpectFeed());
+        if (config.getEnableKeywordSearch() != null) existing.setEnableKeywordSearch(config.getEnableKeywordSearch());
         sanitizeLiepinCollectionLimits(existing);
         existing.setUpdatedAt(now);
         liepinConfigMapper.updateById(existing);
@@ -769,6 +773,8 @@ public class LiepinService {
         target.setFullRefreshExisting(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(target.getFullRefreshExisting()));
         target.setMonitorDetailCooldownHours(com.zeqi.worker.utils.CollectionLimitPolicy.clampDetailCooldownHours(target.getMonitorDetailCooldownHours()));
         target.setDailyDeliverLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(target.getDailyDeliverLimit()));
+        target.setEnableExpectFeed(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(target.getEnableExpectFeed()));
+        target.setEnableKeywordSearch(target.getEnableKeywordSearch() == null ? 1 : com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(target.getEnableKeywordSearch()));
     }
 
     // ==================== Option相关方法 ====================

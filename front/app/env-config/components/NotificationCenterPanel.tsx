@@ -11,6 +11,7 @@ import { Switch } from '@/components/ui/switch'
 import { Tooltip } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
+import { FloatingTopBar } from '@/app/components/FloatingTopBar'
 import { API_BASE } from '@/lib/api'
 import {
   Bell,
@@ -858,35 +859,27 @@ export default function NotificationCenterPanel() {
     : { dot: 'bg-amber-500/80', text: '待绑定通道', tone: 'bg-slate-100 dark:bg-white/10 text-muted-foreground' }
 
   return (
-    <div className="space-y-5 min-w-0">
-      {/* 顶部统一控栏（与工作台天青页头同源，去重去噪） */}
-      <div className="celadon-corners relative flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#d7e0ec] dark:border-white/[0.11] bg-white dark:bg-[#171d29] px-5 py-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.06),0_4px_12px_rgba(15,23,42,0.03)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)]">
-        <div
-          className="celadon-only pointer-events-none select-none absolute inset-0 overflow-hidden rounded-2xl"
-          aria-hidden="true"
-        >
-          <img
-            src="/celadon-bamboo.png"
-            alt=""
-            className="hidden md:block absolute right-0 -top-1 h-[96px] w-auto object-contain object-right opacity-40 [mask-image:linear-gradient(to_right,transparent_0%,black_35%,black_100%)]"
-          />
-        </div>
-
-        <div className="relative z-10 flex items-center gap-3 min-w-0">
-          <div className="p-2.5 rounded-xl bg-primary/10 dark:bg-primary/20 text-primary shrink-0">
-            {!policyReady || policy.enabled ? <Bell className="h-5 w-5" /> : <BellOff className="h-5 w-5 text-muted-foreground" />}
-          </div>
-          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-            <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100">消息推送</h1>
-            <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${statusMeta.tone}`}>
-              <span className={`h-1.5 w-1.5 rounded-full ${statusMeta.dot}`} />
-              {statusMeta.text}
-            </span>
-          </div>
-        </div>
-
-        <div className="relative z-10 flex items-center gap-3 shrink-0">
-          <label className="inline-flex items-center gap-2 text-xs text-muted-foreground cursor-pointer select-none">
+    <div className="space-y-4 min-w-0">
+      {/* 无框通透顶栏：左 图标 + 标题与运行态胶囊 | 右 悬浮白底全局推送开关胶囊 */}
+      <FloatingTopBar
+        left={
+          <>
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-primary/12 dark:bg-primary/20 text-primary shadow-xs shrink-0">
+              {!policyReady || policy.enabled ? <Bell className="h-5 w-5" /> : <BellOff className="h-5 w-5 text-muted-foreground" />}
+            </div>
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <h1 className="text-[17px] font-bold tracking-tight text-slate-900 dark:text-slate-100 leading-tight whitespace-nowrap">
+                消息推送
+              </h1>
+              <span className={`inline-flex items-center gap-1.5 rounded-full border border-[#d7e0ec]/80 dark:border-white/10 px-2.5 py-0.5 text-[11px] font-medium ${statusMeta.tone}`}>
+                <span className={`h-1.5 w-1.5 rounded-full ${statusMeta.dot}`} />
+                {statusMeta.text}
+              </span>
+            </div>
+          </>
+        }
+        right={
+          <label className="inline-flex h-9 items-center gap-2.5 rounded-full border border-[#d7e0ec]/90 dark:border-white/[0.12] bg-white/90 dark:bg-[#1a2232]/90 shadow-xs px-3.5 text-xs font-medium text-foreground/85 cursor-pointer select-none">
             <span>全局推送</span>
             <Switch
               size="sm"
@@ -896,8 +889,8 @@ export default function NotificationCenterPanel() {
               aria-label="全局推送总开关"
             />
           </label>
-        </div>
-      </div>
+        }
+      />
 
       {/* 操作反馈轻提示 */}
       {notice && (

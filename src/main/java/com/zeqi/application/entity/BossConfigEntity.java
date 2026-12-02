@@ -83,6 +83,10 @@ public class BossConfigEntity {
     private Integer monitorPreferLatestSort;
     /** 每日自动打招呼上限（默认30） */
     private Integer dailyGreetLimit;
+    /** 是否启用平台自选求职期望推荐流采集（1=开启，0=关闭；首次探测到自选期望自动开启） */
+    private Integer enableExpectFeed;
+    /** 是否启用关键词搜索采集（1=开启，0=关闭；默认开启，作为辅助或独立通道） */
+    private Integer enableKeywordSearch;
     /** 创建时间 */
     private LocalDateTime createdAt;
     /** 更新时间 */

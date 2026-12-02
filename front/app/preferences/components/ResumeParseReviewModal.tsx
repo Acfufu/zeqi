@@ -7,6 +7,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Loader2,
   Save,
   ShieldCheck,
   Sparkles,
@@ -20,6 +21,10 @@ import {
   formatParseModeLabel,
   mergeUniqueCaseInsensitive,
 } from './resume-types'
+import {
+  JobTrack,
+  getTrackColorStyle,
+} from './job-track-types'
 
 export type CurrentProfileSnapshot = {
   userDegree: string
@@ -51,8 +56,52 @@ type Props = {
   payload: ResumeReviewPayload | null
   currentProfile: CurrentProfileSnapshot
   saving?: boolean
+  /** 从「简历中心」打开时注入全部求职方向，支持选择回填目标方向 */
+  tracks?: JobTrack[]
+  selectedTrackId?: number | null
+  loadingTargetTrack?: boolean
+  onSelectTrack?: (trackId: number) => void
+  /** 隐藏「仅填入表单」按钮（简历中心无本地表单上下文时仅保留立即回填保存） */
+  hideFillOnly?: boolean
   onClose: () => void
   onApply: (changes: AppliedResumeChanges, saveImmediately: boolean) => Promise<void> | void
+}
+
+function computeInitialSelected(
+  draft: ResumeReviewPayload['draft'],
+  currentProfile: CurrentProfileSnapshot
+): Record<string, boolean> {
+  const nextSelected: Record<string, boolean> = {}
+  if (draft.userDegree) {
+    nextSelected.userDegree = draft.userDegree !== (currentProfile.userDegree || '')
+  }
+  if (draft.suggestedTargetLevels?.length > 0) {
+    const added = diffNewItemsCaseInsensitive(currentProfile.targetLevels || [], draft.suggestedTargetLevels)
+    nextSelected.targetLevels = added.length > 0 || (currentProfile.targetLevels || []).length === 0
+  }
+  if (draft.suggestedTargetRoles?.length > 0) {
+    const added = diffNewItemsCaseInsensitive(currentProfile.targetRoles || [], draft.suggestedTargetRoles)
+    nextSelected.targetRoles = added.length > 0 || (currentProfile.targetRoles || []).length === 0
+  }
+  if (draft.coreSkills?.length > 0) {
+    const added = diffNewItemsCaseInsensitive(currentProfile.coreSkills || [], draft.coreSkills)
+    nextSelected.coreSkills = added.length > 0 || (currentProfile.coreSkills || []).length === 0
+  }
+  if (draft.bonusSkills?.length > 0) {
+    const added = diffNewItemsCaseInsensitive(currentProfile.bonusSkills || [], draft.bonusSkills)
+    nextSelected.bonusSkills = added.length > 0 || (currentProfile.bonusSkills || []).length === 0
+  }
+  if (draft.homeCity) {
+    nextSelected.homeCity = draft.homeCity !== (currentProfile.homeCity || '').trim()
+  }
+  if (draft.structuredMarkdown?.trim()) {
+    nextSelected.resumeText = true
+  }
+  if (draft.summaryText?.trim()) {
+    nextSelected.greetingIntroduce =
+      draft.summaryText.trim() !== (currentProfile.greetingIntroduce || '').trim()
+  }
+  return nextSelected
 }
 
 export default function ResumeParseReviewModal({ open, payload, ...props }: Props) {
@@ -64,46 +113,29 @@ function ResumeParseReviewForm({
   payload,
   currentProfile,
   saving = false,
+  tracks,
+  selectedTrackId = null,
+  loadingTargetTrack = false,
+  onSelectTrack,
+  hideFillOnly = false,
   onClose,
   onApply,
 }: Omit<Props, 'open' | 'payload'> & { payload: ResumeReviewPayload }) {
   const { draft, resume, sanitizeSummary } = payload
 
-  const [selected, setSelected] = useState<Record<string, boolean>>(() => {
-    const nextSelected: Record<string, boolean> = {}
-    if (draft.userDegree) {
-      nextSelected.userDegree = draft.userDegree !== (currentProfile.userDegree || '')
-    }
-    if (draft.suggestedTargetLevels?.length > 0) {
-      const added = diffNewItemsCaseInsensitive(currentProfile.targetLevels || [], draft.suggestedTargetLevels)
-      nextSelected.targetLevels = added.length > 0 || (currentProfile.targetLevels || []).length === 0
-    }
-    if (draft.suggestedTargetRoles?.length > 0) {
-      const added = diffNewItemsCaseInsensitive(currentProfile.targetRoles || [], draft.suggestedTargetRoles)
-      nextSelected.targetRoles = added.length > 0 || (currentProfile.targetRoles || []).length === 0
-    }
-    if (draft.coreSkills?.length > 0) {
-      const added = diffNewItemsCaseInsensitive(currentProfile.coreSkills || [], draft.coreSkills)
-      nextSelected.coreSkills = added.length > 0 || (currentProfile.coreSkills || []).length === 0
-    }
-    if (draft.bonusSkills?.length > 0) {
-      const added = diffNewItemsCaseInsensitive(currentProfile.bonusSkills || [], draft.bonusSkills)
-      nextSelected.bonusSkills = added.length > 0 || (currentProfile.bonusSkills || []).length === 0
-    }
-    if (draft.homeCity) {
-      nextSelected.homeCity = draft.homeCity !== (currentProfile.homeCity || '').trim()
-    }
-    if (draft.structuredMarkdown?.trim()) {
-      nextSelected.resumeText = true
-    }
-    if (draft.summaryText?.trim()) {
-      nextSelected.greetingIntroduce =
-        draft.summaryText.trim() !== (currentProfile.greetingIntroduce || '').trim()
-    }
-    return nextSelected
-  })
+  const [selected, setSelected] = useState<Record<string, boolean>>(() =>
+    computeInitialSelected(draft, currentProfile)
+  )
   const [strategies, setStrategies] = useState<Record<string, MergeStrategy>>({})
   const [expandMarkdown, setExpandMarkdown] = useState(false)
+
+  // 切换目标求职方向后，按新方向的当前配置重算默认勾选项与 Diff
+  const targetTrackSyncKey = `${selectedTrackId ?? 'default'}:${currentProfile.userDegree}:${currentProfile.homeCity}:${(currentProfile.targetRoles || []).join(',')}:${(currentProfile.coreSkills || []).length}`
+  useEffect(() => {
+    setSelected(computeInitialSelected(draft, currentProfile))
+    setStrategies({})
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targetTrackSyncKey])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -318,8 +350,70 @@ function ResumeParseReviewForm({
           </button>
         </div>
 
+        {/* 目标求职方向切换栏（从「简历中心」打开且存在求职方向时展示） */}
+        {tracks && tracks.length > 0 && onSelectTrack && (() => {
+          const activeTarget = tracks.find((t) => t.id === selectedTrackId) ?? tracks[0] ?? null
+          const willAutoBind = Boolean(activeTarget && activeTarget.resumeId !== resume.id)
+          return (
+            <div className="border-b border-slate-200/75 dark:border-white/10 bg-slate-50/75 dark:bg-white/[0.02] px-5 py-2.5 space-y-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11.5px] font-semibold text-foreground/85 shrink-0 mr-0.5">
+                  回填到求职方向：
+                </span>
+                {tracks.map((track) => {
+                  const active = track.id === activeTarget?.id
+                  const boundHere = track.resumeId === resume.id
+                  const color = getTrackColorStyle(track.colorTag)
+                  return (
+                    <button
+                      key={track.id}
+                      type="button"
+                      disabled={saving || loadingTargetTrack}
+                      onClick={() => onSelectTrack(track.id)}
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-all cursor-pointer disabled:opacity-60 ${
+                        active
+                          ? 'border-primary bg-primary text-primary-foreground shadow-xs'
+                          : 'border-slate-200/90 dark:border-white/15 bg-white dark:bg-white/5 text-foreground/85 hover:border-teal-400'
+                      }`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                          active ? 'bg-white' : color.dot
+                        }`}
+                      />
+                      <span className="max-w-[130px] truncate">{track.name}</span>
+                      {boundHere && (
+                        <span
+                          className={`rounded-full px-1.5 py-0 text-[10px] ${
+                            active
+                              ? 'bg-white/20 text-white'
+                              : 'bg-[#00BEBD]/15 text-[#007a79] dark:text-[#2dd4bf]'
+                          }`}
+                        >
+                          已关联
+                        </span>
+                      )}
+                    </button>
+                  )
+                })}
+                {loadingTargetTrack && (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground ml-1">
+                    <Loader2 className="h-3 w-3 animate-spin text-primary" />
+                    加载该方向对比…
+                  </span>
+                )}
+              </div>
+              {willAutoBind && activeTarget && (
+                <div className="text-[11px] text-muted-foreground">
+                  确认回填后，将同步把本母版关联至「<span className="font-medium text-foreground">{activeTarget.name}</span>」并立即重算该方向岗位评分。
+                </div>
+              )}
+            </div>
+          )
+        })()}
+
         {/* 滚动对比体 */}
-        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3">
+        <div className={`flex-1 overflow-y-auto px-5 py-4 space-y-3 transition-opacity ${loadingTargetTrack ? 'opacity-50 pointer-events-none' : ''}`}>
           {payload.warnings && payload.warnings.length > 0 && (
             <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200 space-y-1">
               {payload.warnings.map((w, idx) => (
@@ -517,33 +611,50 @@ function ResumeParseReviewForm({
           )}
         </div>
 
-        {/* 底部双操作栏 */}
+        {/* 底部操作栏 */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200/80 dark:border-white/10 bg-[#fafbfd] dark:bg-[#0e131d] px-5 py-3.5">
           <div className="text-xs text-muted-foreground">
             已勾选 <span className="font-semibold text-foreground">{selectedCount}</span> 项准备回填
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {hideFillOnly ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={saving}
+                onClick={onClose}
+                className="rounded-full px-3.5 text-xs"
+              >
+                取消
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={saving || loadingTargetTrack}
+                onClick={() => onApply(buildChanges(), false)}
+                className="rounded-full px-3.5 text-xs"
+              >
+                <Check className="h-3.5 w-3.5 mr-1" />
+                仅填入表单（稍后手动保存）
+              </Button>
+            )}
             <Button
               type="button"
-              variant="outline"
               size="sm"
-              disabled={saving}
-              onClick={() => onApply(buildChanges(), false)}
-              className="text-xs"
-            >
-              <Check className="h-3.5 w-3.5 mr-1" />
-              仅填入表单（稍后手动保存）
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              disabled={saving}
+              disabled={saving || loadingTargetTrack || selectedCount === 0}
               onClick={() => onApply(buildChanges(), true)}
-              className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs"
+              className="rounded-full bg-primary hover:bg-primary/90 text-primary-foreground px-4 text-xs font-medium shadow-sm"
             >
               <Save className="h-3.5 w-3.5 mr-1.5" />
-              {saving ? '保存并重算中...' : '确认回填并立即保存'}
+              {saving
+                ? '保存并重算中...'
+                : tracks && tracks.length > 0 && selectedTrackId != null
+                ? `确认回填至「${tracks.find((t) => t.id === selectedTrackId)?.name || '当前方向'}」并保存`
+                : '确认回填并立即保存'}
             </Button>
           </div>
         </div>

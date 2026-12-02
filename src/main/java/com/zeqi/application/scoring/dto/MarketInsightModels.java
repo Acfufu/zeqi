@@ -150,6 +150,12 @@ public final class MarketInsightModels {
         private List<String> includedPlatforms;
         private int crossPlatformMergedCount;
         private SampleConfidence confidence;
+        /** T-18（P2）：样本来源口径与个性化推荐占比保护 */
+        private String sourceFilter;
+        private int keywordSearchSampleCount;
+        private int expectFeedSampleCount;
+        private int favoriteSampleCount;
+        private double personalizedRatioPct;
     }
 
     @Data

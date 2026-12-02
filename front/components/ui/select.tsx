@@ -1,5 +1,6 @@
 import * as React from "react"
 import { createPortal } from "react-dom"
+import { ChevronDown } from "lucide-react"
 import { cn } from "@/lib/utils"
 
 type OptionItem = { value: string; label: React.ReactNode }
@@ -10,12 +11,14 @@ export interface SelectProps {
   placeholder?: string
   className?: string
   id?: string
+  title?: string
+  'aria-label'?: string
   disabled?: boolean
   children?: React.ReactNode
 }
 
 const Select = React.forwardRef<HTMLDivElement, SelectProps>(
-  ({ className, children, value, onChange, placeholder, disabled, id, ...props }, ref) => {
+  ({ className, children, value, onChange, placeholder, disabled, id, title, 'aria-label': ariaLabel, ...props }, ref) => {
     const [open, setOpen] = React.useState(false)
     const [mounted, setMounted] = React.useState(false)
     const wrapperRef = React.useRef<HTMLDivElement>(null)
@@ -116,13 +119,15 @@ const Select = React.forwardRef<HTMLDivElement, SelectProps>(
             ref={buttonRef}
             id={id as string}
             type="button"
+            aria-label={ariaLabel}
+            title={title}
             disabled={disabled}
             onClick={() => {
               if (!open) updatePosition()
               setOpen((v) => !v)
             }}
             className={cn(
-              "flex h-10 w-full items-center rounded-xl px-3.5 pr-9 text-sm text-left",
+              "relative flex h-10 w-full items-center justify-between gap-1.5 rounded-xl px-3.5 pr-8 text-sm text-left",
               "border border-[#cbd5e1] dark:border-white/[0.16]",
               "bg-[#f8fafc] focus:bg-white dark:bg-[#0d111a] text-foreground",
               "shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:shadow-none",
@@ -131,11 +136,17 @@ const Select = React.forwardRef<HTMLDivElement, SelectProps>(
               disabled
                 ? "cursor-not-allowed opacity-55 bg-slate-50 dark:bg-white/[0.03]"
                 : "focus:outline-none focus:ring-2 focus:ring-blue-500/25 focus:border-blue-500/70 dark:focus:border-blue-400/70",
-              "bg-[url('data:image/svg+xml;utf8,<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"%2394a3b8\" stroke-width=\"2\"><path d=\"M6 9l6 6 6-6\"/></svg>')] bg-no-repeat bg-[length:16px_16px] bg-[position:right_12px_center]",
               className
             )}
           >
             <span className="truncate leading-none">{selected ? selected.label : (placeholder ?? '')}</span>
+            <ChevronDown
+              aria-hidden="true"
+              className={cn(
+                "pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400 dark:text-slate-500 transition-transform duration-150",
+                open && "rotate-180"
+              )}
+            />
           </button>
 
           {open && mounted && dropdownPosition && createPortal(

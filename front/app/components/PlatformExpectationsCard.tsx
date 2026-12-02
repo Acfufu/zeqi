@@ -1,0 +1,690 @@
+'use client'
+
+import { type ReactNode, useCallback, useEffect, useMemo, useState } from 'react'
+import Link from 'next/link'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Button } from '@/components/ui/button'
+import { Switch } from '@/components/ui/switch'
+import { Label } from '@/components/ui/label'
+import { InfoTip, Tooltip } from '@/components/ui/tooltip'
+import { API_BASE } from '@/lib/api'
+import {
+  type JobTrack,
+  getTrackColorStyle,
+} from '@/app/preferences/components/job-track-types'
+import {
+  AlertTriangle,
+  Briefcase,
+  Compass,
+  Loader2,
+  Play,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Settings2,
+} from 'lucide-react'
+
+export interface ExpectationBindingItem {
+  id: number
+  platform: string
+  expectId: string
+  expectLabel: string
+  positionName?: string | null
+  positionCode?: string | null
+  cityName?: string | null
+  cityCode?: string | null
+  salaryDesc?: string | null
+  salaryMinK?: number | null
+  salaryMaxK?: number | null
+  trackId?: number | null
+  trackName?: string | null
+  suggestedTrackId?: number | null
+  suggestedTrackName?: string | null
+  enabled: boolean
+  removedOnPlatform: boolean
+  dismissed?: boolean
+  lastDetectedAt?: string | null
+}
+
+interface ExpectationSyncState {
+  platform: string
+  lastSyncedAt?: string | null
+  lastStatus?: string | null
+  lastMessage?: string | null
+  detectedCount: number
+  autoEnabledOnce: boolean
+}
+
+export interface ExpectationOverviewResponse {
+  platform: string
+  supported: boolean
+  enableExpectFeed: boolean
+  enableKeywordSearch: boolean
+  autoEnabledNow: boolean
+  syncState?: ExpectationSyncState | null
+  expectations: ExpectationBindingItem[]
+  message?: string | null
+}
+
+interface PlatformExpectationsCardProps {
+  platform: string
+  platformLabel: string
+  tracks: JobTrack[]
+  boundTracks?: JobTrack[]
+  isRunning?: boolean
+  enableExpectFeed: boolean
+  enableKeywordSearch: boolean
+  onChangeEnableExpectFeed: (enabled: boolean) => void
+  onChangeEnableKeywordSearch: (enabled: boolean) => void
+  onAutoEnabled?: () => void
+  onTracksMutated?: () => void
+  onBindingsUpdated?: (tracks: JobTrack[], boundTracks: JobTrack[]) => void
+  onScanSingleTrack?: (trackId: number) => void
+  /** 右侧附带的保存配置按钮（合并原顶栏「参与采集 + 保存配置」为一体） */
+  saveButtonSlot?: ReactNode
+  refreshTrigger?: number
+}
+
+/**
+ * 方向中心化的一体化「{platformLabel} · 采集方向」主卡：
+ * - 自动将平台已选好的求职期望导入为可见可选的「求职方向」，与择栖自定义方向统一在一张卡片里管理；
+ * - 单方向一个总开关（同步联动平台挂载与自选期望启停）+ 快捷单扫 ▶ + 偏好/简历直达；
+ * - 底部紧凑收纳「平台自选推荐流 / 辅助关键词补搜」双通道开关，彻底告别“两张皮”与繁琐绑轨。
+ */
+export default function PlatformExpectationsCard({
+  platform,
+  platformLabel,
+  tracks,
+  boundTracks = [],
+  isRunning = false,
+  enableExpectFeed,
+  enableKeywordSearch,
+  onChangeEnableExpectFeed,
+  onChangeEnableKeywordSearch,
+  onAutoEnabled,
+  onTracksMutated,
+  onBindingsUpdated,
+  onScanSingleTrack,
+  saveButtonSlot,
+  refreshTrigger = 0,
+}: PlatformExpectationsCardProps) {
+  const [overview, setOverview] = useState<ExpectationOverviewResponse | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [detecting, setDetecting] = useState(false)
+  const [busyKey, setBusyKey] = useState<string | null>(null)
+  const [notice, setNotice] = useState<{ success: boolean; text: string } | null>(null)
+
+  const loadOverview = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/platforms/${platform}/expectations`, { cache: 'no-store' })
+      if (res.ok) {
+        const data: ExpectationOverviewResponse = await res.json()
+        setOverview(data)
+      }
+    } catch {
+      // 忽略首次加载抖动
+    } finally {
+      setLoading(false)
+    }
+  }, [platform])
+
+  useEffect(() => {
+    void loadOverview()
+  }, [loadOverview, refreshTrigger])
+
+  const boundIdSet = useMemo(() => new Set(boundTracks.map((t) => t.id)), [boundTracks])
+  const trackById = useMemo(() => {
+    const map = new Map<number, JobTrack>()
+    for (const t of tracks) map.set(t.id, t)
+    return map
+  }, [tracks])
+
+  const expectations = overview?.expectations ?? []
+
+  // 将平台期望分为：已关联正常方向 / 平台已删 / 用户已忽略(dismissed) / 待导入
+  const { syncedExpectations, removedExpectations, dismissedExpectations, customTracks } = useMemo(() => {
+    const synced: ExpectationBindingItem[] = []
+    const removed: ExpectationBindingItem[] = []
+    const dismissed: ExpectationBindingItem[] = []
+    const syncedTrackIds = new Set<number>()
+
+    for (const item of expectations) {
+      if (item.removedOnPlatform) {
+        removed.push(item)
+        if (item.trackId != null) syncedTrackIds.add(item.trackId)
+      } else if (item.dismissed) {
+        dismissed.push(item)
+      } else {
+        synced.push(item)
+        if (item.trackId != null) syncedTrackIds.add(item.trackId)
+      }
+    }
+
+    const custom = tracks.filter((t) => !syncedTrackIds.has(t.id))
+    return {
+      syncedExpectations: synced,
+      removedExpectations: removed,
+      dismissedExpectations: dismissed,
+      customTracks: custom,
+    }
+  }, [expectations, tracks])
+
+  const enabledDirectionCount = useMemo(() => {
+    return tracks.filter((t) => boundIdSet.has(t.id) && t.enabled).length
+  }, [tracks, boundIdSet])
+
+  const persistPlatformTrackBindings = async (nextIds: number[], key: string) => {
+    setBusyKey(key)
+    setNotice(null)
+    try {
+      const res = await fetch(`${API_BASE}/api/tracks/platform/${platform}/bindings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ trackIds: nextIds }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success) {
+        onBindingsUpdated?.(
+          Array.isArray(data.tracks) ? data.tracks : tracks,
+          Array.isArray(data.boundTracks) ? data.boundTracks : []
+        )
+        await loadOverview()
+      } else {
+        setNotice({ success: false, text: data.message || '更新采集方向失败，请稍后重试' })
+      }
+    } catch {
+      setNotice({ success: false, text: '更新采集方向失败，请检查后端连接' })
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
+  const handleToggleTrackDirection = async (trackId: number, enabled: boolean) => {
+    if (isRunning || busyKey) return
+    const next = new Set(boundIdSet)
+    if (enabled) next.add(trackId)
+    else next.delete(trackId)
+    await persistPlatformTrackBindings(Array.from(next), `track-${trackId}`)
+  }
+
+  const handleDetectNow = async () => {
+    setDetecting(true)
+    setNotice(null)
+    try {
+      const res = await fetch(`${API_BASE}/api/platforms/${platform}/expectations/detect`, {
+        method: 'POST',
+      })
+      const data: ExpectationOverviewResponse = await res.json()
+      setOverview(data)
+      const ok = !data.syncState?.lastStatus
+        || data.syncState.lastStatus === 'SUCCESS'
+        || data.syncState.lastStatus === 'EMPTY'
+      setNotice({
+        success: ok,
+        text: data.message || (ok ? '已完成平台自选方向同步' : '同步未完成，请检查登录状态'),
+      })
+      if (data.autoEnabledNow) {
+        onChangeEnableExpectFeed(true)
+        onAutoEnabled?.()
+      }
+      onTracksMutated?.()
+    } catch {
+      setNotice({ success: false, text: '同步失败，请确认后端服务运行正常' })
+    } finally {
+      setDetecting(false)
+    }
+  }
+
+  const handleImportOrRestoreTrack = async (item: ExpectationBindingItem) => {
+    setBusyKey(`expect-${item.id}`)
+    setNotice(null)
+    try {
+      const res = await fetch(`${API_BASE}/api/platforms/${platform}/expectations/${item.id}/create-track`, {
+        method: 'POST',
+      })
+      const data = await res.json()
+      if (res.ok && data.success) {
+        setNotice({
+          success: true,
+          text: data.message || `已导入方向「${item.positionName || item.expectLabel}」`,
+        })
+        onTracksMutated?.()
+        await loadOverview()
+      } else {
+        setNotice({ success: false, text: data.message || '导入方向失败' })
+      }
+    } catch {
+      setNotice({ success: false, text: '导入方向失败，请稍后重试' })
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
+  const handleToggleUnboundExpectation = async (item: ExpectationBindingItem, enabled: boolean) => {
+    setBusyKey(`expect-${item.id}`)
+    setNotice(null)
+    try {
+      const res = await fetch(`${API_BASE}/api/platforms/${platform}/expectations/${item.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      })
+      const data = await res.json()
+      if (res.ok && data.success && data.binding) {
+        setOverview((prev) =>
+          prev
+            ? {
+                ...prev,
+                expectations: prev.expectations.map((x) =>
+                  x.id === item.id ? (data.binding as ExpectationBindingItem) : x
+                ),
+              }
+            : prev
+        )
+      } else {
+        setNotice({ success: false, text: data.message || '更新状态失败' })
+      }
+    } catch {
+      setNotice({ success: false, text: '更新状态失败，请稍后重试' })
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
+  const hasNoneActive = tracks.length > 0 && enabledDirectionCount === 0
+
+  return (
+    <Card className={enableExpectFeed ? 'border-[#00BEBD]/40' : undefined}>
+      {/* 吸顶主卡头部：合二为一的采集方向总控 + 同步 + 保存配置 */}
+      <CardHeader className="pb-3 sticky top-3 z-20 rounded-t-2xl bg-white/95 dark:bg-[#171d29]/95 backdrop-blur-md border-b border-slate-100 dark:border-white/[0.07]">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5 min-w-0">
+            <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+              <Compass className={enableExpectFeed ? 'h-4 w-4 text-[#008483] dark:text-[#2dd4bf]' : 'h-4 w-4 text-slate-400'} />
+              <span>{platformLabel} · 采集方向</span>
+              <InfoTip
+                maxWidth={340}
+                content={`你在${platformLabel}上提前选好的求职期望会在登录后自动同步并导入为这里的「求职方向」（每 6 小时静默更新）。拨开即参与本平台采集，关闭则暂不扫描；删除或修改不会反向改动你在平台上的设置。`}
+              />
+              {tracks.length > 0 && (
+                <span
+                  className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                    hasNoneActive
+                      ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                      : 'bg-[#00BEBD]/12 text-[#008483] dark:text-[#2dd4bf]'
+                  }`}
+                >
+                  已启 {enabledDirectionCount} / {tracks.length} 个方向
+                </span>
+              )}
+            </CardTitle>
+            <CardDescription className="text-xs">
+              优先按你在{platformLabel}选定的方向抓取推荐流，关键词搜索作为扩展补搜；点击单个方向的 ▶ 可立即定向快扫。
+            </CardDescription>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={detecting || overview?.supported === false}
+              onClick={() => void handleDetectNow()}
+              className="h-8 rounded-lg px-3 text-xs gap-1.5"
+            >
+              {detecting ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              <span>{detecting ? '同步中…' : '同步平台期望'}</span>
+            </Button>
+            {saveButtonSlot}
+          </div>
+        </div>
+      </CardHeader>
+
+      <CardContent className="space-y-4 pt-4">
+        {notice && (
+          <div
+            className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
+              notice.success
+                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                : 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+            }`}
+          >
+            <span>{notice.text}</span>
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              className="opacity-65 hover:opacity-100 shrink-0 cursor-pointer"
+            >
+              关闭
+            </button>
+          </div>
+        )}
+
+        {hasNoneActive && (
+          <div className="flex items-center gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span>当前未开启任何参与采集的求职方向，请至少打开下方 1 个方向的开关。</span>
+          </div>
+        )}
+
+        {/* 分区 1：平台已同步的自选方向（用户提前做好的选择与定性） */}
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-muted-foreground">
+            <span className="font-semibold text-foreground/85 flex items-center gap-1.5">
+              <span>平台自选方向</span>
+              <span className="rounded bg-[#00BEBD]/14 text-[#008483] dark:text-[#2dd4bf] px-1.5 py-0.2 text-[10px] font-medium">
+                {platformLabel}同步
+              </span>
+            </span>
+            {overview?.syncState?.lastSyncedAt && (
+              <span className="tabular-nums text-[11px]">
+                最近同步：{overview.syncState.lastSyncedAt}（登录后每 6 小时自动更新）
+              </span>
+            )}
+          </div>
+
+          {loading ? (
+            <div className="rounded-xl border border-dashed border-slate-200 dark:border-white/10 px-3.5 py-4 text-xs text-muted-foreground flex items-center gap-2">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              <span>正在加载{platformLabel}自选方向…</span>
+            </div>
+          ) : syncedExpectations.length === 0 && removedExpectations.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-200 dark:border-white/15 px-4 py-3.5 text-xs text-muted-foreground flex flex-wrap items-center justify-between gap-2">
+              <span>
+                尚未同步到{platformLabel}自选求职期望。登录后会自动读取并导入为可选方向，也可点击右上角「同步平台期望」。
+              </span>
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {syncedExpectations.map((item) => {
+                const track = item.trackId != null ? trackById.get(item.trackId) : undefined
+                const color = getTrackColorStyle(track?.colorTag)
+                const isEnabled = track ? boundIdSet.has(track.id) && track.enabled && item.enabled : item.enabled
+                const rowBusy = busyKey === `track-${track?.id}` || busyKey === `expect-${item.id}`
+                const displayName = track?.name || item.positionName || item.expectLabel
+                return (
+                  <div
+                    key={item.id}
+                    className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 transition-colors ${
+                      isEnabled
+                        ? 'border-[#00BEBD]/30 bg-white dark:bg-[#171d29]'
+                        : 'border-slate-200/80 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.02] opacity-80'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className={`h-2.5 w-2.5 rounded-full shrink-0 ${color.dot}`} />
+                        <span className="text-sm font-semibold text-foreground truncate">
+                          {displayName}
+                        </span>
+                        {item.cityName && (
+                          <span className="rounded-md bg-slate-100 dark:bg-white/10 px-1.5 py-0.2 text-[11px] text-muted-foreground">
+                            {item.cityName}
+                          </span>
+                        )}
+                        {item.salaryDesc && (
+                          <span className="rounded-md bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 px-1.5 py-0.2 text-[11px] font-medium tabular-nums privacy-mask">
+                            {item.salaryDesc}
+                          </span>
+                        )}
+                        {track && (
+                          <span className="text-[11px] text-muted-foreground tabular-nums">
+                            · 在招 {track.matchedJobCount} 岗
+                          </span>
+                        )}
+                      </div>
+                      {track && track.name !== item.positionName && item.positionName && (
+                        <div className="text-[11px] text-muted-foreground pl-4">
+                          对应{platformLabel}期望：{item.expectLabel}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      {track ? (
+                        <>
+                          <Link
+                            href="/preferences"
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/12 px-2 py-1 text-[11px] font-medium text-muted-foreground hover:text-foreground hover:border-teal-400 transition-colors"
+                            title="前往「求职意向」微调该方向的简历、期望薪资与评分权重"
+                          >
+                            <Settings2 className="h-3 w-3" />
+                            <span>偏好/简历</span>
+                          </Link>
+                          {onScanSingleTrack && (
+                            <Tooltip content={`立即定向快扫「${displayName}」`}>
+                              <button
+                                type="button"
+                                disabled={isRunning || rowBusy}
+                                onClick={() => onScanSingleTrack(track.id)}
+                                className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[#00BEBD]/35 bg-[#00BEBD]/10 text-[#008483] dark:text-[#2dd4bf] hover:bg-[#00BEBD]/20 disabled:opacity-45 transition-colors cursor-pointer"
+                                aria-label={`立即快扫 ${displayName}`}
+                              >
+                                <Play className="h-3 w-3 fill-current" />
+                              </button>
+                            </Tooltip>
+                          )}
+                          <Switch
+                            checked={isEnabled}
+                            disabled={isRunning || rowBusy}
+                            onCheckedChange={(checked) => void handleToggleTrackDirection(track.id, checked)}
+                            aria-label={`启用或停用 ${displayName} 采集`}
+                          />
+                        </>
+                      ) : (
+                        <>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={rowBusy}
+                            onClick={() => void handleImportOrRestoreTrack(item)}
+                            className="h-7 rounded-lg px-2.5 text-[11px] gap-1"
+                          >
+                            {rowBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plus className="h-3 w-3" />}
+                            <span>导入为方向</span>
+                          </Button>
+                          <Switch
+                            checked={item.enabled}
+                            disabled={rowBusy}
+                            onCheckedChange={(checked) => void handleToggleUnboundExpectation(item, checked)}
+                            aria-label={`启用或停用 ${displayName}`}
+                          />
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )
+              })}
+
+              {removedExpectations.map((item) => (
+                <div
+                  key={item.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/35 bg-amber-500/[0.05] px-3.5 py-2 text-xs text-muted-foreground"
+                >
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                    <span className="font-medium text-foreground/80">{item.positionName || item.expectLabel}</span>
+                    {item.cityName && <span>· {item.cityName}</span>}
+                    <span className="rounded bg-amber-500/15 text-amber-800 dark:text-amber-300 px-1.5 py-0.2 text-[10.5px] font-medium">
+                      已在{platformLabel}删除（已停采，历史岗位保留）
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {dismissedExpectations.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-dashed border-slate-200 dark:border-white/12 px-3 py-2 text-[11.5px] text-muted-foreground">
+              <span>已手动移除的平台期望：</span>
+              {dismissedExpectations.map((item) => {
+                const rowBusy = busyKey === `expect-${item.id}`
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    disabled={rowBusy}
+                    onClick={() => void handleImportOrRestoreTrack(item)}
+                    className="inline-flex items-center gap-1 rounded-full border border-slate-200 dark:border-white/15 bg-white dark:bg-white/5 px-2.5 py-0.5 text-[11px] font-medium text-foreground/85 hover:border-teal-400 hover:text-teal-700 dark:hover:text-teal-300 transition-colors cursor-pointer"
+                    title="重新导入为择栖可见可选的求职方向"
+                  >
+                    {rowBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <RotateCcw className="h-3 w-3" />}
+                    <span>恢复「{item.positionName || item.expectLabel}」</span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* 分区 2：择栖自定义方向（独立于平台自选的扩展/关键词方向，如 ai） */}
+        {customTracks.length > 0 && (
+          <div className="space-y-2 pt-1 border-t border-slate-100 dark:border-white/[0.07]">
+            <div className="flex items-center justify-between gap-2 text-[11.5px] text-muted-foreground">
+              <span className="font-semibold text-foreground/85 flex items-center gap-1.5">
+                <Briefcase className="h-3.5 w-3.5 text-slate-500" />
+                <span>择栖自定义方向</span>
+                <span className="rounded bg-slate-100 dark:bg-white/10 text-muted-foreground px-1.5 py-0.2 text-[10px] font-medium">
+                  关键词扩展
+                </span>
+              </span>
+              <Link
+                href="/preferences"
+                className="text-[11px] font-medium text-teal-700 dark:text-teal-300 hover:underline"
+              >
+                新建或管理方向 →
+              </Link>
+            </div>
+
+            <div className="space-y-2">
+              {customTracks.map((track) => {
+                const color = getTrackColorStyle(track.colorTag)
+                const isEnabled = boundIdSet.has(track.id) && track.enabled
+                const rowBusy = busyKey === `track-${track.id}`
+                const kwPreview = (track.searchKeywords || []).slice(0, 4).join('、')
+                return (
+                  <div
+                    key={track.id}
+                    className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 transition-colors ${
+                      isEnabled
+                        ? 'border-slate-200/90 dark:border-white/12 bg-white dark:bg-[#171d29]'
+                        : 'border-slate-200/70 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.02] opacity-80'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className={`h-2.5 w-2.5 rounded-full shrink-0 ${color.dot}`} />
+                        <span className="text-sm font-semibold text-foreground truncate">
+                          {track.name}
+                        </span>
+                        {track.homeCity && (
+                          <span className="rounded-md bg-slate-100 dark:bg-white/10 px-1.5 py-0.2 text-[11px] text-muted-foreground">
+                            {track.homeCity}
+                          </span>
+                        )}
+                        {track.expectedSalaryMinK != null && track.expectedSalaryMaxK != null && (
+                          <span className="rounded-md bg-slate-100 dark:bg-white/10 px-1.5 py-0.2 text-[11px] text-muted-foreground tabular-nums privacy-mask">
+                            {track.expectedSalaryMinK}-{track.expectedSalaryMaxK}K
+                          </span>
+                        )}
+                        <span className="text-[11px] text-muted-foreground tabular-nums">
+                          · 在招 {track.matchedJobCount} 岗
+                        </span>
+                      </div>
+                      {kwPreview && (
+                        <div className="text-[11px] text-muted-foreground pl-4 truncate privacy-mask">
+                          补搜词：{kwPreview}
+                          {(track.searchKeywords?.length ?? 0) > 4 ? ` 等 ${track.searchKeywords.length} 个` : ''}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <Link
+                        href="/preferences"
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/12 px-2 py-1 text-[11px] font-medium text-muted-foreground hover:text-foreground hover:border-teal-400 transition-colors"
+                      >
+                        <Settings2 className="h-3 w-3" />
+                        <span>偏好/关键词</span>
+                      </Link>
+                      {onScanSingleTrack && (
+                        <Tooltip content={`立即定向快扫「${track.name}」`}>
+                          <button
+                            type="button"
+                            disabled={isRunning || rowBusy}
+                            onClick={() => onScanSingleTrack(track.id)}
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-white/5 text-foreground/80 hover:border-teal-400 hover:text-teal-700 dark:hover:text-teal-300 disabled:opacity-45 transition-colors cursor-pointer"
+                            aria-label={`立即快扫 ${track.name}`}
+                          >
+                            <Play className="h-3 w-3 fill-current" />
+                          </button>
+                        </Tooltip>
+                      )}
+                      <Switch
+                        checked={isEnabled}
+                        disabled={isRunning || rowBusy}
+                        onCheckedChange={(checked) => void handleToggleTrackDirection(track.id, checked)}
+                        aria-label={`启用或停用 ${track.name} 采集`}
+                      />
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* 分区 3：紧凑双通道开关区（优先平台自选流 + 辅助关键词补搜） */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2 border-t border-slate-100 dark:border-white/[0.07]">
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.03] px-3.5 py-2">
+            <div className="space-y-0.5 min-w-0">
+              <Label htmlFor={`expect-feed-${platform}`} className="text-xs font-semibold cursor-pointer flex items-center gap-1.5">
+                <span>平台自选期望推荐流</span>
+                <span className="rounded bg-[#00BEBD]/15 text-[#008483] dark:text-[#2dd4bf] px-1.5 py-0.2 text-[10px] font-medium">
+                  优先
+                </span>
+              </Label>
+              <p className="text-[11px] text-muted-foreground">
+                按上述已启用的平台自选方向直接抓推荐岗位（低风控）
+              </p>
+            </div>
+            <Switch
+              id={`expect-feed-${platform}`}
+              checked={enableExpectFeed}
+              onCheckedChange={onChangeEnableExpectFeed}
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.03] px-3.5 py-2">
+            <div className="space-y-0.5 min-w-0">
+              <Label htmlFor={`keyword-search-${platform}`} className="text-xs font-semibold cursor-pointer flex items-center gap-1.5">
+                <span>扩展关键词补搜</span>
+                <span className="rounded bg-slate-200/80 dark:bg-white/10 text-muted-foreground px-1.5 py-0.2 text-[10px] font-medium">
+                  辅助
+                </span>
+              </Label>
+              <p className="text-[11px] text-muted-foreground">
+                按各方向关键词补搜与摸底行情；关闭后仅跑平台自选流
+              </p>
+            </div>
+            <Switch
+              id={`keyword-search-${platform}`}
+              checked={enableKeywordSearch}
+              onCheckedChange={onChangeEnableKeywordSearch}
+            />
+          </div>
+        </div>
+
+        {!enableExpectFeed && !enableKeywordSearch && (
+          <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+            两个采集通道当前均已关闭，请至少开启「平台自选期望推荐流」或「扩展关键词补搜」之一，并点击「保存配置」。
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  )
+}

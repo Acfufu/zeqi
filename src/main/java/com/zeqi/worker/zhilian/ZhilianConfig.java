@@ -70,6 +70,12 @@ public class ZhilianConfig {
     /** 每日自动投递上限 */
     private Integer dailyDeliverLimit = DEFAULT_DAILY_DELIVER_LIMIT;
 
+    /** 是否启用平台自选求职期望推荐流 */
+    private Boolean enableExpectFeed = Boolean.FALSE;
+
+    /** 是否启用关键词搜索采集 */
+    private Boolean enableKeywordSearch = Boolean.TRUE;
+
     @SneakyThrows
     public static ZhilianConfig init() {
         throw new UnsupportedOperationException("请在 ZhilianJobService 中通过 ConfigService 构建配置");

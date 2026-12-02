@@ -9,7 +9,6 @@ import {
   CheckCircle2,
   Columns2,
   Copy,
-  Cpu,
   ExternalLink,
   Eye,
   FileEdit,
@@ -33,10 +32,17 @@ import {
   Wand2,
   X,
 } from 'lucide-react'
-import PageHeader from '@/app/components/PageHeader'
+import {
+  FloatingTabBar,
+  FloatingTopBar,
+  FLOATING_SECONDARY_BTN_CLASS,
+  floatingTabButtonClass,
+} from '@/app/components/FloatingTopBar'
+import { ResumeCenterBrandIcon } from '@/app/components/PageBrandIcons'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
+import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { InfoTip, Tooltip } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
@@ -59,9 +65,11 @@ import {
 } from '@/app/preferences/components/resume-types'
 import ResumeMarkdownPreview from './components/ResumeMarkdownPreview'
 import ResumeProfileEditor, { ProfileSavePayload } from './components/ResumeProfileEditor'
+import ResumeTrackBindingRow from './components/ResumeTrackBindingRow'
 import TailorAdviceBoard from './components/TailorAdviceBoard'
 import TailorAdviceModal from './components/TailorAdviceModal'
 import TailoredResumeSidebar from './components/TailoredResumeSidebar'
+import type { JobTrack } from '@/app/preferences/components/job-track-types'
 
 const ACCEPTED_ALL = '.pdf,.docx,.md,.txt,.png,.jpg,.jpeg,.gif'
 
@@ -145,9 +153,18 @@ export default function ResumesCenterPage() {
   const [deleteImageDialogOpen, setDeleteImageDialogOpen] = useState(false)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
 
-  // 回填到求职偏好 Diff 弹窗
+  // 多方向求职岗位列表（用于真实双向绑定母版与多方向回填）
+  const [tracks, setTracks] = useState<JobTrack[]>([])
+  const [busyTrackBindId, setBusyTrackBindId] = useState<number | null>(null)
+
+  // 回填到求职意向 Diff 弹窗（支持切换目标求职方向）
   const [profileSnapshot, setProfileSnapshot] = useState<CurrentProfileSnapshot | null>(null)
   const [fullProfileRaw, setFullProfileRaw] = useState<Record<string, unknown> | null>(null)
+  const [reviewTargetTrackId, setReviewTargetTrackId] = useState<number | null>(null)
+  const [reviewTargetProfileRaw, setReviewTargetProfileRaw] = useState<Record<string, unknown> | null>(null)
+  const [reviewTargetSnapshot, setReviewTargetSnapshot] = useState<CurrentProfileSnapshot | null>(null)
+  const [loadingReviewTrack, setLoadingReviewTrack] = useState(false)
+  const reviewTrackReqRef = useRef(0)
   const [reviewPayload, setReviewPayload] = useState<ResumeReviewPayload | null>(null)
   const [savingProfile, setSavingProfile] = useState(false)
 
@@ -197,6 +214,17 @@ export default function ResumesCenterPage() {
     return masterResumes.find((r) => r.active || r.id === activeResumeId) ?? masterResumes[0] ?? null
   }, [tailorSourceMasterId, selectedMasterId, masterById, masterResumes, activeResumeId])
 
+  const buildProfileSnapshot = (p: Record<string, unknown>): CurrentProfileSnapshot => ({
+    userDegree: String(p.userDegree || ''),
+    targetLevels: Array.isArray(p.targetLevels) ? (p.targetLevels as string[]) : [],
+    targetRoles: Array.isArray(p.targetRoles) ? (p.targetRoles as string[]) : [],
+    coreSkills: Array.isArray(p.coreSkills) ? (p.coreSkills as string[]) : [],
+    bonusSkills: Array.isArray(p.bonusSkills) ? (p.bonusSkills as string[]) : [],
+    homeCity: String(p.homeCity || ''),
+    resumeText: String(p.resumeText || ''),
+    greetingIntroduce: String(p.greetingIntroduce || ''),
+  })
+
   const loadList = async (opts?: {
     selectMasterId?: number | null
     selectTailoredId?: number | null
@@ -206,24 +234,20 @@ export default function ResumesCenterPage() {
   }) => {
     try {
       setLoading(true)
-      const [resList, resProfile] = await Promise.allSettled([
+      const [resList, resProfile, resTracks] = await Promise.allSettled([
         fetch(`${API_BASE}/api/resumes`).then((r) => r.json()),
         fetch(`${API_BASE}/api/scoring/profile`).then((r) => r.json()),
+        fetch(`${API_BASE}/api/tracks`).then((r) => r.json()),
       ])
 
+      if (resTracks.status === 'fulfilled' && resTracks.value?.success && Array.isArray(resTracks.value.tracks)) {
+        setTracks(resTracks.value.tracks as JobTrack[])
+      }
+
       if (resProfile.status === 'fulfilled' && resProfile.value?.success && resProfile.value.profile) {
-        const p = resProfile.value.profile
+        const p = resProfile.value.profile as Record<string, unknown>
         setFullProfileRaw(p)
-        setProfileSnapshot({
-          userDegree: p.userDegree || '',
-          targetLevels: p.targetLevels || [],
-          targetRoles: p.targetRoles || [],
-          coreSkills: p.coreSkills || [],
-          bonusSkills: p.bonusSkills || [],
-          homeCity: p.homeCity || '',
-          resumeText: p.resumeText || '',
-          greetingIntroduce: p.greetingIntroduce || '',
-        })
+        setProfileSnapshot(buildProfileSnapshot(p))
       }
 
       if (resList.status === 'fulfilled' && resList.value?.success) {
@@ -623,9 +647,9 @@ export default function ResumesCenterPage() {
     await handleSaveContent({ title: trimmed }, '已重命名简历')
   }
 
-  const handleAddRoleTag = async () => {
+  const handleAddRoleTag = async (raw?: string) => {
     if (!selectedResume) return
-    const val = tagInput.trim()
+    const val = (raw ?? tagInput).trim()
     if (!val) return
     const existing = selectedResume.roleTags || []
     if (existing.some((t) => t.toLowerCase() === val.toLowerCase())) {
@@ -633,13 +657,13 @@ export default function ResumesCenterPage() {
       return
     }
     setTagInput('')
-    await handleSaveContent({ roleTags: [...existing, val].slice(0, 8) }, '已添加适用方向标签')
+    await handleSaveContent({ roleTags: [...existing, val].slice(0, 8) }, '已添加备注标签')
   }
 
   const handleRemoveRoleTag = async (tag: string) => {
     if (!selectedResume) return
     const next = (selectedResume.roleTags || []).filter((t) => t !== tag)
-    await handleSaveContent({ roleTags: next }, '已更新方向标签')
+    await handleSaveContent({ roleTags: next }, '已更新备注标签')
   }
 
   const handleReparse = async () => {
@@ -855,8 +879,71 @@ export default function ResumesCenterPage() {
     }
   }
 
+  const handleToggleTrackBinding = async (track: JobTrack, bind: boolean) => {
+    if (!selectedResume || busyTrackBindId != null) return
+    setBusyTrackBindId(track.id)
+    setNotice(null)
+    try {
+      const res = await fetch(`${API_BASE}/api/tracks/${track.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(
+          bind ? { resumeId: selectedResume.id } : { clearResume: true }
+        ),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || !data.success) {
+        setNotice({ type: 'error', text: data.message || '更新求职方向关联失败' })
+        return
+      }
+      if (Array.isArray(data.tracks)) {
+        setTracks(data.tracks as JobTrack[])
+      } else if (data.track) {
+        const updated = data.track as JobTrack
+        setTracks((prev) => prev.map((t) => (t.id === updated.id ? updated : t)))
+      }
+      setNotice({
+        type: 'success',
+        text: bind
+          ? `已将本母版关联至「${track.name}」，求职意向与各平台投递已实时同步。`
+          : `已取消「${track.name}」与本母版的专属关联。`,
+      })
+    } catch {
+      setNotice({ type: 'error', text: '更新求职方向关联失败，请检查后端连接。' })
+    } finally {
+      setBusyTrackBindId(null)
+    }
+  }
+
+  const loadReviewTrackProfile = async (trackId: number) => {
+    const reqId = ++reviewTrackReqRef.current
+    setReviewTargetTrackId(trackId)
+    setLoadingReviewTrack(true)
+    try {
+      const res = await fetch(`${API_BASE}/api/tracks/${trackId}`)
+      const data = await res.json().catch(() => ({}))
+      if (reqId !== reviewTrackReqRef.current) return
+      if (res.ok && data.success && data.profile) {
+        const p = data.profile as Record<string, unknown>
+        setReviewTargetProfileRaw(p)
+        setReviewTargetSnapshot(buildProfileSnapshot(p))
+      }
+    } catch {
+      // 保留兜底快照，不阻塞弹窗
+    } finally {
+      if (reqId === reviewTrackReqRef.current) {
+        setLoadingReviewTrack(false)
+      }
+    }
+  }
+
   const handleOpenSyncProfileModal = () => {
     if (!detail) return
+    const boundTrack = tracks.find((t) => t.resumeId === detail.resume.id)
+    const fallbackTrack = tracks.find((t) => t.isDefault) ?? tracks[0] ?? null
+    const initialTrack = boundTrack ?? fallbackTrack
+    setReviewTargetProfileRaw(fullProfileRaw)
+    setReviewTargetSnapshot(profileSnapshot)
     setReviewPayload({
       resume: detail.resume,
       draft: detail.draft,
@@ -864,34 +951,67 @@ export default function ResumesCenterPage() {
       warnings: detail.warnings,
       sanitizedText: detail.sanitizedText,
     })
+    if (initialTrack) {
+      void loadReviewTrackProfile(initialTrack.id)
+    } else {
+      setReviewTargetTrackId(null)
+    }
   }
 
   const handleApplyToProfile = async (changes: AppliedResumeChanges) => {
-    if (!fullProfileRaw) {
-      setNotice({ type: 'error', text: '尚未加载求职偏好配置，请稍后重试。' })
+    const targetRaw = reviewTargetProfileRaw ?? fullProfileRaw
+    if (!targetRaw) {
+      setNotice({ type: 'error', text: '尚未加载求职意向配置，请稍后重试。' })
       return
     }
     setSavingProfile(true)
     try {
-      const nextPayload = { ...fullProfileRaw, ...changes }
-      const res = await fetch(`${API_BASE}/api/scoring/profile`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(nextPayload),
-      })
+      const nextPayload = { ...targetRaw, ...changes }
+      const targetTrack =
+        reviewTargetTrackId != null
+          ? tracks.find((t) => t.id === reviewTargetTrackId) ?? null
+          : null
+
+      let res: Response
+      if (targetTrack) {
+        res = await fetch(`${API_BASE}/api/tracks/${targetTrack.id}/profile`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ profile: nextPayload }),
+        })
+      } else {
+        res = await fetch(`${API_BASE}/api/scoring/profile`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(nextPayload),
+        })
+      }
+
       const data = await res.json().catch(() => ({}))
       if (!res.ok || !data.success) {
-        setNotice({ type: 'error', text: data.message || '同步回填到求职偏好失败' })
+        setNotice({ type: 'error', text: data.message || '同步回填到求职意向失败' })
         return
       }
+
+      // 若所选方向尚未绑定本母版，顺手同步绑定该方向的 resumeId
+      if (targetTrack && targetTrack.resumeId !== changes.activeResumeId) {
+        await fetch(`${API_BASE}/api/tracks/${targetTrack.id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ resumeId: changes.activeResumeId }),
+        }).catch(() => {})
+      }
+
       setReviewPayload(null)
       await loadList({ selectMasterId: changes.activeResumeId })
       setNotice({
         type: 'success',
-        text: data.message || '已将勾选的简历字段同步回填至「求职偏好」，岗位评分已即时刷新。',
+        text: targetTrack
+          ? `已将勾选的简历字段回填至「${targetTrack.name}」并同步关联本母版，该方向岗位评分已即时刷新。`
+          : data.message || '已将勾选的简历字段同步回填至「求职意向」，岗位评分已即时刷新。',
       })
     } catch {
-      setNotice({ type: 'error', text: '保存求职偏好失败，请检查后端连接。' })
+      setNotice({ type: 'error', text: '保存求职意向失败，请检查后端连接。' })
     } finally {
       setSavingProfile(false)
     }
@@ -1398,163 +1518,137 @@ export default function ResumesCenterPage() {
         }}
       />
 
-      <PageHeader
-        icon={<FileText className="h-5 w-5" />}
-        accentBgClass="bg-gradient-to-br from-teal-500 to-emerald-600 shadow-sm"
-        iconClass="text-white"
-        compact
-        celadonArt="bamboo"
-        title="简历中心"
-        subtitle="原版母版与 AI 简历优化分区管理；支持全量自由编辑、PDF/图片渲染与投递自动匹配"
-        actions={
-          <div className="flex flex-wrap items-center gap-2">
-            {topTab === 'masters' ? (
-              <>
-                <div className="inline-flex rounded-xl border border-slate-200 dark:border-white/15 bg-white/85 dark:bg-white/5 p-0.5 text-xs">
-                  <Tooltip
-                    content={
-                      aiConfigured
-                        ? '上传/重识别时本地脱敏后交由 AI 提取画像与项目块'
-                        : '未配置 AI 模型，自动无感降级为本机规则提取'
-                    }
-                  >
-                    <button
-                      type="button"
-                      onClick={() => setUseAi(true)}
-                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition-colors ${
-                        useAi
-                          ? 'bg-emerald-600 text-white shadow-xs'
-                          : 'text-muted-foreground hover:text-foreground'
-                      }`}
-                    >
-                      <Sparkles className="h-3.5 w-3.5" />
-                      AI 识别
-                    </button>
-                  </Tooltip>
-                  <Tooltip content="0 Token 消耗，仅本机规则提取基础信息">
-                    <button
-                      type="button"
-                      onClick={() => setUseAi(false)}
-                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition-colors ${
-                        !useAi
-                          ? 'bg-slate-700 dark:bg-slate-200 text-white dark:text-slate-900 shadow-xs'
-                          : 'text-muted-foreground hover:text-foreground'
-                      }`}
-                    >
-                      <Cpu className="h-3.5 w-3.5" />
-                      仅本地
-                    </button>
-                  </Tooltip>
-                </div>
+      {/* 二合一无框通透顶栏：左 简历中心 | 中 居中悬浮双 Tab | 右 解析模式与导入操作 */}
+      <FloatingTopBar
+        left={
+          <>
+            <ResumeCenterBrandIcon className="h-9 w-9" />
+            <div className="flex items-center gap-1.5 min-w-0">
+              <h1 className="text-[17px] font-bold tracking-tight text-slate-900 dark:text-slate-100 leading-tight whitespace-nowrap">
+                简历中心
+              </h1>
+              <InfoTip
+                maxWidth={340}
+                content={
+                  topTab === 'masters'
+                    ? '维护不同求职方向的基础母版，供求职意向、平台投递与 AI 优化诊断共用；支持全文编辑与 PDF / 图片简历渲染。'
+                    : '针对具体岗位的关键词诊断、逐条改写对照与专属打招呼话术（生成即自动保存，零编造严格基于你的母版经历）。'
+                }
+              />
+            </div>
+          </>
+        }
+        center={
+          <FloatingTabBar ariaLabel="简历中心视图切换">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={topTab === 'masters'}
+              onClick={() => {
+                setTopTab('masters')
+                setDetailSubTab('profile')
+              }}
+              className={floatingTabButtonClass(topTab === 'masters', 'teal')}
+            >
+              <FolderOpen className="h-3.5 w-3.5 shrink-0" />
+              <span>母版库</span>
+              <span
+                className={`rounded-full px-1.5 py-0.2 text-[10.5px] font-bold tabular-nums ${
+                  topTab === 'masters'
+                    ? 'bg-[#00BEBD]/18 text-[#007a79] dark:text-[#2dd4bf]'
+                    : 'bg-slate-200/70 dark:bg-white/10 text-muted-foreground'
+                }`}
+              >
+                {masterResumes.length}
+              </span>
+            </button>
 
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  disabled={Boolean(busyStage)}
-                  onClick={() => {
-                    setNewBlankTitle('')
-                    setCreateModalOpen(true)
-                  }}
-                  className="rounded-full h-8 px-3 text-xs"
-                >
-                  <FilePlus2 className="mr-1 h-3.5 w-3.5" />
-                  新建空白
-                </Button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={topTab === 'tailored'}
+              onClick={() => {
+                setTopTab('tailored')
+              }}
+              className={floatingTabButtonClass(topTab === 'tailored', 'violet')}
+            >
+              <Wand2 className="h-3.5 w-3.5 shrink-0" />
+              <span>AI 简历优化</span>
+              <span
+                className={`rounded-full px-1.5 py-0.2 text-[10.5px] font-bold tabular-nums ${
+                  topTab === 'tailored'
+                    ? 'bg-violet-500/20 text-violet-700 dark:text-violet-300'
+                    : 'bg-violet-500/12 text-violet-700 dark:text-violet-300'
+                }`}
+              >
+                {tailoredResumes.length}
+              </span>
+            </button>
+          </FloatingTabBar>
+        }
+        right={
+          topTab === 'masters' ? (
+            <>
+              <Tooltip
+                content={
+                  useAi
+                    ? aiConfigured
+                      ? '上传或重识别时先在本地脱敏，再由 AI 提取画像与项目块（关闭则切换为仅本地规则提取）'
+                      : '当前未配置外部 AI 模型，上传时将自动无感降级为本机规则提取'
+                    : '当前仅使用本机规则提取基础信息（0 Token 消耗；开启后启用 AI 深度提取）'
+                }
+              >
+                <label className="inline-flex h-9 items-center gap-2 rounded-full border border-[#d7e0ec]/90 dark:border-white/[0.12] bg-white/90 dark:bg-[#1a2232]/90 shadow-xs px-3 text-xs font-medium text-foreground/85 cursor-pointer select-none whitespace-nowrap">
+                  <Sparkles className={`h-3.5 w-3.5 shrink-0 transition-colors ${useAi ? 'text-primary' : 'text-muted-foreground/55'}`} />
+                  <span>AI 识别</span>
+                  <Switch
+                    size="sm"
+                    checked={useAi}
+                    onCheckedChange={setUseAi}
+                    aria-label="上传或重识别时启用 AI 识别"
+                  />
+                </label>
+              </Tooltip>
 
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={Boolean(busyStage)}
-                  onClick={() => fileInputRef.current?.click()}
-                  className="h-9 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground px-3.5 text-xs font-medium shadow-sm"
-                >
-                  <Upload className="mr-1.5 h-3.5 w-3.5" />
-                  导入简历
-                </Button>
-              </>
-            ) : tailoredResumes.length > 0 && masterResumes.length > 0 ? (
               <Button
                 type="button"
                 size="sm"
-                onClick={() => setAdviceModalOpen(true)}
-                className="h-9 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground px-3.5 text-xs font-medium shadow-sm"
+                variant="outline"
+                disabled={Boolean(busyStage)}
+                onClick={() => {
+                  setNewBlankTitle('')
+                  setCreateModalOpen(true)
+                }}
+                className={`h-9 px-3 text-xs ${FLOATING_SECONDARY_BTN_CLASS}`}
               >
-                <Wand2 className="mr-1.5 h-3.5 w-3.5" />
-                新建简历优化
+                <FilePlus2 className="mr-1 h-3.5 w-3.5" />
+                新建空白
               </Button>
-            ) : null}
-          </div>
+
+              <Button
+                type="button"
+                size="sm"
+                disabled={Boolean(busyStage)}
+                onClick={() => fileInputRef.current?.click()}
+                className="h-9 rounded-full bg-primary hover:bg-primary/90 text-primary-foreground px-3.5 text-xs font-medium shadow-sm"
+              >
+                <Upload className="mr-1.5 h-3.5 w-3.5" />
+                导入简历
+              </Button>
+            </>
+          ) : tailoredResumes.length > 0 && masterResumes.length > 0 ? (
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => setAdviceModalOpen(true)}
+              className="h-9 rounded-full bg-primary hover:bg-primary/90 text-primary-foreground px-4 text-xs font-medium shadow-sm"
+            >
+              <Wand2 className="mr-1.5 h-3.5 w-3.5" />
+              新建简历优化
+            </Button>
+          ) : null
         }
       />
-
-      {/* 顶层双 Tab 切换条（与四平台 / 面试与 Offer 统一天青分段风格） */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#d7e0ec] dark:border-white/[0.11] bg-white dark:bg-[#171d29] px-3 py-2 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
-        <div
-          role="tablist"
-          aria-label="简历中心视图切换"
-          className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl bg-[#eef2f7] dark:bg-[#0d111a] p-1 border border-[#dfe6f0] dark:border-white/[0.08]"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={topTab === 'masters'}
-            onClick={() => {
-              setTopTab('masters')
-              setDetailSubTab('profile')
-            }}
-            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 py-1.5 text-xs sm:text-[13px] font-medium transition-all ${
-              topTab === 'masters'
-                ? 'bg-white dark:bg-[#21293a] text-[#008483] dark:text-[#2dd4bf] font-semibold shadow-sm'
-                : 'text-slate-600 dark:text-slate-400 hover:text-foreground'
-            }`}
-          >
-            <FolderOpen className="h-3.5 w-3.5" />
-            <span>简历原版（母版库）</span>
-            <span
-              className={`rounded-full px-1.5 py-0.2 text-[10.5px] font-bold tabular-nums ${
-                topTab === 'masters'
-                  ? 'bg-primary/12 text-primary'
-                  : 'bg-slate-200/70 dark:bg-white/10 text-muted-foreground'
-              }`}
-            >
-              {masterResumes.length}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            role="tab"
-            aria-selected={topTab === 'tailored'}
-            onClick={() => {
-              setTopTab('tailored')
-            }}
-            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 py-1.5 text-xs sm:text-[13px] font-medium transition-all ${
-              topTab === 'tailored'
-                ? 'bg-white dark:bg-[#21293a] text-[#008483] dark:text-[#2dd4bf] font-semibold shadow-sm'
-                : 'text-slate-600 dark:text-slate-400 hover:text-foreground'
-            }`}
-          >
-            <Wand2 className="h-3.5 w-3.5" />
-            <span>AI 简历优化</span>
-            <span
-              className={`rounded-full px-1.5 py-0.2 text-[10.5px] font-bold tabular-nums ${
-                topTab === 'tailored'
-                  ? 'bg-primary/12 text-primary'
-                  : 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
-              }`}
-            >
-              {tailoredResumes.length}
-            </span>
-          </button>
-        </div>
-
-        <span className="hidden md:inline text-[11.5px] text-muted-foreground pr-2">
-          {topTab === 'masters'
-            ? '维护不同求职方向的基础母版，供求职偏好、Boss 投递与 AI 优化诊断共用'
-            : '针对具体岗位的关键词诊断、逐条改写对照与专属打招呼话术（生成即自动保存）'}
-        </span>
-      </div>
 
       {/* 处理中进度条 */}
       {busyStage && (
@@ -1704,7 +1798,7 @@ export default function ResumesCenterPage() {
                   <div className="rounded-xl border border-border/70 bg-slate-50/70 dark:bg-white/[0.02] p-3.5 space-y-1">
                     <div className="font-semibold text-foreground">③ 全站零散入口收口</div>
                     <p className="text-[11.5px] text-muted-foreground leading-5">
-                      求职偏好、Boss 配置与单岗打招呼统一选模板，有 AI 简历优化方案时打招呼自动优先推荐。
+                      求职意向、平台配置与单岗打招呼统一选模板，有 AI 简历优化方案时打招呼自动优先推荐。
                     </p>
                   </div>
                 </div>
@@ -1886,10 +1980,11 @@ export default function ResumesCenterPage() {
                 </Card>
               ) : (
                 <>
-                  <Card>
-                    <CardContent className="p-4 sm:p-5 space-y-3.5">
-                      <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div className="min-w-[260px] flex-1 space-y-1.5">
+                  <Card className="overflow-hidden">
+                    <CardContent className="px-4 sm:px-5 pt-4 pb-3 space-y-2.5">
+                      {/* 第 1 行：全宽标题 + 轻量改名/默认标识 | 右侧轻量工具图标（重新识别 / 复制） */}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0 flex-1">
                           {editingTitle ? (
                             <div className="flex flex-wrap items-center gap-1.5">
                               <Input
@@ -1911,7 +2006,7 @@ export default function ResumesCenterPage() {
                                 size="sm"
                                 disabled={savingContent}
                                 onClick={() => void handleSaveTitle()}
-                                className="h-8 rounded-lg bg-teal-600 hover:bg-teal-700 text-white px-2.5 text-xs"
+                                className="h-8 rounded-full bg-primary hover:bg-primary/90 text-primary-foreground px-3 text-xs"
                               >
                                 <Check className="mr-1 h-3.5 w-3.5" />
                                 保存名称
@@ -1924,190 +2019,191 @@ export default function ResumesCenterPage() {
                                   setEditingTitle(false)
                                   setTitleDraft(selectedResume.title || '')
                                 }}
-                                className="h-8 rounded-lg px-2.5 text-xs"
+                                className="h-8 rounded-full px-3 text-xs"
                               >
                                 取消
                               </Button>
                             </div>
                           ) : (
-                            <div className="flex flex-wrap items-center gap-2">
+                            <div className="flex items-center gap-1.5 min-w-0">
                               <h2
                                 onDoubleClick={() => {
                                   setTitleDraft(selectedResume.title || '')
                                   setEditingTitle(true)
                                 }}
                                 title="双击可直接重命名"
-                                className="text-lg font-bold text-foreground cursor-text privacy-mask-strong"
+                                className="text-[17px] font-bold text-foreground cursor-text truncate privacy-mask-strong"
                               >
                                 {selectedResume.title}
                               </h2>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setTitleDraft(selectedResume.title || '')
-                                  setEditingTitle(true)
-                                }}
-                                className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-white/5 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:border-teal-500 hover:text-teal-700 transition-colors"
-                              >
-                                <Pencil className="h-3 w-3" />
-                                重命名
-                              </button>
+                              <Tooltip content="重命名该母版">
+                                <button
+                                  type="button"
+                                  aria-label="重命名该母版"
+                                  onClick={() => {
+                                    setTitleDraft(selectedResume.title || '')
+                                    setEditingTitle(true)
+                                  }}
+                                  className="inline-flex h-6 w-6 items-center justify-center rounded-full text-muted-foreground hover:bg-slate-100 dark:hover:bg-white/10 hover:text-teal-700 dark:hover:text-teal-300 transition-colors cursor-pointer shrink-0"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                </button>
+                              </Tooltip>
                               {(selectedResume.active || selectedResume.id === activeResumeId) && (
-                                <span className="inline-flex items-center gap-1 rounded-full bg-teal-600/15 border border-teal-500/30 px-2 py-0.5 text-[11px] font-semibold text-teal-800 dark:text-teal-300">
+                                <span className="inline-flex items-center gap-1 rounded-full bg-[#00BEBD]/14 dark:bg-[#00BEBD]/20 border border-[#00BEBD]/25 px-2 py-0.5 text-[11px] font-semibold text-[#007a79] dark:text-[#2dd4bf] shrink-0 whitespace-nowrap">
                                   <Star className="h-3 w-3 fill-current" />
-                                  全局默认母版
+                                  默认母版
                                 </span>
                               )}
                             </div>
                           )}
-
-                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-                            <span className="privacy-mask-strong">{selectedResume.fileName}</span>
-                            <span>· {selectedResume.fileExt.toUpperCase()}</span>
-                            {selectedResume.pageCount ? <span>· {selectedResume.pageCount} 页</span> : null}
-                            <span>· {formatResumeFileSize(selectedResume.fileSize)}</span>
-                            <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300">
-                              <ShieldCheck className="h-3.5 w-3.5" />
-                              已脱敏 {selectedResume.maskedCount} 处隐私
-                            </span>
-                          </div>
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {!isPureImage && (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {!isPureImage && selectedResume.extractionStatus !== 'MANUAL' && (
+                            <Tooltip content="重新识别简历内容">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                aria-label="重新识别简历内容"
+                                disabled={Boolean(busyStage)}
+                                onClick={() => setReparseDialogOpen(true)}
+                                className="h-8 w-8 rounded-full p-0 text-muted-foreground hover:text-foreground shrink-0"
+                              >
+                                <RefreshCw className="h-3.5 w-3.5" />
+                              </Button>
+                            </Tooltip>
+                          )}
+                          <Tooltip content="复制为新母版">
                             <Button
                               type="button"
                               size="sm"
-                              onClick={() => startTailorFromMaster(selectedResume.id)}
-                              className="h-8 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground text-xs px-3"
+                              variant="outline"
+                              aria-label="复制为新母版"
+                              disabled={Boolean(busyStage)}
+                              onClick={() => void handleDuplicateResume(selectedResume)}
+                              className="h-8 w-8 rounded-full p-0 text-muted-foreground hover:text-foreground shrink-0"
                             >
-                              <Wand2 className="mr-1.5 h-3.5 w-3.5" />
-                              生成 AI 简历优化 →
+                              <Copy className="h-3.5 w-3.5" />
                             </Button>
-                          )}
-                          {!isPureImage && (
+                          </Tooltip>
+                        </div>
+                      </div>
+
+                      {/* 第 2 行：单行精简元信息 | 右侧两个高频动作（AI 简历优化 + 回填求职意向） */}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        {(() => {
+                          const rawFileName = (selectedResume.fileName || '').trim()
+                          const baseFileName = rawFileName.replace(/\.[^.]+$/, '').trim()
+                          const showDistinctFileName = Boolean(
+                            rawFileName && baseFileName !== (selectedResume.title || '').trim()
+                          )
+                          return (
+                            <div
+                              title={rawFileName ? `原文件：${rawFileName}（已脱敏 ${selectedResume.maskedCount} 处隐私）` : undefined}
+                              className="flex items-center gap-x-1.5 text-xs text-muted-foreground min-w-0 flex-wrap"
+                            >
+                              {showDistinctFileName && (
+                                <>
+                                  <span className="truncate max-w-[160px] privacy-mask-strong">{rawFileName}</span>
+                                  <span className="opacity-45">·</span>
+                                </>
+                              )}
+                              <span className="whitespace-nowrap">{selectedResume.fileExt.toUpperCase()}</span>
+                              {selectedResume.pageCount ? (
+                                <>
+                                  <span className="opacity-45">·</span>
+                                  <span className="whitespace-nowrap">{selectedResume.pageCount} 页</span>
+                                </>
+                              ) : null}
+                              <span className="opacity-45">·</span>
+                              <span className="whitespace-nowrap tabular-nums">{formatResumeFileSize(selectedResume.fileSize)}</span>
+                              <span className="opacity-45">·</span>
+                              <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
+                                <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                                已脱敏 {selectedResume.maskedCount} 处
+                              </span>
+                            </div>
+                          )
+                        })()}
+
+                        {!isPureImage && (
+                          <div className="flex items-center gap-1.5 shrink-0 flex-nowrap">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => startTailorFromMaster(selectedResume.id)}
+                              className="h-8 rounded-full border-[#00BEBD]/45 bg-[#00BEBD]/10 hover:bg-[#00BEBD]/18 text-[#007a79] dark:text-[#2dd4bf] text-xs font-semibold px-2.5 xl:px-3 whitespace-nowrap"
+                            >
+                              <Wand2 className="mr-1 h-3.5 w-3.5 shrink-0" />
+                              AI 简历优化 →
+                            </Button>
                             <Button
                               type="button"
                               size="sm"
                               variant="outline"
                               onClick={handleOpenSyncProfileModal}
-                              className="h-8 rounded-lg text-xs border-teal-500/40 text-teal-700 dark:text-teal-300"
+                              className="h-8 rounded-full text-xs px-2.5 xl:px-3 border-slate-200 dark:border-white/15 text-foreground/85 hover:border-teal-500/50 hover:text-teal-700 dark:hover:text-teal-300 whitespace-nowrap"
                             >
-                              <Sparkles className="mr-1 h-3.5 w-3.5" />
-                              回填求职偏好
+                              <Sparkles className="mr-1 h-3.5 w-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
+                              回填求职意向
                             </Button>
-                          )}
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            disabled={Boolean(busyStage)}
-                            onClick={() => void handleDuplicateResume(selectedResume)}
-                            className="h-8 rounded-lg text-xs"
-                          >
-                            <Copy className="mr-1 h-3.5 w-3.5" />
-                            复制
-                          </Button>
-                          {!isPureImage && selectedResume.extractionStatus !== 'MANUAL' && (
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              disabled={Boolean(busyStage)}
-                              onClick={() => setReparseDialogOpen(true)}
-                              className="h-8 rounded-lg text-xs"
-                            >
-                              <RefreshCw className="mr-1 h-3.5 w-3.5" />
-                              重新识别
-                            </Button>
-                          )}
-                        </div>
+                          </div>
+                        )}
                       </div>
 
-                      {/* 适用方向标签 */}
-                      <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-border/60">
-                        <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground mr-1">
-                          <Tag className="h-3 w-3" />
-                          适用方向标签：
-                        </span>
-                        {(selectedResume.roleTags || []).map((tag) => (
-                          <span
-                            key={tag}
-                            className="inline-flex items-center gap-1 rounded-full border border-teal-500/30 bg-teal-500/10 px-2 py-0.5 text-[11px] font-medium text-teal-800 dark:text-teal-300"
-                          >
-                            {tag}
-                            <button
-                              type="button"
-                              onClick={() => void handleRemoveRoleTag(tag)}
-                              className="opacity-70 hover:opacity-100"
-                              aria-label={`移除标签 ${tag}`}
-                            >
-                              <X className="h-2.5 w-2.5" />
-                            </button>
-                          </span>
-                        ))}
-                        <div className="inline-flex items-center gap-1">
-                          <input
-                            value={tagInput}
-                            onChange={(e) => setTagInput(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (isImeSafeEnter(e)) {
-                                e.preventDefault()
-                                void handleAddRoleTag()
-                              }
-                            }}
-                            placeholder="输入适用方向后回车"
-                            className="h-6 w-48 rounded-full border border-slate-200 dark:border-white/15 bg-white dark:bg-white/5 px-2.5 text-[11px] outline-none focus:border-teal-500"
-                          />
-                          {tagInput.trim() && (
-                            <button
-                              type="button"
-                              onClick={() => void handleAddRoleTag()}
-                              className="rounded-full bg-teal-600 text-white p-0.5 hover:bg-teal-700"
-                            >
-                              <Plus className="h-3 w-3" />
-                            </button>
-                          )}
-                        </div>
-                        <InfoTip
-                          maxWidth={300}
-                          content="标记该母版主攻的岗位方向，后续开启多方向/多线程投递时将按方向标签自动路由配套简历。"
-                        />
-                      </div>
-
-                      {/* 原版区精简 3-Tab */}
-                      <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-border/60">
-                        {(
-                          [
-                            { key: 'profile', label: '画像与打招呼', icon: FileText },
-                            { key: 'editor', label: '正文编辑与导出', icon: FileEdit },
-                            {
-                              key: 'assets',
-                              label: selectedResume.hasImageResume ? '图片与原件 · 含图' : '图片与原件',
-                              icon: ImageIcon,
-                            },
-                          ] as const
-                        ).map((tab) => {
-                          const Icon = tab.icon
-                          const active = detailSubTab === tab.key
-                          return (
-                            <button
-                              key={tab.key}
-                              type="button"
-                              onClick={() => setDetailSubTab(tab.key)}
-                              className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition-colors ${
-                                active
-                                  ? 'bg-teal-600 text-white shadow-xs'
-                                  : 'bg-slate-100/85 dark:bg-white/5 text-muted-foreground hover:text-foreground'
-                              }`}
-                            >
-                              <Icon className="h-3.5 w-3.5" />
-                              {tab.label}
-                            </button>
-                          )
-                        })}
-                      </div>
+                      {/* 第 3 行：真实「适用求职方向」双向绑定条（支持下拉勾选平台意向 + 兼容自定义备注标签） */}
+                      <ResumeTrackBindingRow
+                        resumeId={selectedResume.id}
+                        tracks={tracks}
+                        roleTags={selectedResume.roleTags || []}
+                        busyTrackId={busyTrackBindId}
+                        onToggleTrackBinding={handleToggleTrackBinding}
+                        onAddCustomTag={(tag) => handleAddRoleTag(tag)}
+                        onRemoveCustomTag={handleRemoveRoleTag}
+                      />
                     </CardContent>
+
+                    {/* 贴底青绿下划线 3-Tab（与顶部悬浮胶囊区分层级，选中态 2.5px 主色高亮条清晰承接下方内容区） */}
+                    <div
+                      role="tablist"
+                      aria-label="母版内容分区切换"
+                      className="flex flex-wrap items-center gap-1 sm:gap-2 px-4 sm:px-5 border-t border-slate-200/75 dark:border-white/[0.08] bg-slate-50/45 dark:bg-white/[0.015]"
+                    >
+                      {(
+                        [
+                          { key: 'profile', label: '画像与打招呼', icon: FileText },
+                          { key: 'editor', label: '正文编辑与导出', icon: FileEdit },
+                          {
+                            key: 'assets',
+                            label: selectedResume.hasImageResume ? '图片与原件 · 含图' : '图片与原件',
+                            icon: ImageIcon,
+                          },
+                        ] as const
+                      ).map((tab) => {
+                        const Icon = tab.icon
+                        const active = detailSubTab === tab.key
+                        return (
+                          <button
+                            key={tab.key}
+                            type="button"
+                            role="tab"
+                            aria-selected={active}
+                            onClick={() => setDetailSubTab(tab.key)}
+                            className={`relative inline-flex items-center gap-1.5 px-3 py-2.5 text-[12.5px] transition-colors cursor-pointer whitespace-nowrap border-b-[2.5px] ${
+                              active
+                                ? 'border-primary text-primary font-semibold'
+                                : 'border-transparent text-muted-foreground hover:text-foreground font-medium'
+                            }`}
+                          >
+                            <Icon className={`h-3.5 w-3.5 shrink-0 ${active ? 'text-primary' : 'opacity-75'}`} />
+                            <span>{tab.label}</span>
+                          </button>
+                        )
+                      })}
+                    </div>
                   </Card>
 
                   {detailSubTab === 'profile' && (
@@ -2431,12 +2527,17 @@ export default function ResumesCenterPage() {
         loadingLabel="移除中..."
       />
 
-      {/* 核对并同步回填至求职偏好弹窗 */}
-      {reviewPayload && profileSnapshot && (
+      {/* 核对并同步回填至求职意向弹窗（支持切换目标求职方向） */}
+      {reviewPayload && (reviewTargetSnapshot ?? profileSnapshot) && (
         <ResumeParseReviewModal
           open={Boolean(reviewPayload)}
           payload={reviewPayload}
-          currentProfile={profileSnapshot}
+          currentProfile={(reviewTargetSnapshot ?? profileSnapshot)!}
+          tracks={tracks}
+          selectedTrackId={reviewTargetTrackId}
+          loadingTargetTrack={loadingReviewTrack}
+          onSelectTrack={(tid) => void loadReviewTrackProfile(tid)}
+          hideFillOnly
           saving={savingProfile}
           onClose={() => setReviewPayload(null)}
           onApply={handleApplyToProfile}

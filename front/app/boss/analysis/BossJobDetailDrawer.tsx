@@ -121,6 +121,10 @@ export type BossJob = {
   jobDescription?: string
   jobLabels?: string[]
   searchKeywords?: string[]
+  sourceType?: string
+  sourceExpectId?: string | null
+  sourceExpectLabel?: string | null
+  platformFavorite?: boolean
   createdAt?: string
   firstSeenAt?: string
   lastSeenAt?: string
@@ -615,6 +619,21 @@ export default function BossJobDetailDrawer({
                     <Activity className="h-3 w-3" />
                     异动 {job.recentChanges!.length}
                   </button>
+                )}
+                {job.sourceType === "PLATFORM_EXPECT_FEED" && (
+                  <Tooltip content={job.sourceExpectLabel ? `来自平台自选期望推荐流：${job.sourceExpectLabel}` : "来自平台自选期望推荐流"}>
+                    <span className="inline-flex items-center rounded-full bg-[#00BEBD]/14 text-[#008483] dark:text-[#2dd4bf] px-2 py-0.5 text-[11px] font-medium shrink-0">
+                      平台推荐
+                    </span>
+                  </Tooltip>
+                )}
+                {(job.platformFavorite || job.sourceType === "PLATFORM_FAVORITE") && (
+                  <Tooltip content="该岗位位于你的平台「收藏 / 感兴趣」列表中">
+                    <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 px-2 py-0.5 text-[11px] font-medium shrink-0">
+                      <Star className="h-3 w-3 fill-current" />
+                      已收藏
+                    </span>
+                  </Tooltip>
                 )}
               </div>
               <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-muted-foreground">

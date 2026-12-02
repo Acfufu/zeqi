@@ -62,6 +62,12 @@ public class LiepinConfigEntity {
     /** 每日自动沟通上限（默认30） */
     private Integer dailyDeliverLimit;
 
+    /** 是否启用平台自选求职期望推荐流采集（1=开启，0=关闭） */
+    private Integer enableExpectFeed;
+
+    /** 是否启用关键词搜索采集（1=开启，0=关闭；默认开启） */
+    private Integer enableKeywordSearch;
+
     /** 创建时间 */
     private LocalDateTime createdAt;
 

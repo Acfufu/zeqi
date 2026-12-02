@@ -60,6 +60,10 @@ public class Job51Entity {
     private LocalDateTime closedAt;
     private String searchKeywords;
     private String trackIdsJson;
+    private String sourceType;
+    private String sourceExpectId;
+    private String sourceExpectLabel;
+    private Integer isPlatformFavorite;
     private Double longitude;
     private Double latitude;
     private String businessDistrict;

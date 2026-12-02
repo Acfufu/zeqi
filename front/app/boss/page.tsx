@@ -22,8 +22,8 @@ import BossBrandLogo from '@/app/boss/components/BossBrandLogo'
 import BossMissionControlBar, { MonitorStatus } from '@/app/boss/components/BossMissionControlBar'
 import AnalysisContent, { BossFilterState, DEFAULT_BOSS_FILTER, readJobFilterParams } from '@/app/boss/analysis/AnalysisContent'
 import AiAdvisorPanel from '@/app/boss/analysis/AiAdvisorPanel'
-import TrackFilterBar from '@/app/components/TrackFilterBar'
-import PlatformBoundTracksCard from '@/app/components/PlatformBoundTracksCard'
+import TrackFilterBar, { type SyncedDirectionMeta } from '@/app/components/TrackFilterBar'
+import PlatformExpectationsCard, { type ExpectationBindingItem } from '@/app/components/PlatformExpectationsCard'
 import CollectionBudgetPresetsBar from '@/app/components/CollectionBudgetPresetsBar'
 import type { JobTrack } from '@/app/preferences/components/job-track-types'
 import { API_BASE } from '@/lib/api'
@@ -71,6 +71,8 @@ interface BossConfig {
   monitorRescanGrades?: string
   monitorPreferLatestSort?: number
   dailyGreetLimit?: number
+  enableExpectFeed?: number
+  enableKeywordSearch?: number
   defaultResumeId?: number | null
 }
 
@@ -164,6 +166,8 @@ export default function BossPage() {
     monitorRescanGrades: 'S,A',
     monitorPreferLatestSort: 0,
     dailyGreetLimit: 30,
+    enableExpectFeed: 0,
+    enableKeywordSearch: 1,
   })
   const [showMonitorAdvanced, setShowMonitorAdvanced] = useState(false)
   const [savedCollectionConfig, setSavedCollectionConfig] = useState(() => ({
@@ -216,6 +220,8 @@ export default function BossPage() {
   const [platformTracks, setPlatformTracks] = useState<JobTrack[]>([])
   const [boundTracks, setBoundTracks] = useState<JobTrack[]>([])
   const [selectedTrackId, setSelectedTrackId] = useState<number | null>(null)
+  const [syncedMetaByTrackId, setSyncedMetaByTrackId] = useState<Record<number, SyncedDirectionMeta>>({})
+  const [favoriteCount, setFavoriteCount] = useState<number>(0)
 
   // 支持从首页指挥台直达具体视图、预设筛选或平台配置（纯客户端读取 URL 参数，兼容 Next.js 静态导出）
   useEffect(() => {
@@ -329,7 +335,7 @@ export default function BossPage() {
   const [showResumePreview, setShowResumePreview] = useState(false)
   const [nowClockMs, setNowClockMs] = useState<number>(() => Date.now())
 
-  // 加载挂载到 Boss 平台的求职岗位列表（供顶部岗位胶囊与配置区多轨挂载卡使用）
+  // 加载挂载到 Boss 平台的求职方向列表与平台自选期望元信息（供顶部方向主控条与一体化配置主卡共用）
   useEffect(() => {
     let cancelled = false
     fetch(`${API_BASE}/api/tracks/platform/boss`, { cache: 'no-store' })
@@ -341,10 +347,42 @@ export default function BossPage() {
         }
       })
       .catch(() => {})
+
+    fetch(`${API_BASE}/api/platforms/boss/expectations`, { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data) return
+        const map: Record<number, SyncedDirectionMeta> = {}
+        const list: ExpectationBindingItem[] = Array.isArray(data.expectations) ? data.expectations : []
+        for (const item of list) {
+          if (item.trackId != null && !item.removedOnPlatform && !item.dismissed && !map[item.trackId]) {
+            map[item.trackId] = {
+              platformLabel: 'Boss',
+              expectLabel: item.expectLabel,
+              cityName: item.cityName,
+              salaryDesc: item.salaryDesc,
+            }
+          }
+        }
+        setSyncedMetaByTrackId(map)
+      })
+      .catch(() => {})
+
+    const favQs = new URLSearchParams({ page: '1', size: '1' })
+    if (selectedTrackId != null) favQs.set('trackId', String(selectedTrackId))
+    fetch(`${API_BASE}/api/scoring/boss/recommendations?${favQs.toString()}`, { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data?.sourceCounts) {
+          setFavoriteCount(Number(data.sourceCounts.PLATFORM_FAVORITE ?? 0))
+        }
+      })
+      .catch(() => {})
+
     return () => {
       cancelled = true
     }
-  }, [dataRefreshSeq])
+  }, [dataRefreshSeq, selectedTrackId])
 
   // 轻量同步「AI 参谋」顶栏角标计数（即使当前不在 AI 参谋页也能感知已研判数与队列运行状态）
   useEffect(() => {
@@ -1088,18 +1126,11 @@ export default function BossPage() {
   }
 
   return (
-    <div className="space-y-4">
-      {/* 方案 A · 一体化工作台顶栏：品牌状态 | 主视图切换（优先图表） | 运行控制 + 记录 + 平台配置抽屉 */}
-      <div className="relative flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#d7e0ec] dark:border-white/[0.11] bg-white dark:bg-[#171d29] px-4 py-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.06),0_4px_12px_rgba(15,23,42,0.03)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)]">
-        <div className="celadon-only pointer-events-none select-none absolute inset-0 overflow-hidden rounded-2xl" aria-hidden="true">
-          <img
-            src="/celadon-bamboo.png"
-            alt=""
-            className="hidden lg:block absolute right-0 -top-1 h-[96px] w-auto object-contain object-right opacity-45 [mask-image:linear-gradient(to_right,transparent_0%,black_32%,black_100%)]"
-          />
-        </div>
+    <div className="space-y-3.5">
+      {/* 无框通透顶栏：左 平台身份态 | 中 独立居中悬浮胶囊 Tab | 右 核心扫描操作 + 记录 */}
+      <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-x-2 xl:gap-x-3 gap-y-2 2xl:grid 2xl:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] 2xl:items-center px-0.5 py-0.5">
         {/* 左：品牌 + 账号态（点击已登录展开退出入口） + 轻量运行摘要 */}
-        <div className="relative z-10 flex items-center gap-3 min-w-0">
+        <div className="flex items-center gap-2 min-w-0 shrink-0">
           <BossBrandLogo className="h-9 w-9 rounded-xl shadow-sm shrink-0" />
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
@@ -1107,7 +1138,7 @@ export default function BossPage() {
                 Boss直聘
               </h1>
               {checkingLogin ? (
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 dark:border-white/10 bg-slate-100/80 dark:bg-white/10 px-2.5 py-0.5 text-[11px] text-muted-foreground">
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 dark:border-white/10 bg-white/80 dark:bg-white/10 px-2.5 py-0.5 text-[11px] text-muted-foreground">
                   <span className="h-1.5 w-1.5 rounded-full bg-slate-400 animate-pulse" />
                   检查登录
                 </span>
@@ -1129,8 +1160,8 @@ export default function BossPage() {
                       }}
                       className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-all cursor-pointer ${
                         isLoggedIn
-                          ? 'border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/18 hover:border-emerald-500/55 text-emerald-700 dark:text-emerald-300 shadow-[0_1px_2px_rgba(16,185,129,0.08)]'
-                          : 'border-teal-500/35 bg-teal-500/10 hover:bg-teal-500/18 hover:border-teal-500/55 text-teal-700 dark:text-teal-300 shadow-[0_1px_2px_rgba(20,184,166,0.08)]'
+                          ? 'border-emerald-500/35 bg-white/85 dark:bg-emerald-500/15 hover:bg-emerald-50 dark:hover:bg-emerald-500/25 hover:border-emerald-500/55 text-emerald-700 dark:text-emerald-300 shadow-[0_1px_2px_rgba(16,185,129,0.08)]'
+                          : 'border-teal-500/35 bg-white/85 dark:bg-teal-500/15 hover:bg-teal-50 dark:hover:bg-teal-500/25 hover:border-teal-500/55 text-teal-700 dark:text-teal-300 shadow-[0_1px_2px_rgba(20,184,166,0.08)]'
                       }`}
                     >
                       <span
@@ -1222,7 +1253,7 @@ export default function BossPage() {
                 <button
                   type="button"
                   onClick={handleOpenScheduleConfig}
-                  className={`inline-flex items-center gap-1 transition-colors ${
+                  className={`inline-flex items-center gap-1 transition-colors cursor-pointer ${
                     monitorStatus?.pausedByRisk
                       ? 'rounded-full bg-amber-500/15 px-2 py-0.2 font-medium text-amber-800 dark:text-amber-300'
                       : monitorStatus?.monitorEnabled
@@ -1248,12 +1279,12 @@ export default function BossPage() {
               </Tooltip>
               {monitorStatus?.lastRun && (
                 <>
-                  <span className="opacity-40 hidden sm:inline">·</span>
+                  <span className="opacity-40 hidden 2xl:inline">·</span>
                   <Tooltip content="点击展开最近执行记录与实时日志">
                     <button
                       type="button"
                       onClick={() => setHistoryToggleSignal((n) => n + 1)}
-                      className="hidden sm:inline hover:text-foreground transition-colors tabular-nums"
+                      className="hidden 2xl:inline hover:text-foreground transition-colors tabular-nums cursor-pointer"
                     >
                       上次 {monitorStatus.lastRun.finishedAt?.slice(11, 16) || '-'}（扫 {monitorStatus.lastRun.scannedCount} / 新 {monitorStatus.lastRun.newJobCount}）
                     </button>
@@ -1264,24 +1295,24 @@ export default function BossPage() {
           </div>
         </div>
 
-        {/* 中：紧凑 3 态主视图切换（数据洞察 / 岗位列表 / 平台配置，去紫绿渐变、不占额外一行） */}
+        {/* 中：居中悬浮白底胶囊 Tab 导航条 */}
         <div
           role="tablist"
           aria-label="Boss直聘主视图切换"
-          className="relative z-10 inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl bg-[#eef2f7] dark:bg-[#0d111a] p-1 border border-[#dfe6f0] dark:border-white/[0.08]"
+          className="inline-flex max-w-full flex-wrap lg:flex-nowrap items-center gap-0.5 rounded-full bg-white/95 dark:bg-[#1a2232]/95 p-1 border border-[#d7e0ec]/90 dark:border-white/[0.12] shadow-[0_2px_10px_rgba(15,23,42,0.06),0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-[0_4px_14px_rgba(0,0,0,0.4)] 2xl:justify-self-center"
         >
           <button
             type="button"
             role="tab"
             aria-selected={activeView === 'charts'}
             onClick={() => setActiveView('charts')}
-            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 xl:px-3.5 py-1.5 text-[13px] xl:text-sm font-medium transition-all ${
+            className={`inline-flex items-center gap-1 xl:gap-1.5 whitespace-nowrap rounded-full px-2 xl:px-3.5 py-1.5 text-[12px] xl:text-[13px] font-medium transition-all cursor-pointer ${
               activeView === 'charts'
-                ? 'bg-white dark:bg-[#21293a] text-[#008483] dark:text-[#2dd4bf] font-semibold shadow-sm'
-                : 'text-slate-600 dark:text-slate-400 hover:text-foreground'
+                ? 'bg-[#00BEBD]/14 dark:bg-[#00BEBD]/20 text-[#007a79] dark:text-[#2dd4bf] font-semibold shadow-[inset_0_0_0_1px_rgba(0,190,189,0.22)]'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100/70 dark:hover:bg-white/[0.06]'
             }`}
           >
-            <BiBarChart className="text-base" />
+            <BiBarChart className="text-[15px] xl:text-base shrink-0" />
             <span>数据洞察</span>
           </button>
           <button
@@ -1289,13 +1320,13 @@ export default function BossPage() {
             role="tab"
             aria-selected={activeView === 'jobs'}
             onClick={() => setActiveView('jobs')}
-            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 xl:px-3.5 py-1.5 text-[13px] xl:text-sm font-medium transition-all ${
+            className={`inline-flex items-center gap-1 xl:gap-1.5 whitespace-nowrap rounded-full px-2 xl:px-3.5 py-1.5 text-[12px] xl:text-[13px] font-medium transition-all cursor-pointer ${
               activeView === 'jobs'
-                ? 'bg-white dark:bg-[#21293a] text-[#008483] dark:text-[#2dd4bf] font-semibold shadow-sm'
-                : 'text-slate-600 dark:text-slate-400 hover:text-foreground'
+                ? 'bg-[#00BEBD]/14 dark:bg-[#00BEBD]/20 text-[#007a79] dark:text-[#2dd4bf] font-semibold shadow-[inset_0_0_0_1px_rgba(0,190,189,0.22)]'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100/70 dark:hover:bg-white/[0.06]'
             }`}
           >
-            <BiListUl className="text-base" />
+            <BiListUl className="text-[15px] xl:text-base shrink-0" />
             <span>岗位列表</span>
           </button>
           <button
@@ -1303,13 +1334,13 @@ export default function BossPage() {
             role="tab"
             aria-selected={activeView === 'advisor'}
             onClick={() => setActiveView('advisor')}
-            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 xl:px-3.5 py-1.5 text-[13px] xl:text-sm font-medium transition-all ${
+            className={`inline-flex items-center gap-1 xl:gap-1.5 whitespace-nowrap rounded-full px-2 xl:px-3.5 py-1.5 text-[12px] xl:text-[13px] font-medium transition-all cursor-pointer ${
               activeView === 'advisor'
-                ? 'bg-white dark:bg-[#21293a] text-violet-700 dark:text-violet-300 font-semibold shadow-sm'
-                : 'text-slate-600 dark:text-slate-400 hover:text-foreground'
+                ? 'bg-violet-500/14 dark:bg-violet-500/20 text-violet-700 dark:text-violet-300 font-semibold shadow-[inset_0_0_0_1px_rgba(139,92,246,0.22)]'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100/70 dark:hover:bg-white/[0.06]'
             }`}
           >
-            <BiBrain className="text-base" />
+            <BiBrain className="text-[15px] xl:text-base shrink-0" />
             <span>AI 参谋</span>
             {advisorPoolMeta.active > 0 ? (
               <Tooltip content={`队列运行中 ${advisorPoolMeta.active} 项`}>
@@ -1326,13 +1357,13 @@ export default function BossPage() {
             role="tab"
             aria-selected={activeView === 'config'}
             onClick={() => setActiveView('config')}
-            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 xl:px-3.5 py-1.5 text-[13px] xl:text-sm font-medium transition-all ${
+            className={`inline-flex items-center gap-1 xl:gap-1.5 whitespace-nowrap rounded-full px-2 xl:px-3.5 py-1.5 text-[12px] xl:text-[13px] font-medium transition-all cursor-pointer ${
               activeView === 'config'
-                ? 'bg-white dark:bg-[#21293a] text-[#008483] dark:text-[#2dd4bf] font-semibold shadow-sm'
-                : 'text-slate-600 dark:text-slate-400 hover:text-foreground'
+                ? 'bg-[#00BEBD]/14 dark:bg-[#00BEBD]/20 text-[#007a79] dark:text-[#2dd4bf] font-semibold shadow-[inset_0_0_0_1px_rgba(0,190,189,0.22)]'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100/70 dark:hover:bg-white/[0.06]'
             }`}
           >
-            <BiCog className="text-base" />
+            <BiCog className="text-[15px] xl:text-base shrink-0" />
             <span>平台配置</span>
             {(config.monitorEnabled === 1 || effectiveAutoGreet) && (
               <Tooltip content="已启用定时监控或自动打招呼">
@@ -1342,8 +1373,8 @@ export default function BossPage() {
           </button>
         </div>
 
-        {/* 右：核心运行操作 + 记录 + 平台配置宽抽屉入口 */}
-        <div className="relative z-10 flex items-center gap-2 shrink-0">
+        {/* 右：核心运行操作 + 记录 */}
+        <div className="flex items-center gap-1.5 xl:gap-2 shrink-0 flex-nowrap 2xl:justify-self-end">
           {checkingLogin ? (
             <Button size="sm" disabled className="h-9 rounded-xl px-3.5 text-xs">
               <BiPlay className="mr-1" /> 检查登录…
@@ -1406,26 +1437,26 @@ export default function BossPage() {
               ? activeTrackNames.length === 1
                 ? `${effectiveAutoGreet ? '深投' : '深度'} · ${activeTrackNames[0]}`
                 : activeTrackNames.length > 1
-                ? `${fullActionShort} (${activeTrackNames.length}轨)`
+                ? `${fullActionShort} (${activeTrackNames.length}方向)`
                 : platformTracks.length > 0
-                ? '未选采集岗'
+                ? '未选采集方向'
                 : fullActionShort
               : activeTrackNames.length === 1
               ? `快扫 · ${activeTrackNames[0]}`
               : activeTrackNames.length > 1
-              ? `增量快扫 (${activeTrackNames.length}轨)`
+              ? `快扫 · ${activeTrackNames.length} 个方向`
               : platformTracks.length > 0
-              ? '未选采集岗'
+              ? '未选采集方向'
               : '增量快扫'
             const targetHint =
               effectiveRunMode === 'single' && activeSelectedTrack
-                ? `单轨定向快扫「${activeSelectedTrack.name}」 · `
+                ? `定向快扫「${activeSelectedTrack.name}」 · `
                 : activeTrackNames.length === 1
-                ? `目标岗位：${activeTrackNames[0]} · `
+                ? `目标方向：${activeTrackNames[0]} · `
                 : activeTrackNames.length > 1
-                ? `轮转扫描 ${activeTrackNames.length} 轨：${activeTrackNames.join('、')} · `
+                ? `轮转扫描 ${activeTrackNames.length} 个方向：${activeTrackNames.join('、')} · `
                 : platformTracks.length > 0
-                ? '当前未勾选参与采集的岗位，请前往「平台配置」勾选 · '
+                ? '当前未开启参与采集的方向，请前往「平台配置」开启 · '
                 : ''
             const primaryTooltip =
               effectiveRunMode === 'full'
@@ -1606,10 +1637,10 @@ export default function BossPage() {
               variant="outline"
               onClick={() => setHistoryToggleSignal((n) => n + 1)}
               aria-label={missionMeta.recentRunCount > 0 ? `查看执行记录（${missionMeta.recentRunCount} 条）` : "查看执行记录"}
-              className="h-9 rounded-xl px-3 text-xs gap-1.5"
+              className="h-9 rounded-full bg-white/90 dark:bg-[#1a2232]/90 border-[#d7e0ec]/90 dark:border-white/[0.12] shadow-xs px-2.5 xl:px-3 text-xs gap-1.5"
             >
               <BiHistory className="text-base text-slate-500 dark:text-slate-400" />
-              <span className="hidden sm:inline">记录</span>
+              <span className="hidden xl:inline">记录</span>
               {missionMeta.recentRunCount > 0 && (
                 <span className="rounded-full bg-slate-100 dark:bg-white/10 px-1.5 py-0.2 text-[10.5px] tabular-nums text-foreground">
                   {missionMeta.recentRunCount}
@@ -1635,45 +1666,76 @@ export default function BossPage() {
         onOpenScheduleConfig={handleOpenScheduleConfig}
       />
 
-      {activeView !== 'config' && (
-        <TrackFilterBar
-          tracks={platformTracks}
-          selectedTrackId={selectedTrackId}
-          onSelect={setSelectedTrackId}
-          activeScanningTrackId={monitorStatus?.activeTrackId ?? null}
-          boundTrackIds={boundTracks.filter((t) => t.enabled).map((t) => t.id)}
-          onOpenCollectionConfig={() => {
+      {(() => {
+        const directionBarProps = {
+          tracks: platformTracks,
+          selectedTrackId,
+          onSelect: (tid: number | null) => {
+            setSelectedTrackId(tid)
+            if (tid === null && sharedFilters.sourceFilter === 'PLATFORM_FAVORITE') {
+              setSharedFilters((prev) => ({ ...prev, sourceFilter: '' }))
+            }
+          },
+          activeScanningTrackId: monitorStatus?.activeTrackId ?? null,
+          boundTrackIds: boundTracks.filter((t) => t.enabled).map((t) => t.id),
+          platformSyncedMetaByTrackId: syncedMetaByTrackId,
+          favoriteCount,
+          favoriteActive: sharedFilters.sourceFilter === 'PLATFORM_FAVORITE',
+          onToggleFavorite: () => {
+            const turningOn = sharedFilters.sourceFilter !== 'PLATFORM_FAVORITE'
+            setSharedFilters((prev) => ({
+              ...prev,
+              sourceFilter: turningOn ? 'PLATFORM_FAVORITE' : '',
+            }))
+            if (turningOn && activeView === 'advisor') {
+              setActiveView('jobs')
+            }
+          },
+          alwaysShow: true,
+          onOpenCollectionConfig: () => {
             setActiveView('config')
             if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' })
-          }}
-        />
-      )}
+          },
+        }
+        const embeddedDirectionBar = <TrackFilterBar embedded {...directionBarProps} />
 
-      {/* 主视图区：默认优先「数据洞察」，平级切换「岗位列表」与宽幅舒展的「平台配置」 */}
-      {activeView === 'charts' && (
-        <AnalysisContent
-          viewMode="charts"
-          selectedTrackId={selectedTrackId}
-          filters={sharedFilters}
-          onFiltersChange={setSharedFilters}
-          onNavigateToJobs={handleNavigateFromChartsToJobs}
-          externalRefreshSignal={dataRefreshSeq}
-        />
-      )}
+        return (
+          <>
+            {activeView === 'advisor' && <TrackFilterBar {...directionBarProps} />}
 
-      {activeView === 'jobs' && (
-        <AnalysisContent
-          viewMode="jobs"
-          selectedTrackId={selectedTrackId}
-          filters={sharedFilters}
-          onFiltersChange={setSharedFilters}
-          onDataMutated={triggerMonitorRefresh}
-          externalGradesIntent={jobsGradesIntent}
-          externalRefreshSignal={dataRefreshSeq}
-          focusJobId={jobsFocusJobId}
-          onFocusJobConsumed={() => setJobsFocusJobId(null)}
-        />
-      )}
+            {/* 主视图区：默认优先「数据洞察」，平级切换「岗位列表」与宽幅舒展的「平台配置」 */}
+            {activeView === 'charts' && (
+              <AnalysisContent
+                viewMode="charts"
+                selectedTrackId={selectedTrackId}
+                directionBarSlot={embeddedDirectionBar}
+                filters={sharedFilters}
+                onFiltersChange={setSharedFilters}
+                onNavigateToJobs={handleNavigateFromChartsToJobs}
+                externalRefreshSignal={dataRefreshSeq}
+              />
+            )}
+
+            {activeView === 'jobs' && (
+              <AnalysisContent
+                viewMode="jobs"
+                selectedTrackId={selectedTrackId}
+                directionBarSlot={embeddedDirectionBar}
+                filters={sharedFilters}
+                onFiltersChange={setSharedFilters}
+                onDataMutated={() => {
+                  triggerMonitorRefresh()
+                  setDataRefreshSeq((n) => n + 1)
+                }}
+                externalGradesIntent={jobsGradesIntent}
+                externalRefreshSignal={dataRefreshSeq}
+                focusJobId={jobsFocusJobId}
+                onFocusJobConsumed={() => setJobsFocusJobId(null)}
+              />
+            )}
+          </>
+        )
+      })()}
 
       {activeView === 'advisor' && (
         <AiAdvisorPanel
@@ -1692,28 +1754,45 @@ export default function BossPage() {
 
       {activeView === 'config' && (
         <div className="space-y-4">
-          <PlatformBoundTracksCard
+          <PlatformExpectationsCard
             platform="boss"
             platformLabel="Boss直聘"
-            allTracks={platformTracks}
+            tracks={platformTracks}
             boundTracks={boundTracks}
             isRunning={isDelivering}
-            sticky
-            rightSlot={
+            enableExpectFeed={config.enableExpectFeed === 1}
+            enableKeywordSearch={config.enableKeywordSearch !== 0}
+            onChangeEnableExpectFeed={(enabled) =>
+              setConfig((prev) => ({ ...prev, enableExpectFeed: enabled ? 1 : 0 }))
+            }
+            onChangeEnableKeywordSearch={(enabled) =>
+              setConfig((prev) => ({ ...prev, enableKeywordSearch: enabled ? 1 : 0 }))
+            }
+            onAutoEnabled={() => {
+              void fetchAllData()
+              triggerMonitorRefresh()
+            }}
+            onTracksMutated={() => {
+              triggerMonitorRefresh()
+              setDataRefreshSeq((n) => n + 1)
+            }}
+            onBindingsUpdated={(nextAll, nextBound) => {
+              setPlatformTracks(nextAll)
+              setBoundTracks(nextBound)
+              setDataRefreshSeq((n) => n + 1)
+            }}
+            onScanSingleTrack={(tid) => void handleScanNow(tid)}
+            saveButtonSlot={
               <Button
                 type="button"
                 size="sm"
                 onClick={() => handleSave(false)}
-                className="h-7 shrink-0 rounded-lg px-3 text-xs font-semibold shadow-sm"
+                className="h-8 shrink-0 rounded-lg px-3 text-xs font-semibold shadow-sm"
               >
                 <BiSave className="mr-1.5 text-sm" /> 保存配置
               </Button>
             }
-            onBindingsUpdated={(nextAll, nextBound) => {
-              setPlatformTracks(nextAll)
-              setBoundTracks(nextBound)
-            }}
-            onScanSingleTrack={(tid) => void handleScanNow(tid)}
+            refreshTrigger={monitorRefreshSeq}
           />
 
           <div className="space-y-4">

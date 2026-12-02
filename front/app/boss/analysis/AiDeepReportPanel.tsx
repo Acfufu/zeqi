@@ -608,7 +608,7 @@ export default function AiDeepReportPanel({
                     ? "隐私演示模式已开启，已隐藏外发简历正文预览（关闭侧边栏左下角「隐私保护」后可核对原文）。"
                     : sanitizedPreview.hasResume
                     ? sanitizedPreview.sanitizedText
-                    : "你暂未在「求职偏好」填写个人简历正文，AI 将结合你的目标岗位与核心技能评估。"}
+                    : "你暂未在「求职意向」填写个人简历正文，AI 将结合你的目标岗位与核心技能评估。"}
                 </div>
               )}
             </div>
@@ -721,7 +721,7 @@ export default function AiDeepReportPanel({
                     ? report.latestCompanyCacheVersion != null
                       ? `该公司联网背调已更新至 v${report.latestCompanyCacheVersion}（当前报告基于 v${report.companyCacheVersion ?? 0}），可按需重评`
                       : "当前报告使用旧版公司背调口径，可点击「重新分析」"
-                    : "求职偏好、简历或公司人工备注已更新，当前报告可点击「重新分析」同步最新画像"}
+                    : "求职意向、简历或公司人工备注已更新，当前报告可点击「重新分析」同步最新画像"}
                 </span>
                 <button
                   type="button"

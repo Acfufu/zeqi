@@ -378,7 +378,7 @@ export default function ResumeProfileEditor({
             <span>结构化求职画像</span>
             <InfoTip
               maxWidth={320}
-              content="由 AI 或本地规则识别生成，现已支持随时手动修正；修改后点击顶部「同步回填到求职偏好」或用于「AI 岗位定制」均以你的修正结果为准。"
+              content="由 AI 或本地规则识别生成，现已支持随时手动修正；修改后点击顶部「回填求职意向」或用于「AI 简历优化」均以你的修正结果为准。"
             />
           </CardTitle>
           {!editingProfile ? (

@@ -208,6 +208,8 @@ public class Boss {
     private Long activeTrackId;
     @Setter
     private String activeTrackName;
+    @Setter
+    private List<com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity> activeExpectations = Collections.emptyList();
 
     private int scannedCount = 0;
     private int newJobCount = 0;
@@ -299,15 +301,52 @@ public class Boss {
             }
         }
 
+        boolean runExpectFeed = Boolean.TRUE.equals(config.getEnableExpectFeed())
+                && activeExpectations != null && !activeExpectations.isEmpty();
+        boolean runKeywordSearch = !Boolean.FALSE.equals(config.getEnableKeywordSearch());
+        List<String> validKeywords = config.getKeywords() != null
+                ? config.getKeywords().stream().filter(k -> k != null && !k.isBlank()).toList()
+                : Collections.emptyList();
+        boolean hasKeywordWork = runKeywordSearch && !validKeywords.isEmpty();
+
+        if (!runExpectFeed && !hasKeywordWork) {
+            String warnMsg = Boolean.TRUE.equals(config.getEnableExpectFeed()) && (activeExpectations == null || activeExpectations.isEmpty())
+                    ? "当前未绑定已启用的 Boss 自选期望，且未启用关键词搜索；请在平台配置中同步/绑定自选期望或开启关键词搜索"
+                    : "当前未开启采集通道或搜索关键词为空，已跳过本轮扫描";
+            log.warn(warnMsg);
+            if (progressCallback != null) progressCallback.accept(warnMsg, 0, 0);
+        }
+
         try {
-            for (String cityCode : config.getCityCode()) {
-                if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
-                    if (progressCallback != null) progressCallback.accept("用户取消任务", 0, 0);
-                    break;
+            // 优先通道 1：平台自选求职期望推荐流（与关键词通道共享本轮与当日详情预算，自然先到先得）
+            if (runExpectFeed) {
+                for (com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity expect : activeExpectations) {
+                    if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
+                        if (progressCallback != null) progressCallback.accept("用户取消任务", 0, 0);
+                        break;
+                    }
+                    scanExpectationFeed(expect);
+                    if (hitSecurityVerify || (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get()))) {
+                        break;
+                    }
                 }
-                postJobByCity(cityCode);
-                if (hitSecurityVerify || (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get()))) {
-                    break;
+            }
+
+            // 辅助通道 2：关键词精准搜索（沿用本轮剩余详情预算，补足平台推荐盲区）
+            if (hasKeywordWork && !hitSecurityVerify
+                    && !(shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get()))) {
+                List<String> cities = (config.getCityCode() != null && !config.getCityCode().isEmpty())
+                        ? config.getCityCode()
+                        : List.of(BossService.NATIONWIDE_CITY_CODE);
+                for (String cityCode : cities) {
+                    if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
+                        if (progressCallback != null) progressCallback.accept("用户取消任务", 0, 0);
+                        break;
+                    }
+                    postJobByCity(cityCode);
+                    if (hitSecurityVerify || (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get()))) {
+                        break;
+                    }
                 }
             }
         } catch (SecurityVerifyPausedException e) {
@@ -571,26 +610,188 @@ public class Boss {
         return result;
     }
 
+    private static boolean isBossJobListApiUrl(String url) {
+        if (url == null) return false;
+        return url.contains("/wapi/zpgeek/search/joblist.json")
+                || url.contains("/wapi/zpgeek/pc/recommend/job/list");
+    }
+
+    /**
+     * T-18（P2-A）：按平台自选求职期望采集 Boss 推荐职位流，复用列表抓包、零点击老岗刷新、P1 预算上限与熔断保护。
+     */
+    private void scanExpectationFeed(com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity expect) {
+        if (expect == null || expect.getExpectId() == null || expect.getExpectId().isBlank()) return;
+        String expectId = expect.getExpectId().trim();
+        String expectLabel = (expect.getExpectLabel() != null && !expect.getExpectLabel().isBlank())
+                ? expect.getExpectLabel().trim()
+                : (expect.getPositionName() != null ? expect.getPositionName().trim() : expectId);
+        String sessionLabel = "自选期望·" + expectLabel;
+        // 实机校准：Boss PC 端 /web/geek/job-recommend 会 302 跳转至 /web/geek/jobs 且忽略 ?expectId 参数，
+        // 需直达 /web/geek/jobs 后在顶部 .expect-list a.expect-item 切换具体自选期望标签
+        String targetUrl = BossPlatformFeedProvider.BOSS_JOBS_URL;
+        String cityCode = (expect.getCityCode() != null && !expect.getCityCode().isBlank())
+                ? expect.getCityCode().trim() : BossService.NATIONWIDE_CITY_CODE;
+        scanJobListSession(
+                sessionLabel,
+                targetUrl,
+                cityCode,
+                "expect:" + expectId,
+                com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_EXPECT_FEED,
+                null,
+                expectId,
+                expectLabel,
+                expect
+        );
+    }
+
     private void postJobByCity(String cityCode) {
         String searchUrl = getSearchUrl(cityCode);
+        if (config.getKeywords() == null) return;
         for (String keyword : config.getKeywords()) {
+            if (keyword == null || keyword.isBlank()) continue;
             // 检查是否需要停止
-            if (shouldStopCallback.get()) {
-                progressCallback.accept("用户取消投递", 0, 0);
+            if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
+                if (progressCallback != null) progressCallback.accept("用户取消投递", 0, 0);
                 return;
             }
-
-            int postCount = 0;
             // 使用 URLEncoder 对关键词进行编码
             String encodedKeyword = URLEncoder.encode(keyword, StandardCharsets.UTF_8);
-
             String url = searchUrl + (searchUrl.contains("?") ? "&" : "?") + "query=" + encodedKeyword;
-            // 单个关键词失败不该让整个投递任务中止，下面整段都包在 try 里
+            scanJobListSession(
+                    keyword,
+                    url,
+                    cityCode,
+                    cityCode + "|" + keyword,
+                    com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_KEYWORD_SEARCH,
+                    keyword,
+                    null,
+                    null,
+                    null
+            );
+            if (hitSecurityVerify || (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get()))) {
+                return;
+            }
+        }
+    }
+
+    /**
+     * 在 Boss /web/geek/jobs 顶部切换至对应自选求职期望标签（实机校准 DOM：.expect-list a.expect-item）。
+     *
+     * @return 是否成功定位并激活目标期望标签（未找到时返回 false，避免将默认混合推荐流错标为该期望）
+     */
+    private boolean trySelectExpectationTab(
+            com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity expect,
+            Map<String, Map<String, ListCardSnapshot>> listSnapshotsByEncryptId
+    ) {
+        if (page == null || expect == null) return false;
+        String posName = expect.getPositionName() != null ? expect.getPositionName().trim() : "";
+        String cityName = expect.getCityName() != null ? expect.getCityName().trim() : "";
+        String expectId = expect.getExpectId() != null ? expect.getExpectId().trim() : "";
+        String label = expect.getExpectLabel() != null && !expect.getExpectLabel().isBlank()
+                ? expect.getExpectLabel().trim() : posName;
+        if (posName.isEmpty() && expectId.isEmpty()) return false;
+        try {
+            // 等待顶部自选期望栏渲染完成（最多 4 秒）
+            long deadline = System.currentTimeMillis() + 4_000;
+            while (System.currentTimeMillis() < deadline) {
+                Object ready = page.evaluate("() => document.querySelectorAll('.expect-list a.expect-item, .expect-list a, .expect-item').length > 0");
+                if (Boolean.TRUE.equals(ready)) break;
+                page.waitForTimeout(250);
+            }
+
+            Object status = page.evaluate("""
+                ([targetId, targetName, targetCity]) => {
+                  for (const old of document.querySelectorAll('[data-zeqi-expect-target]')) {
+                    old.removeAttribute('data-zeqi-expect-target');
+                  }
+                  const selectors = '.expect-list a.expect-item, .expect-list a, .expect-list li, .expect-item, .recommend-expect-list a, .recommend-expect-list li, [data-expect-id]';
+                  const items = Array.from(document.querySelectorAll(selectors));
+                  const ACTIVE_RE = /(^|[\\s_-])(active|selected|current|cur|on)($|[\\s_-])/i;
+                  let matchedById = null;
+                  let matchedPosAndCity = null;
+                  let matchedPosOnly = null;
+                  for (const el of items) {
+                    const dataId = (el.getAttribute('data-expect-id') || el.getAttribute('data-id') || '').trim();
+                    const href = el.getAttribute('href') || '';
+                    const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (!text || text === '推荐') continue;
+                    if (targetId && !targetId.startsWith('dom:') && !targetId.startsWith('pos:')
+                        && (dataId === targetId || href.includes('expectId=' + targetId))) {
+                      matchedById = el;
+                      break;
+                    }
+                    if (targetName && text.includes(targetName)) {
+                      if (targetCity && text.includes(targetCity) && !matchedPosAndCity) {
+                        matchedPosAndCity = el;
+                      } else if (!matchedPosOnly) {
+                        matchedPosOnly = el;
+                      }
+                    }
+                  }
+                  const matched = matchedById || matchedPosAndCity || matchedPosOnly;
+                  if (!matched) return 'NOT_FOUND';
+                  const cls = typeof matched.className === 'string' ? matched.className : '';
+                  if (ACTIVE_RE.test(cls) || matched.getAttribute('aria-selected') === 'true') {
+                    return 'ALREADY_ACTIVE';
+                  }
+                  matched.setAttribute('data-zeqi-expect-target', '1');
+                  return 'CLICK';
+                }
+                """, List.of(expectId, posName, cityName));
+            if ("ALREADY_ACTIVE".equals(status)) {
+                log.info("【自选期望·{}】Boss 期望标签已处于激活态（列表快照 {} 条）", label, listSnapshotsByEncryptId.size());
+                return true;
+            }
+            if ("CLICK".equals(status)) {
+                Locator tab = page.locator("[data-zeqi-expect-target='1']").first();
+                boolean refreshed = false;
+                try {
+                    Response resp = page.waitForResponse(
+                            r -> isBossJobListApiUrl(r.url()),
+                            new Page.WaitForResponseOptions().setTimeout(8_000),
+                            () -> tab.click(new Locator.ClickOptions().setTimeout(4_000))
+                    );
+                    if (resp != null && isSuccessfulHttpResponse(resp)) {
+                        listSnapshotsByEncryptId.clear();
+                        collectListCardSnapshots(resp.text(), listSnapshotsByEncryptId);
+                        refreshed = true;
+                    }
+                } catch (Throwable clickErr) {
+                    log.debug("【自选期望·{}】切换期望标签等待推荐流接口超时({})，尝试兜底点击", label, clickErr.getMessage());
+                    try { tab.click(new Locator.ClickOptions().setTimeout(3_000)); } catch (Throwable ignore2) {}
+                }
+                // 等待 Vue 完成新期望卡片列表 DOM 重绘
+                page.waitForTimeout(1_200);
+                log.info("【自选期望·{}】已切换至 Boss 自选期望标签（接口刷新={}，当前列表快照={} 条）",
+                        label, refreshed, listSnapshotsByEncryptId.size());
+                return true;
+            }
+            log.warn("【自选期望·{}】未在 Boss 页面顶部找到对应期望标签（可能已在平台侧修改或删除），本轮跳过避免误采默认混合推荐", label);
+            return false;
+        } catch (Throwable e) {
+            log.warn("【自选期望·{}】切换 Boss 期望标签异常: {}", label, e.getMessage());
+            return false;
+        }
+    }
+
+    private void scanJobListSession(
+            String keyword,
+            String url,
+            String cityCode,
+            String cursorPrefix,
+            String sourceType,
+            String sourceKeyword,
+            String sourceExpectId,
+            String sourceExpectLabel,
+            com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity expectToActivate
+    ) {
+            int postCount = 0;
+            // 单个关键词/期望失败不该让整个投递任务中止，下面整段都包在 try 里
             Map<String, Map<String, ListCardSnapshot>> listSnapshotsByEncryptId = new ConcurrentHashMap<>();
             java.util.function.Consumer<Response> jobListListener = resp -> {
                 try {
                     String rUrl = resp.url();
-                    if (rUrl != null && rUrl.contains("/wapi/zpgeek/search/joblist.json")
+                    if (isBossJobListApiUrl(rUrl)
                             && isSuccessfulHttpResponse(resp)) {
                         collectListCardSnapshots(resp.text(), listSnapshotsByEncryptId);
                     }
@@ -611,6 +812,11 @@ public class Boss {
 
             // 进列表页 + 等列表渲染，整段带重试
             openJobListWithRetry(keyword, url, cityCode);
+            if (expectToActivate != null) {
+                if (!trySelectExpectationTab(expectToActivate, listSnapshotsByEncryptId)) {
+                    return;
+                }
+            }
 
             // 监控/增量快扫可选：优先尝试切换网页「最新」排序，无入口时平滑回退默认推荐序
             boolean usingLatestSort = false;
@@ -740,7 +946,7 @@ public class Boss {
             String modeScopeSuffix = monitor
                     ? (usingLatestSort ? "|latest" : "")
                     : "|full";
-            String cursorScope = cityCode + "|" + keyword + modeScopeSuffix
+            String cursorScope = cursorPrefix + modeScopeSuffix
                     + (activeTrackId == null ? "" : "|track=" + activeTrackId);
             int savedCursor = scanLimit > 0 ? bossService.getDetailCursor(cursorScope) : 0;
             int startIndex = scanLimit > 0 ? Math.floorMod(savedCursor, scanLimit) : 0;
@@ -793,9 +999,12 @@ public class Boss {
                             listSnap != null ? listSnap.latitude() : null,
                             listSnap != null ? listSnap.businessDistrict() : null,
                             scanNow,
-                            keyword,
+                            sourceKeyword,
                             activeTrackId
                     );
+                    if (sourceExpectId != null && !sourceExpectId.isBlank()) {
+                        bossService.backfillBossJobSourceExpectIfMissing(existingJob.getId(), sourceExpectId, sourceExpectLabel);
+                    }
                     if (observed && activeTrackId != null
                             && !JobTrackService.parseTrackIds(existingJob.getTrackIdsJson()).contains(activeTrackId)) {
                         existingJob.setTrackIdsJson(JobTrackService.mergeTrackIdsJson(existingJob.getTrackIdsJson(), activeTrackId));
@@ -879,7 +1088,8 @@ public class Boss {
                             continue;
                         }
                         appendRawJson(body);
-                        parsedDetail = processJobDetailJsonAndInsert(body, baselineScanForKeyword, keyword);
+                        parsedDetail = processJobDetailJsonAndInsert(
+                                body, baselineScanForKeyword, sourceKeyword, sourceType, sourceExpectId, sourceExpectLabel);
 
                         if (jobInfo != null) {
                             jobName = jobInfo.optString("jobName", "");
@@ -1033,10 +1243,10 @@ public class Boss {
                 throw e;
             } catch (Exception e) {
                 if (page == null || page.isClosed()) throw e;
-                log.error("【{}】处理失败，跳过该关键词继续下一个：{}", keyword, e.getMessage(), e);
-                String friendly = com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "关键词[" + keyword + "]抓取失败");
+                log.error("【{}】处理失败，跳过该入口继续下一个：{}", keyword, e.getMessage(), e);
+                String friendly = com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "入口[" + keyword + "]抓取失败");
                 if (progressCallback != null) {
-                    progressCallback.accept("关键词[" + keyword + "]失败已跳过：" + friendly, 0, 0);
+                    progressCallback.accept("[" + keyword + "]失败已跳过：" + friendly, 0, 0);
                 }
             } finally {
                 activeCursorScope = null;
@@ -1044,7 +1254,6 @@ public class Boss {
                     page.offResponse(jobListListener);
                 } catch (Throwable ignore) {}
             }
-        }
     }
 
     /**
@@ -1326,6 +1535,18 @@ public class Boss {
     }
 
     private ParsedJobDetail processJobDetailJsonAndInsert(String body, boolean baselineScan, String sourceKeyword) {
+        return processJobDetailJsonAndInsert(body, baselineScan, sourceKeyword,
+                com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_KEYWORD_SEARCH, null, null);
+    }
+
+    private ParsedJobDetail processJobDetailJsonAndInsert(
+            String body,
+            boolean baselineScan,
+            String sourceKeyword,
+            String sourceType,
+            String sourceExpectId,
+            String sourceExpectLabel
+    ) {
         if (body == null || body.isEmpty()) return null;
         try {
             JSONObject root = new JSONObject(body);
@@ -1375,6 +1596,13 @@ public class Boss {
             }
             if (activeTrackId != null && activeTrackId > 0) {
                 entity.setTrackIdsJson(com.zeqi.application.scoring.service.JobTrackService.mergeTrackIdsJson(null, activeTrackId));
+            }
+            entity.setSourceType(com.zeqi.application.scoring.platform.CanonicalJob.normalizeSourceType(sourceType));
+            if (sourceExpectId != null && !sourceExpectId.isBlank()) {
+                entity.setSourceExpectId(sourceExpectId.trim());
+            }
+            if (sourceExpectLabel != null && !sourceExpectLabel.isBlank()) {
+                entity.setSourceExpectLabel(sourceExpectLabel.trim());
             }
 
             entity.setHrName(bossInfo != null ? bossInfo.optString("name", null) : null);
@@ -1426,6 +1654,9 @@ public class Boss {
                         // 老岗位详情复扫：同步最新招聘条件与坐标 + 记录字段 Diff（涨薪/降薪/放宽门槛/JD改写/停招重启），绝不碰 updated_at
                         var observation = bossService.recordBossJobDetailObservation(entity, jobChangeLogService, LocalDateTime.now());
                         entity.setId(observation.jobId());
+                        if (observation.jobId() != null && sourceExpectId != null && !sourceExpectId.isBlank()) {
+                            bossService.backfillBossJobSourceExpectIfMissing(observation.jobId(), sourceExpectId, sourceExpectLabel);
+                        }
                         newJobIds.addAll(observation.newlyMatchedJobIds());
                         changesRecorded = observation.changes().size();
                         if (changesRecorded > 0) {
@@ -1789,7 +2020,7 @@ public class Boss {
                 sortResp = page.waitForResponse(
                         r -> {
                             try {
-                                return r.url() != null && r.url().contains("/wapi/zpgeek/search/joblist.json");
+                                return isBossJobListApiUrl(r.url());
                             } catch (Throwable ignore) {
                                 return false;
                             }

@@ -116,6 +116,8 @@ public class Job51Service {
         config.setMonitorDetailCooldownHours(com.zeqi.worker.utils.CollectionLimitPolicy.clampDetailCooldownHours(entity.getMonitorDetailCooldownHours()));
         config.setMonitorRescanGrades(parseRescanGrades(entity.getMonitorRescanGrades()));
         config.setDailyDeliverLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(entity.getDailyDeliverLimit()));
+        config.setEnableExpectFeed(Integer.valueOf(1).equals(entity.getEnableExpectFeed()));
+        config.setEnableKeywordSearch(!Integer.valueOf(0).equals(entity.getEnableKeywordSearch()));
         return config;
     }
 
@@ -342,6 +344,8 @@ public class Job51Service {
             toInsert.setMonitorDetailCooldownHours(incoming.getMonitorDetailCooldownHours());
             toInsert.setMonitorRescanGrades(nonBlank(incoming.getMonitorRescanGrades()) ? incoming.getMonitorRescanGrades() : "S,A");
             toInsert.setDailyDeliverLimit(incoming.getDailyDeliverLimit());
+            toInsert.setEnableExpectFeed(incoming.getEnableExpectFeed());
+            toInsert.setEnableKeywordSearch(incoming.getEnableKeywordSearch());
             sanitizeJob51CollectionLimits(toInsert);
             toInsert.setCreatedAt(now);
             toInsert.setUpdatedAt(now);
@@ -364,6 +368,8 @@ public class Job51Service {
         if (incoming.getMonitorDetailCooldownHours() != null) first.setMonitorDetailCooldownHours(incoming.getMonitorDetailCooldownHours());
         if (incoming.getMonitorRescanGrades() != null) first.setMonitorRescanGrades(incoming.getMonitorRescanGrades());
         if (incoming.getDailyDeliverLimit() != null) first.setDailyDeliverLimit(incoming.getDailyDeliverLimit());
+        if (incoming.getEnableExpectFeed() != null) first.setEnableExpectFeed(incoming.getEnableExpectFeed());
+        if (incoming.getEnableKeywordSearch() != null) first.setEnableKeywordSearch(incoming.getEnableKeywordSearch());
         sanitizeJob51CollectionLimits(first);
         first.setUpdatedAt(now);
         job51ConfigMapper.updateById(first);
@@ -384,6 +390,8 @@ public class Job51Service {
         target.setFullRefreshExisting(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(target.getFullRefreshExisting()));
         target.setMonitorDetailCooldownHours(com.zeqi.worker.utils.CollectionLimitPolicy.clampDetailCooldownHours(target.getMonitorDetailCooldownHours()));
         target.setDailyDeliverLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(target.getDailyDeliverLimit()));
+        target.setEnableExpectFeed(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(target.getEnableExpectFeed()));
+        target.setEnableKeywordSearch(target.getEnableKeywordSearch() == null ? 1 : com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(target.getEnableKeywordSearch()));
     }
 
     // ==================== 51job 岗位数据表、观测 Upsert 与持久化预算 ====================

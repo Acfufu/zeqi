@@ -338,7 +338,7 @@ public class JobController {
         Map<String, Object> defaults = buildGlobalDefaults();
         if (defaults.isEmpty()) {
             resp.put("success", false);
-            resp.put("message", "未读取到全局求职偏好配置，请先在「全局偏好」页面保存目标岗位与城市");
+            resp.put("message", "未读取到求职意向配置，请先在「求职意向」页面保存目标岗位与城市");
             return ResponseEntity.badRequest().body(resp);
         }
 
@@ -365,7 +365,7 @@ public class JobController {
         resp.put("success", true);
         resp.put("config", updated);
         resp.put("globalDefaults", defaults);
-        resp.put("message", "已从全局求职偏好同步 51job 搜索关键词、城市与薪资区间");
+        resp.put("message", "已从求职意向同步 51job 搜索关键词、城市与薪资区间");
         return ResponseEntity.ok(resp);
     }
 

@@ -3,7 +3,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import Link from 'next/link'
 import {
-  SlidersHorizontal,
   Save,
   ShieldAlert,
   UserCheck,
@@ -19,6 +18,7 @@ import {
   FileText,
   ArrowRight,
   MessageSquare,
+  Loader2,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -28,6 +28,8 @@ import { Textarea } from '@/components/ui/textarea'
 import { InfoTip, Tooltip } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
+import { FloatingTabBar, FloatingTopBar, floatingTabButtonClass } from '@/app/components/FloatingTopBar'
+import { JobIntentBrandIcon } from '@/app/components/PageBrandIcons'
 import { API_BASE } from '@/lib/api'
 import { isImeSafeEnter } from '@/lib/utils'
 import ResumeParseReviewModal, { AppliedResumeChanges } from './components/ResumeParseReviewModal'
@@ -836,7 +838,9 @@ export default function PreferencesPage() {
   const [deleteTrackTarget, setDeleteTrackTarget] = useState<JobTrack | null>(null)
   const [busyTrackAction, setBusyTrackAction] = useState<string | null>(null)
   const [skillIndustryId, setSkillIndustryId] = useState<string>('general')
+  const [switchingTrackId, setSwitchingTrackId] = useState<number | null>(null)
   const trackLoadSeqRef = useRef(0)
+  const trackDetailCacheRef = useRef<Map<number, { track?: JobTrack; data: PreferenceDataResponse }>>(new Map())
 
   const selectedTrack = useMemo(
     () => tracks.find((t) => t.id === selectedTrackId) ?? tracks[0] ?? null,
@@ -937,8 +941,29 @@ export default function PreferencesPage() {
     setSaving(false)
     setReviewPayload(null)
     if (switchingTrack) setSaveNotice(null)
+
+    const hasLoadedPage = profile !== null
+    const cached = !showFullSpinner ? trackDetailCacheRef.current.get(trackId) : undefined
+
+    // 切轨时绝不触发整页 loading 卸载（消除闪黑/滚动条跳动）：
+    // 1. 立即乐观切换选中方向胶囊与绑定栏；
+    // 2. 命中本地缓存时 0ms 瞬切并后台静默校验；未命中时原地保持表单并轻柔过渡。
+    if (hasLoadedPage && !showFullSpinner) {
+      setSelectedTrackId(trackId)
+      setRenamePopoverOpen(false)
+      if (cached) {
+        if (cached.track) setTrackDraft(buildTrackDraft(cached.track))
+        hydrateProfileData(cached.data)
+        setSwitchingTrackId(null)
+      } else {
+        const listHit = tracks.find((t) => t.id === trackId)
+        if (listHit) setTrackDraft(buildTrackDraft(listHit))
+        setSwitchingTrackId(trackId)
+      }
+    }
+
     try {
-      if (showFullSpinner || switchingTrack) setLoading(true)
+      if (showFullSpinner || !hasLoadedPage) setLoading(true)
       setLoadError(null)
       setValidationErrors([])
       setMissingFieldKeys([])
@@ -947,6 +972,7 @@ export default function PreferencesPage() {
       const data = await res.json()
       if (seq !== trackLoadSeqRef.current) return
       if (data.success && data.profile) {
+        trackDetailCacheRef.current.set(trackId, { track: data.track, data })
         setSelectedTrackId(trackId)
         setRenamePopoverOpen(false)
         if (data.track) {
@@ -967,14 +993,21 @@ export default function PreferencesPage() {
         }
         hydrateProfileData(data)
       } else {
-        setLoadError(data.message || '加载求职岗位配置失败，请重试')
+        if (!cached) {
+          setLoadError(data.message || '加载求职岗位配置失败，请重试')
+        }
       }
     } catch (e) {
       if (seq !== trackLoadSeqRef.current) return
       console.error('加载求职岗位详情失败:', e)
-      setLoadError('无法连接到后端服务加载求职岗位配置，请确认后端已启动后重试')
+      if (!cached) {
+        setLoadError('无法连接到后端服务加载求职岗位配置，请确认后端已启动后重试')
+      }
     } finally {
-      if (seq === trackLoadSeqRef.current) setLoading(false)
+      if (seq === trackLoadSeqRef.current) {
+        setLoading(false)
+        setSwitchingTrackId(null)
+      }
     }
   }
 
@@ -1237,6 +1270,9 @@ export default function PreferencesPage() {
       const data = await res.json()
       if (!isCurrent()) return Boolean(res.ok && data.success)
       if (res.ok && data.success && data.profile) {
+        if (savingTrackId != null) {
+          trackDetailCacheRef.current.delete(savingTrackId)
+        }
         if (Array.isArray(data.tracks)) {
           const savedTrack = data.tracks.find((t: JobTrack) => t.id === savingTrackId)
           if (savedTrack) setTracks((prev) => prev.map((t) => t.id === savingTrackId ? savedTrack : t))
@@ -1333,6 +1369,7 @@ export default function PreferencesPage() {
       const res = await fetch(`${API_BASE}/api/tracks/${track.id}/default`, { method: 'POST' })
       const data = await res.json().catch(() => ({}))
       if (res.ok && data.success) {
+        trackDetailCacheRef.current.clear()
         if (Array.isArray(data.tracks)) setTracks(data.tracks)
         setSaveNotice({ success: true, text: data.message || `已将「${track.name}」设为默认岗位` })
       } else {
@@ -1356,6 +1393,7 @@ export default function PreferencesPage() {
       })
       const data = await res.json().catch(() => ({}))
       if (res.ok && data.success) {
+        trackDetailCacheRef.current.clear()
         if (Array.isArray(data.tracks)) setTracks(data.tracks)
         setSaveNotice({
           success: true,
@@ -1463,6 +1501,7 @@ export default function PreferencesPage() {
       })
       const data = await res.json().catch(() => ({}))
       if (res.ok && data.success) {
+        trackDetailCacheRef.current.clear()
         if (Array.isArray(data.tracks)) setTracks(data.tracks)
         if (data.profile) {
           setProfileState((prev) =>
@@ -1588,7 +1627,7 @@ export default function PreferencesPage() {
   }
 
   if (loading) {
-    return <div className="flex items-center justify-center h-64 text-muted-foreground">正在加载求职偏好配置...</div>
+    return <div className="flex items-center justify-center h-64 text-muted-foreground">正在加载求职意向配置...</div>
   }
 
   if (loadError || !profile) {
@@ -1596,7 +1635,7 @@ export default function PreferencesPage() {
       <div className="flex flex-col items-center justify-center h-72 gap-4 text-center">
         <div className="flex items-center gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-5 py-3 text-sm text-red-700 dark:text-red-300">
           <AlertCircle className="h-4 w-4 shrink-0" />
-          <span>{loadError || '未能获取求职偏好配置'}</span>
+          <span>{loadError || '未能获取求职意向配置'}</span>
         </div>
         <Button type="button" variant="outline" onClick={loadProfile} className="rounded-full px-5">
           重新加载
@@ -1646,49 +1685,63 @@ export default function PreferencesPage() {
   )
 
   return (
-    <div className="space-y-3">
-      {/* 紧凑双行一体头卡：第一行「标题 + 岗位切换 + 通用设置 + 保存」，第二行「平台 + 简历母版 + 更多」 */}
-      <div className="celadon-corners relative rounded-2xl bg-white dark:bg-[#171d29] border border-[#d7e0ec] dark:border-white/[0.11] shadow-[0_1px_2px_rgba(15,23,42,0.06),0_4px_12px_rgba(15,23,42,0.03)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)]">
-        <div className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-2.5">
-          <div className="flex flex-wrap items-center gap-2.5 min-w-0 flex-1">
-            <div className="flex items-center gap-2 shrink-0">
-              <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-500 text-white shadow-xs shrink-0">
-                <SlidersHorizontal className="h-4 w-4" />
-              </div>
-              <h1 className="text-base sm:text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100">
+    <div className="space-y-3.5">
+      {/* 无框通透顶栏：左 求职意向 | 中 居中悬浮 4-Tab（与四平台页骨架对称） | 右 通用设置 + 保存 */}
+      <FloatingTopBar
+        left={
+          <>
+            <JobIntentBrandIcon className="h-9 w-9" />
+            <div className="flex items-center gap-1.5 min-w-0">
+              <h1 className="text-[17px] font-bold tracking-tight text-slate-900 dark:text-slate-100 leading-tight whitespace-nowrap">
                 求职意向
               </h1>
               <InfoTip
                 maxWidth={340}
                 content="管理你的求职方向与匹配规则：可同时建多个求职方向，各自独立配置关键词、简历母版、薪资门槛与评分权重。"
               />
+              {switchingTrackId !== null && (
+                <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground ml-1">
+                  <Loader2 className="h-3 w-3 animate-spin text-teal-600 dark:text-teal-400" />
+                  <span>切换中…</span>
+                </span>
+              )}
             </div>
-
-            {tracks.length > 0 && (
-              <>
-                <div className="h-4 w-px bg-slate-200 dark:bg-white/15 hidden sm:block shrink-0" />
-                <JobTrackSwitcherBar
-                  tracks={tracks}
-                  selectedTrackId={selectedTrack?.id ?? null}
-                  activeNameDraft={activeDraft?.name}
-                  activeColorDraft={activeDraft?.colorTag}
-                  renamePopoverOpen={renamePopoverOpen}
-                  busyAction={busyTrackAction}
-                  onSelectTrack={(id) => {
-                    if (id !== selectedTrackId) {
-                      void loadTrackDetail(id, false)
-                    }
+          </>
+        }
+        center={
+          <FloatingTabBar ariaLabel="求职意向分区切换">
+            {TABS.map((t) => {
+              const Icon = t.icon
+              const active = activeTab === t.id
+              const completed = tabCompletion[t.id]
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => {
+                    setValidationErrors([])
+                    setMissingFieldKeys([])
+                    setActiveTab(t.id)
                   }}
-                  onOpenCreateModal={() => setCreateModalOpen(true)}
-                  onToggleRenamePopover={setRenamePopoverOpen}
-                  onChangeName={(name) => updateTrackDraft({ name })}
-                  onChangeColor={(colorTag) => updateTrackDraft({ colorTag })}
-                />
-              </>
-            )}
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
+                  className={floatingTabButtonClass(active, 'teal', true)}
+                >
+                  <Icon className="h-3.5 w-3.5 shrink-0" />
+                  <span>{t.title}</span>
+                  {!completed && (
+                    <span
+                      className="h-1.5 w-1.5 rounded-full bg-amber-500 shrink-0"
+                      title="该分区有必填项待完善"
+                    />
+                  )}
+                </button>
+              )
+            })}
+          </FloatingTabBar>
+        }
+        right={
+          <>
             <PersonalBaselineCard
               baseline={{
                 userDegree: profile.userDegree || '',
@@ -1708,43 +1761,69 @@ export default function PreferencesPage() {
               onClick={() => void handleSave()}
               disabled={saving}
               size="sm"
-              className="relative rounded-full h-8 bg-primary hover:bg-primary/90 text-primary-foreground px-4 text-xs font-medium shadow-xs"
+              className="relative rounded-full h-9 bg-primary hover:bg-primary/90 text-primary-foreground px-3.5 text-xs font-medium shadow-sm whitespace-nowrap"
             >
-              <Save className="mr-1.5 h-3.5 w-3.5" />
-              {saving ? '保存中...' : displayTrackName ? `保存「${displayTrackName}」` : '保存配置'}
+              <Save className="mr-1.5 h-3.5 w-3.5 shrink-0" />
+              <span className="max-w-[96px] xl:max-w-[104px] truncate">
+                {saving ? '保存中...' : displayTrackName ? `保存「${displayTrackName}」` : '保存配置'}
+              </span>
               {hasUnsavedChanges && !saving && (
                 <span
-                  className="ml-1.5 inline-block h-1.5 w-1.5 rounded-full bg-amber-300 ring-2 ring-amber-300/40"
+                  className="ml-1.5 inline-block h-1.5 w-1.5 rounded-full bg-amber-300 ring-2 ring-amber-300/40 shrink-0"
                   title="有未保存的修改"
                 />
               )}
             </Button>
-          </div>
-        </div>
+          </>
+        }
+      />
 
-        {selectedTrack && activeDraft && (
-          <TrackBindingBar
-            key={selectedTrack.id}
-            track={selectedTrack}
-            trackCount={tracks.length}
-            resumes={resumes}
-            platforms={activeDraft.platforms}
-            resumeId={activeDraft.resumeId}
-            quotaWeight={activeDraft.quotaWeight}
-            busyAction={busyTrackAction}
-            loadingResumeDraft={loadingResumeDraft}
-            onChangePlatforms={(platforms) => updateTrackDraft({ platforms })}
-            onChangeResumeId={(resumeId) => updateTrackDraft({ resumeId })}
-            onChangeQuotaWeight={(quotaWeight) => updateTrackDraft({ quotaWeight })}
-            onOpenRename={() => setRenamePopoverOpen(true)}
-            onOpenResumeReview={(rid) => void handleOpenResumeReviewById(rid)}
-            onDuplicateTrack={(t) => void handleDuplicateTrack(t)}
-            onSetDefaultTrack={(t) => void handleSetDefaultTrack(t)}
-            onToggleEnabled={(t) => void handleToggleTrackEnabled(t)}
-            onDeleteTrack={(t) => void handleDeleteTrack(t)}
-          />
-        )}
-      </div>
+      {/* 双层一体化方向控台卡（与 Boss 控台卡镜像对称：上层切换方向，下层配置平台/比重/简历） */}
+      {tracks.length > 0 && (
+        <div className="relative rounded-2xl bg-white dark:bg-[#171d29] border border-[#d7e0ec] dark:border-white/[0.11] shadow-[0_1px_2px_rgba(15,23,42,0.06),0_4px_12px_rgba(15,23,42,0.03)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)]">
+          <div className="px-3.5 py-2 bg-slate-50/45 dark:bg-white/[0.015] rounded-t-2xl">
+            <JobTrackSwitcherBar
+              tracks={tracks}
+              selectedTrackId={selectedTrack?.id ?? null}
+              activeNameDraft={activeDraft?.name}
+              activeColorDraft={activeDraft?.colorTag}
+              renamePopoverOpen={renamePopoverOpen}
+              busyAction={busyTrackAction}
+              onSelectTrack={(id) => {
+                if (id !== selectedTrackId) {
+                  void loadTrackDetail(id, false)
+                }
+              }}
+              onOpenCreateModal={() => setCreateModalOpen(true)}
+              onToggleRenamePopover={setRenamePopoverOpen}
+              onChangeName={(name) => updateTrackDraft({ name })}
+              onChangeColor={(colorTag) => updateTrackDraft({ colorTag })}
+            />
+          </div>
+
+          {selectedTrack && activeDraft && (
+            <TrackBindingBar
+              track={selectedTrack}
+              trackCount={tracks.length}
+              resumes={resumes}
+              platforms={activeDraft.platforms}
+              resumeId={activeDraft.resumeId}
+              quotaWeight={activeDraft.quotaWeight}
+              busyAction={busyTrackAction}
+              loadingResumeDraft={loadingResumeDraft}
+              onChangePlatforms={(platforms) => updateTrackDraft({ platforms })}
+              onChangeResumeId={(resumeId) => updateTrackDraft({ resumeId })}
+              onChangeQuotaWeight={(quotaWeight) => updateTrackDraft({ quotaWeight })}
+              onOpenRename={() => setRenamePopoverOpen(true)}
+              onOpenResumeReview={(rid) => void handleOpenResumeReviewById(rid)}
+              onDuplicateTrack={(t) => void handleDuplicateTrack(t)}
+              onSetDefaultTrack={(t) => void handleSetDefaultTrack(t)}
+              onToggleEnabled={(t) => void handleToggleTrackEnabled(t)}
+              onDeleteTrack={(t) => void handleDeleteTrack(t)}
+            />
+          )}
+        </div>
+      )}
 
       {saveNotice && (
         <div
@@ -1768,40 +1847,6 @@ export default function PreferencesPage() {
           </button>
         </div>
       )}
-
-      {/* 极简 4 分段标签切换栏 */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 rounded-xl border border-slate-200/85 dark:border-white/10 bg-slate-100/75 dark:bg-white/[0.04] p-1">
-        {TABS.map((t) => {
-          const Icon = t.icon
-          const active = activeTab === t.id
-          const completed = tabCompletion[t.id]
-          return (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => {
-                setValidationErrors([])
-                setMissingFieldKeys([])
-                setActiveTab(t.id)
-              }}
-              className={`flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs transition-all ${
-                active
-                  ? 'bg-white dark:bg-blacksection text-emerald-700 dark:text-emerald-300 font-semibold shadow-xs'
-                  : 'text-muted-foreground hover:text-foreground font-medium'
-              }`}
-            >
-              <Icon className={`h-3.5 w-3.5 shrink-0 ${active ? 'text-emerald-600 dark:text-emerald-400' : ''}`} />
-              <span>{t.title}</span>
-              {!completed && (
-                <span
-                  className="h-1.5 w-1.5 rounded-full bg-amber-500 shrink-0"
-                  title="该分区有必填项待完善"
-                />
-              )}
-            </button>
-          )
-        })}
-      </div>
 
       {/* 必填未填提醒条 */}
       {validationErrors.length > 0 && (

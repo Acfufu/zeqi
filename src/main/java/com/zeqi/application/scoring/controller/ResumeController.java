@@ -608,7 +608,7 @@ public class ResumeController {
             resp.put("success", true);
             resp.put("deletedId", deleted.deletedId());
             resp.put("activeResumeId", deleted.activeResumeId());
-            resp.put("message", "已删除简历档案与本地原件（已保存的求职偏好文本保持完好）");
+            resp.put("message", "已删除简历档案与本地原件（已保存的求职意向文本保持完好）");
             return ResponseEntity.ok(resp);
         } catch (NoSuchElementException e) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body(errorBody(e.getMessage()));

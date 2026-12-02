@@ -266,6 +266,30 @@ public class MarketInsightService {
             boolean includeFiltered,
             Long trackId
     ) {
+        return getPlatformMarketInsights(
+                platform, deliveryStatuses, location, experience, degree, minK, maxK, keyword,
+                filterHeadhunter, windowDays, includeInactive, industry, sourceKeyword, includeFiltered, trackId, null
+        );
+    }
+
+    public MarketInsightResponse getPlatformMarketInsights(
+            String platform,
+            List<String> deliveryStatuses,
+            String location,
+            String experience,
+            String degree,
+            Double minK,
+            Double maxK,
+            String keyword,
+            boolean filterHeadhunter,
+            int windowDays,
+            boolean includeInactive,
+            String industry,
+            String sourceKeyword,
+            boolean includeFiltered,
+            Long trackId,
+            String sourceFilter
+    ) {
         String normPlatform = ScoringModels.normalizePlatform(platform);
         PreferenceProfileDto profile;
         List<BossJobDataEntity> allJobs = loadPlatformJobs(normPlatform);
@@ -283,7 +307,7 @@ public class MarketInsightService {
                     ? preferenceProfileService.getOrCreateActiveProfile() : null;
         }
         PreScreenSnapshotLookup preScreenLookup = loadEffectivePreScreenLookup(normPlatform, allJobs, profile, effectiveTrackFilter);
-        return analyzeJobs(
+        return analyzeJobsSingleInternal(
                 normPlatform,
                 allJobs,
                 profile,
@@ -302,7 +326,9 @@ public class MarketInsightService {
                 preScreenLookup.scoresByJobKey(),
                 industry,
                 sourceKeyword,
-                includeFiltered
+                includeFiltered,
+                sourceFilter,
+                null
         );
     }
 
@@ -327,10 +353,35 @@ public class MarketInsightService {
             boolean includeFiltered,
             Long trackId
     ) {
+        return getCrossPlatformMarketInsights(
+                requestedPlatforms, deliveryStatuses, location, experience, degree,
+                minK, maxK, keyword, filterHeadhunter, windowDays, includeInactive,
+                industry, sourceKeyword, includeFiltered, trackId, null
+        );
+    }
+
+    public MarketInsightResponse getCrossPlatformMarketInsights(
+            List<String> requestedPlatforms,
+            List<String> deliveryStatuses,
+            String location,
+            String experience,
+            String degree,
+            Double minK,
+            Double maxK,
+            String keyword,
+            boolean filterHeadhunter,
+            int windowDays,
+            boolean includeInactive,
+            String industry,
+            String sourceKeyword,
+            boolean includeFiltered,
+            Long trackId,
+            String sourceFilter
+    ) {
         return collectCrossPlatformSampleBundle(
                 requestedPlatforms, deliveryStatuses, location, experience, degree,
                 minK, maxK, keyword, filterHeadhunter, windowDays, includeInactive,
-                industry, sourceKeyword, includeFiltered, trackId
+                industry, sourceKeyword, includeFiltered, trackId, sourceFilter
         ).response();
     }
 
@@ -361,7 +412,7 @@ public class MarketInsightService {
             return collectCrossPlatformSampleBundle(
                     platforms, deliveryStatuses, location, experience, degree,
                     minK, maxK, keyword, filterHeadhunter, windowDays, includeInactive,
-                    industry, sourceKeyword, includeFiltered, trackId
+                    industry, sourceKeyword, includeFiltered, trackId, null
             );
         }
         String normPlatform = ScoringModels.normalizePlatform(platformOrAll);
@@ -386,7 +437,7 @@ public class MarketInsightService {
                 normPlatform, allJobs, profile, deliveryStatuses, location, experience, degree,
                 minK, maxK, keyword, filterHeadhunter, windowDays, includeInactive, LocalDateTime.now(),
                 preScreenLookup.gradesByJobKey(), preScreenLookup.scoresByJobKey(),
-                industry, sourceKeyword, includeFiltered, capturedJobs
+                industry, sourceKeyword, includeFiltered, null, capturedJobs
         );
         return new InsightSampleBundle(resp, capturedJobs, profile);
     }
@@ -406,7 +457,8 @@ public class MarketInsightService {
             String industry,
             String sourceKeyword,
             boolean includeFiltered,
-            Long trackId
+            Long trackId,
+            String sourceFilter
     ) {
         List<String> targetPlatforms = normalizePlatformSelection(requestedPlatforms);
         Long effectiveTrackFilter = (trackId != null && trackId > 0) ? trackId : null;
@@ -446,7 +498,7 @@ public class MarketInsightService {
                 jobsByPlatform, profile, deliveryStatuses, location, experience, degree,
                 minK, maxK, keyword, filterHeadhunter, windowDays, includeInactive,
                 LocalDateTime.now(), compositeGrades, compositeScores,
-                industry, sourceKeyword, includeFiltered, capturedJobs
+                industry, sourceKeyword, includeFiltered, sourceFilter, capturedJobs
         );
         return new InsightSampleBundle(resp, capturedJobs, profile);
     }
@@ -478,7 +530,7 @@ public class MarketInsightService {
                 jobsByPlatform, profile, deliveryStatuses, location, experience, degree,
                 minK, maxK, keyword, filterHeadhunter, windowDays, includeInactive,
                 now, compositeGradesByPlatformAndKey, compositeScoresByPlatformAndKey,
-                industry, sourceKeyword, includeFiltered, null
+                industry, sourceKeyword, includeFiltered, null, null
         );
     }
 
@@ -671,7 +723,7 @@ public class MarketInsightService {
         return analyzeJobsSingleInternal(
                 platform, allJobs, profile, deliveryStatuses, location, experience, degree,
                 minK, maxK, keyword, filterHeadhunter, windowDays, includeInactive, now,
-                preScreenGradesByJobKey, preScreenScoresByJobKey, industry, sourceKeyword, includeFiltered, null
+                preScreenGradesByJobKey, preScreenScoresByJobKey, industry, sourceKeyword, includeFiltered, null, null
         );
     }
 
@@ -695,9 +747,11 @@ public class MarketInsightService {
             String industry,
             String sourceKeyword,
             boolean includeFiltered,
+            String sourceFilter,
             List<BossJobDataEntity> sampledJobsOut
     ) {
         String normPlatform = ScoringModels.normalizePlatform(platform);
+        String normSourceFilter = BossRecommendationService.normalizeSourceFilter(sourceFilter);
         LocalDateTime refNow = now != null ? now : LocalDateTime.now();
         int demoteDays = (profile != null && profile.getUnseenDemoteDays() != null) ? profile.getUnseenDemoteDays() : 14;
         LocalDateTime windowCutoff = windowDays > 0 ? refNow.minusDays(windowDays) : null;
@@ -719,16 +773,22 @@ public class MarketInsightService {
         int excludedFilteredCount = allowFiltered ? 0 : (int) deduplicatedRows.stream()
                 .filter(coreFilter)
                 .filter(job -> BossService.matchesSourceKeyword(job, sourceKeyword))
+                .filter(job -> BossRecommendationService.matchesSourceFilter(job, normSourceFilter))
                 .filter(job -> "已过滤".equals(safe(job.getDeliveryStatus())))
                 .count();
         List<BossJobDataEntity> preKeywordUnique = deduplicatedRows.stream().filter(baseFilter).toList();
         List<NameCount> sourceKeywordCounts = BossRecommendationService.buildSourceKeywordCounts(preKeywordUnique);
-        List<BossJobDataEntity> uniqueJobs = preKeywordUnique.stream()
+        List<BossJobDataEntity> preSourceUnique = preKeywordUnique.stream()
                 .filter(job -> BossService.matchesSourceKeyword(job, sourceKeyword))
+                .toList();
+        int[] sourceBreakdown = countSourceBreakdown(preSourceUnique);
+        List<BossJobDataEntity> uniqueJobs = preSourceUnique.stream()
+                .filter(job -> BossRecommendationService.matchesSourceFilter(job, normSourceFilter))
                 .toList();
         long rawMatchedRows = rows.stream()
                 .filter(baseFilter)
                 .filter(job -> BossService.matchesSourceKeyword(job, sourceKeyword))
+                .filter(job -> BossRecommendationService.matchesSourceFilter(job, normSourceFilter))
                 .count();
 
         List<AggregatedJobEntry> entries = new ArrayList<>(uniqueJobs.size());
@@ -767,7 +827,11 @@ public class MarketInsightService {
                 profile,
                 refNow,
                 preScreenGradesByJobKey,
-                preScreenScoresByJobKey
+                preScreenScoresByJobKey,
+                normSourceFilter,
+                sourceBreakdown[0],
+                sourceBreakdown[1],
+                sourceBreakdown[2]
         );
     }
 
@@ -790,8 +854,10 @@ public class MarketInsightService {
             String industry,
             String sourceKeyword,
             boolean includeFiltered,
+            String sourceFilter,
             List<BossJobDataEntity> sampledJobsOut
     ) {
+        String normSourceFilter = BossRecommendationService.normalizeSourceFilter(sourceFilter);
         LocalDateTime refNow = now != null ? now : LocalDateTime.now();
         int demoteDays = (profile != null && profile.getUnseenDemoteDays() != null) ? profile.getUnseenDemoteDays() : 14;
         LocalDateTime windowCutoff = windowDays > 0 ? refNow.minusDays(windowDays) : null;
@@ -814,6 +880,7 @@ public class MarketInsightService {
         Map<String, List<BossJobDataEntity>> filteredUniqueByPlatform = new LinkedHashMap<>();
         Map<String, Integer> rawMatchedByPlatform = new LinkedHashMap<>();
         List<BossJobDataEntity> allPreKeywordUnique = new ArrayList<>();
+        List<BossJobDataEntity> allPreSourceUnique = new ArrayList<>();
         int totalRawMatched = 0;
         int totalExcludedFiltered = 0;
 
@@ -831,17 +898,23 @@ public class MarketInsightService {
                     totalExcludedFiltered += (int) dedupRows.stream()
                             .filter(coreFilter)
                             .filter(job -> BossService.matchesSourceKeyword(job, sourceKeyword))
+                            .filter(job -> BossRecommendationService.matchesSourceFilter(job, normSourceFilter))
                             .filter(job -> "已过滤".equals(safe(job.getDeliveryStatus())))
                             .count();
                 }
                 List<BossJobDataEntity> preKw = dedupRows.stream().filter(baseFilter).toList();
                 allPreKeywordUnique.addAll(preKw);
-                List<BossJobDataEntity> pfUnique = preKw.stream()
+                List<BossJobDataEntity> preSrc = preKw.stream()
                         .filter(job -> BossService.matchesSourceKeyword(job, sourceKeyword))
+                        .toList();
+                allPreSourceUnique.addAll(preSrc);
+                List<BossJobDataEntity> pfUnique = preSrc.stream()
+                        .filter(job -> BossRecommendationService.matchesSourceFilter(job, normSourceFilter))
                         .toList();
                 int pfRaw = (int) rows.stream()
                         .filter(baseFilter)
                         .filter(job -> BossService.matchesSourceKeyword(job, sourceKeyword))
+                        .filter(job -> BossRecommendationService.matchesSourceFilter(job, normSourceFilter))
                         .count();
                 filteredUniqueByPlatform.put(pf, pfUnique);
                 rawMatchedByPlatform.put(pf, pfRaw);
@@ -852,6 +925,7 @@ public class MarketInsightService {
             includedPlatforms.addAll(ScoringModels.ALL_PLATFORMS);
         }
 
+        int[] sourceBreakdown = countSourceBreakdown(allPreSourceUnique);
         int totalBeforeCrossDedup = filteredUniqueByPlatform.values().stream().mapToInt(List::size).sum();
         List<AggregatedJobEntry> mergedEntries = deduplicateAcrossPlatforms(filteredUniqueByPlatform);
         int crossPlatformMergedCount = Math.max(0, totalBeforeCrossDedup - mergedEntries.size());
@@ -897,8 +971,34 @@ public class MarketInsightService {
                 profile,
                 refNow,
                 compositeGradesByPlatformAndKey,
-                compositeScoresByPlatformAndKey
+                compositeScoresByPlatformAndKey,
+                normSourceFilter,
+                sourceBreakdown[0],
+                sourceBreakdown[1],
+                sourceBreakdown[2]
         );
+    }
+
+    private static int[] countSourceBreakdown(List<BossJobDataEntity> jobs) {
+        int kw = 0;
+        int expect = 0;
+        int fav = 0;
+        if (jobs != null) {
+            for (BossJobDataEntity job : jobs) {
+                if (job == null) continue;
+                String st = com.zeqi.application.scoring.platform.CanonicalJob.normalizeSourceType(job.getSourceType());
+                if (com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_EXPECT_FEED.equals(st)) {
+                    expect++;
+                } else if (com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_KEYWORD_SEARCH.equals(st)) {
+                    kw++;
+                }
+                if (Integer.valueOf(1).equals(job.getIsPlatformFavorite())
+                        || com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_FAVORITE.equals(st)) {
+                    fav++;
+                }
+            }
+        }
+        return new int[]{kw, expect, fav};
     }
 
     private record CrossPlatformIdentity(String company, String city, String seniority) {}
@@ -1012,6 +1112,11 @@ public class MarketInsightService {
         c.setClosedAt(src.getClosedAt());
         c.setIsBaseline(src.getIsBaseline());
         c.setSearchKeywords(src.getSearchKeywords());
+        c.setTrackIdsJson(src.getTrackIdsJson());
+        c.setSourceType(src.getSourceType());
+        c.setSourceExpectId(src.getSourceExpectId());
+        c.setSourceExpectLabel(src.getSourceExpectLabel());
+        c.setIsPlatformFavorite(src.getIsPlatformFavorite());
         c.setBusinessDistrict(src.getBusinessDistrict());
         c.setLongitude(src.getLongitude());
         c.setLatitude(src.getLatitude());
@@ -1262,7 +1367,11 @@ public class MarketInsightService {
             PreferenceProfileDto profile,
             LocalDateTime refNow,
             Map<String, String> preScreenGradesByKey,
-            Map<String, Double> preScreenScoresByKey
+            Map<String, Double> preScreenScoresByKey,
+            String sourceFilter,
+            int keywordSearchSampleCount,
+            int expectFeedSampleCount,
+            int favoriteSampleCount
     ) {
         int demoteDays = (profile != null && profile.getUnseenDemoteDays() != null) ? profile.getUnseenDemoteDays() : 14;
         LocalDateTime windowCutoff = windowDays > 0 ? refNow.minusDays(windowDays) : null;
@@ -1517,6 +1626,16 @@ public class MarketInsightService {
 
         SampleConfidence confidence = evaluateSampleConfidence(totalUnique, salaryValidCount);
 
+        int personalizedInDisplayed = 0;
+        for (BossJobDataEntity j : uniqueJobs) {
+            String st = com.zeqi.application.scoring.platform.CanonicalJob.normalizeSourceType(j.getSourceType());
+            if (com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_EXPECT_FEED.equals(st)
+                    || com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_FAVORITE.equals(st)) {
+                personalizedInDisplayed++;
+            }
+        }
+        double personalizedRatioPct = totalUnique > 0 ? round1(personalizedInDisplayed * 100.0 / totalUnique) : 0.0;
+
         SampleMeta meta = SampleMeta.builder()
                 .sourceLabel(sourceLabel)
                 .dedupKeyRule(dedupKeyRule)
@@ -1537,6 +1656,11 @@ public class MarketInsightService {
                 .includedPlatforms(List.copyOf(includedPlatforms))
                 .crossPlatformMergedCount(crossPlatformMergedCount)
                 .confidence(confidence)
+                .sourceFilter(BossRecommendationService.normalizeSourceFilter(sourceFilter))
+                .keywordSearchSampleCount(keywordSearchSampleCount)
+                .expectFeedSampleCount(expectFeedSampleCount)
+                .favoriteSampleCount(favoriteSampleCount)
+                .personalizedRatioPct(personalizedRatioPct)
                 .build();
 
         OverviewKpi kpi = OverviewKpi.builder()

@@ -1,6 +1,6 @@
 "use client"
 
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import Link from "next/link"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -32,6 +32,7 @@ import {
   BiX,
 } from "react-icons/bi"
 import {
+  ArrowRight,
   ChevronDown,
   ChevronUp,
   Columns3,
@@ -43,9 +44,10 @@ import {
   ShieldAlert,
   Sparkles,
   Star,
+  Wand2,
   XCircle,
 } from "lucide-react"
-import MarketInsightsPanel from "./MarketInsightsPanel"
+import MarketInsightsPanel, { type MarketInsightsMetaSnapshot } from "./MarketInsightsPanel"
 import BossJobDetailDrawer, {
   type BossJob,
   type DrawerTab,
@@ -76,6 +78,7 @@ type PagedResult = {
   rescoringInProgress?: boolean
   pendingScoreCount?: number
   sourceKeywordCounts?: Array<{ name: string; count: number }>
+  sourceCounts?: Record<string, number>
 }
 
 export type BossFilterState = {
@@ -88,6 +91,7 @@ export type BossFilterState = {
   maxK: string
   keyword: string
   sourceKeyword: string
+  sourceFilter?: string
   filterHeadhunter: boolean
 }
 
@@ -101,11 +105,12 @@ export const DEFAULT_BOSS_FILTER: BossFilterState = {
   maxK: "",
   keyword: "",
   sourceKeyword: "",
+  sourceFilter: "",
   filterHeadhunter: false,
 }
 
 const JOB_FILTER_QUERY_FIELDS = [
-  "location", "industry", "experience", "degree", "minK", "maxK", "keyword", "sourceKeyword",
+  "location", "industry", "experience", "degree", "minK", "maxK", "keyword", "sourceKeyword", "sourceFilter",
 ] as const
 
 export function readJobFilterParams(params: URLSearchParams): Partial<BossFilterState> {
@@ -122,7 +127,7 @@ export function readJobFilterParams(params: URLSearchParams): Partial<BossFilter
 
 export function writeJobFilterParams(params: URLSearchParams, filters: BossFilterState) {
   for (const key of JOB_FILTER_QUERY_FIELDS) {
-    const value = filters[key].trim()
+    const value = (filters[key] ?? "").trim()
     if (value) params.set(key, value)
   }
   if (filters.statuses.length) params.set("status", filters.statuses.join(","))
@@ -261,6 +266,7 @@ const AnalysisContent = memo(function AnalysisContent({
   selectedTrackId = null,
   showHeader = false,
   viewMode = "all",
+  directionBarSlot,
   filters,
   onFiltersChange,
   onDataMutated,
@@ -274,6 +280,7 @@ const AnalysisContent = memo(function AnalysisContent({
   selectedTrackId?: number | null
   showHeader?: boolean
   viewMode?: "all" | "jobs" | "charts"
+  directionBarSlot?: ReactNode
   filters?: BossFilterState
   onFiltersChange?: (next: BossFilterState) => void
   onDataMutated?: () => void
@@ -286,6 +293,8 @@ const AnalysisContent = memo(function AnalysisContent({
   const platformDesc = getPlatformDescriptor(platform)
   const showJobs = viewMode === "all" || viewMode === "jobs"
   const showCharts = viewMode === "all" || viewMode === "charts"
+  const [aiSummaryTriggerSeq, setAiSummaryTriggerSeq] = useState(0)
+  const [insightsMeta, setInsightsMeta] = useState<MarketInsightsMetaSnapshot | null>(null)
   const [hrCapability, setHrCapability] = useState<{ platform: PlatformId; enabled: boolean } | null>(null)
   const hasHrActiveStatus = hrCapability?.platform === platform
     ? hrCapability.enabled
@@ -326,8 +335,10 @@ const AnalysisContent = memo(function AnalysisContent({
   }
 
   const { privacyMode } = usePrivacy()
-  const { statuses, location, industry, experience, degree, minK, maxK, keyword, sourceKeyword, filterHeadhunter } = activeFilters
+  const { statuses, location, industry, experience, degree, minK, maxK, keyword, sourceKeyword, sourceFilter = "", filterHeadhunter } = activeFilters
   const [sourceKeywordCounts, setSourceKeywordCounts] = useState<Array<{ name: string; count: number }>>([])
+  const [sourceCounts, setSourceCounts] = useState<Record<string, number>>({})
+  const [syncingFavorites, setSyncingFavorites] = useState(false)
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false)
   const [windowDays, setWindowDays] = useState<number>(0)
   const [includeInactive, setIncludeInactive] = useState<boolean>(false)
@@ -595,7 +606,7 @@ const AnalysisContent = memo(function AnalysisContent({
       setChartRefreshSignal((n) => n + 1)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filterHeadhunter, statusesKey, sourceKeyword, viewMode, sortBy, gradesKey, observationFilter, hideVetoed, activeHrOnly, freshOnly, changedOnly, trackerFilter, selectedTrackId])
+  }, [filterHeadhunter, statusesKey, sourceKeyword, sourceFilter, viewMode, sortBy, gradesKey, observationFilter, hideVetoed, activeHrOnly, freshOnly, changedOnly, trackerFilter, selectedTrackId])
 
   const formatDateOnly = (s?: string) => {
     if (!s) return "-"
@@ -613,8 +624,33 @@ const AnalysisContent = memo(function AnalysisContent({
     if (f.maxK) params.set("maxK", String(Number(f.maxK)))
     if (f.keyword) params.set("keyword", f.keyword)
     if (f.sourceKeyword) params.set("sourceKeyword", f.sourceKeyword)
+    if (f.sourceFilter && f.sourceFilter !== "ALL") params.set("sourceFilter", f.sourceFilter)
     if (f.filterHeadhunter) params.set("filterHeadhunter", "true")
     return params
+  }
+
+  const handleSyncFavorites = async () => {
+    if (syncingFavorites) return
+    setSyncingFavorites(true)
+    setActionNotice(null)
+    try {
+      const res = await fetch(`${API_BASE}/api/platforms/${platform}/favorites/sync`, {
+        method: "POST",
+      })
+      const data = await res.json()
+      setActionNotice({
+        success: Boolean(data?.success),
+        text: data?.message || (data?.success ? "已完成平台收藏同步" : "同步平台收藏失败"),
+      })
+      if (data?.success) {
+        await loadList(1, size, latestViewRef.current.filters)
+        onDataMutated?.()
+      }
+    } catch {
+      setActionNotice({ success: false, text: "同步平台收藏失败，请确认后端服务与登录状态正常" })
+    } finally {
+      setSyncingFavorites(false)
+    }
   }
 
   const loadList = async (
@@ -664,6 +700,9 @@ const AnalysisContent = memo(function AnalysisContent({
       setPendingScoreCount(data.pendingScoreCount || 0)
       if (Array.isArray(data.sourceKeywordCounts)) {
         setSourceKeywordCounts(data.sourceKeywordCounts)
+      }
+      if (data.sourceCounts && typeof data.sourceCounts === "object") {
+        setSourceCounts(data.sourceCounts)
       }
       // 仅保留仍在当前页中的勾选 ID，避免翻页/筛选后残留看不见的选中项
       const pageIdSet = new Set(filteredItems.map((j) => j.id))
@@ -965,6 +1004,9 @@ const AnalysisContent = memo(function AnalysisContent({
 
   const advancedFilterCount =
     statuses.length +
+    (location.trim() ? 1 : 0) +
+    (industry.trim() ? 1 : 0) +
+    (sourceKeyword.trim() ? 1 : 0) +
     (filterHeadhunter ? 1 : 0) +
     (showCharts && includeInactive ? 1 : 0) +
     (showCharts && includeFiltered ? 1 : 0) +
@@ -974,7 +1016,7 @@ const AnalysisContent = memo(function AnalysisContent({
     (maxK.trim() ? 1 : 0)
 
   const hasAnyFilter = Boolean(industry.trim()) ||
-    Boolean(keyword.trim() || location.trim() || sourceKeyword.trim()) ||
+    Boolean(keyword.trim() || location.trim() || sourceKeyword.trim() || (sourceFilter && sourceFilter !== "ALL")) ||
     advancedFilterCount > 0 ||
     (showCharts && windowDays !== 0) ||
     (showJobs && (activeHrOnly || freshOnly || changedOnly || Boolean(trackerFilter) || selectedGrades.length > 0 || hideVetoed || observationFilter !== "DEFAULT"))
@@ -1349,394 +1391,547 @@ const AnalysisContent = memo(function AnalysisContent({
         />
       )}
 
-      {/* 第一层：全页共享单行主搜索栏 + 可折叠高级筛选 */}
-      <div className="rounded-2xl border border-[#d7e0ec] dark:border-white/[0.11] bg-white dark:bg-[#171d29] px-3.5 py-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.06),0_4px_12px_rgba(15,23,42,0.03)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)] space-y-2.5">
-        <div
-          className="flex flex-wrap items-center gap-1.5"
-          onKeyDown={(e) => {
-            if (e.target instanceof HTMLInputElement && isImeSafeEnter(e)) applyCurrentFilters()
-          }}
-        >
-          <div className="relative flex-1 min-w-[140px]">
-            <BiSearch className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground text-base" />
-            <Input
-              value={keyword}
-              onChange={(e) => updateFilters({ keyword: e.target.value })}
-              placeholder="搜岗位 / 公司 / 技能 / HR（回车）"
-              className="h-9 pl-8 pr-7 text-sm bg-white/90 dark:bg-blacksection/60"
-            />
-            {keyword && (
+      {/* 一体化双层控台卡：顶层方向胶囊条（可选注入） + 底层极简检索/口径/筛选/AI 工具栏 */}
+      <div className="rounded-2xl border border-[#d7e0ec] dark:border-white/[0.11] bg-white dark:bg-[#171d29] shadow-[0_1px_2px_rgba(15,23,42,0.06),0_4px_12px_rgba(15,23,42,0.03)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)] overflow-hidden">
+        {directionBarSlot}
+        <div className="px-3.5 py-2 space-y-2">
+          <div
+            className="flex flex-wrap items-center gap-1.5"
+            onKeyDown={(e) => {
+              if (e.target instanceof HTMLInputElement && isImeSafeEnter(e)) applyCurrentFilters()
+            }}
+          >
+            <div className="relative flex-1 min-w-[160px]">
               <button
                 type="button"
-                aria-label="清空关键词"
-                onClick={() => {
-                  const next = updateFilters({ keyword: "" })
-                  applyCurrentFilters(next)
-                }}
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                onClick={() => applyCurrentFilters()}
+                aria-label="执行搜索"
+                title="点击搜索（或按回车）"
+                className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
               >
-                <BiX className="text-base" />
+                <BiSearch className="text-[15px]" />
               </button>
-            )}
-          </div>
-
-          <div className="relative w-32 2xl:w-40 shrink-0">
-            <BiMap className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground text-sm" />
-            <Input
-              value={location}
-              onChange={(e) => updateFilters({ location: e.target.value })}
-              placeholder="城市/商圈"
-              className="h-9 pl-7 text-sm bg-white/90 dark:bg-blacksection/60"
-            />
-          </div>
-
-          {showCharts && (
-            <div className="inline-flex h-9 items-center rounded-lg border border-slate-200 dark:border-white/15 bg-slate-50/90 dark:bg-blacksection/60 p-0.5 shrink-0">
-              {([
-                { value: 0, label: "全部" },
-                { value: 7, label: "7天" },
-                { value: 30, label: "30天" },
-                { value: 90, label: "90天" },
-              ] as const).map((opt) => (
+              <Input
+                value={keyword}
+                onChange={(e) => updateFilters({ keyword: e.target.value })}
+                placeholder="搜岗位 / 公司 / 技能 / HR（回车）"
+                className={`h-8 pl-8 text-xs bg-white/90 dark:bg-blacksection/60 ${keyword.trim() ? "pr-16" : "pr-7"}`}
+              />
+              {keyword.trim() && (
                 <button
-                  key={opt.value}
                   type="button"
-                  onClick={() => setWindowDays(opt.value)}
-                  className={`h-7 rounded-md px-2 text-xs font-medium transition-colors ${
-                    windowDays === opt.value
-                      ? "bg-blue-600 text-white shadow-sm"
-                      : "text-muted-foreground hover:text-foreground"
-                  }`}
+                  onClick={() => applyCurrentFilters()}
+                  disabled={loadingList}
+                  className="absolute right-7 top-1/2 -translate-y-1/2 rounded-md bg-[#008483] hover:bg-[#00706f] text-white px-1.5 py-0.5 text-[10.5px] font-medium transition-colors cursor-pointer"
                 >
-                  {opt.label}
+                  搜索
                 </button>
-              ))}
+              )}
+              {keyword && (
+                <button
+                  type="button"
+                  aria-label="清空关键词"
+                  onClick={() => {
+                    const next = updateFilters({ keyword: "" })
+                    applyCurrentFilters(next)
+                  }}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer"
+                >
+                  <BiX className="text-base" />
+                </button>
+              )}
             </div>
-          )}
 
-          <Input value={industry} aria-label="行业" placeholder="行业（精确匹配）"
-            onChange={(e) => updateFilters({ industry: e.target.value })}
-            className="h-9 w-28 2xl:w-36 shrink-0 text-xs"
-          />
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            onClick={() => setShowAdvancedFilters((v) => !v)}
-            className={`h-9 px-2.5 text-xs shrink-0 ${
-              showAdvancedFilters || advancedFilterCount > 0
-                ? "border-blue-500/60 bg-blue-500/10 text-blue-700 dark:text-blue-300"
-                : ""
-            }`}
-          >
-            <BiFilterAlt className="mr-1 text-sm" />
-            高级筛选
-            {advancedFilterCount > 0 && (
-              <span className="ml-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-blue-600 px-1 text-[10px] font-semibold text-white">
-                {advancedFilterCount}
-              </span>
+            {showCharts && (
+              <div className="inline-flex h-8 items-center rounded-lg border border-slate-200 dark:border-white/15 bg-slate-50/90 dark:bg-blacksection/60 p-0.5 shrink-0">
+                {([
+                  { value: 0, label: "全部" },
+                  { value: 7, label: "7天" },
+                  { value: 30, label: "30天" },
+                  { value: 90, label: "90天" },
+                ] as const).map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setWindowDays(opt.value)}
+                    className={`h-[26px] rounded-md px-2 text-xs font-medium transition-colors cursor-pointer ${
+                      windowDays === opt.value
+                        ? "bg-blue-600 text-white shadow-sm"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
             )}
-            <BiChevronDown className={`ml-0.5 text-sm transition-transform ${showAdvancedFilters ? "rotate-180" : ""}`} />
-          </Button>
 
-          <Button
-            type="button"
-            size="sm"
-            onClick={() => applyCurrentFilters()}
-            disabled={loadingList}
-            className="h-9 px-3 text-xs shrink-0"
-          >
-            筛选
-          </Button>
+            {(() => {
+              const kwCount = showJobs ? (sourceCounts.KEYWORD_SEARCH ?? 0) : (insightsMeta?.keywordSearchSampleCount ?? 0)
+              const expectCount = showJobs ? (sourceCounts.PLATFORM_EXPECT_FEED ?? 0) : (insightsMeta?.expectFeedSampleCount ?? 0)
+              const favCount = showJobs ? (sourceCounts.PLATFORM_FAVORITE ?? 0) : (insightsMeta?.favoriteSampleCount ?? 0)
+              const currentSource = !sourceFilter || sourceFilter === "ALL" ? "" : sourceFilter
+              const shouldShowSourceSelect = expectCount > 0 || favCount > 0 || Boolean(currentSource)
+              if (!shouldShowSourceSelect) return null
+              const ratioHint = showCharts && !currentSource && (insightsMeta?.personalizedRatioPct ?? 0) > 0
+                ? `切换样本来源口径（当前含 ${insightsMeta?.personalizedRatioPct}% 平台推荐/收藏；切「仅市场搜索」可获纯客观全市场薪资分位）`
+                : "按采集来源切换口径（全部 / 市场搜索 / 平台推荐 / 我的收藏）"
+              return (
+                <div className="shrink-0">
+                  <Select
+                    aria-label="样本来源口径"
+                    title={ratioHint}
+                    value={currentSource}
+                    onChange={(e) => updateFilters({ sourceFilter: e.target.value })}
+                    className={`h-8 rounded-lg px-2.5 pr-7 text-xs bg-[length:14px_14px] bg-[position:right_7px_center] whitespace-nowrap ${
+                      currentSource
+                        ? "border-[#00BEBD]/60 bg-[#00BEBD]/10 text-[#007a79] dark:text-[#2dd4bf] font-medium"
+                        : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection/60 text-foreground/85 hover:border-slate-300"
+                    }`}
+                  >
+                    <option value="">来源：全部</option>
+                    <option value="KEYWORD_SEARCH">
+                      {showCharts ? "仅市场搜索（客观）" : "关键词补搜"}{kwCount > 0 ? ` (${kwCount})` : ""}
+                    </option>
+                    <option value="PLATFORM_EXPECT_FEED">
+                      仅平台推荐{expectCount > 0 ? ` (${expectCount})` : ""}
+                    </option>
+                    {(favCount > 0 || currentSource === "PLATFORM_FAVORITE") && (
+                      <option value="PLATFORM_FAVORITE">
+                        仅我的收藏{favCount > 0 ? ` (${favCount})` : ""}
+                      </option>
+                    )}
+                  </Select>
+                </div>
+              )
+            })()}
 
-          {hasAnyFilter && (
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              onClick={resetAllFilters}
-              disabled={loadingList}
-              className="h-9 px-2.5 text-xs text-muted-foreground hover:text-foreground shrink-0"
-            >
-              重置
-            </Button>
-          )}
-
-          <Tooltip content="从数据库重新加载最新数据">
             <Button
               type="button"
               size="sm"
               variant="outline"
-              onClick={onReload}
-              disabled={reloading}
-              aria-label="刷新数据"
-              className="h-9 w-9 p-0 shrink-0"
-            >
-              <BiRefresh className={`text-base ${reloading ? "animate-spin" : ""}`} />
-            </Button>
-          </Tooltip>
-        </div>
-
-        {/* 抓取来源搜索词快捷分流条（按「平台配置 → 搜索关键词」抓取来源维度一键切换图表与列表） */}
-        {(sourceKeywordCounts.length > 0 || Boolean(sourceKeyword)) && (
-          <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-xs">
-            <span className="text-[11px] font-medium text-muted-foreground mr-0.5">抓取来源词：</span>
-            <button
-              type="button"
-              onClick={() => updateFilters({ sourceKeyword: "" })}
-              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium transition-colors border ${
-                !sourceKeyword
-                  ? "border-[#00BEBD] bg-[#00BEBD]/15 text-[#008483] dark:text-[#2dd4bf]"
-                  : "border-[#d7e0ec] dark:border-white/15 bg-[#f8fafc] dark:bg-white/[0.04] text-muted-foreground hover:text-foreground"
+              onClick={() => setShowAdvancedFilters((v) => !v)}
+              className={`h-8 px-2.5 text-xs shrink-0 ${
+                showAdvancedFilters || advancedFilterCount > 0
+                  ? "border-blue-500/60 bg-blue-500/10 text-blue-700 dark:text-blue-300"
+                  : ""
               }`}
             >
-              全部词
-            </button>
-            {sourceKeywordCounts.map((item) => {
-              const active = sourceKeyword === item.name
-              return (
-                <button
-                  key={item.name}
+              <BiFilterAlt className="mr-1 text-sm" />
+              筛选
+              {advancedFilterCount > 0 && (
+                <span className="ml-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-blue-600 px-1 text-[10px] font-semibold text-white">
+                  {advancedFilterCount}
+                </span>
+              )}
+              <BiChevronDown className={`ml-0.5 text-sm transition-transform ${showAdvancedFilters ? "rotate-180" : ""}`} />
+            </Button>
+
+            {showCharts && (
+              <>
+                <Button
                   type="button"
-                  onClick={() => updateFilters({ sourceKeyword: active ? "" : item.name })}
-                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium transition-colors border ${
-                    active
-                      ? "border-[#00BEBD] bg-[#00BEBD]/15 text-[#008483] dark:text-[#2dd4bf]"
-                      : "border-[#d7e0ec] dark:border-white/15 bg-[#f8fafc] dark:bg-white/[0.04] text-slate-700 dark:text-slate-300 hover:border-[#00BEBD]/50"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setAiSummaryTriggerSeq((n) => n + 1)}
+                  disabled={insightsMeta?.aiSummaryLoading || insightsMeta?.loading || (insightsMeta != null && insightsMeta.uniqueJobCount === 0)}
+                  className={`h-8 px-2.5 text-xs gap-1 shrink-0 ${
+                    insightsMeta?.aiSummaryOpen
+                      ? "border-teal-600/45 bg-teal-500/12 text-teal-800 dark:text-teal-200"
+                      : "hover:border-teal-500/50 hover:text-teal-700 dark:hover:text-teal-300"
                   }`}
                 >
-                  <span>{item.name}</span>
-                  <span className="text-[10.5px] opacity-70 tabular-nums">{item.count}</span>
-                </button>
-              )
-            })}
-          </div>
-        )}
+                  {insightsMeta?.aiSummaryLoading ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600 dark:text-teal-400" />
+                  ) : (
+                    <Wand2 className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                  )}
+                  <span>
+                    {insightsMeta?.aiSummaryLoading
+                      ? "提炼中…"
+                      : insightsMeta?.aiSummaryOpen
+                      ? "收起 AI 解读"
+                      : "AI 解读"}
+                  </span>
+                </Button>
 
-        {/* 折叠态已启用的高级筛选摘要标签 */}
-        {!showAdvancedFilters && advancedFilterCount > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-xs">
-            <span className="text-[11px] text-muted-foreground">已启高级筛选：</span>
-            {statuses.map((s) => (
-              <span
-                key={s}
-                className="inline-flex items-center gap-1 rounded-full bg-cyan-500/10 text-cyan-800 dark:text-cyan-300 px-2.5 py-0.5 border border-cyan-500/30"
-              >
-                {s}
-                <button
-                  type="button"
-                  onClick={() => updateFilters((prev) => ({ ...prev, statuses: prev.statuses.filter((x) => x !== s) }))}
-                  className="hover:text-foreground"
-                >
-                  ×
-                </button>
-              </span>
-            ))}
-            {filterHeadhunter && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-teal-500/10 text-teal-800 dark:text-teal-300 px-2.5 py-0.5 border border-teal-500/30">
-                过滤猎头
-                <button type="button" onClick={() => updateFilters({ filterHeadhunter: false })} className="hover:text-foreground">
-                  ×
-                </button>
-              </span>
+                <Tooltip content="前往跨 4 平台行情大盘查看合并去重后的完整薪资分位与商圈分布">
+                  <Link
+                    href={selectedTrackId != null ? `/market?trackId=${selectedTrackId}` : "/market"}
+                    className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-500/10 transition-colors shrink-0 whitespace-nowrap"
+                  >
+                    <span>跨平台</span>
+                    <ArrowRight className="h-3 w-3" />
+                  </Link>
+                </Tooltip>
+              </>
             )}
-            {showCharts && includeInactive && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-slate-500/10 text-slate-700 dark:text-slate-300 px-2.5 py-0.5 border border-slate-400/40">
-                含已关闭/忽略
-                <button type="button" onClick={() => setIncludeInactive(false)} className="hover:text-foreground">
-                  ×
-                </button>
-              </span>
-            )}
-            {showCharts && includeFiltered && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-pink-500/10 text-pink-700 dark:text-pink-300 px-2.5 py-0.5 border border-pink-400/40">
-                含已过滤
-                <button type="button" onClick={() => setIncludeFiltered(false)} className="hover:text-foreground">
-                  ×
-                </button>
-              </span>
-            )}
-            {experience.trim() && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-blue-500/10 text-blue-800 dark:text-blue-300 px-2.5 py-0.5 border border-blue-500/30">
-                经验: {experience}
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = updateFilters({ experience: "" })
-                    applyCurrentFilters(next)
-                  }}
-                  className="hover:text-foreground"
-                >
-                  ×
-                </button>
-              </span>
-            )}
-            {degree.trim() && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-blue-500/10 text-blue-800 dark:text-blue-300 px-2.5 py-0.5 border border-blue-500/30">
-                学历: {degree}
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = updateFilters({ degree: "" })
-                    applyCurrentFilters(next)
-                  }}
-                  className="hover:text-foreground"
-                >
-                  ×
-                </button>
-              </span>
-            )}
-            {(minK.trim() || maxK.trim()) && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 px-2.5 py-0.5 border border-emerald-500/30">
-                薪资: {minK || "0"}~{maxK || "不限"}K
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = updateFilters({ minK: "", maxK: "" })
-                    applyCurrentFilters(next)
-                  }}
-                  className="hover:text-foreground"
-                >
-                  ×
-                </button>
-              </span>
-            )}
-          </div>
-        )}
 
-        {/* 展开态高级筛选面板（紧凑两行收纳，减少纵向占高） */}
-        {showAdvancedFilters && (
-          <div className="pt-2.5 border-t border-slate-200/80 dark:border-white/10 space-y-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] font-medium text-muted-foreground mr-0.5">投递状态：</span>
-              {statusOptions.map((s) => {
-                const checked = statuses.includes(s)
-                return (
-                  <label
-                    key={s}
-                    className={`inline-flex cursor-pointer items-center gap-1 text-xs rounded-full px-2.5 py-0.5 transition-all border ${
-                      checked
-                        ? "border-cyan-500 bg-cyan-500/15 text-cyan-800 dark:border-cyan-400 dark:text-cyan-200 font-medium"
-                        : "border-slate-200 bg-white text-slate-600 hover:border-slate-300 dark:border-white/15 dark:bg-white/5 dark:text-foreground/80"
-                    }`}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={(e) => {
-                        updateFilters((prev) => ({
-                          ...prev,
-                          statuses: e.target.checked
-                            ? Array.from(new Set([...prev.statuses, s]))
-                            : prev.statuses.filter((x) => x !== s),
-                        }))
-                      }}
-                      className="sr-only"
-                    />
-                    {checked ? "✓ " : ""}
-                    {s}
-                  </label>
-                )
-              })}
-              <span className="text-slate-300 dark:text-white/15 mx-0.5">|</span>
-              <label
-                className={`inline-flex cursor-pointer items-center gap-1 text-xs rounded-full px-2.5 py-0.5 transition-all border ${
-                  filterHeadhunter
-                    ? "border-teal-500 bg-teal-500/15 text-teal-800 dark:border-teal-400 dark:text-teal-200 font-medium"
-                    : "border-slate-200 bg-white text-slate-600 hover:border-slate-300 dark:border-white/15 dark:bg-white/5 dark:text-foreground/80"
-                }`}
+            {hasAnyFilter && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={resetAllFilters}
+                disabled={loadingList}
+                className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground shrink-0"
               >
-                <input
-                  type="checkbox"
-                  checked={filterHeadhunter}
-                  onChange={(e) => updateFilters({ filterHeadhunter: e.target.checked })}
-                  className="sr-only"
-                />
-                {filterHeadhunter ? "✓ " : ""}过滤猎头
-              </label>
-              {showCharts && (
-                <>
-                  <label
-                    className={`inline-flex cursor-pointer items-center gap-1 text-xs rounded-full px-2.5 py-0.5 transition-all border ${
-                      includeInactive
-                        ? "border-amber-500 bg-amber-500/15 text-amber-800 dark:border-amber-400 dark:text-amber-200 font-medium"
-                        : "border-slate-200 bg-white text-slate-600 hover:border-slate-300 dark:border-white/15 dark:bg-white/5 dark:text-foreground/80"
-                    }`}
+                重置
+              </Button>
+            )}
+
+            <Tooltip content="从数据库重新加载最新数据">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={onReload}
+                disabled={reloading}
+                aria-label="刷新数据"
+                className="h-8 w-8 p-0 shrink-0"
+              >
+                <BiRefresh className={`text-base ${reloading ? "animate-spin" : ""}`} />
+              </Button>
+            </Tooltip>
+          </div>
+
+          {/* 折叠态已启用的筛选摘要标签 */}
+          {!showAdvancedFilters && advancedFilterCount > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-xs">
+              <span className="text-[11px] text-muted-foreground">已启筛选：</span>
+              {location.trim() && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-blue-500/10 text-blue-800 dark:text-blue-300 px-2.5 py-0.5 border border-blue-500/30">
+                  城市/商圈: {location}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = updateFilters({ location: "" })
+                      applyCurrentFilters(next)
+                    }}
+                    className="hover:text-foreground cursor-pointer"
                   >
-                    <input
-                      type="checkbox"
-                      checked={includeInactive}
-                      onChange={(e) => setIncludeInactive(e.target.checked)}
-                      className="sr-only"
-                    />
-                    {includeInactive ? "✓ " : ""}含已关闭/忽略
-                  </label>
-                  <Tooltip content="默认排除黑名单与死HR等已过滤噪音岗，勾选后纳入市场洞察统计">
+                    ×
+                  </button>
+                </span>
+              )}
+              {industry.trim() && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-indigo-500/10 text-indigo-800 dark:text-indigo-300 px-2.5 py-0.5 border border-indigo-500/30">
+                  行业: {industry}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = updateFilters({ industry: "" })
+                      applyCurrentFilters(next)
+                    }}
+                    className="hover:text-foreground cursor-pointer"
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
+              {sourceKeyword.trim() && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-[#00BEBD]/12 text-[#008483] dark:text-[#2dd4bf] px-2.5 py-0.5 border border-[#00BEBD]/35">
+                  搜索词: {sourceKeyword}
+                  <button
+                    type="button"
+                    onClick={() => updateFilters({ sourceKeyword: "" })}
+                    className="hover:text-foreground cursor-pointer"
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
+              {statuses.map((s) => (
+                <span
+                  key={s}
+                  className="inline-flex items-center gap-1 rounded-full bg-cyan-500/10 text-cyan-800 dark:text-cyan-300 px-2.5 py-0.5 border border-cyan-500/30"
+                >
+                  {s}
+                  <button
+                    type="button"
+                    onClick={() => updateFilters((prev) => ({ ...prev, statuses: prev.statuses.filter((x) => x !== s) }))}
+                    className="hover:text-foreground cursor-pointer"
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+              {filterHeadhunter && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-teal-500/10 text-teal-800 dark:text-teal-300 px-2.5 py-0.5 border border-teal-500/30">
+                  过滤猎头
+                  <button type="button" onClick={() => updateFilters({ filterHeadhunter: false })} className="hover:text-foreground cursor-pointer">
+                    ×
+                  </button>
+                </span>
+              )}
+              {showCharts && includeInactive && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-slate-500/10 text-slate-700 dark:text-slate-300 px-2.5 py-0.5 border border-slate-400/40">
+                  含已关闭/忽略
+                  <button type="button" onClick={() => setIncludeInactive(false)} className="hover:text-foreground cursor-pointer">
+                    ×
+                  </button>
+                </span>
+              )}
+              {showCharts && includeFiltered && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-pink-500/10 text-pink-700 dark:text-pink-300 px-2.5 py-0.5 border border-pink-400/40">
+                  含已过滤
+                  <button type="button" onClick={() => setIncludeFiltered(false)} className="hover:text-foreground cursor-pointer">
+                    ×
+                  </button>
+                </span>
+              )}
+              {experience.trim() && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-blue-500/10 text-blue-800 dark:text-blue-300 px-2.5 py-0.5 border border-blue-500/30">
+                  经验: {experience}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = updateFilters({ experience: "" })
+                      applyCurrentFilters(next)
+                    }}
+                    className="hover:text-foreground cursor-pointer"
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
+              {degree.trim() && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-blue-500/10 text-blue-800 dark:text-blue-300 px-2.5 py-0.5 border border-blue-500/30">
+                  学历: {degree}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = updateFilters({ degree: "" })
+                      applyCurrentFilters(next)
+                    }}
+                    className="hover:text-foreground cursor-pointer"
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
+              {(minK.trim() || maxK.trim()) && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 px-2.5 py-0.5 border border-emerald-500/30">
+                  薪资: {minK || "0"}~{maxK || "不限"}K
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = updateFilters({ minK: "", maxK: "" })
+                      applyCurrentFilters(next)
+                    }}
+                    className="hover:text-foreground cursor-pointer"
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* 展开态筛选面板（城市/商圈、行业、经验/学历/薪资、投递状态与辅助搜索词集中收纳） */}
+          {showAdvancedFilters && (
+            <div className="pt-2 border-t border-slate-200/80 dark:border-white/10 space-y-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-medium text-muted-foreground mr-0.5">投递状态：</span>
+                {statusOptions.map((s) => {
+                  const checked = statuses.includes(s)
+                  return (
                     <label
+                      key={s}
                       className={`inline-flex cursor-pointer items-center gap-1 text-xs rounded-full px-2.5 py-0.5 transition-all border ${
-                        includeFiltered
-                          ? "border-pink-500 bg-pink-500/15 text-pink-800 dark:border-pink-400 dark:text-pink-200 font-medium"
+                        checked
+                          ? "border-cyan-500 bg-cyan-500/15 text-cyan-800 dark:border-cyan-400 dark:text-cyan-200 font-medium"
                           : "border-slate-200 bg-white text-slate-600 hover:border-slate-300 dark:border-white/15 dark:bg-white/5 dark:text-foreground/80"
                       }`}
                     >
                       <input
                         type="checkbox"
-                        checked={includeFiltered}
-                        onChange={(e) => setIncludeFiltered(e.target.checked)}
+                        checked={checked}
+                        onChange={(e) => {
+                          updateFilters((prev) => ({
+                            ...prev,
+                            statuses: e.target.checked
+                              ? Array.from(new Set([...prev.statuses, s]))
+                              : prev.statuses.filter((x) => x !== s),
+                          }))
+                        }}
                         className="sr-only"
                       />
-                      {includeFiltered ? "✓ " : ""}含已过滤
+                      {checked ? "✓ " : ""}
+                      {s}
                     </label>
-                  </Tooltip>
-                </>
-              )}
-            </div>
+                  )
+                })}
+                <span className="text-slate-300 dark:text-white/15 mx-0.5">|</span>
+                <label
+                  className={`inline-flex cursor-pointer items-center gap-1 text-xs rounded-full px-2.5 py-0.5 transition-all border ${
+                    filterHeadhunter
+                      ? "border-teal-500 bg-teal-500/15 text-teal-800 dark:border-teal-400 dark:text-teal-200 font-medium"
+                      : "border-slate-200 bg-white text-slate-600 hover:border-slate-300 dark:border-white/15 dark:bg-white/5 dark:text-foreground/80"
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={filterHeadhunter}
+                    onChange={(e) => updateFilters({ filterHeadhunter: e.target.checked })}
+                    className="sr-only"
+                  />
+                  {filterHeadhunter ? "✓ " : ""}过滤猎头
+                </label>
+                {showCharts && (
+                  <>
+                    <label
+                      className={`inline-flex cursor-pointer items-center gap-1 text-xs rounded-full px-2.5 py-0.5 transition-all border ${
+                        includeInactive
+                          ? "border-amber-500 bg-amber-500/15 text-amber-800 dark:border-amber-400 dark:text-amber-200 font-medium"
+                          : "border-slate-200 bg-white text-slate-600 hover:border-slate-300 dark:border-white/15 dark:bg-white/5 dark:text-foreground/80"
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={includeInactive}
+                        onChange={(e) => setIncludeInactive(e.target.checked)}
+                        className="sr-only"
+                      />
+                      {includeInactive ? "✓ " : ""}含已关闭/忽略
+                    </label>
+                    <Tooltip content="默认排除黑名单与死HR等已过滤噪音岗，勾选后纳入市场洞察统计">
+                      <label
+                        className={`inline-flex cursor-pointer items-center gap-1 text-xs rounded-full px-2.5 py-0.5 transition-all border ${
+                          includeFiltered
+                            ? "border-pink-500 bg-pink-500/15 text-pink-800 dark:border-pink-400 dark:text-pink-200 font-medium"
+                            : "border-slate-200 bg-white text-slate-600 hover:border-slate-300 dark:border-white/15 dark:bg-white/5 dark:text-foreground/80"
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={includeFiltered}
+                          onChange={(e) => setIncludeFiltered(e.target.checked)}
+                          className="sr-only"
+                        />
+                        {includeFiltered ? "✓ " : ""}含已过滤
+                      </label>
+                    </Tooltip>
+                  </>
+                )}
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => applyCurrentFilters()}
+                  disabled={loadingList}
+                  className="ml-auto h-7 px-3 text-xs shrink-0"
+                >
+                  应用筛选
+                </Button>
+              </div>
 
-            <div
-              className="grid grid-cols-2 lg:grid-cols-4 gap-2"
-              onKeyDown={(e) => {
-                if (e.target instanceof HTMLInputElement && isImeSafeEnter(e)) applyCurrentFilters()
-              }}
-            >
-              <div className="flex items-center gap-1.5">
-                <Label className="text-[11px] text-muted-foreground shrink-0">经验</Label>
-                <Input value={experience} onChange={(e) => updateFilters({ experience: e.target.value })} placeholder="如 3-5年" className="h-8 text-xs" />
+              <div
+                className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2"
+                onKeyDown={(e) => {
+                  if (e.target instanceof HTMLInputElement && isImeSafeEnter(e)) applyCurrentFilters()
+                }}
+              >
+                <div className="relative flex items-center">
+                  <BiMap className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground text-xs" />
+                  <Input
+                    value={location}
+                    aria-label="城市或商圈"
+                    onChange={(e) => updateFilters({ location: e.target.value })}
+                    placeholder="城市/商圈"
+                    className="h-8 pl-6 text-xs"
+                  />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Label className="text-[11px] text-muted-foreground shrink-0">行业</Label>
+                  <Input
+                    value={industry}
+                    aria-label="行业"
+                    onChange={(e) => updateFilters({ industry: e.target.value })}
+                    placeholder="精确匹配"
+                    className="h-8 text-xs"
+                  />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Label className="text-[11px] text-muted-foreground shrink-0">经验</Label>
+                  <Input value={experience} onChange={(e) => updateFilters({ experience: e.target.value })} placeholder="如 3-5年" className="h-8 text-xs" />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Label className="text-[11px] text-muted-foreground shrink-0">学历</Label>
+                  <Input value={degree} onChange={(e) => updateFilters({ degree: e.target.value })} placeholder="如 本科" className="h-8 text-xs" />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Label className="text-[11px] text-muted-foreground shrink-0">最低K</Label>
+                  <Input type="number" value={minK} onChange={(e) => updateFilters({ minK: e.target.value })} placeholder="10" className="h-8 text-xs" />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Label className="text-[11px] text-muted-foreground shrink-0">最高K</Label>
+                  <Input type="number" value={maxK} onChange={(e) => updateFilters({ maxK: e.target.value })} placeholder="30" className="h-8 text-xs" />
+                </div>
               </div>
-              <div className="flex items-center gap-1.5">
-                <Label className="text-[11px] text-muted-foreground shrink-0">学历</Label>
-                <Input value={degree} onChange={(e) => updateFilters({ degree: e.target.value })} placeholder="如 本科" className="h-8 text-xs" />
-              </div>
-              <div className="flex items-center gap-1.5">
-                <Label className="text-[11px] text-muted-foreground shrink-0">最低K</Label>
-                <Input type="number" value={minK} onChange={(e) => updateFilters({ minK: e.target.value })} placeholder="10" className="h-8 text-xs" />
-              </div>
-              <div className="flex items-center gap-1.5">
-                <Label className="text-[11px] text-muted-foreground shrink-0">最高K</Label>
-                <Input type="number" value={maxK} onChange={(e) => updateFilters({ maxK: e.target.value })} placeholder="30" className="h-8 text-xs" />
-              </div>
+
+              {(() => {
+                const visibleKeywords = sourceKeywordCounts.filter(
+                  (item) => item.name !== "未标记来源词" || sourceKeyword === item.name
+                )
+                if (visibleKeywords.length === 0 && !sourceKeyword) return null
+                return (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1.5 border-t border-slate-200/70 dark:border-white/10 text-xs">
+                    <span className="text-[11px] font-medium text-muted-foreground mr-0.5">按辅助搜索词：</span>
+                    <button
+                      type="button"
+                      onClick={() => updateFilters({ sourceKeyword: "" })}
+                      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium transition-colors border cursor-pointer ${
+                        !sourceKeyword
+                          ? "border-[#00BEBD] bg-[#00BEBD]/15 text-[#008483] dark:text-[#2dd4bf]"
+                          : "border-[#d7e0ec] dark:border-white/15 bg-[#f8fafc] dark:bg-white/[0.04] text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      全部词
+                    </button>
+                    {visibleKeywords.map((item) => {
+                      const active = sourceKeyword === item.name
+                      return (
+                        <button
+                          key={item.name}
+                          type="button"
+                          onClick={() => updateFilters({ sourceKeyword: active ? "" : item.name })}
+                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium transition-colors border cursor-pointer ${
+                            active
+                              ? "border-[#00BEBD] bg-[#00BEBD]/15 text-[#008483] dark:text-[#2dd4bf]"
+                              : "border-[#d7e0ec] dark:border-white/15 bg-[#f8fafc] dark:bg-white/[0.04] text-slate-700 dark:text-slate-300 hover:border-[#00BEBD]/50"
+                          }`}
+                        >
+                          <span>{item.name}</span>
+                          <span className="text-[10.5px] opacity-70 tabular-nums">{item.count}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                )
+              })()}
             </div>
-          </div>
-        )}
+          )}
+        </div>
       </div>
 
-            {actionNotice && (
-              <div
-                className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
-                  actionNotice.success
-                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300"
-                    : "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300"
-                }`}
-              >
-                <span>{privacyMode ? actionNotice.privacyText ?? actionNotice.text : actionNotice.text}</span>
-                <button
-                  type="button"
-                  onClick={() => setActionNotice(null)}
-                  className="text-current opacity-60 hover:opacity-100 shrink-0"
-                >
-                  ×
-                </button>
-              </div>
-            )}
+      {actionNotice && (
+        <div
+          className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
+            actionNotice.success
+              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300"
+              : "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300"
+          }`}
+        >
+          <span>{privacyMode ? actionNotice.privacyText ?? actionNotice.text : actionNotice.text}</span>
+          <button
+            type="button"
+            onClick={() => setActionNotice(null)}
+            className="text-current opacity-60 hover:opacity-100 shrink-0"
+          >
+            ×
+          </button>
+        </div>
+      )}
       {/* Phase 2：市场与行业决策分析大盘 */}
       {showCharts && (
         <MarketInsightsPanel
@@ -1748,6 +1943,11 @@ const AnalysisContent = memo(function AnalysisContent({
           includeFiltered={includeFiltered}
           onToggleIncludeFiltered={() => setIncludeFiltered((v) => !v)}
           refreshSignal={chartRefreshSignal}
+          showCrossPlatformLink={false}
+          hideInlineAiTrigger
+          compactSourceBar
+          aiSummaryTriggerSeq={aiSummaryTriggerSeq}
+          onMetaSnapshot={setInsightsMeta}
           onNavigateToJobs={onNavigateToJobs ? ({ industry, ...intent }) => onNavigateToJobs({
             ...intent,
             filters: industry === undefined ? appliedChartFilters : { ...appliedChartFilters, industry },
@@ -1755,6 +1955,7 @@ const AnalysisContent = memo(function AnalysisContent({
           }) : undefined}
           onOpenJobDetail={handleOpenJobDetailById}
           onSourceKeywordsLoaded={setSourceKeywordCounts}
+          onChangeSourceFilter={(nextSourceFilter) => updateFilters({ sourceFilter: nextSourceFilter })}
         />
       )}
 
@@ -1778,7 +1979,7 @@ const AnalysisContent = memo(function AnalysisContent({
                       <div className="space-y-1">
                         <div>• 点击任意行打开右侧 JD 核对抽屉（支持键盘 ↑ / ↓ 切换岗位、Esc 关闭）。</div>
                         <div>
-                          • <span className="text-emerald-300 font-semibold">绿字薪资 / ★ 商圈</span> 代表命中你在「求职偏好」中设置的期望区间或通勤区。
+                          • <span className="text-emerald-300 font-semibold">绿字薪资 / ★ 商圈</span> 代表命中你在「求职意向」中设置的期望区间或通勤区。
                         </div>
                         <div>• 悬停匹配分可查看综合象限、主客观分项与推荐理由，点击可展开 10 维拆解。</div>
                       </div>
@@ -1788,6 +1989,25 @@ const AnalysisContent = memo(function AnalysisContent({
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
+                {platform === "boss" && (
+                  <Tooltip content="只读同步你在 Boss 手机 App / 网页收藏（感兴趣）的岗位并入库打分；老岗 0 点击打标，单次最多补抓 15 条缺 JD 收藏岗保护账号">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={syncingFavorites}
+                      onClick={() => void handleSyncFavorites()}
+                      className="h-8 text-xs px-2.5 gap-1"
+                    >
+                      {syncingFavorites ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-500" />
+                      ) : (
+                        <Star className="h-3.5 w-3.5 text-amber-500" />
+                      )}
+                      <span>{syncingFavorites ? "同步收藏中…" : "同步平台收藏"}</span>
+                    </Button>
+                  </Tooltip>
+                )}
                 {(() => {
                   const pActive = platformAiTasks.filter(
                     (t) => t.status === "QUEUED" || t.status === "COLLECTING" || t.status === "ANALYZING"
@@ -1862,7 +2082,7 @@ const AnalysisContent = memo(function AnalysisContent({
                 <span>
                   {rescoringInProgress
                     ? `后台正在整库一致重算评分快照（待更新 ${pendingScoreCount} 条），完成后点击刷新查看最新版本`
-                    : `有 ${pendingScoreCount} 条岗位尚未同步到最新求职偏好版本，可点击右上角「重算」立即更新`}
+                    : `有 ${pendingScoreCount} 条岗位尚未同步到最新求职意向版本，可点击右上角「重算」立即更新`}
                 </span>
                 <Button
                   size="sm"
@@ -2300,7 +2520,7 @@ const AnalysisContent = memo(function AnalysisContent({
                       匹配 / 等级
                     </th>
                     <th className={`${hasExtraCols ? "min-w-[164px] max-w-[280px]" : ""} px-2.5 py-3 text-center align-middle whitespace-nowrap`}>岗位 & 关键标签</th>
-                    <th className="w-[78px] min-w-[78px] px-2 py-3 text-center align-middle whitespace-nowrap">薪资</th>
+                    <th className="w-[96px] min-w-[96px] px-2.5 py-3 text-center align-middle whitespace-nowrap">薪资</th>
                     <th className={`${hasExtraCols ? "min-w-[128px] max-w-[220px]" : "w-[144px] 2xl:w-[196px]"} px-2.5 py-3 text-center align-middle whitespace-nowrap`}>公司 & 背景</th>
                     <th className="w-[78px] min-w-[78px] px-1.5 py-3 text-center align-middle whitespace-nowrap">地点 / 商圈</th>
                     <th className="w-[116px] min-w-[116px] px-2 py-3 text-center align-middle whitespace-nowrap">新鲜度 / HR</th>
@@ -2571,6 +2791,21 @@ const AnalysisContent = memo(function AnalysisContent({
                                   </span>
                                 )
                               })()}
+                              {it.sourceType === "PLATFORM_EXPECT_FEED" && (
+                                <Tooltip content={it.sourceExpectLabel ? `平台自选期望推荐流：${it.sourceExpectLabel}` : "来自平台自选期望推荐流"}>
+                                  <span className="inline-flex items-center rounded-md bg-[#00BEBD]/14 px-1.5 py-0.5 text-[10.5px] font-medium text-[#008483] dark:text-[#2dd4bf] whitespace-nowrap">
+                                    平台推荐
+                                  </span>
+                                </Tooltip>
+                              )}
+                              {(it.platformFavorite || it.sourceType === "PLATFORM_FAVORITE") && (
+                                <Tooltip content="位于平台「收藏 / 感兴趣」列表中">
+                                  <span className="inline-flex items-center gap-0.5 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-800 dark:text-amber-300 whitespace-nowrap">
+                                    <Star className="h-2.5 w-2.5 fill-current shrink-0" />
+                                    已收藏
+                                  </span>
+                                </Tooltip>
+                              )}
                               {pre?.vetoTriggered && (
                                 <span className="inline-flex items-center gap-0.5 rounded-md bg-rose-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-rose-700 dark:text-rose-300 whitespace-nowrap">
                                   <ShieldAlert className="h-3 w-3 shrink-0" />

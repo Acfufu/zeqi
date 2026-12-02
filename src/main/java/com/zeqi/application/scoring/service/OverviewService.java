@@ -445,7 +445,7 @@ public class OverviewService {
         if (!preferenceReady) {
             Map<String, Object> a = new LinkedHashMap<>();
             a.put("level", "warn");
-            a.put("text", "尚未配置求职偏好，完善目标城市与薪资可提升跨平台推荐准确度");
+            a.put("text", "尚未配置求职意向，完善目标城市与薪资可提升跨平台推荐准确度");
             a.put("actionLabel", "去设置");
             a.put("actionHref", "/preferences");
             alerts.add(a);

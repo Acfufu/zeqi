@@ -23,6 +23,20 @@ import java.time.LocalDateTime;
 @AllArgsConstructor
 public class CanonicalJob {
 
+    public static final String SOURCE_KEYWORD_SEARCH = "KEYWORD_SEARCH";
+    public static final String SOURCE_PLATFORM_EXPECT_FEED = "PLATFORM_EXPECT_FEED";
+    public static final String SOURCE_PLATFORM_FAVORITE = "PLATFORM_FAVORITE";
+
+    public static String normalizeSourceType(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return SOURCE_KEYWORD_SEARCH;
+        }
+        String upper = raw.trim().toUpperCase(java.util.Locale.ROOT);
+        if (SOURCE_PLATFORM_EXPECT_FEED.equals(upper)) return SOURCE_PLATFORM_EXPECT_FEED;
+        if (SOURCE_PLATFORM_FAVORITE.equals(upper)) return SOURCE_PLATFORM_FAVORITE;
+        return SOURCE_KEYWORD_SEARCH;
+    }
+
     private String platform;
     private Long id;
     private String jobKey;
@@ -65,6 +79,10 @@ public class CanonicalJob {
     private LocalDateTime closedAt;
     private String searchKeywords;
     private String trackIdsJson;
+    private String sourceType;
+    private String sourceExpectId;
+    private String sourceExpectLabel;
+    private Integer isPlatformFavorite;
 
     // 地理信息
     private Double longitude;
@@ -123,6 +141,10 @@ public class CanonicalJob {
                 .isBaseline(e.getIsBaseline())
                 .searchKeywords(e.getSearchKeywords())
                 .trackIdsJson(e.getTrackIdsJson())
+                .sourceType(normalizeSourceType(e.getSourceType()))
+                .sourceExpectId(e.getSourceExpectId())
+                .sourceExpectLabel(e.getSourceExpectLabel())
+                .isPlatformFavorite(Integer.valueOf(1).equals(e.getIsPlatformFavorite()) ? 1 : 0)
                 .createdAt(e.getCreatedAt())
                 .updatedAt(e.getUpdatedAt())
                 .build();
@@ -178,6 +200,10 @@ public class CanonicalJob {
         v.setIsBaseline(this.isBaseline);
         v.setSearchKeywords(this.searchKeywords);
         v.setTrackIdsJson(this.trackIdsJson);
+        v.setSourceType(normalizeSourceType(this.sourceType));
+        v.setSourceExpectId(this.sourceExpectId);
+        v.setSourceExpectLabel(this.sourceExpectLabel);
+        v.setIsPlatformFavorite(Integer.valueOf(1).equals(this.isPlatformFavorite) ? 1 : 0);
         v.setCreatedAt(this.createdAt);
         v.setUpdatedAt(this.updatedAt);
         return v;

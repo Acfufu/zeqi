@@ -377,7 +377,7 @@ export default function Sidebar({
     >
       {/* 1. 极简品牌头 + 一键折叠 */}
       <div
-        className={`flex items-center border-b border-slate-200/75 dark:border-white/10 ${
+        className={`shrink-0 flex items-center border-b border-slate-200/75 dark:border-white/10 ${
           collapsed ? 'flex-col gap-2 px-2 py-3.5' : 'justify-between gap-2 px-4 py-4'
         }`}
       >
@@ -431,9 +431,28 @@ export default function Sidebar({
         )}
       </div>
 
-      {/* 2. 主导航区（高频在上：决策工作台 → 招聘平台 → 个人与设置；宋瓷天青下在底部留白展示去底水墨仙鹤） */}
-      <nav className={`flex-1 overflow-y-auto py-3 ${collapsed ? 'px-2' : 'px-3'}`}>
-        <div className="flex min-h-full flex-col space-y-3.5">
+      {/* 2. 中部主导航区：底层铺展宋瓷天青「瑞鹤祥云」水墨底背景，前景为导航层（重叠处以磨砂宣纸渐隐柔和过渡） */}
+      <div className="relative flex-1 min-h-0 overflow-hidden">
+        {!collapsed && (
+          <div
+            aria-hidden="true"
+            className="celadon-only-flex sidebar-crane-bg pointer-events-none select-none absolute inset-x-0 bottom-0 z-0 items-end justify-center overflow-hidden"
+          >
+            <img
+              src="/celadon-crane.png"
+              alt=""
+              draggable={false}
+              className="w-[228px] max-w-none object-contain object-bottom pb-1 opacity-[0.9]"
+            />
+          </div>
+        )}
+
+        <nav className="relative z-10 h-full overflow-y-auto">
+          <div className={`relative ${collapsed ? 'px-2 py-2.5' : 'px-3 pt-2.5 pb-6'}`}>
+            {!collapsed && (
+              <div aria-hidden="true" className="celadon-only sidebar-nav-backdrop" />
+            )}
+            <div className="relative z-10 space-y-3">
         {/* 总览主页、市场行情（查）与面试 Offer 决策（研） */}
         <div className="space-y-0.5">
           <Tooltip content={collapsed ? '总览主页' : undefined} side="right" asBlock>
@@ -651,26 +670,14 @@ export default function Sidebar({
           })}
         </div>
 
-        {/* 宋瓷天青专属：侧边栏下部留白区 · 透明去底水墨「瑞鹤祥云」（折叠/非宋瓷主题/有AI进度条时自动让位） */}
-        {!collapsed && aiQueue.activeTotal === 0 && (
-          <div
-            aria-hidden="true"
-            className="celadon-only-flex pointer-events-none select-none !mt-auto pt-4 -mx-2 items-end justify-center overflow-hidden"
-          >
-            <img
-              src="/celadon-crane.png"
-              alt=""
-              draggable={false}
-              className="w-full max-w-[224px] max-h-[296px] object-contain object-bottom opacity-[0.92]"
-            />
+            </div>
           </div>
-        )}
-        </div>
-      </nav>
+        </nav>
+      </div>
 
       {/* 3. Phase 3 AI 分析队列实时进度微胶囊（仅后台有运行/排队任务时出现） */}
       {aiQueue.activeTotal > 0 && (
-        <div className={collapsed ? 'px-2 pb-2' : 'px-3 pb-2.5'}>
+        <div className={collapsed ? 'shrink-0 px-2 pb-2' : 'shrink-0 px-3 pb-2.5'}>
           <Tooltip
             side="right"
             asBlock
@@ -704,10 +711,10 @@ export default function Sidebar({
 
       {/* 4. 底部紧凑状态、版本日志入口与主题工具栏 */}
       <div
-        className={`border-t border-slate-200/75 dark:border-white/10 ${
+        className={`shrink-0 border-t border-slate-200/75 dark:border-white/10 ${
           collapsed
             ? 'flex flex-col items-center gap-2 py-3 px-2'
-            : 'flex items-center justify-between gap-2 px-3.5 py-2.5'
+            : 'flex items-center justify-between gap-1.5 px-3 py-2.5'
         }`}
       >
         {(() => {

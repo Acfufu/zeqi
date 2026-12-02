@@ -9,6 +9,7 @@ import { Card } from '@/components/ui/card'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Input } from '@/components/ui/input'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
+import { FloatingTabBar, FloatingTopBar, floatingTabButtonClass } from '@/app/components/FloatingTopBar'
 import { API_BASE } from '@/lib/api'
 import { isImeSafeEnter } from '@/lib/utils'
 import { enqueueAnalysisGroups } from '@/lib/analysis-tasks'
@@ -1130,109 +1131,81 @@ function OffersWorkbenchInner() {
   }, [mainTab, coolingComm])
 
   return (
-    <div className="space-y-4 min-w-0">
-      {/* 顶部统一天青控栏（与四平台工作台对齐：左标题 · 中置主视图切换 · 右侧主操作） */}
-      <div className="celadon-corners relative flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#d7e0ec] dark:border-white/[0.11] bg-white dark:bg-[#171d29] px-4 lg:px-5 py-3 shadow-[0_1px_2px_rgba(15,23,42,0.06),0_4px_12px_rgba(15,23,42,0.03)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)]">
-        <div
-          className="celadon-only pointer-events-none select-none absolute inset-0 overflow-hidden rounded-2xl"
-          aria-hidden="true"
-        >
-          <img
-            src="/celadon-bamboo.png"
-            alt=""
-            className="hidden md:block absolute right-0 -top-1 h-[96px] w-auto object-contain object-right opacity-40 [mask-image:linear-gradient(to_right,transparent_0%,black_35%,black_100%)]"
-          />
-        </div>
-
-        {/* 左：品牌图标 + 标题与轻副标题 */}
-        <div className="relative z-10 flex items-center gap-3 min-w-0 max-w-full">
-          <div className="p-2.5 rounded-xl bg-primary/10 dark:bg-primary/20 text-primary shrink-0">
-            <Scale className="h-5 w-5" />
-          </div>
-          <div className="min-w-0">
-            <h1 className="text-lg sm:text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100 leading-tight whitespace-nowrap">
-              面试与 Offer
-            </h1>
-            <p className="text-[11.5px] text-muted-foreground mt-0.5 truncate">
-              平台只读进展 · 投后跟进 · 谈薪对比
-            </p>
-          </div>
-        </div>
-
-        {/* 中：与四平台页统一的醒目三态分段切换（平台动态默认首屏） */}
-        <div
-          role="tablist"
-          aria-label="面试与 Offer 主视图切换"
-          className="relative z-10 inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl bg-[#eef2f7] dark:bg-[#0d111a] p-1 border border-[#dfe6f0] dark:border-white/[0.08]"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mainTab === 'comm'}
-            onClick={() => setMainTab('comm')}
-            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 xl:px-3.5 py-1.5 text-[13px] xl:text-sm font-medium transition-all ${
-              mainTab === 'comm'
-                ? 'bg-white dark:bg-[#21293a] text-[#008483] dark:text-[#2dd4bf] font-semibold shadow-sm'
-                : 'text-slate-600 dark:text-slate-400 hover:text-foreground'
-            }`}
-          >
-            <Inbox className="h-4 w-4 shrink-0" />
-            <span>平台动态</span>
-            {totalUnreadCommCount > 0 ? (
-              <span className="rounded-full bg-rose-500 px-1.5 py-0.2 text-[10.5px] font-bold text-white tabular-nums">
-                {totalUnreadCommCount}
-              </span>
-            ) : pendingCommCount > 0 ? (
-              <span className="rounded-full bg-amber-500/18 text-amber-800 dark:text-amber-300 px-1.5 py-0.2 text-[10.5px] font-bold tabular-nums">
-                {pendingCommCount}
-              </span>
-            ) : null}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mainTab === 'follow'}
-            onClick={() => setMainTab('follow')}
-            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 xl:px-3.5 py-1.5 text-[13px] xl:text-sm font-medium transition-all ${
-              mainTab === 'follow'
-                ? 'bg-white dark:bg-[#21293a] text-[#008483] dark:text-[#2dd4bf] font-semibold shadow-sm'
-                : 'text-slate-600 dark:text-slate-400 hover:text-foreground'
-            }`}
-          >
-            <MessageSquarePlus className="h-4 w-4 shrink-0" />
-            <span>跟进与情报</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mainTab === 'compare'}
-            onClick={() => setMainTab('compare')}
-            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 xl:px-3.5 py-1.5 text-[13px] xl:text-sm font-medium transition-all ${
-              mainTab === 'compare'
-                ? 'bg-white dark:bg-[#21293a] text-[#008483] dark:text-[#2dd4bf] font-semibold shadow-sm'
-                : 'text-slate-600 dark:text-slate-400 hover:text-foreground'
-            }`}
-          >
-            <Scale className="h-4 w-4 shrink-0" />
-            <span>多 Offer 对比</span>
-            {compareRefs.length > 0 && (
-              <span className="rounded-full bg-primary/15 text-primary px-1.5 py-0.2 text-[10.5px] font-bold tabular-nums">
-                {compareRefs.length}
-              </span>
-            )}
-          </button>
-        </div>
-
-        {/* 右：单一上下文主操作按钮 */}
-        <div className="relative z-10 flex flex-wrap items-center gap-2 max-w-full">
-          {mainTab === 'comm' ? (
+    <div className="space-y-3.5 min-w-0">
+      {/* 无框通透顶栏：左标题 · 中置悬浮白底胶囊 3-Tab · 右侧胶囊主操作 */}
+      <FloatingTopBar
+        left={
+          <>
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-primary/12 dark:bg-primary/20 text-primary shadow-xs shrink-0">
+              <Scale className="h-5 w-5" />
+            </div>
+            <div className="min-w-0">
+              <h1 className="text-[17px] font-bold tracking-tight text-slate-900 dark:text-slate-100 leading-tight whitespace-nowrap">
+                面试与 Offer
+              </h1>
+              <p className="text-[11px] text-muted-foreground mt-0.5 truncate">
+                平台只读进展 · 投后跟进 · 谈薪对比
+              </p>
+            </div>
+          </>
+        }
+        center={
+          <FloatingTabBar ariaLabel="面试与 Offer 主视图切换">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mainTab === 'comm'}
+              onClick={() => setMainTab('comm')}
+              className={floatingTabButtonClass(mainTab === 'comm', 'teal')}
+            >
+              <Inbox className="h-4 w-4 shrink-0" />
+              <span>平台动态</span>
+              {totalUnreadCommCount > 0 ? (
+                <span className="rounded-full bg-rose-500 px-1.5 py-0.2 text-[10.5px] font-bold text-white tabular-nums">
+                  {totalUnreadCommCount}
+                </span>
+              ) : pendingCommCount > 0 ? (
+                <span className="rounded-full bg-amber-500/18 text-amber-800 dark:text-amber-300 px-1.5 py-0.2 text-[10.5px] font-bold tabular-nums">
+                  {pendingCommCount}
+                </span>
+              ) : null}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mainTab === 'follow'}
+              onClick={() => setMainTab('follow')}
+              className={floatingTabButtonClass(mainTab === 'follow', 'teal')}
+            >
+              <MessageSquarePlus className="h-4 w-4 shrink-0" />
+              <span>跟进与情报</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mainTab === 'compare'}
+              onClick={() => setMainTab('compare')}
+              className={floatingTabButtonClass(mainTab === 'compare', 'teal')}
+            >
+              <Scale className="h-4 w-4 shrink-0" />
+              <span>多 Offer 对比</span>
+              {compareRefs.length > 0 && (
+                <span className="rounded-full bg-primary/15 text-primary px-1.5 py-0.2 text-[10.5px] font-bold tabular-nums">
+                  {compareRefs.length}
+                </span>
+              )}
+            </button>
+          </FloatingTabBar>
+        }
+        right={
+          mainTab === 'comm' ? (
             <Button
               type="button"
               size="sm"
               disabled={syncingComm}
               onClick={() => void handleSyncPlatformComm()}
               title="只读拉取已登录平台的沟通与投递进展（绝不发消息、不消手机未读红点，单平台 3 分钟冷却）"
-              className="h-9 rounded-xl px-3.5 text-xs whitespace-nowrap bg-primary hover:bg-primary/90 text-primary-foreground shadow-sm"
+              className="h-9 rounded-full px-4 text-xs whitespace-nowrap bg-primary hover:bg-primary/90 text-primary-foreground shadow-sm"
             >
               {syncingComm && syncingTarget === 'ALL' ? (
                 <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
@@ -1246,14 +1219,14 @@ function OffersWorkbenchInner() {
               type="button"
               size="sm"
               onClick={() => openPicker(mainTab === 'compare' ? 'compare' : 'follow')}
-              className="h-9 rounded-xl px-3.5 text-xs whitespace-nowrap bg-primary hover:bg-primary/90 text-primary-foreground shadow-sm"
+              className="h-9 rounded-full px-4 text-xs whitespace-nowrap bg-primary hover:bg-primary/90 text-primary-foreground shadow-sm"
             >
               <Plus className="mr-1 h-3.5 w-3.5" />
               {mainTab === 'compare' ? '选择对比岗位' : '添加跟进'}
             </Button>
-          )}
-        </div>
-      </div>
+          )
+        }
+      />
 
       {notice && (
         <div

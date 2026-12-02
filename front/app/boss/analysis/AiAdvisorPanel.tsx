@@ -2050,7 +2050,7 @@ export default function AiAdvisorPanel({
                             ? report.latestCompanyCacheVersion != null
                               ? `该公司联网背调已更新至 v${report.latestCompanyCacheVersion}（当前报告基于 v${report.companyCacheVersion ?? 0}），建议按需重评`
                               : "当前报告使用旧版公司背调口径，可点击右侧「立即重评」同步最新研判与面试攻略能力"
-                            : "求职偏好、简历或公司人工备注已更新，当前报告可点击右侧「立即重评」同步最新研判"}
+                            : "求职意向、简历或公司人工备注已更新，当前报告可点击右侧「立即重评」同步最新研判"}
                         </span>
                         <button
                           type="button"

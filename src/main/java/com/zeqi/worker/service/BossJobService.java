@@ -85,6 +85,9 @@ public class BossJobService implements JobPlatformService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.zeqi.worker.scheduler.PlatformMonitorCoordinator monitorCoordinator;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ObjectProvider<com.zeqi.application.scoring.service.PlatformExpectationService> expectationServiceProvider;
+
 
     private final PlatformTaskState taskState = new PlatformTaskState();
     // 本次任务的开始时间（毫秒），用于判断任务是不是卡死了
@@ -276,6 +279,7 @@ public class BossJobService implements JobPlatformService {
             Map<Long, List<Long>> trackNewJobs = new java.util.LinkedHashMap<>();
             List<com.zeqi.application.scoring.entity.JobTrackEntity> executedTracks = new ArrayList<>();
 
+            var expectSvc = expectationServiceProvider != null ? expectationServiceProvider.getIfAvailable() : null;
             if (executionTracks.isEmpty()) {
                 Boss.ProgressCallback bossCallback = (message, current, total) -> {
                     if (current != null && total != null) {
@@ -294,6 +298,9 @@ public class BossJobService implements JobPlatformService {
                 boss.setDetailCooldownHours(configuredCooldownHours);
                 boss.setJobChangeLogService(jobChangeLogServiceProvider != null ? jobChangeLogServiceProvider.getIfAvailable() : null);
                 boss.setHighGradeJobKeys(loadRescanBossJobKeys(rescanGrades, null));
+                if (expectSvc != null && Boolean.TRUE.equals(baseConfig.getEnableExpectFeed())) {
+                    boss.setActiveExpectations(expectSvc.listActiveBindingsForExecution(PLATFORM, null));
+                }
                 boss.setProgressCallback(bossCallback);
                 boss.setShouldStopCallback(this::shouldStop);
                 boss.prepare();
@@ -354,6 +361,9 @@ public class BossJobService implements JobPlatformService {
                     boss.setDetailCooldownHours(configuredCooldownHours);
                     boss.setJobChangeLogService(jobChangeLogServiceProvider != null ? jobChangeLogServiceProvider.getIfAvailable() : null);
                     boss.setHighGradeJobKeys(loadRescanBossJobKeys(rescanGrades, track.getId()));
+                    if (expectSvc != null && Boolean.TRUE.equals(runtimeConfig.getEnableExpectFeed())) {
+                        boss.setActiveExpectations(expectSvc.listActiveBindingsForExecution(PLATFORM, track.getId()));
+                    }
                     boss.setProgressCallback(bossCallback);
                     boss.setShouldStopCallback(this::shouldStop);
                     boss.prepare();

@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
-import PageHeader from '@/app/components/PageHeader'
+import { FloatingTopBar, FLOATING_SECONDARY_BTN_CLASS } from '@/app/components/FloatingTopBar'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import TrackFilterBar from '@/app/components/TrackFilterBar'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
@@ -20,7 +20,8 @@ import BossJobDetailDrawer, {
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Tooltip } from '@/components/ui/tooltip'
+import { Select } from '@/components/ui/select'
+import { InfoTip, Tooltip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
 import { isImeSafeEnter } from '@/lib/utils'
 import { enqueueAnalysisGroups } from '@/lib/analysis-tasks'
@@ -199,6 +200,9 @@ export default function CrossPlatformMarketPage() {
 
   const advancedFilterCount =
     draftFilters.statuses.length +
+    (draftFilters.location.trim() ? 1 : 0) +
+    (draftFilters.industry.trim() ? 1 : 0) +
+    (draftFilters.sourceKeyword.trim() ? 1 : 0) +
     (draftFilters.filterHeadhunter ? 1 : 0) +
     (includeInactive ? 1 : 0) +
     (includeFiltered ? 1 : 0) +
@@ -209,7 +213,13 @@ export default function CrossPlatformMarketPage() {
 
   const hasAnyFilter =
     !allPlatformsSelected ||
-    Boolean(draftFilters.keyword.trim() || draftFilters.location.trim() || draftFilters.industry.trim() || draftFilters.sourceKeyword.trim()) ||
+    Boolean(
+      draftFilters.keyword.trim() ||
+      draftFilters.location.trim() ||
+      draftFilters.industry.trim() ||
+      draftFilters.sourceKeyword.trim() ||
+      (draftFilters.sourceFilter && draftFilters.sourceFilter !== 'ALL')
+    ) ||
     advancedFilterCount > 0 ||
     windowDays !== 0
 
@@ -359,22 +369,30 @@ export default function CrossPlatformMarketPage() {
   }
 
   return (
-    <div className="space-y-4">
-      <PageHeader
-        compact
-        celadonArt="bamboo"
-        icon={<TrendingUp className="h-6 w-6" />}
-        iconClass="text-teal-600 dark:text-teal-400"
-        accentBgClass="bg-teal-500/12 dark:bg-teal-500/20"
-        title="市场行情大盘"
-        badge={
-          <span className="inline-flex items-center rounded-full border border-teal-500/30 bg-teal-500/10 px-2 py-0.5 text-[11px] font-medium text-teal-700 dark:text-teal-300">
-            查 · 跨 4 平台聚合
-          </span>
+    <div className="space-y-3.5">
+      {/* 无框通透顶栏：左 市场行情 + 跨 4 平台轻徽章 | 右 AI 解读 + 求职意向胶囊 */}
+      <FloatingTopBar
+        left={
+          <>
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-primary/12 dark:bg-primary/20 text-primary shadow-xs shrink-0">
+              <TrendingUp className="h-5 w-5" />
+            </div>
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <h1 className="text-[17px] font-bold tracking-tight text-slate-900 dark:text-slate-100 leading-tight whitespace-nowrap">
+                市场行情
+              </h1>
+              <span className="inline-flex items-center rounded-full border border-teal-500/30 bg-white/85 dark:bg-teal-500/15 px-2.5 py-0.5 text-[11px] font-medium text-teal-700 dark:text-teal-300 shadow-[0_1px_2px_rgba(20,184,166,0.08)]">
+                查 · 跨 4 平台聚合
+              </span>
+              <InfoTip
+                maxWidth={340}
+                content="跨 Boss直聘 / 猎聘 / 51job / 智联自动去重聚合真实挂牌薪资分位、全行业技能需求与商圈聚集，辅助定方向与谈薪议价。"
+              />
+            </div>
+          </>
         }
-        subtitle="跨 Boss直聘 / 猎聘 / 51job / 智联去重聚合真实薪资分位、全行业技能需求与商圈聚集，辅助定方向与谈薪议价"
-        actions={
-          <div className="flex flex-wrap items-center gap-2">
+        right={
+          <>
             <Tooltip
               content={
                 insightsMeta.aiSummaryAvailable
@@ -390,8 +408,8 @@ export default function CrossPlatformMarketPage() {
                 onClick={() => setAiSummaryTriggerSeq((n) => n + 1)}
                 className={
                   insightsMeta.aiSummaryOpen
-                    ? 'h-8 text-xs border border-teal-500/40 bg-teal-500/12 text-teal-800 dark:text-teal-200 hover:bg-teal-500/20'
-                    : 'h-8 text-xs bg-teal-600 hover:bg-teal-700 text-white'
+                    ? 'h-9 rounded-full px-3.5 text-xs border border-teal-500/40 bg-teal-500/12 text-teal-800 dark:text-teal-200 hover:bg-teal-500/20'
+                    : 'h-9 rounded-full px-4 text-xs bg-primary hover:bg-primary/90 text-primary-foreground shadow-sm'
                 }
               >
                 {insightsMeta.aiSummaryLoading ? (
@@ -407,26 +425,26 @@ export default function CrossPlatformMarketPage() {
               </Button>
             </Tooltip>
             <Link href={selectedTrackId != null ? `/preferences?trackId=${selectedTrackId}` : '/preferences'}>
-              <Button type="button" size="sm" variant="outline" className="h-8 text-xs">
+              <Button type="button" size="sm" variant="outline" className={`h-9 px-3.5 text-xs ${FLOATING_SECONDARY_BTN_CLASS}`}>
                 <SlidersHorizontal className="mr-1.5 h-3.5 w-3.5" />
-                求职岗位与期望
+                求职意向
               </Button>
             </Link>
-          </div>
+          </>
         }
       />
 
-      {/* 多方向求职岗位筛选胶囊 */}
-      <TrackFilterBar
-        tracks={tracks}
-        selectedTrackId={selectedTrackId}
-        onSelect={selectTrack}
-      />
+      {/* 一体化跨平台控台卡：方向切换（多方向时嵌入顶层） + 平台范围条 + 极简搜索/时间/口径/筛选工具栏 */}
+      <div className="min-w-0 rounded-2xl border border-[#d7e0ec] dark:border-white/[0.11] bg-white dark:bg-[#171d29] shadow-[0_1px_2px_rgba(15,23,42,0.06),0_4px_12px_rgba(15,23,42,0.03)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)] overflow-hidden">
+        <TrackFilterBar
+          embedded
+          tracks={tracks}
+          selectedTrackId={selectedTrackId}
+          onSelect={selectTrack}
+        />
 
-      {/* 跨平台聚合范围（融合各平台样本数与中位薪资） + 统一筛选条 */}
-      <div className="min-w-0 rounded-2xl border border-[#d7e0ec] dark:border-white/[0.11] bg-white dark:bg-[#171d29] px-3.5 py-3 shadow-[0_1px_2px_rgba(15,23,42,0.06),0_4px_12px_rgba(15,23,42,0.03)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)] space-y-2.5">
         {/* 平台范围与样本构成一体化芯片条 */}
-        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200/75 dark:border-white/10">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 border-b border-slate-100 dark:border-white/[0.07]">
           <div className="flex flex-wrap items-center gap-1.5 text-xs min-w-0">
             <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-muted-foreground mr-0.5 shrink-0">
               <Layers className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
@@ -435,9 +453,9 @@ export default function CrossPlatformMarketPage() {
             <button
               type="button"
               onClick={() => setSelectedPlatforms(ALL_PLATFORMS)}
-              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium border transition-colors ${
+              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium border transition-colors cursor-pointer ${
                 allPlatformsSelected
-                  ? 'border-teal-600 bg-teal-600 text-white shadow-sm'
+                  ? 'border-teal-600 bg-teal-600 text-white shadow-xs'
                   : 'border-slate-200 dark:border-white/15 bg-slate-50/80 dark:bg-white/5 text-muted-foreground hover:text-foreground'
               }`}
             >
@@ -471,7 +489,7 @@ export default function CrossPlatformMarketPage() {
                   <button
                     type="button"
                     onClick={() => togglePlatform(pf)}
-                    className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs border transition-colors tabular-nums ${
+                    className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs border transition-colors tabular-nums cursor-pointer ${
                       active && hasJobs
                         ? `${desc.badgeClassName} font-semibold`
                         : active
@@ -504,305 +522,533 @@ export default function CrossPlatformMarketPage() {
           </div>
         </div>
 
-        {/* 主搜索与时间窗 */}
-        <div
-          className="flex flex-wrap items-center gap-1.5"
-          onKeyDown={(e) => {
-            if (e.target instanceof HTMLInputElement && isImeSafeEnter(e)) applyFilters()
-          }}
-        >
-          <div className="relative flex-1 min-w-[140px]">
-            <BiSearch className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground text-base" />
-            <Input
-              value={draftFilters.keyword}
-              onChange={(e) => updateDraft({ keyword: e.target.value })}
-              placeholder="搜岗位 / 技能 / 公司 / 行业（回车）"
-              className="h-9 pl-8 pr-7 text-sm bg-white/90 dark:bg-blacksection/60"
-            />
-            {draftFilters.keyword && (
-              <button
-                type="button"
-                aria-label="清空关键词"
-                onClick={() => {
-                  const next = { ...draftFilters, keyword: '' }
-                  setDraftFilters(next)
-                  applyFilters(next)
-                }}
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-              >
-                <BiX className="text-base" />
-              </button>
-            )}
-          </div>
-
-          <div className="relative w-32 2xl:w-40 shrink-0">
-            <BiMap className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground text-sm" />
-            <Input
-              value={draftFilters.location}
-              onChange={(e) => updateDraft({ location: e.target.value })}
-              placeholder="城市/商圈"
-              className="h-9 pl-7 text-sm bg-white/90 dark:bg-blacksection/60"
-            />
-          </div>
-
-          <div className="inline-flex h-9 items-center rounded-lg border border-slate-200 dark:border-white/15 bg-slate-50/90 dark:bg-blacksection/60 p-0.5 shrink-0">
-            {([
-              { value: 0, label: '全部' },
-              { value: 7, label: '7天' },
-              { value: 30, label: '30天' },
-              { value: 90, label: '90天' },
-            ] as const).map((opt) => (
-              <button
-                key={opt.value}
-                type="button"
-                onClick={() => setWindowDays(opt.value)}
-                className={`h-7 rounded-md px-2 text-xs font-medium transition-colors ${
-                  windowDays === opt.value
-                    ? 'bg-blue-600 text-white shadow-sm'
-                    : 'text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-
-          <Input
-            value={draftFilters.industry}
-            aria-label="行业"
-            placeholder="行业（精确匹配）"
-            onChange={(e) => updateDraft({ industry: e.target.value })}
-            className="h-9 w-28 2xl:w-36 shrink-0 text-xs"
-          />
-
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            onClick={() => setShowAdvancedFilters((v) => !v)}
-            className={`h-9 px-2.5 text-xs shrink-0 ${
-              showAdvancedFilters || advancedFilterCount > 0
-                ? 'border-blue-500/60 bg-blue-500/10 text-blue-700 dark:text-blue-300'
-                : ''
-            }`}
+        {/* 底层极简搜索 / 时间窗 / 来源口径 / 筛选抽屉 */}
+        <div className="px-3.5 py-2 space-y-2">
+          <div
+            className="flex flex-wrap items-center gap-1.5"
+            onKeyDown={(e) => {
+              if (e.target instanceof HTMLInputElement && isImeSafeEnter(e)) applyFilters()
+            }}
           >
-            <BiFilterAlt className="mr-1 text-sm" />
-            高级筛选
-            {advancedFilterCount > 0 && (
-              <span className="ml-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-blue-600 px-1 text-[10px] font-semibold text-white">
-                {advancedFilterCount}
-              </span>
-            )}
-            <BiChevronDown className={`ml-0.5 text-sm transition-transform ${showAdvancedFilters ? 'rotate-180' : ''}`} />
-          </Button>
+            <div className="relative flex-1 min-w-[160px]">
+              <button
+                type="button"
+                onClick={() => applyFilters()}
+                aria-label="执行搜索"
+                title="点击搜索（或按回车）"
+                className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+              >
+                <BiSearch className="text-[15px]" />
+              </button>
+              <Input
+                value={draftFilters.keyword}
+                onChange={(e) => updateDraft({ keyword: e.target.value })}
+                placeholder="搜岗位 / 技能 / 公司 / 行业（回车）"
+                className={`h-8 pl-8 text-xs bg-white/90 dark:bg-blacksection/60 ${draftFilters.keyword.trim() ? 'pr-16' : 'pr-7'}`}
+              />
+              {draftFilters.keyword.trim() && (
+                <button
+                  type="button"
+                  onClick={() => applyFilters()}
+                  className="absolute right-7 top-1/2 -translate-y-1/2 rounded-md bg-[#008483] hover:bg-[#00706f] text-white px-1.5 py-0.5 text-[10.5px] font-medium transition-colors cursor-pointer"
+                >
+                  搜索
+                </button>
+              )}
+              {draftFilters.keyword && (
+                <button
+                  type="button"
+                  aria-label="清空关键词"
+                  onClick={() => {
+                    const next = { ...draftFilters, keyword: '' }
+                    setDraftFilters(next)
+                    applyFilters(next)
+                  }}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer"
+                >
+                  <BiX className="text-base" />
+                </button>
+              )}
+            </div>
 
-          <Button type="button" size="sm" onClick={() => applyFilters()} className="h-9 px-3 text-xs shrink-0">
-            筛选
-          </Button>
+            <div className="inline-flex h-8 items-center rounded-lg border border-slate-200 dark:border-white/15 bg-slate-50/90 dark:bg-blacksection/60 p-0.5 shrink-0">
+              {([
+                { value: 0, label: '全部' },
+                { value: 7, label: '7天' },
+                { value: 30, label: '30天' },
+                { value: 90, label: '90天' },
+              ] as const).map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setWindowDays(opt.value)}
+                  className={`h-[26px] rounded-md px-2 text-xs font-medium transition-colors cursor-pointer ${
+                    windowDays === opt.value
+                      ? 'bg-blue-600 text-white shadow-sm'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
 
-          {hasAnyFilter && (
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              onClick={resetAllFilters}
-              className="h-9 px-2.5 text-xs text-muted-foreground hover:text-foreground shrink-0"
-            >
-              重置
-            </Button>
-          )}
+            {(() => {
+              const kwCount = insightsMeta.keywordSearchSampleCount ?? 0
+              const expectCount = insightsMeta.expectFeedSampleCount ?? 0
+              const favCount = insightsMeta.favoriteSampleCount ?? 0
+              const currentSource = !draftFilters.sourceFilter || draftFilters.sourceFilter === 'ALL' ? '' : draftFilters.sourceFilter
+              const shouldShowSourceSelect = expectCount > 0 || favCount > 0 || Boolean(currentSource)
+              if (!shouldShowSourceSelect) return null
+              const ratioHint = !currentSource && (insightsMeta.personalizedRatioPct ?? 0) > 0
+                ? `切换样本来源口径（当前含 ${insightsMeta.personalizedRatioPct}% 平台推荐/收藏；切「仅市场搜索」可获纯客观全市场薪资分位）`
+                : '按采集来源切换口径（全部 / 市场搜索 / 平台推荐 / 我的收藏）'
+              return (
+                <div className="shrink-0">
+                  <Select
+                    aria-label="样本来源口径"
+                    title={ratioHint}
+                    value={currentSource}
+                    onChange={(e) => {
+                      const next = { ...draftFilters, sourceFilter: e.target.value }
+                      setDraftFilters(next)
+                      applyFilters(next)
+                    }}
+                    className={`h-8 rounded-lg px-2.5 pr-7 text-xs bg-[length:14px_14px] bg-[position:right_7px_center] whitespace-nowrap ${
+                      currentSource
+                        ? 'border-[#00BEBD]/60 bg-[#00BEBD]/10 text-[#007a79] dark:text-[#2dd4bf] font-medium'
+                        : 'border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection/60 text-foreground/85 hover:border-slate-300'
+                    }`}
+                  >
+                    <option value="">来源：全部</option>
+                    <option value="KEYWORD_SEARCH">
+                      仅市场搜索（客观）{kwCount > 0 ? ` (${kwCount})` : ''}
+                    </option>
+                    <option value="PLATFORM_EXPECT_FEED">
+                      仅平台推荐{expectCount > 0 ? ` (${expectCount})` : ''}
+                    </option>
+                    {(favCount > 0 || currentSource === 'PLATFORM_FAVORITE') && (
+                      <option value="PLATFORM_FAVORITE">
+                        仅我的收藏{favCount > 0 ? ` (${favCount})` : ''}
+                      </option>
+                    )}
+                  </Select>
+                </div>
+              )
+            })()}
 
-          <Tooltip content="重新加载最新聚合行情数据">
             <Button
               type="button"
               size="sm"
               variant="outline"
-              onClick={() => setRefreshSignal((n) => n + 1)}
-              aria-label="刷新数据"
-              className="h-9 w-9 p-0 shrink-0"
-            >
-              <BiRefresh className="text-base" />
-            </Button>
-          </Tooltip>
-        </div>
-
-        {/* 抓取来源搜索词快捷分流 */}
-        {(sourceKeywordCounts.length > 0 || Boolean(draftFilters.sourceKeyword)) && (
-          <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-xs">
-            <span className="text-[11px] font-medium text-muted-foreground mr-0.5">抓取来源词：</span>
-            <button
-              type="button"
-              onClick={() => {
-                const next = { ...draftFilters, sourceKeyword: '' }
-                setDraftFilters(next)
-                applyFilters(next)
-              }}
-              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium transition-colors border ${
-                !draftFilters.sourceKeyword
-                  ? 'border-teal-600 bg-teal-500/15 text-teal-800 dark:text-teal-200'
-                  : 'border-[#d7e0ec] dark:border-white/15 bg-[#f8fafc] dark:bg-white/[0.04] text-muted-foreground hover:text-foreground'
+              onClick={() => setShowAdvancedFilters((v) => !v)}
+              className={`h-8 px-2.5 text-xs shrink-0 ${
+                showAdvancedFilters || advancedFilterCount > 0
+                  ? 'border-blue-500/60 bg-blue-500/10 text-blue-700 dark:text-blue-300'
+                  : ''
               }`}
             >
-              全部词
-            </button>
-            {sourceKeywordCounts.slice(0, 16).map((item) => {
-              const active = draftFilters.sourceKeyword === item.name
-              return (
-                <button
-                  key={item.name}
-                  type="button"
-                  onClick={() => {
-                    const next = { ...draftFilters, sourceKeyword: active ? '' : item.name }
-                    setDraftFilters(next)
-                    applyFilters(next)
-                  }}
-                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium transition-colors border ${
-                    active
-                      ? 'border-teal-600 bg-teal-500/15 text-teal-800 dark:text-teal-200'
-                      : 'border-[#d7e0ec] dark:border-white/15 bg-[#f8fafc] dark:bg-white/[0.04] text-slate-700 dark:text-slate-300 hover:border-teal-500/50'
+              <BiFilterAlt className="mr-1 text-sm" />
+              筛选
+              {advancedFilterCount > 0 && (
+                <span className="ml-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-blue-600 px-1 text-[10px] font-semibold text-white">
+                  {advancedFilterCount}
+                </span>
+              )}
+              <BiChevronDown className={`ml-0.5 text-sm transition-transform ${showAdvancedFilters ? 'rotate-180' : ''}`} />
+            </Button>
+
+            {hasAnyFilter && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={resetAllFilters}
+                className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground shrink-0"
+              >
+                重置
+              </Button>
+            )}
+
+            <Tooltip content="重新加载最新聚合行情数据">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setRefreshSignal((n) => n + 1)}
+                aria-label="刷新数据"
+                className="h-8 w-8 p-0 shrink-0"
+              >
+                <BiRefresh className="text-base" />
+              </Button>
+            </Tooltip>
+          </div>
+
+          {/* 折叠态已启用的筛选摘要标签 */}
+          {!showAdvancedFilters && advancedFilterCount > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-xs">
+              <span className="text-[11px] text-muted-foreground">已启筛选：</span>
+              {draftFilters.location.trim() && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-blue-500/10 text-blue-800 dark:text-blue-300 px-2.5 py-0.5 border border-blue-500/30">
+                  城市/商圈: {draftFilters.location}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = { ...draftFilters, location: '' }
+                      setDraftFilters(next)
+                      applyFilters(next)
+                    }}
+                    className="hover:text-foreground cursor-pointer"
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
+              {draftFilters.industry.trim() && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-indigo-500/10 text-indigo-800 dark:text-indigo-300 px-2.5 py-0.5 border border-indigo-500/30">
+                  行业: {draftFilters.industry}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = { ...draftFilters, industry: '' }
+                      setDraftFilters(next)
+                      applyFilters(next)
+                    }}
+                    className="hover:text-foreground cursor-pointer"
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
+              {draftFilters.sourceKeyword.trim() && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-[#00BEBD]/12 text-[#008483] dark:text-[#2dd4bf] px-2.5 py-0.5 border border-[#00BEBD]/35">
+                  搜索词: {draftFilters.sourceKeyword}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = { ...draftFilters, sourceKeyword: '' }
+                      setDraftFilters(next)
+                      applyFilters(next)
+                    }}
+                    className="hover:text-foreground cursor-pointer"
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
+              {draftFilters.statuses.map((s) => (
+                <span
+                  key={s}
+                  className="inline-flex items-center gap-1 rounded-full bg-cyan-500/10 text-cyan-800 dark:text-cyan-300 px-2.5 py-0.5 border border-cyan-500/30"
+                >
+                  {s}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = { ...draftFilters, statuses: draftFilters.statuses.filter((x) => x !== s) }
+                      setDraftFilters(next)
+                      applyFilters(next)
+                    }}
+                    className="hover:text-foreground cursor-pointer"
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+              {draftFilters.filterHeadhunter && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-teal-500/10 text-teal-800 dark:text-teal-300 px-2.5 py-0.5 border border-teal-500/30">
+                  过滤猎头
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = { ...draftFilters, filterHeadhunter: false }
+                      setDraftFilters(next)
+                      applyFilters(next)
+                    }}
+                    className="hover:text-foreground cursor-pointer"
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
+              {includeInactive && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-slate-500/10 text-slate-700 dark:text-slate-300 px-2.5 py-0.5 border border-slate-400/40">
+                  含已关闭/忽略
+                  <button type="button" onClick={() => setIncludeInactive(false)} className="hover:text-foreground cursor-pointer">
+                    ×
+                  </button>
+                </span>
+              )}
+              {includeFiltered && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-pink-500/10 text-pink-700 dark:text-pink-300 px-2.5 py-0.5 border border-pink-400/40">
+                  含已过滤
+                  <button type="button" onClick={() => setIncludeFiltered(false)} className="hover:text-foreground cursor-pointer">
+                    ×
+                  </button>
+                </span>
+              )}
+              {draftFilters.experience.trim() && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-blue-500/10 text-blue-800 dark:text-blue-300 px-2.5 py-0.5 border border-blue-500/30">
+                  经验: {draftFilters.experience}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = { ...draftFilters, experience: '' }
+                      setDraftFilters(next)
+                      applyFilters(next)
+                    }}
+                    className="hover:text-foreground cursor-pointer"
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
+              {draftFilters.degree.trim() && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-blue-500/10 text-blue-800 dark:text-blue-300 px-2.5 py-0.5 border border-blue-500/30">
+                  学历: {draftFilters.degree}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = { ...draftFilters, degree: '' }
+                      setDraftFilters(next)
+                      applyFilters(next)
+                    }}
+                    className="hover:text-foreground cursor-pointer"
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
+              {(draftFilters.minK.trim() || draftFilters.maxK.trim()) && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 px-2.5 py-0.5 border border-emerald-500/30">
+                  薪资: {draftFilters.minK || '0'}~{draftFilters.maxK || '不限'}K
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = { ...draftFilters, minK: '', maxK: '' }
+                      setDraftFilters(next)
+                      applyFilters(next)
+                    }}
+                    className="hover:text-foreground cursor-pointer"
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* 展开态筛选面板（城市/商圈、行业、经验/学历/薪资、投递状态与辅助搜索词集中收纳） */}
+          {showAdvancedFilters && (
+            <div className="pt-2 border-t border-slate-200/80 dark:border-white/10 space-y-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-medium text-muted-foreground mr-0.5">投递状态：</span>
+                {statusOptions.map((s) => {
+                  const checked = draftFilters.statuses.includes(s)
+                  return (
+                    <label
+                      key={s}
+                      className={`inline-flex cursor-pointer items-center gap-1 text-xs rounded-full px-2.5 py-0.5 transition-all border ${
+                        checked
+                          ? 'border-cyan-500 bg-cyan-500/15 text-cyan-800 dark:border-cyan-400 dark:text-cyan-200 font-medium'
+                          : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 dark:border-white/15 dark:bg-white/5 dark:text-foreground/80'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) => {
+                          const nextStatuses = e.target.checked
+                            ? Array.from(new Set([...draftFilters.statuses, s]))
+                            : draftFilters.statuses.filter((x) => x !== s)
+                          const next = { ...draftFilters, statuses: nextStatuses }
+                          setDraftFilters(next)
+                          applyFilters(next)
+                        }}
+                        className="sr-only"
+                      />
+                      {checked ? '✓ ' : ''}
+                      {s}
+                    </label>
+                  )
+                })}
+                <span className="text-slate-300 dark:text-white/15 mx-0.5">|</span>
+                <label
+                  className={`inline-flex cursor-pointer items-center gap-1 text-xs rounded-full px-2.5 py-0.5 transition-all border ${
+                    draftFilters.filterHeadhunter
+                      ? 'border-teal-500 bg-teal-500/15 text-teal-800 dark:text-teal-200 font-medium'
+                      : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 dark:border-white/15 dark:bg-white/5 dark:text-foreground/80'
                   }`}
                 >
-                  <span>{item.name}</span>
-                  <span className="text-[10.5px] opacity-70 tabular-nums">{item.count}</span>
-                </button>
-              )
-            })}
-          </div>
-        )}
+                  <input
+                    type="checkbox"
+                    checked={draftFilters.filterHeadhunter}
+                    onChange={(e) => {
+                      const next = { ...draftFilters, filterHeadhunter: e.target.checked }
+                      setDraftFilters(next)
+                      applyFilters(next)
+                    }}
+                    className="sr-only"
+                  />
+                  {draftFilters.filterHeadhunter ? '✓ ' : ''}过滤猎头
+                </label>
+                <label
+                  className={`inline-flex cursor-pointer items-center gap-1 text-xs rounded-full px-2.5 py-0.5 transition-all border ${
+                    includeInactive
+                      ? 'border-amber-500 bg-amber-500/15 text-amber-800 dark:text-amber-200 font-medium'
+                      : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 dark:border-white/15 dark:bg-white/5 dark:text-foreground/80'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={includeInactive}
+                    onChange={(e) => setIncludeInactive(e.target.checked)}
+                    className="sr-only"
+                  />
+                  {includeInactive ? '✓ ' : ''}含已关闭/忽略
+                </label>
+                <label
+                  className={`inline-flex cursor-pointer items-center gap-1 text-xs rounded-full px-2.5 py-0.5 transition-all border ${
+                    includeFiltered
+                      ? 'border-pink-500 bg-pink-500/15 text-pink-700 dark:text-pink-300 font-medium'
+                      : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 dark:border-white/15 dark:bg-white/5 dark:text-foreground/80'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={includeFiltered}
+                    onChange={(e) => setIncludeFiltered(e.target.checked)}
+                    className="sr-only"
+                  />
+                  {includeFiltered ? '✓ ' : ''}含已过滤
+                </label>
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => applyFilters()}
+                  className="ml-auto h-7 px-3 text-xs shrink-0"
+                >
+                  应用筛选
+                </Button>
+              </div>
 
-        {/* 展开高级筛选 */}
-        {showAdvancedFilters && (
-          <div className="pt-2.5 border-t border-slate-200/80 dark:border-white/10 space-y-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] font-medium text-muted-foreground mr-0.5">投递状态：</span>
-              {statusOptions.map((s) => {
-                const checked = draftFilters.statuses.includes(s)
+              <div
+                className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2"
+                onKeyDown={(e) => {
+                  if (e.target instanceof HTMLInputElement && isImeSafeEnter(e)) applyFilters()
+                }}
+              >
+                <div className="relative flex items-center">
+                  <BiMap className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground text-xs" />
+                  <Input
+                    value={draftFilters.location}
+                    aria-label="城市或商圈"
+                    onChange={(e) => updateDraft({ location: e.target.value })}
+                    placeholder="城市/商圈"
+                    className="h-8 pl-6 text-xs"
+                  />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Label className="text-[11px] text-muted-foreground shrink-0">行业</Label>
+                  <Input
+                    value={draftFilters.industry}
+                    aria-label="行业"
+                    onChange={(e) => updateDraft({ industry: e.target.value })}
+                    placeholder="精确匹配"
+                    className="h-8 text-xs"
+                  />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Label className="text-[11px] text-muted-foreground shrink-0">经验</Label>
+                  <Input
+                    value={draftFilters.experience}
+                    onChange={(e) => updateDraft({ experience: e.target.value })}
+                    placeholder="如 3-5年"
+                    className="h-8 text-xs"
+                  />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Label className="text-[11px] text-muted-foreground shrink-0">学历</Label>
+                  <Input
+                    value={draftFilters.degree}
+                    onChange={(e) => updateDraft({ degree: e.target.value })}
+                    placeholder="如 本科"
+                    className="h-8 text-xs"
+                  />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Label className="text-[11px] text-muted-foreground shrink-0">最低K</Label>
+                  <Input
+                    type="number"
+                    value={draftFilters.minK}
+                    onChange={(e) => updateDraft({ minK: e.target.value })}
+                    placeholder="8"
+                    className="h-8 text-xs"
+                  />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Label className="text-[11px] text-muted-foreground shrink-0">最高K</Label>
+                  <Input
+                    type="number"
+                    value={draftFilters.maxK}
+                    onChange={(e) => updateDraft({ maxK: e.target.value })}
+                    placeholder="30"
+                    className="h-8 text-xs"
+                  />
+                </div>
+              </div>
+
+              {(() => {
+                const visibleKeywords = sourceKeywordCounts.filter(
+                  (item) => item.name !== '未标记来源词' || draftFilters.sourceKeyword === item.name
+                )
+                if (visibleKeywords.length === 0 && !draftFilters.sourceKeyword) return null
                 return (
-                  <label
-                    key={s}
-                    className={`inline-flex cursor-pointer items-center gap-1 text-xs rounded-full px-2.5 py-0.5 transition-all border ${
-                      checked
-                        ? 'border-cyan-500 bg-cyan-500/15 text-cyan-800 dark:border-cyan-400 dark:text-cyan-200 font-medium'
-                        : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 dark:border-white/15 dark:bg-white/5 dark:text-foreground/80'
-                    }`}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={(e) => {
-                        const nextStatuses = e.target.checked
-                          ? Array.from(new Set([...draftFilters.statuses, s]))
-                          : draftFilters.statuses.filter((x) => x !== s)
-                        const next = { ...draftFilters, statuses: nextStatuses }
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1.5 border-t border-slate-200/70 dark:border-white/10 text-xs">
+                    <span className="text-[11px] font-medium text-muted-foreground mr-0.5">按辅助搜索词：</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = { ...draftFilters, sourceKeyword: '' }
                         setDraftFilters(next)
                         applyFilters(next)
                       }}
-                      className="sr-only"
-                    />
-                    {checked ? '✓ ' : ''}
-                    {s}
-                  </label>
+                      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium transition-colors border cursor-pointer ${
+                        !draftFilters.sourceKeyword
+                          ? 'border-teal-600 bg-teal-500/15 text-teal-800 dark:text-teal-200'
+                          : 'border-[#d7e0ec] dark:border-white/15 bg-[#f8fafc] dark:bg-white/[0.04] text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      全部词
+                    </button>
+                    {visibleKeywords.slice(0, 16).map((item) => {
+                      const active = draftFilters.sourceKeyword === item.name
+                      return (
+                        <button
+                          key={item.name}
+                          type="button"
+                          onClick={() => {
+                            const next = { ...draftFilters, sourceKeyword: active ? '' : item.name }
+                            setDraftFilters(next)
+                            applyFilters(next)
+                          }}
+                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium transition-colors border cursor-pointer ${
+                            active
+                              ? 'border-teal-600 bg-teal-500/15 text-teal-800 dark:text-teal-200'
+                              : 'border-[#d7e0ec] dark:border-white/15 bg-[#f8fafc] dark:bg-white/[0.04] text-slate-700 dark:text-slate-300 hover:border-teal-500/50'
+                          }`}
+                        >
+                          <span>{item.name}</span>
+                          <span className="text-[10.5px] opacity-70 tabular-nums">{item.count}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
                 )
-              })}
-              <span className="text-slate-300 dark:text-white/15 mx-0.5">|</span>
-              <label
-                className={`inline-flex cursor-pointer items-center gap-1 text-xs rounded-full px-2.5 py-0.5 transition-all border ${
-                  draftFilters.filterHeadhunter
-                    ? 'border-teal-500 bg-teal-500/15 text-teal-800 dark:text-teal-200 font-medium'
-                    : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 dark:border-white/15 dark:bg-white/5 dark:text-foreground/80'
-                }`}
-              >
-                <input
-                  type="checkbox"
-                  checked={draftFilters.filterHeadhunter}
-                  onChange={(e) => {
-                    const next = { ...draftFilters, filterHeadhunter: e.target.checked }
-                    setDraftFilters(next)
-                    applyFilters(next)
-                  }}
-                  className="sr-only"
-                />
-                {draftFilters.filterHeadhunter ? '✓ ' : ''}过滤猎头
-              </label>
-              <label
-                className={`inline-flex cursor-pointer items-center gap-1 text-xs rounded-full px-2.5 py-0.5 transition-all border ${
-                  includeInactive
-                    ? 'border-amber-500 bg-amber-500/15 text-amber-800 dark:text-amber-200 font-medium'
-                    : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 dark:border-white/15 dark:bg-white/5 dark:text-foreground/80'
-                }`}
-              >
-                <input
-                  type="checkbox"
-                  checked={includeInactive}
-                  onChange={(e) => setIncludeInactive(e.target.checked)}
-                  className="sr-only"
-                />
-                {includeInactive ? '✓ ' : ''}含已关闭/忽略
-              </label>
-              <label
-                className={`inline-flex cursor-pointer items-center gap-1 text-xs rounded-full px-2.5 py-0.5 transition-all border ${
-                  includeFiltered
-                    ? 'border-pink-500 bg-pink-500/15 text-pink-700 dark:text-pink-300 font-medium'
-                    : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 dark:border-white/15 dark:bg-white/5 dark:text-foreground/80'
-                }`}
-              >
-                <input
-                  type="checkbox"
-                  checked={includeFiltered}
-                  onChange={(e) => setIncludeFiltered(e.target.checked)}
-                  className="sr-only"
-                />
-                {includeFiltered ? '✓ ' : ''}含已过滤
-              </label>
+              })()}
             </div>
-
-            <div
-              className="grid grid-cols-2 lg:grid-cols-4 gap-2"
-              onKeyDown={(e) => {
-                if (e.target instanceof HTMLInputElement && isImeSafeEnter(e)) applyFilters()
-              }}
-            >
-              <div className="flex items-center gap-1.5">
-                <Label className="text-[11px] text-muted-foreground shrink-0">经验</Label>
-                <Input
-                  value={draftFilters.experience}
-                  onChange={(e) => updateDraft({ experience: e.target.value })}
-                  placeholder="如 3-5年"
-                  className="h-8 text-xs"
-                />
-              </div>
-              <div className="flex items-center gap-1.5">
-                <Label className="text-[11px] text-muted-foreground shrink-0">学历</Label>
-                <Input
-                  value={draftFilters.degree}
-                  onChange={(e) => updateDraft({ degree: e.target.value })}
-                  placeholder="如 本科"
-                  className="h-8 text-xs"
-                />
-              </div>
-              <div className="flex items-center gap-1.5">
-                <Label className="text-[11px] text-muted-foreground shrink-0">最低K</Label>
-                <Input
-                  type="number"
-                  value={draftFilters.minK}
-                  onChange={(e) => updateDraft({ minK: e.target.value })}
-                  placeholder="8"
-                  className="h-8 text-xs"
-                />
-              </div>
-              <div className="flex items-center gap-1.5">
-                <Label className="text-[11px] text-muted-foreground shrink-0">最高K</Label>
-                <Input
-                  type="number"
-                  value={draftFilters.maxK}
-                  onChange={(e) => updateDraft({ maxK: e.target.value })}
-                  placeholder="30"
-                  className="h-8 text-xs"
-                />
-              </div>
-            </div>
-          </div>
-        )}
+          )}
+        </div>
       </div>
 
       {actionNotice && (
@@ -834,9 +1080,15 @@ export default function CrossPlatformMarketPage() {
         onOpenJobDetail={handleOpenJobDetail}
         onNavigateToJobs={handleNavigateToJobs}
         onSourceKeywordsLoaded={setSourceKeywordCounts}
+        onChangeSourceFilter={(nextSourceFilter) => {
+          const next = { ...draftFilters, sourceFilter: nextSourceFilter }
+          setDraftFilters(next)
+          applyFilters(next)
+        }}
         showCrossPlatformLink={false}
         aiSummaryTriggerSeq={aiSummaryTriggerSeq}
         hideInlineAiTrigger={true}
+        compactSourceBar
         onMetaSnapshot={setInsightsMeta}
       />
 

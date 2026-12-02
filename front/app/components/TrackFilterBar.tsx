@@ -1,30 +1,49 @@
 'use client'
 
 import Link from 'next/link'
-import { Briefcase, Radar, Settings2 } from 'lucide-react'
+import { Briefcase, Radar, Settings2, Star } from 'lucide-react'
 import {
   JobTrack,
   getTrackColorStyle,
 } from '@/app/preferences/components/job-track-types'
+
+export type SyncedDirectionMeta = {
+  platformLabel: string
+  expectLabel?: string | null
+  cityName?: string | null
+  salaryDesc?: string | null
+}
 
 type Props = {
   tracks: JobTrack[]
   selectedTrackId: number | null
   onSelect: (trackId: number | null) => void
   activeScanningTrackId?: number | null
-  /** 当前平台已启用参与采集的岗位 ID 集合（用于胶囊内区分“参与本平台采集”与“仅查看历史”） */
+  /** 当前平台已启用参与采集的方向 ID 集合（用于胶囊内区分“参与本平台采集”与“仅查看历史”） */
   boundTrackIds?: number[]
-  /** 平台工作台内点击右侧「采集岗位设置」时直达本平台「平台配置 → 参与采集」 */
+  /** 由平台自选求职期望同步导入的方向元信息（trackId -> 来源平台/城市/薪资） */
+  platformSyncedMetaByTrackId?: Record<number, SyncedDirectionMeta>
+  /** 当前可见视角下的「平台收藏」在招数量 */
+  favoriteCount?: number
+  /** 当前是否处于「我的收藏」快捷筛选态 */
+  favoriteActive?: boolean
+  /** 点击顶部「我的收藏」快捷胶囊的回调 */
+  onToggleFavorite?: () => void
+  /** 平台工作台内点击右侧「采集方向设置」时直达本平台「平台配置」 */
   onOpenCollectionConfig?: () => void
+  /** 仅 1 个方向时也保持展示（例如平台工作台需要透出「我的收藏」或平台同步状态） */
+  alwaysShow?: boolean
+  /** 嵌入到一体化双层控台卡的顶层（无独立外框和阴影，避免多层卡片叠罗汉） */
+  embedded?: boolean
   compact?: boolean
   showManageLink?: boolean
   className?: string
 }
 
 /**
- * 全站多方向「求职岗位」视角切换胶囊条：
- * - 仅有 0~1 个求职岗位时自动静默隐藏（零占位，避免「全部岗位」与唯一岗位重复出现）；
- * - 维护 >= 2 个求职岗位时自动浮现，数字统一展示各轨「有效在招」数量，与下方大盘 KPI 口径一致。
+ * 全站多方向「求职方向」主控切换胶囊条：
+ * - 平台自选求职期望自动导入后立即在此可见可选，支持一键按方向切换洞察大盘与岗位列表；
+ * - 可选集成「★ 我的收藏」快捷入口，统一取代以往喧宾夺主的关键词分流栏。
  */
 export default function TrackFilterBar({
   tracks,
@@ -32,56 +51,70 @@ export default function TrackFilterBar({
   onSelect,
   activeScanningTrackId,
   boundTrackIds,
+  platformSyncedMetaByTrackId,
+  favoriteCount,
+  favoriteActive = false,
+  onToggleFavorite,
   onOpenCollectionConfig,
+  alwaysShow = false,
+  embedded = false,
   compact = false,
   showManageLink = true,
   className = '',
 }: Props) {
-  if (!tracks || tracks.length <= 1) return null
+  const showFavoriteShortcut = Boolean(onToggleFavorite) && ((favoriteCount ?? 0) > 0 || favoriteActive)
+  const hasPlatformSynced = Boolean(platformSyncedMetaByTrackId && Object.keys(platformSyncedMetaByTrackId).length > 0)
+  if (!tracks || (tracks.length <= 1 && !alwaysShow && !showFavoriteShortcut && !hasPlatformSynced)) {
+    return null
+  }
 
   const totalCount = tracks.reduce((sum, t) => sum + (t.matchedJobCount || 0), 0)
   const boundIdSet = boundTrackIds ? new Set(boundTrackIds) : null
 
   return (
     <div
-      className={`flex flex-wrap items-center gap-1.5 ${
-        compact ? '' : 'rounded-xl border border-slate-200/80 dark:border-white/10 bg-white/80 dark:bg-blacksection/80 px-3 py-2'
+      className={`flex flex-wrap items-center gap-1 xl:gap-1.5 ${
+        embedded
+          ? 'px-3 xl:px-3.5 py-2 border-b border-slate-100 dark:border-white/[0.07] bg-slate-50/45 dark:bg-white/[0.015] rounded-t-2xl'
+          : compact
+          ? ''
+          : 'rounded-xl border border-slate-200/80 dark:border-white/10 bg-white/80 dark:bg-blacksection/80 px-3 py-2'
       } ${className}`}
     >
       {showManageLink ? (
         <Link
           href="/preferences"
-          title={`前往「求职岗位」管理全部求职方向（各轨累计有效在招 ${totalCount} 岗）`}
+          title={`前往「求职意向」管理全部求职方向（各方向累计有效在招 ${totalCount} 岗）`}
           className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 -ml-1 text-[11px] font-semibold text-muted-foreground hover:text-teal-700 dark:hover:text-teal-300 hover:bg-teal-500/10 transition-colors mr-0.5 shrink-0"
         >
           <Briefcase className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
-          <span>求职岗位</span>
+          <span>求职方向</span>
         </Link>
       ) : (
         <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-muted-foreground mr-1 shrink-0">
           <Briefcase className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
-          <span>求职岗位</span>
+          <span>求职方向</span>
         </span>
       )}
 
       <button
         type="button"
         onClick={() => onSelect(null)}
-        className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium border transition-all ${
-          selectedTrackId === null
+        className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium border transition-all cursor-pointer ${
+          selectedTrackId === null && !favoriteActive
             ? 'border-slate-800 dark:border-white bg-slate-800 dark:bg-white text-white dark:text-slate-900 shadow-xs'
             : 'border-slate-200 dark:border-white/15 bg-white dark:bg-white/5 text-foreground/80 hover:border-teal-400'
         }`}
       >
-        <span>全部岗位</span>
+        <span>全部方向</span>
         <span
           className={`rounded-full px-1.5 py-0 text-[10px] tabular-nums ${
-            selectedTrackId === null
+            selectedTrackId === null && !favoriteActive
               ? 'bg-white/20 text-white dark:bg-slate-900/15 dark:text-slate-900'
               : 'bg-slate-100 dark:bg-white/10 text-muted-foreground'
           }`}
         >
-          {tracks.length} 轨
+          {tracks.length}
         </span>
       </button>
 
@@ -90,38 +123,36 @@ export default function TrackFilterBar({
         const color = getTrackColorStyle(track.colorTag)
         const scanning = activeScanningTrackId != null && activeScanningTrackId === track.id
         const isBound = boundIdSet ? boundIdSet.has(track.id) && track.enabled : null
+        const syncedMeta = platformSyncedMetaByTrackId?.[track.id]
+        const syncedSuffix = syncedMeta
+          ? ` · 来自${syncedMeta.platformLabel}自选${syncedMeta.salaryDesc ? ` (${syncedMeta.salaryDesc})` : ''}`
+          : ''
         const titleHint = scanning
-          ? `${track.name} · 正在扫描此岗位（当前有效在招 ${track.matchedJobCount} 岗）`
+          ? `${track.name}${syncedSuffix} · 正在扫描此方向（当前有效在招 ${track.matchedJobCount} 岗）`
           : isBound === true
-          ? `${track.name} · 已启用本平台采集（当前有效在招 ${track.matchedJobCount} 岗）`
+          ? `${track.name}${syncedSuffix} · 已启用本平台采集（当前有效在招 ${track.matchedJobCount} 岗）`
           : isBound === false
-          ? `${track.name} · 未启用本平台采集，可在「平台配置」勾选（当前有效在招 ${track.matchedJobCount} 岗）`
-          : `${track.name} · 当前有效在招 ${track.matchedJobCount} 岗`
+          ? `${track.name}${syncedSuffix} · 未启用本平台采集，可在「平台配置」开启（当前有效在招 ${track.matchedJobCount} 岗）`
+          : `${track.name}${syncedSuffix} · 当前有效在招 ${track.matchedJobCount} 岗`
         return (
           <button
             key={track.id}
             type="button"
             onClick={() => onSelect(track.id)}
             title={titleHint}
-            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium border transition-all ${
+            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium border transition-all cursor-pointer ${
               active
                 ? color.activePill
                 : scanning
                 ? 'border-teal-500/80 bg-teal-500/[0.08] text-teal-900 dark:text-teal-100 hover:border-teal-500'
                 : 'border-slate-200 dark:border-white/15 bg-white dark:bg-white/5 text-foreground/85 hover:border-teal-400'
             } ${scanning ? 'ring-2 ring-teal-500/45 shadow-xs' : ''} ${
-              !active && !scanning && (!track.enabled || isBound === false) ? 'opacity-70' : ''
+              !active && !scanning && (!track.enabled || isBound === false) ? 'opacity-65' : ''
             }`}
           >
             {scanning ? (
               <Radar
                 className={`h-3 w-3 shrink-0 animate-spin ${
-                  active ? 'text-white' : 'text-teal-600 dark:text-teal-400'
-                }`}
-              />
-            ) : isBound === true ? (
-              <Radar
-                className={`h-3 w-3 shrink-0 ${
                   active ? 'text-white' : 'text-teal-600 dark:text-teal-400'
                 }`}
               />
@@ -132,7 +163,7 @@ export default function TrackFilterBar({
                 }`}
               />
             )}
-            <span className="max-w-[130px] truncate">{track.name}</span>
+            <span className="max-w-[136px] truncate">{track.name}</span>
             {scanning && (
               <span
                 className={`rounded-full px-1.5 py-0 text-[10px] font-semibold shrink-0 ${
@@ -157,6 +188,36 @@ export default function TrackFilterBar({
         )
       })}
 
+      {showFavoriteShortcut && (
+        <>
+          <span className="h-4 w-px bg-slate-200 dark:bg-white/15 mx-0.5 shrink-0" />
+          <button
+            type="button"
+            onClick={onToggleFavorite}
+            title="快速查看在招聘平台点击「感兴趣 / 收藏」的在招岗位"
+            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium border transition-all cursor-pointer ${
+              favoriteActive
+                ? 'border-amber-500 bg-amber-500 text-white shadow-xs'
+                : 'border-amber-300/80 dark:border-amber-500/35 bg-amber-50/80 dark:bg-amber-500/10 text-amber-800 dark:text-amber-300 hover:border-amber-400'
+            }`}
+          >
+            <Star className={`h-3 w-3 shrink-0 ${favoriteActive ? 'fill-white' : 'fill-amber-500/80 dark:fill-amber-400'}`} />
+            <span>我的收藏</span>
+            {favoriteCount != null && (
+              <span
+                className={`rounded-full px-1.5 py-0 text-[10px] tabular-nums ${
+                  favoriteActive
+                    ? 'bg-white/25 text-white'
+                    : 'bg-amber-500/15 text-amber-900 dark:text-amber-200'
+                }`}
+              >
+                {favoriteCount}
+              </span>
+            )}
+          </button>
+        </>
+      )}
+
       {onOpenCollectionConfig ? (
         <button
           type="button"
@@ -164,21 +225,23 @@ export default function TrackFilterBar({
           className="ml-auto inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-500/10 transition-colors shrink-0 cursor-pointer"
           title={
             boundTrackIds
-              ? `前往「平台配置 → 参与采集」设置本平台采集岗位（当前已启 ${boundTrackIds.length}/${tracks.length} 轨）`
-              : '前往「平台配置 → 参与采集」设置本平台采集岗位'
+              ? `前往「平台配置」管理本平台采集方向与平台自选同步（当前已启 ${boundTrackIds.length}/${tracks.length} 个方向）`
+              : '前往「平台配置」管理本平台采集方向'
           }
         >
-          <Settings2 className="h-3 w-3" />
-          <span>采集岗位设置</span>
+          <Settings2 className="h-3 w-3 shrink-0" />
+          <span className="whitespace-nowrap">
+            <span className="hidden xl:inline">采集</span>方向设置
+          </span>
         </button>
       ) : showManageLink ? (
         <Link
           href="/preferences"
           className="ml-auto inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-500/10 transition-colors shrink-0"
-          title={`管理多方向求职岗位（各轨累计有效在招 ${totalCount} 岗）`}
+          title={`管理多方向求职方向（各方向累计有效在招 ${totalCount} 岗）`}
         >
           <Settings2 className="h-3 w-3" />
-          <span>管理岗位</span>
+          <span>管理方向</span>
         </Link>
       ) : null}
     </div>

@@ -27,7 +27,7 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { InfoTip, Tooltip } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
-import PageHeader from '@/app/components/PageHeader'
+import { FloatingTabBar, FloatingTopBar, floatingTabButtonClass } from '@/app/components/FloatingTopBar'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { AiAdvisorPromptSettingsCard } from '@/app/boss/analysis/AiAdvisorPromptSettings'
 import AiAdvisorPolicyCard from './components/AiAdvisorPolicyCard'
@@ -627,20 +627,122 @@ export default function EnvConfig() {
     (envConfig.botIsSend && envConfig.hookUrl.trim() ? 1 : 0) + (envConfig.amapWebKey.trim() ? 1 : 0)
 
   return (
-    <div className="space-y-5">
-      <PageHeader
-        compact
-        celadonArt="bamboo"
-        icon={<BiCog className="text-2xl" />}
-        title="设置"
-        infoTip="全局控制中心：集中管理大模型引擎、AI 参谋与打招呼策略、跨平台黑名单、地图服务及外观隐私。大模型 API、打招呼模板与地图 Key 需点右侧「保存全部配置」保存，黑名单与外观即改即存。"
-        actions={
-          <Tooltip content="保存「大模型与联网」「AI 打招呼模板」与「地图与外部服务」中的表单修改（黑名单、AI 入池策略与外观切换即改即存）">
+    <div className="space-y-4">
+      {/* 二合一无框通透顶栏：左 设置 | 中 居中悬浮五分区胶囊 Tab | 右 保存全部配置 */}
+      <FloatingTopBar
+        left={
+          <>
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-primary/12 dark:bg-primary/20 text-primary shadow-xs shrink-0">
+              <BiCog className="text-xl" />
+            </div>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <h1 className="text-[17px] font-bold tracking-tight text-slate-900 dark:text-slate-100 leading-tight whitespace-nowrap">
+                设置
+              </h1>
+              <InfoTip
+                maxWidth={360}
+                label="保存与安全脱敏说明"
+                content="大模型 API、打招呼模板与高德 Key 修改后点右上角「保存全部配置」持久化（测试按钮直接使用当前输入框内容验证）；黑名单、AI 入池策略与外观隐私切换均为即改即存。所有密钥仅保存在本地 SQLite，简历敏感信息（手机号/座机/邮箱/身份证）发往大模型前会自动脱敏。"
+              />
+            </div>
+          </>
+        }
+        center={
+          <FloatingTabBar ariaLabel="设置分区导航">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'ai'}
+              onClick={() => setActiveTab('ai')}
+              className={floatingTabButtonClass(activeTab === 'ai', 'teal', true)}
+            >
+              <BiCodeAlt className="text-[15px] shrink-0" />
+              <span>大模型与联网</span>
+              <span
+                className={`rounded-full px-1.5 py-0.2 text-[10px] font-semibold ${
+                  llmConfigured
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                }`}
+              >
+                {llmConfigured ? (searchConfigured ? '就绪+联网' : '就绪') : '待配'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'ai-policy'}
+              onClick={() => {
+                setModelDropdownOpen(false)
+                setActiveTab('ai-policy')
+              }}
+              className={floatingTabButtonClass(activeTab === 'ai-policy', 'violet', true)}
+            >
+              <BiSlider className="text-[15px] shrink-0" />
+              <span>AI 策略</span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'blacklist'}
+              onClick={() => {
+                setModelDropdownOpen(false)
+                setActiveTab('blacklist')
+              }}
+              className={floatingTabButtonClass(activeTab === 'blacklist', 'teal', true)}
+            >
+              <BiBuilding className="text-[15px] shrink-0" />
+              <span>黑名单</span>
+              {blacklistCount != null && (
+                <span className="rounded-full bg-orange-500/15 text-orange-700 dark:text-orange-300 px-1.5 py-0.2 text-[10px] font-semibold tabular-nums">
+                  {blacklistCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'services'}
+              onClick={() => {
+                setModelDropdownOpen(false)
+                setActiveTab('services')
+              }}
+              className={floatingTabButtonClass(activeTab === 'services', 'teal', true)}
+            >
+              <BiLinkExternal className="text-[15px] shrink-0" />
+              <span>外部服务</span>
+              {servicesConfiguredCount > 0 && (
+                <span className="rounded-full bg-blue-500/15 text-blue-700 dark:text-blue-300 px-1.5 py-0.2 text-[10px] font-semibold tabular-nums">
+                  {servicesConfiguredCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'appearance'}
+              onClick={() => {
+                setModelDropdownOpen(false)
+                setActiveTab('appearance')
+              }}
+              className={floatingTabButtonClass(activeTab === 'appearance', 'teal', true)}
+            >
+              <BiPalette className="text-[15px] shrink-0" />
+              <span>外观与隐私</span>
+            </button>
+          </FloatingTabBar>
+        }
+        right={
+          <Tooltip content="保存「大模型与联网」「AI 策略与模板」与「外部服务」中的表单修改（黑名单、AI 入池策略与外观切换即改即存）">
             <Button
               onClick={() => void handleSave()}
               disabled={loading || saving || !hasChanges || needsKeyConfirmation}
               size="sm"
-              className="h-9 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground px-4 text-xs font-medium shadow-sm transition-colors"
+              className="h-9 rounded-full bg-primary hover:bg-primary/90 text-primary-foreground px-4 text-xs font-medium shadow-sm transition-colors"
             >
               <BiSave className="mr-1.5 text-sm" /> {saving ? '保存中...' : '保存全部配置'}
             </Button>
@@ -656,115 +758,6 @@ export default function EnvConfig() {
           </Button>
         </div>
       )}
-
-      {/* 顶部五分区导航：大模型与联网 / AI 策略与提示词 / 全局黑名单 / 通知与外部服务 / 外观、隐私与本机 */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#d7e0ec] dark:border-white/[0.11] bg-white dark:bg-[#171d29] px-3 py-2 shadow-[0_1px_2px_rgba(15,23,42,0.06),0_4px_12px_rgba(15,23,42,0.03)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)]">
-        <div className="inline-flex flex-wrap items-center gap-1 rounded-xl bg-[#eef2f7] dark:bg-[#0d111a] p-1 border border-[#dfe6f0] dark:border-white/[0.08]">
-          <button
-            type="button"
-            onClick={() => setActiveTab('ai')}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs sm:text-[13px] font-medium transition-all ${
-              activeTab === 'ai'
-                ? 'bg-white dark:bg-[#21293a] text-foreground font-semibold shadow-sm'
-                : 'text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            <BiCodeAlt className={activeTab === 'ai' ? 'text-violet-600 dark:text-violet-400 text-base' : 'text-base'} />
-            <span>大模型与联网</span>
-            <span
-              className={`rounded-full px-1.5 py-0.2 text-[10.5px] font-medium ${
-                llmConfigured
-                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                  : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-              }`}
-            >
-              {llmConfigured ? (searchConfigured ? 'LLM+联网' : 'LLM就绪') : '待配置'}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setModelDropdownOpen(false)
-              setActiveTab('ai-policy')
-            }}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs sm:text-[13px] font-medium transition-all ${
-              activeTab === 'ai-policy'
-                ? 'bg-white dark:bg-[#21293a] text-foreground font-semibold shadow-sm'
-                : 'text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            <BiSlider className={activeTab === 'ai-policy' ? 'text-violet-600 dark:text-violet-400 text-base' : 'text-base'} />
-            <span>AI 策略与提示词</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setModelDropdownOpen(false)
-              setActiveTab('blacklist')
-            }}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs sm:text-[13px] font-medium transition-all ${
-              activeTab === 'blacklist'
-                ? 'bg-white dark:bg-[#21293a] text-foreground font-semibold shadow-sm'
-                : 'text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            <BiBuilding className={activeTab === 'blacklist' ? 'text-orange-500 text-base' : 'text-base'} />
-            <span>全局黑名单</span>
-            {blacklistCount != null && (
-              <span className="rounded-full bg-orange-500/15 text-orange-700 dark:text-orange-300 px-1.5 py-0.2 text-[10.5px] font-medium tabular-nums">
-                {blacklistCount}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setModelDropdownOpen(false)
-              setActiveTab('services')
-            }}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs sm:text-[13px] font-medium transition-all ${
-              activeTab === 'services'
-                ? 'bg-white dark:bg-[#21293a] text-foreground font-semibold shadow-sm'
-                : 'text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            <BiLinkExternal className={activeTab === 'services' ? 'text-blue-600 dark:text-blue-400 text-base' : 'text-base'} />
-            <span>地图与外部服务</span>
-            {servicesConfiguredCount > 0 && (
-              <span className="rounded-full bg-blue-500/15 text-blue-700 dark:text-blue-300 px-1.5 py-0.2 text-[10.5px] font-medium">
-                已启 {servicesConfiguredCount}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setModelDropdownOpen(false)
-              setActiveTab('appearance')
-            }}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs sm:text-[13px] font-medium transition-all ${
-              activeTab === 'appearance'
-                ? 'bg-white dark:bg-[#21293a] text-foreground font-semibold shadow-sm'
-                : 'text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            <BiPalette className={activeTab === 'appearance' ? 'text-teal-600 dark:text-teal-400 text-base' : 'text-base'} />
-            <span>外观、隐私与本机</span>
-          </button>
-        </div>
-
-        <span className="hidden lg:inline-flex">
-          <InfoTip
-            maxWidth={360}
-            label="保存与安全脱敏说明"
-            content="大模型 API、打招呼模板与高德 Key 修改后点右上角「保存全部配置」持久化（测试按钮直接使用当前输入框内容验证）；黑名单、AI 入池策略与外观隐私切换均为即改即存。所有密钥仅保存在本地 SQLite，简历敏感信息（手机号/座机/邮箱/身份证）发往大模型前会自动脱敏。"
-          />
-        </span>
-      </div>
 
       {loading && (
         <Card className="border-blue-500/20 bg-blue-500/5">
@@ -790,11 +783,11 @@ export default function EnvConfig() {
           {/* 1. 大模型 API 与推理配置 */}
           <Card className="overflow-visible animate-in fade-in slide-in-from-bottom-4 duration-300">
             <CardHeader>
-              <div className="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
+              <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
                 <CardTitle className="flex flex-wrap items-center gap-2 min-w-0">
                   <BiCodeAlt className="text-primary shrink-0" />
-                  <span>大模型 API 与推理配置</span>
-                  <span className="rounded-full bg-primary/10 text-primary px-2 py-0.5 text-xs font-normal">
+                  <span className="whitespace-nowrap">大模型 API 与推理配置</span>
+                  <span className="hidden xl:inline-flex rounded-full bg-primary/10 text-primary px-2 py-0.5 text-xs font-normal whitespace-nowrap">
                     驱动 AI 打招呼与深度评估
                   </span>
                   <InfoTip
@@ -802,14 +795,14 @@ export default function EnvConfig() {
                     content="兼容 OpenAI Chat / Responses、DeepSeek、通义千问、OneAPI / NewAPI 与 Ollama 等标准接口。"
                   />
                 </CardTitle>
-                <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
+                <div className="flex flex-wrap items-center gap-1.5 xl:gap-2 min-w-0 max-w-full shrink-0">
                   <Button
                     type="button"
                     variant="outline"
                     size="sm"
                     disabled={fetchingModels || !canUseGateway}
                     onClick={handleFetchModels}
-                    className="min-w-[104px] justify-center shrink-0"
+                    className="h-8 px-2.5 text-xs justify-center shrink-0 whitespace-nowrap"
                   >
                     {fetchingModels ? '获取中...' : '获取模型列表'}
                   </Button>
@@ -819,7 +812,7 @@ export default function EnvConfig() {
                     size="sm"
                     disabled={testingAi || !llmConfigured}
                     onClick={handleTestAiConnection}
-                    className="min-w-[108px] justify-center shrink-0 border-violet-500/40 text-violet-700 dark:text-violet-300 hover:bg-violet-500/10"
+                    className="h-8 px-2.5 text-xs justify-center shrink-0 whitespace-nowrap border-violet-500/40 text-violet-700 dark:text-violet-300 hover:bg-violet-500/10"
                   >
                     {testingAi ? '测试中...' : '测试 LLM 连接'}
                   </Button>
@@ -829,7 +822,7 @@ export default function EnvConfig() {
                     size="sm"
                     disabled={testingSearch || !llmConfigured}
                     onClick={handleTestWebSearch}
-                    className="min-w-[108px] justify-center shrink-0 border-sky-500/40 text-sky-700 dark:text-sky-300 hover:bg-sky-500/10"
+                    className="h-8 px-2.5 text-xs justify-center shrink-0 whitespace-nowrap border-sky-500/40 text-sky-700 dark:text-sky-300 hover:bg-sky-500/10"
                   >
                     {testingSearch ? '测试中...' : '测试原生联网'}
                   </Button>
@@ -1083,7 +1076,7 @@ export default function EnvConfig() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <Label htmlFor="introduce">备用背景介绍</Label>
                   <Link href="/preferences" className="text-xs text-primary hover:underline">
-                    与「求职偏好」简历自动双向同步，去编辑完整画像 →
+                    与「求职意向」简历自动双向同步，去编辑完整画像 →
                   </Link>
                 </div>
                 <Textarea

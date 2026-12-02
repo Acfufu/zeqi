@@ -152,13 +152,17 @@ export default function PersonalBaselineCard({
       <button
         type="button"
         onClick={openModal}
-        title="配置本人学历、默认城市与全岗通用红线"
-        className="inline-flex h-8 items-center gap-1.5 rounded-full border border-slate-200/90 dark:border-white/15 bg-slate-50/80 dark:bg-white/5 hover:border-teal-400/70 hover:bg-teal-500/[0.06] px-3 text-xs font-medium text-foreground transition-colors"
+        title={
+          summaryParts.length > 0
+            ? `通用个人设置（${summaryParts.join(' · ')}）· 点击配置本人学历、默认城市与全岗通用红线`
+            : '配置本人学历、默认城市与全岗通用红线'
+        }
+        className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[#d7e0ec]/90 dark:border-white/[0.12] bg-white/90 dark:bg-[#1a2232]/90 shadow-xs hover:border-teal-400/70 hover:bg-teal-50/70 dark:hover:bg-teal-500/10 px-3 text-xs font-medium text-foreground transition-colors cursor-pointer whitespace-nowrap shrink-0"
       >
         <UserRound className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
         <span>通用设置</span>
         {summaryParts.length > 0 && (
-          <span className="hidden md:inline-flex items-center text-[11px] font-normal text-muted-foreground border-l border-slate-200 dark:border-white/15 pl-1.5 max-w-[140px] truncate privacy-mask">
+          <span className="hidden 2xl:inline-flex items-center text-[11px] font-normal text-muted-foreground border-l border-slate-200 dark:border-white/15 pl-1.5 max-w-[120px] truncate privacy-mask">
             {summaryParts.join(' · ')}
           </span>
         )}

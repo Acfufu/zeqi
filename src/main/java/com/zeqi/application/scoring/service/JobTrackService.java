@@ -93,6 +93,9 @@ public class JobTrackService {
     @Autowired(required = false)
     private JobEvaluationHistoryMapper evaluationHistoryMapper;
 
+    @Autowired(required = false)
+    private com.zeqi.application.scoring.mapper.PlatformExpectationBindingMapper expectationBindingMapper;
+
     public void setPlatformServicesForTesting(
             BossService bossService,
             LiepinService liepinService,
@@ -624,6 +627,14 @@ public class JobTrackService {
                         evaluationHistoryMapper.delete(new QueryWrapper<JobEvaluationHistoryEntity>()
                                 .eq("track_id", trackId));
                     }
+                    if (expectationBindingMapper != null) {
+                        expectationBindingMapper.update(null, new UpdateWrapper<com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity>()
+                                .eq("track_id", trackId)
+                                .set("track_id", null)
+                                .set("enabled", 0)
+                                .set("dismissed", 1)
+                                .set("updated_at", LocalDateTime.now()));
+                    }
                     JobTrackEntity nextDefault = null;
                     if (wasDefault) {
                         List<JobTrackEntity> remaining = listTrackEntitiesRaw();
@@ -724,11 +735,46 @@ public class JobTrackService {
                         t.setPlatformsJson(toJsonArray(new ArrayList<>(next)));
                         t.setUpdatedAt(now);
                         jobTrackMapper.updateById(t);
+                        // 同步联动该方向名下绑定的平台自选期望启停（不覆盖平台已删或已手动移除条目），确保单开关一致不分裂
+                        if (expectationBindingMapper != null) {
+                            expectationBindingMapper.update(null, new UpdateWrapper<com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity>()
+                                    .eq("platform", norm)
+                                    .eq("track_id", t.getId())
+                                    .eq("removed_on_platform", 0)
+                                    .eq("dismissed", 0)
+                                    .set("enabled", shouldBind ? 1 : 0)
+                                    .set("updated_at", now));
+                        }
                     }
                     return null;
                 }
         );
         return listTracks(norm);
+    }
+
+    /**
+     * 确保指定求职方向已挂载某招聘平台（跨平台同名自动合并或启用平台自选期望时调用，绝不移除已有其他平台）。
+     */
+    public void ensureTrackBoundToPlatform(Long trackId, String platform) {
+        if (trackId == null || trackId <= 0) return;
+        String norm = ScoringModels.normalizePlatform(platform);
+        if (!JobTrackModels.ALL_PLATFORMS.contains(norm)) return;
+        ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::primeTrackWriteLock,
+                () -> {
+                    JobTrackEntity entity = jobTrackMapper.selectById(trackId);
+                    if (entity == null) return null;
+                    List<String> cur = resolveStoredPlatforms(entity.getPlatformsJson());
+                    if (cur.contains(norm)) return null;
+                    LinkedHashSet<String> next = new LinkedHashSet<>(cur);
+                    next.add(norm);
+                    entity.setPlatformsJson(toJsonArray(new ArrayList<>(next)));
+                    entity.setUpdatedAt(LocalDateTime.now());
+                    jobTrackMapper.updateById(entity);
+                    return null;
+                }
+        );
     }
 
     /**
@@ -859,6 +905,8 @@ public class JobTrackService {
         copy.setMonitorDailyDetailLimit(base.getMonitorDailyDetailLimit());
         copy.setMonitorDetailCooldownHours(base.getMonitorDetailCooldownHours());
         copy.setMonitorRescanGrades(base.getMonitorRescanGrades());
+        copy.setEnableExpectFeed(base.getEnableExpectFeed());
+        copy.setEnableKeywordSearch(base.getEnableKeywordSearch());
         copy.setDefaultResumeId(track.getResumeId() != null ? track.getResumeId() : base.getDefaultResumeId());
         return copy;
     }
@@ -899,6 +947,8 @@ public class JobTrackService {
         copy.setMonitorDetailCooldownHours(base.getMonitorDetailCooldownHours());
         copy.setMonitorRescanGrades(base.getMonitorRescanGrades());
         copy.setDailyDeliverLimit(base.getDailyDeliverLimit());
+        copy.setEnableExpectFeed(base.getEnableExpectFeed());
+        copy.setEnableKeywordSearch(base.getEnableKeywordSearch());
         return copy;
     }
 
@@ -938,6 +988,8 @@ public class JobTrackService {
         copy.setMonitorDetailCooldownHours(base.getMonitorDetailCooldownHours());
         copy.setMonitorRescanGrades(base.getMonitorRescanGrades());
         copy.setDailyDeliverLimit(base.getDailyDeliverLimit());
+        copy.setEnableExpectFeed(base.getEnableExpectFeed());
+        copy.setEnableKeywordSearch(base.getEnableKeywordSearch());
         return copy;
     }
 
@@ -977,6 +1029,8 @@ public class JobTrackService {
         copy.setMonitorDetailCooldownHours(base.getMonitorDetailCooldownHours());
         copy.setMonitorRescanGrades(base.getMonitorRescanGrades());
         copy.setDailyDeliverLimit(base.getDailyDeliverLimit());
+        copy.setEnableExpectFeed(base.getEnableExpectFeed());
+        copy.setEnableKeywordSearch(base.getEnableKeywordSearch());
         return copy;
     }
 

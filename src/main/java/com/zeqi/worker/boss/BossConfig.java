@@ -167,6 +167,10 @@ public class BossConfig {
     private Boolean monitorPreferLatestSort = DEFAULT_MONITOR_PREFER_LATEST_SORT;
     /** 每日自动打招呼上限 */
     private Integer dailyGreetLimit = DEFAULT_DAILY_GREET_LIMIT;
+    /** 是否启用平台自选求职期望推荐流（优先通道） */
+    private Boolean enableExpectFeed = false;
+    /** 是否启用关键词搜索采集（默认开启，作为辅助或独立通道） */
+    private Boolean enableKeywordSearch = true;
 
     /**
      * 解析冷却抽检老岗评级配置（null 回退默认 S,A；空字符串或 NONE 表示关闭周期抽检）。

@@ -119,6 +119,18 @@ public class ZhilianJobDataEntity {
     @TableField("track_ids_json")
     private String trackIdsJson;
 
+    @TableField("source_type")
+    private String sourceType;
+
+    @TableField("source_expect_id")
+    private String sourceExpectId;
+
+    @TableField("source_expect_label")
+    private String sourceExpectLabel;
+
+    @TableField("is_platform_favorite")
+    private Integer isPlatformFavorite;
+
     @TableField("longitude")
     private Double longitude;
 

@@ -980,7 +980,7 @@ public class AiDeepAnalysisService {
         PreferenceProfileDto current = loadProfileForTrack(trackId);
         if (!Objects.equals(analyzedProfile.getProfileInputHash(), current.getProfileInputHash())
                 || !Objects.equals(analyzedProfile.getScoringRevision(), current.getScoringRevision())) {
-            throw new IllegalStateException("生成期间求职偏好已更新，请按当前偏好重新研判");
+            throw new IllegalStateException("生成期间求职意向已更新，请按当前意向重新研判");
         }
         if (!Objects.equals(resumeInputHash, loadMotherResumeFacts(current, trackId, null).fingerprint())) {
             throw new IllegalStateException("生成期间简历母版已更新，请按最新简历重新研判");

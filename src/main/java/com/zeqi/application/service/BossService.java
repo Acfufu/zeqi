@@ -118,6 +118,12 @@ public class BossService {
             if (tableExists && !names.contains("monitor_daily_detail_limit")) {
                 statement.executeUpdate("ALTER TABLE boss_config ADD COLUMN monitor_daily_detail_limit INTEGER NOT NULL DEFAULT 150");
             }
+            if (tableExists && !names.contains("enable_expect_feed")) {
+                statement.executeUpdate("ALTER TABLE boss_config ADD COLUMN enable_expect_feed INTEGER NOT NULL DEFAULT 0");
+            }
+            if (tableExists && !names.contains("enable_keyword_search")) {
+                statement.executeUpdate("ALTER TABLE boss_config ADD COLUMN enable_keyword_search INTEGER NOT NULL DEFAULT 1");
+            }
             if (tableExists && !names.contains("monitor_detail_cooldown_hours")) {
                 statement.executeUpdate("ALTER TABLE boss_config ADD COLUMN monitor_detail_cooldown_hours INTEGER NOT NULL DEFAULT 24");
             }
@@ -390,6 +396,12 @@ public class BossService {
             existing.setMonitorPreferLatestSort(Integer.valueOf(1).equals(partial.getMonitorPreferLatestSort()) ? 1 : 0);
         }
         if (partial.getDailyGreetLimit() != null) existing.setDailyGreetLimit(partial.getDailyGreetLimit());
+        if (partial.getEnableExpectFeed() != null) {
+            existing.setEnableExpectFeed(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(partial.getEnableExpectFeed()));
+        }
+        if (partial.getEnableKeywordSearch() != null) {
+            existing.setEnableKeywordSearch(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(partial.getEnableKeywordSearch()));
+        }
 
         sanitizeBossCollectionLimits(existing, null);
         existing.setUpdatedAt(now);
@@ -429,6 +441,12 @@ public class BossService {
         Integer rawFullRefresh = target.getFullRefreshExisting() != null
                 ? target.getFullRefreshExisting()
                 : (fallback != null ? fallback.getFullRefreshExisting() : null);
+        Integer rawEnableExpect = target.getEnableExpectFeed() != null
+                ? target.getEnableExpectFeed()
+                : (fallback != null ? fallback.getEnableExpectFeed() : null);
+        Integer rawEnableKeyword = target.getEnableKeywordSearch() != null
+                ? target.getEnableKeywordSearch()
+                : (fallback != null ? fallback.getEnableKeywordSearch() : null);
 
         int safeDaily = com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDetailLimit(rawDailyDetail, false);
         target.setMonitorIntervalMinutes(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorIntervalMinutes(rawInterval));
@@ -440,6 +458,8 @@ public class BossService {
         target.setFullRefreshExisting(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(rawFullRefresh));
         target.setMonitorDetailCooldownHours(com.zeqi.worker.utils.CollectionLimitPolicy.clampDetailCooldownHours(rawCooldown));
         target.setDailyGreetLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(rawDailyGreet));
+        target.setEnableExpectFeed(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(rawEnableExpect));
+        target.setEnableKeywordSearch(rawEnableKeyword == null ? 1 : com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(rawEnableKeyword));
     }
 
     /**
@@ -539,6 +559,8 @@ public class BossService {
         config.setMonitorRescanGrades(BossConfig.parseRescanGrades(entity.getMonitorRescanGrades()));
         config.setMonitorPreferLatestSort(Integer.valueOf(1).equals(entity.getMonitorPreferLatestSort()));
         config.setDailyGreetLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(entity.getDailyGreetLimit()));
+        config.setEnableExpectFeed(Integer.valueOf(1).equals(entity.getEnableExpectFeed()));
+        config.setEnableKeywordSearch(!Integer.valueOf(0).equals(entity.getEnableKeywordSearch()));
 
         log.info("已从 boss_config 加载Boss配置，并完成括号列表解析");
         return config;
@@ -785,6 +807,12 @@ public class BossService {
         }
         if (entity.getHrActiveStatus() != null && !entity.getHrActiveStatus().isBlank()) {
             entity.setHrStatusObservedAt(now);
+        }
+        if (entity.getSourceType() == null || entity.getSourceType().isBlank()) {
+            entity.setSourceType(com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_KEYWORD_SEARCH);
+        }
+        if (entity.getIsPlatformFavorite() == null) {
+            entity.setIsPlatformFavorite(0);
         }
         bossJobDataMapper.insert(entity);
     }
@@ -1339,6 +1367,111 @@ public class BossService {
                 UPDATE boss_data SET job_description = ?, last_detail_fetched_at = ?
                 WHERE id = ? AND (job_description IS NULL OR TRIM(job_description) = '')
                 """, description.trim(), LocalDateTime.now().toString(), rowId);
+    }
+
+    /** 标记或取消平台收藏/感兴趣状态（绝不修改 updated_at 与投递状态，也绝不覆盖首次发现的 source_type）。 */
+    public void markBossJobFavorite(Long rowId, boolean favorite) {
+        if (dataSource == null || rowId == null) return;
+        new JdbcTemplate(dataSource).update(
+                "UPDATE boss_data SET is_platform_favorite = ? WHERE id = ?",
+                favorite ? 1 : 0, rowId
+        );
+    }
+
+    /** 标记收藏/同步岗位已在平台关闭停招（绝不修改 updated_at 与投递状态）。 */
+    public void markBossJobClosedWithoutTouchingUpdatedAt(Long rowId) {
+        if (dataSource == null || rowId == null) return;
+        new JdbcTemplate(dataSource).update("""
+                UPDATE boss_data SET
+                    observation_status = ?,
+                    recruitment_status = '已关闭',
+                    closed_at = COALESCE(closed_at, ?)
+                WHERE id = ?
+                """, OBS_CLOSED_CONFIRMED, LocalDateTime.now(), rowId);
+    }
+
+    /** 将某条平台自选期望已采集的岗位归属轨道从旧默认轨迁移到新导入的专属方向轨（绝不修改 updated_at）。 */
+    public int reassignExpectationJobsTrack(String expectId, Long oldTrackId, Long newTrackId) {
+        if (dataSource == null || expectId == null || expectId.isBlank() || newTrackId == null) return 0;
+        String newJson = "[" + newTrackId + "]";
+        if (oldTrackId == null) {
+            return new JdbcTemplate(dataSource).update(
+                    "UPDATE boss_data SET track_ids_json = ? WHERE source_expect_id = ? AND (track_ids_json IS NULL OR TRIM(track_ids_json) = '' OR track_ids_json = '[]')",
+                    newJson, expectId.trim()
+            );
+        }
+        String oldJson = "[" + oldTrackId + "]";
+        return new JdbcTemplate(dataSource).update(
+                "UPDATE boss_data SET track_ids_json = ? WHERE source_expect_id = ? AND (track_ids_json IS NULL OR TRIM(track_ids_json) = '' OR track_ids_json = '[]' OR track_ids_json = ?)",
+                newJson, expectId.trim(), oldJson
+        );
+    }
+
+    /** 仅当老岗缺失来源期望标签时补充记录（绝不覆盖已有 source_type，绝不修改 updated_at）。 */
+    public void backfillBossJobSourceExpectIfMissing(Long rowId, String expectId, String expectLabel) {
+        if (dataSource == null || rowId == null) return;
+        String eid = expectId != null ? expectId.trim() : "";
+        String lbl = expectLabel != null ? expectLabel.trim() : "";
+        if (eid.isEmpty() && lbl.isEmpty()) return;
+        new JdbcTemplate(dataSource).update("""
+                UPDATE boss_data SET
+                    source_expect_id = COALESCE(NULLIF(source_expect_id, ''), NULLIF(?, '')),
+                    source_expect_label = COALESCE(NULLIF(source_expect_label, ''), NULLIF(?, ''))
+                WHERE id = ?
+                """, eid, lbl, rowId);
+    }
+
+    /** 收藏同步补抓缺失详情：只补齐空缺字段，绝不覆盖已有正文、绝不修改 updated_at 与投递状态。 */
+    public void fillMissingFavoriteJobDetail(
+            Long rowId,
+            com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedJobDetail detail
+    ) {
+        if (dataSource == null || rowId == null || detail == null) return;
+        LocalDateTime now = LocalDateTime.now();
+        String jd = detail.jobDescription() != null ? detail.jobDescription().trim() : "";
+        String hrActive = detail.hrActiveStatus() != null ? detail.hrActiveStatus().trim() : "";
+        new JdbcTemplate(dataSource).update("""
+                UPDATE boss_data SET
+                    job_description = COALESCE(NULLIF(TRIM(job_description), ''), NULLIF(?, '')),
+                    salary = COALESCE(NULLIF(TRIM(salary), ''), NULLIF(?, '')),
+                    location = COALESCE(NULLIF(TRIM(location), ''), NULLIF(?, '')),
+                    experience = COALESCE(NULLIF(TRIM(experience), ''), NULLIF(?, '')),
+                    degree = COALESCE(NULLIF(TRIM(degree), ''), NULLIF(?, '')),
+                    industry = COALESCE(NULLIF(TRIM(industry), ''), NULLIF(?, '')),
+                    company_scale = COALESCE(NULLIF(TRIM(company_scale), ''), NULLIF(?, '')),
+                    financing_stage = COALESCE(NULLIF(TRIM(financing_stage), ''), NULLIF(?, '')),
+                    company_address = COALESCE(NULLIF(TRIM(company_address), ''), NULLIF(?, '')),
+                    hr_name = COALESCE(NULLIF(TRIM(hr_name), ''), NULLIF(?, '')),
+                    hr_position = COALESCE(NULLIF(TRIM(hr_position), ''), NULLIF(?, '')),
+                    hr_active_status = COALESCE(NULLIF(TRIM(hr_active_status), ''), NULLIF(?, '')),
+                    hr_status_observed_at = CASE WHEN NULLIF(?, '') IS NOT NULL THEN COALESCE(hr_status_observed_at, ?) ELSE hr_status_observed_at END,
+                    job_labels = COALESCE(NULLIF(TRIM(job_labels), ''), NULLIF(?, '')),
+                    last_detail_fetched_at = CASE WHEN NULLIF(?, '') IS NOT NULL THEN ? ELSE last_detail_fetched_at END
+                WHERE id = ?
+                """,
+                jd,
+                trimOrEmpty(detail.salary()),
+                trimOrEmpty(detail.location()),
+                trimOrEmpty(detail.experience()),
+                trimOrEmpty(detail.degree()),
+                trimOrEmpty(detail.industry()),
+                trimOrEmpty(detail.companyScale()),
+                trimOrEmpty(detail.financingStage()),
+                trimOrEmpty(detail.companyAddress()),
+                trimOrEmpty(detail.hrName()),
+                trimOrEmpty(detail.hrPosition()),
+                hrActive,
+                hrActive,
+                now.toString(),
+                trimOrEmpty(detail.jobLabels()),
+                jd,
+                now.toString(),
+                rowId
+        );
+    }
+
+    private static String trimOrEmpty(String s) {
+        return s == null ? "" : s.trim();
     }
 
     public List<JobChangeItemDto> recordBossJobDetailObservationWithDiff(

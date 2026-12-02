@@ -146,7 +146,7 @@ public class ScoringController {
             resp.put("warnings", warnList);
             resp.put("message", "已应用默认条件到 Boss 配置（提示：" + warnList.get(0) + "）");
         } else {
-            resp.put("message", "已将全局求职偏好默认条件应用到 Boss 平台配置（可在 Boss 页继续单独微调）");
+            resp.put("message", "已将求职意向默认条件应用到 Boss 平台配置（可在 Boss 页继续单独微调）");
         }
         return ResponseEntity.ok(resp);
     }
@@ -372,7 +372,8 @@ public class ScoringController {
             @RequestParam(value = "windowDays", required = false, defaultValue = "0") Integer windowDays,
             @RequestParam(value = "includeInactive", required = false, defaultValue = "false") Boolean includeInactive,
             @RequestParam(value = "includeFiltered", required = false, defaultValue = "false") Boolean includeFiltered,
-            @RequestParam(value = "trackId", required = false) Long trackId
+            @RequestParam(value = "trackId", required = false) Long trackId,
+            @RequestParam(value = "sourceFilter", required = false) String sourceFilter
     ) {
         return marketInsightService.getPlatformMarketInsights(
                 platform,
@@ -389,7 +390,8 @@ public class ScoringController {
                 industry,
                 sourceKeyword,
                 Boolean.TRUE.equals(includeFiltered),
-                trackId
+                trackId,
+                sourceFilter
         );
     }
 
@@ -412,7 +414,8 @@ public class ScoringController {
             @RequestParam(value = "windowDays", required = false, defaultValue = "0") Integer windowDays,
             @RequestParam(value = "includeInactive", required = false, defaultValue = "false") Boolean includeInactive,
             @RequestParam(value = "includeFiltered", required = false, defaultValue = "false") Boolean includeFiltered,
-            @RequestParam(value = "trackId", required = false) Long trackId
+            @RequestParam(value = "trackId", required = false) Long trackId,
+            @RequestParam(value = "sourceFilter", required = false) String sourceFilter
     ) {
         return marketInsightService.getCrossPlatformMarketInsights(
                 splitCsv(platforms),
@@ -429,7 +432,8 @@ public class ScoringController {
                 industry,
                 sourceKeyword,
                 Boolean.TRUE.equals(includeFiltered),
-                trackId
+                trackId,
+                sourceFilter
         );
     }
 
@@ -512,7 +516,8 @@ public class ScoringController {
             @RequestParam(value = "page", required = false, defaultValue = "1") Integer page,
             @RequestParam(value = "size", required = false, defaultValue = "20") Integer size,
             @RequestParam(value = "exportAll", defaultValue = "false") boolean exportAll,
-            @RequestParam(value = "trackId", required = false) Long trackId
+            @RequestParam(value = "trackId", required = false) Long trackId,
+            @RequestParam(value = "sourceFilter", required = false) String sourceFilter
     ) {
         return bossRecommendationService.listPlatformRecommendations(
                 platform,
@@ -532,7 +537,7 @@ public class ScoringController {
                 Boolean.TRUE.equals(freshOnly),
                 sortBy,
                 exportAll ? 1 : page,
-                exportAll ? Integer.MAX_VALUE : size, industry, sourceKeyword, trackerFilter, trackId
+                exportAll ? Integer.MAX_VALUE : size, industry, sourceKeyword, trackerFilter, trackId, sourceFilter
         );
     }
 

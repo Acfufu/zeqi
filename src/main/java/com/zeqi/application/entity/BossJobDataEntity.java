@@ -132,4 +132,16 @@ public class BossJobDataEntity {
 
     @TableField("track_ids_json")
     private String trackIdsJson; // JSON array of job_track IDs that discovered this job
+
+    @TableField("source_type")
+    private String sourceType; // KEYWORD_SEARCH / PLATFORM_EXPECT_FEED / PLATFORM_FAVORITE
+
+    @TableField("source_expect_id")
+    private String sourceExpectId; // 命中的平台自选期望 ID
+
+    @TableField("source_expect_label")
+    private String sourceExpectLabel; // 命中的平台自选期望中文展示名
+
+    @TableField("is_platform_favorite")
+    private Integer isPlatformFavorite; // 0 = 否, 1 = 当前在平台收藏/感兴趣列表中
 }

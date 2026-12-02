@@ -58,6 +58,10 @@ export type MarketInsightsMetaSnapshot = {
   aiSummaryLoading: boolean
   aiSummaryOpen: boolean
   loading: boolean
+  keywordSearchSampleCount?: number
+  expectFeedSampleCount?: number
+  favoriteSampleCount?: number
+  personalizedRatioPct?: number
 }
 
 type SalaryHistogramBucket = {
@@ -105,6 +109,11 @@ type SampleMeta = {
   includedPlatforms?: string[]
   crossPlatformMergedCount?: number
   confidence?: SampleConfidence | null
+  sourceFilter?: string
+  keywordSearchSampleCount?: number
+  expectFeedSampleCount?: number
+  favoriteSampleCount?: number
+  personalizedRatioPct?: number
 }
 
 type OverviewKpi = {
@@ -595,7 +604,9 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
   showCrossPlatformLink,
   aiSummaryTriggerSeq = 0,
   hideInlineAiTrigger = false,
+  compactSourceBar = false,
   onMetaSnapshot,
+  onChangeSourceFilter,
 }: {
   platform?: PlatformId | "all"
   selectedPlatforms?: PlatformId[]
@@ -612,7 +623,9 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
   showCrossPlatformLink?: boolean
   aiSummaryTriggerSeq?: number
   hideInlineAiTrigger?: boolean
+  compactSourceBar?: boolean
   onMetaSnapshot?: (snapshot: MarketInsightsMetaSnapshot) => void
+  onChangeSourceFilter?: (nextSourceFilter: string) => void
 }) {
   const { privacyMode } = usePrivacy()
   const [seniorityView, setSeniorityView] = useState<"salary" | "experience" | "histogram" | "share">("salary")
@@ -653,6 +666,7 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
     if (filters.maxK) params.set("maxK", String(Number(filters.maxK)))
     if (filters.keyword) params.set("keyword", filters.keyword)
     if (filters.sourceKeyword) params.set("sourceKeyword", filters.sourceKeyword)
+    if (filters.sourceFilter && filters.sourceFilter !== "ALL") params.set("sourceFilter", filters.sourceFilter)
     if (filters.filterHeadhunter) params.set("filterHeadhunter", "true")
     params.set("windowDays", String(windowDays))
     if (includeInactive) params.set("includeInactive", "true")
@@ -792,6 +806,10 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
       aiSummaryLoading,
       aiSummaryOpen,
       loading,
+      keywordSearchSampleCount: data?.meta?.keywordSearchSampleCount ?? 0,
+      expectFeedSampleCount: data?.meta?.expectFeedSampleCount ?? 0,
+      favoriteSampleCount: data?.meta?.favoriteSampleCount ?? 0,
+      personalizedRatioPct: data?.meta?.personalizedRatioPct ?? 0,
     })
   }, [data, aiSummaryLoading, aiSummaryOpen, loading, onMetaSnapshot])
 
@@ -1426,7 +1444,7 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {shouldShowCrossLink && (
+            {(shouldShowCrossLink || (confidence?.lowSampleWarning && platform !== "all")) && (
               <Link
                 href={selectedTrackId != null ? `/market?trackId=${selectedTrackId}` : "/market"}
                 className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-500/10 transition-colors"
@@ -1456,6 +1474,82 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
             )}
           </div>
         </div>
+      )}
+
+      {/* T-18（P2）：样本来源口径保护与快捷切换条（compactSourceBar 模式下仅在推荐占比 ≥25% 时按需温和提示，避免常态占高） */}
+      {compactSourceBar ? (
+        meta && (!meta.sourceFilter || meta.sourceFilter === "ALL") && (meta.personalizedRatioPct ?? 0) >= 25 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-50/75 dark:bg-amber-950/20 px-3.5 py-1.5 text-xs text-amber-900 dark:text-amber-200">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span className="truncate">
+                当前样本含 <strong className="font-semibold tabular-nums">{meta.personalizedRatioPct}%</strong> 平台个性化推荐/收藏，薪资分位可能偏离全市场均值
+              </span>
+            </div>
+            {onChangeSourceFilter && (
+              <button
+                type="button"
+                onClick={() => onChangeSourceFilter("KEYWORD_SEARCH")}
+                className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-white/80 dark:bg-black/25 px-2.5 py-0.5 text-[11px] font-medium text-amber-900 dark:text-amber-200 hover:bg-amber-500/15 transition-colors shrink-0 cursor-pointer"
+              >
+                切为仅市场搜索（客观）
+              </button>
+            )}
+          </div>
+        )
+      ) : (
+        meta && ((meta.expectFeedSampleCount ?? 0) > 0 || (meta.favoriteSampleCount ?? 0) > 0 || (meta.sourceFilter && meta.sourceFilter !== "ALL")) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 dark:border-white/10 bg-white/80 dark:bg-[#171d29]/80 px-3.5 py-2 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0 text-muted-foreground">
+              <span className="font-medium text-foreground">样本来源口径：</span>
+              {(meta.personalizedRatioPct ?? 0) > 0 && (!meta.sourceFilter || meta.sourceFilter === "ALL") ? (
+                <span>
+                  当前样本含 <strong className="text-amber-700 dark:text-amber-300 tabular-nums">{meta.personalizedRatioPct}%</strong> 平台个性化推荐/收藏，薪资分位可能偏离全市场均值
+                </span>
+              ) : meta.sourceFilter === "KEYWORD_SEARCH" ? (
+                <span>已切换为「仅市场搜索样本」，排除平台个性化推荐偏差，适合客观判断市场薪资水位</span>
+              ) : meta.sourceFilter === "PLATFORM_EXPECT_FEED" ? (
+                <span>当前仅统计「平台自选期望推荐流」样本</span>
+              ) : meta.sourceFilter === "PLATFORM_FAVORITE" ? (
+                <span>当前仅统计「平台收藏 / 感兴趣」样本</span>
+              ) : (
+                <span>当前展示全部采集来源样本</span>
+              )}
+            </div>
+            {onChangeSourceFilter && (
+              <div className="flex flex-wrap items-center gap-1 shrink-0">
+                {([
+                  { value: "", label: "全部来源", count: (meta.keywordSearchSampleCount ?? 0) + (meta.expectFeedSampleCount ?? 0) },
+                  { value: "KEYWORD_SEARCH", label: "仅市场搜索（客观）", count: meta.keywordSearchSampleCount ?? 0 },
+                  { value: "PLATFORM_EXPECT_FEED", label: "平台推荐", count: meta.expectFeedSampleCount ?? 0 },
+                  ...((meta.favoriteSampleCount ?? 0) > 0
+                    ? [{ value: "PLATFORM_FAVORITE", label: "已收藏", count: meta.favoriteSampleCount ?? 0 }]
+                    : []),
+                ] as Array<{ value: string; label: string; count: number }>).map((opt) => {
+                  const current = !meta.sourceFilter || meta.sourceFilter === "ALL" ? "" : meta.sourceFilter
+                  const active = current === opt.value
+                  return (
+                    <button
+                      key={opt.value || "ALL"}
+                      type="button"
+                      onClick={() => onChangeSourceFilter(opt.value)}
+                      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                        active
+                          ? "border-[#00BEBD] bg-[#00BEBD]/15 text-[#008483] dark:text-[#2dd4bf]"
+                          : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      <span>{opt.label}</span>
+                      {opt.value !== "" && (
+                        <span className="text-[10px] opacity-75 tabular-nums">{opt.count}</span>
+                      )}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        )
       )}
 
       {/* 4 张去噪核心 KPI（严格遵守「1 标题 + 1 主数 + 1 副行」，容器查询自适应 1 → 2 → 4 列） */}

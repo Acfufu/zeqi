@@ -317,6 +317,38 @@ public class BossRecommendationService {
             String trackerFilter,     // ALL / TRACKED / INTERVIEW / OFFER / 具体阶段
             Long trackId              // null = 全部岗位聚合（每岗取最高分轨道）；非空 = 仅看该轨道
     ) {
+        return listPlatformRecommendations(
+                platform, deliveryStatuses, location, experience, degree, minK, maxK, keyword,
+                filterHeadhunter, grades, observationFilter, hideVetoed, activeHrOnly, changedOnly,
+                freshOnly, sortBy, page, size, industry, sourceKeyword, trackerFilter, trackId, null
+        );
+    }
+
+    public RecommendationPagedResult listPlatformRecommendations(
+            String platform,
+            List<String> deliveryStatuses,
+            String location,
+            String experience,
+            String degree,
+            Double minK,
+            Double maxK,
+            String keyword,
+            boolean filterHeadhunter,
+            List<String> grades,
+            String observationFilter, // DEFAULT / ACTIVE_ONLY / ALL / UNSEEN_ONLY / IGNORED_ONLY
+            boolean hideVetoed,
+            boolean activeHrOnly,
+            boolean changedOnly,
+            boolean freshOnly,
+            String sortBy,            // score / latest / salary / ai_score
+            int page,
+            int size,
+            String industry,
+            String sourceKeyword,
+            String trackerFilter,     // ALL / TRACKED / INTERVIEW / OFFER / 具体阶段
+            Long trackId,             // null = 全部岗位聚合（每岗取最高分轨道）；非空 = 仅看该轨道
+            String sourceFilter       // ALL / KEYWORD_SEARCH / PLATFORM_EXPECT_FEED / PLATFORM_FAVORITE
+    ) {
         String normPlatform = ScoringModels.normalizePlatform(platform);
         if (page <= 0) page = 1;
         if (size <= 0) size = 20;
@@ -407,8 +439,12 @@ public class BossRecommendationService {
         long interviewingCount = 0L;
         long offerCount = 0L;
 
-        // 统计基础筛选后各「来源搜索词」命中岗位数（在应用 sourceKeyword 自身过滤前统计，切换词时各标签数量保持可见）
+        // 基础属性筛选后的集合（先按行业/薪资/地点等过滤，来源胶囊计数放在观测视角与红线过滤之后以保证与列表总数 100% 口径一致）
         List<BossJobDataEntity> baseFilteredJobs = new ArrayList<>();
+        Map<String, Long> sourceCounts = new LinkedHashMap<>();
+        sourceCounts.put(com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_KEYWORD_SEARCH, 0L);
+        sourceCounts.put(com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_EXPECT_FEED, 0L);
+        sourceCounts.put(com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_FAVORITE, 0L);
         for (BossJobDataEntity job : allJobs) {
             if (!matchesIndustry(job, industry) || !matchesBaseFilters(job, deliveryStatuses, location, experience, degree, minK, maxK, keyword, filterHeadhunter)) {
                 continue;
@@ -481,14 +517,38 @@ public class BossRecommendationService {
                 if (!within7d || !trueFresh) continue;
             }
 
+            boolean matchesSource = matchesSourceFilter(job, sourceFilter);
+
+            boolean observationMatches = matchesObservationFilter(obsStatus, demotedByUnseen, obsFilter);
+            com.zeqi.application.scoring.dto.Phase3Models.ApplicationTrackerDto tracker = trackerMap.get(jobKey);
+
+            // 统计当前观测视角与前置筛选下的「采集来源」胶囊计数（在应用 sourceFilter 之前统计，且与在招/已关闭口径 100% 一致）
+            boolean visibleInCurrentView = !normTrackerFilter.isEmpty()
+                    ? matchesTrackerFilter(tracker, normTrackerFilter)
+                    : observationMatches;
+            if (visibleInCurrentView) {
+                String st = com.zeqi.application.scoring.platform.CanonicalJob.normalizeSourceType(job.getSourceType());
+                if (com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_EXPECT_FEED.equals(st)) {
+                    sourceCounts.merge(com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_EXPECT_FEED, 1L, Long::sum);
+                } else if (com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_KEYWORD_SEARCH.equals(st)) {
+                    sourceCounts.merge(com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_KEYWORD_SEARCH, 1L, Long::sum);
+                }
+                if (Integer.valueOf(1).equals(job.getIsPlatformFavorite())
+                        || com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_FAVORITE.equals(st)) {
+                    sourceCounts.merge(com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_FAVORITE, 1L, Long::sum);
+                }
+            }
+
+            if (!matchesSource) {
+                continue;
+            }
+
             if (BossService.OBS_UNSEEN_RECENTLY.equals(obsStatus)) unseenCount++;
             if (userIgnored || platformClosed) ignoredCount++;
             if (ai != null) aiDeepCount++;
 
-            boolean observationMatches = matchesObservationFilter(obsStatus, demotedByUnseen, obsFilter);
             if (!"DEFAULT".equals(obsFilter) && !observationMatches) continue;
 
-            com.zeqi.application.scoring.dto.Phase3Models.ApplicationTrackerDto tracker = trackerMap.get(jobKey);
             if (tracker != null) {
                 String st = tracker.getStage() != null ? tracker.getStage().toUpperCase(Locale.ROOT) : "";
                 if (ApplicationTrackerService.ACTIVE_STAGES.contains(st) || ApplicationTrackerService.STAGE_OFFER.equals(st)) {
@@ -568,6 +628,12 @@ public class BossRecommendationService {
                     .jobDescription(job.getJobDescription())
                     .jobLabels(PreScreenScoringService.parseStringList(job.getJobLabels()))
                     .searchKeywords(BossService.parseSearchKeywords(job.getSearchKeywords()))
+                    .sourceType(com.zeqi.application.scoring.platform.CanonicalJob.normalizeSourceType(job.getSourceType()))
+                    .sourceExpectId(job.getSourceExpectId())
+                    .sourceExpectLabel(job.getSourceExpectLabel())
+                    .platformFavorite(Integer.valueOf(1).equals(job.getIsPlatformFavorite())
+                            || com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_FAVORITE.equals(
+                                    com.zeqi.application.scoring.platform.CanonicalJob.normalizeSourceType(job.getSourceType())))
                     .matchedTrackIds(matchedTrackIds)
                     .activeTrackId(requestedTrackId != null ? requestedTrackId : bestTrackId)
                     .bestTrackId(bestTrackId)
@@ -632,6 +698,7 @@ public class BossRecommendationService {
                 .rescoringInProgress(rescoringInProgress)
                 .pendingScoreCount(pendingScoreCount)
                 .sourceKeywordCounts(sourceKeywordCounts)
+                .sourceCounts(sourceCounts)
                 .activeTrackId(requestedTrackId)
                 .tracks(allTrackDtos)
                 .build();
@@ -815,6 +882,12 @@ public class BossRecommendationService {
                 .bestTrackColor(bestTrackDto != null ? bestTrackDto.getColorTag() : null)
                 .trackScores(trackSummaries)
                 .searchKeywords(BossService.parseSearchKeywords(job.getSearchKeywords()))
+                .sourceType(com.zeqi.application.scoring.platform.CanonicalJob.normalizeSourceType(job.getSourceType()))
+                .sourceExpectId(job.getSourceExpectId())
+                .sourceExpectLabel(job.getSourceExpectLabel())
+                .platformFavorite(Integer.valueOf(1).equals(job.getIsPlatformFavorite())
+                        || com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_FAVORITE.equals(
+                                com.zeqi.application.scoring.platform.CanonicalJob.normalizeSourceType(job.getSourceType())))
                 .createdAt(job.getCreatedAt())
                 .firstSeenAt(job.getFirstSeenAt())
                 .lastSeenAt(job.getLastSeenAt())
@@ -1149,6 +1222,40 @@ public class BossRecommendationService {
 
     static String industryLabel(String industry) {
         return industry == null || industry.isBlank() ? "未标注行业" : industry.trim();
+    }
+
+    /**
+     * T-18（P2）：统一来源通道过滤（与 MarketInsightService 共用 100% 一致口径）：
+     * - ALL / 空：全部来源；
+     * - KEYWORD_SEARCH：关键词搜索样本（含历史存量）；
+     * - PLATFORM_EXPECT_FEED：平台自选求职期望推荐流；
+     * - PLATFORM_FAVORITE：平台收藏/感兴趣（含先经搜索/推荐入库后在 App 收藏的岗位）。
+     */
+    public static boolean matchesSourceFilter(BossJobDataEntity job, String sourceFilter) {
+        if (job == null) return false;
+        String norm = normalizeSourceFilter(sourceFilter);
+        if ("ALL".equals(norm)) return true;
+        String st = com.zeqi.application.scoring.platform.CanonicalJob.normalizeSourceType(job.getSourceType());
+        if (com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_FAVORITE.equals(norm)) {
+            return Integer.valueOf(1).equals(job.getIsPlatformFavorite())
+                    || com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_FAVORITE.equals(st);
+        }
+        return norm.equals(st);
+    }
+
+    public static String normalizeSourceFilter(String sourceFilter) {
+        if (sourceFilter == null || sourceFilter.isBlank()) return "ALL";
+        String upper = sourceFilter.trim().toUpperCase(Locale.ROOT);
+        if (com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_KEYWORD_SEARCH.equals(upper)) {
+            return com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_KEYWORD_SEARCH;
+        }
+        if (com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_EXPECT_FEED.equals(upper)) {
+            return com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_EXPECT_FEED;
+        }
+        if (com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_FAVORITE.equals(upper)) {
+            return com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_FAVORITE;
+        }
+        return "ALL";
     }
 
     public static boolean matchesBaseFilters(

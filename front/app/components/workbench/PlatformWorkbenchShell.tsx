@@ -31,6 +31,12 @@ import AiAdvisorPanel from '@/app/boss/analysis/AiAdvisorPanel'
 import BossMissionControlBar, { type MonitorStatus } from '@/app/boss/components/BossMissionControlBar'
 import TrackFilterBar from '@/app/components/TrackFilterBar'
 import PlatformBoundTracksCard from '@/app/components/PlatformBoundTracksCard'
+import {
+  FloatingTabBar,
+  FloatingTopBar,
+  FLOATING_SECONDARY_BTN_CLASS,
+  floatingTabButtonClass,
+} from '@/app/components/FloatingTopBar'
 import type { JobTrack } from '@/app/preferences/components/job-track-types'
 
 export type WorkbenchView = 'charts' | 'jobs' | 'advisor' | 'config'
@@ -624,268 +630,241 @@ export default function PlatformWorkbenchShell({
   )
 
   return (
-    <div className="space-y-4">
-      {/* 一体化工作台顶栏：品牌状态 | 4 态主视图切换 | 采集/快扫控制 + 记录 + 保存 */}
-      <div className="relative flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#d7e0ec] dark:border-white/[0.11] bg-white dark:bg-[#171d29] px-4 py-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.06),0_4px_12px_rgba(15,23,42,0.03)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)]">
-        <div className="celadon-only pointer-events-none select-none absolute inset-0 overflow-hidden rounded-2xl" aria-hidden="true">
-          <img
-            src="/celadon-bamboo.png"
-            alt=""
-            className="hidden lg:block absolute right-0 -top-1 h-[96px] w-auto object-contain object-right opacity-45 [mask-image:linear-gradient(to_right,transparent_0%,black_32%,black_100%)]"
-          />
-        </div>
-        {/* 左：品牌 + 账号态 + 轻量运行摘要 */}
-        <div className="relative z-10 flex items-center gap-3 min-w-0">
-          {brandIcon}
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-[17px] font-bold tracking-tight text-slate-900 dark:text-slate-100 leading-tight">
-                {desc.displayName}
-              </h1>
-              {checkingLogin ? (
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 dark:border-white/10 bg-slate-100/80 dark:bg-white/10 px-2.5 py-0.5 text-[11px] text-muted-foreground">
-                  <span className="h-1.5 w-1.5 rounded-full bg-slate-400 animate-pulse" />
-                  检查登录
-                </span>
-              ) : isLoggedIn || hasSavedSession ? (
-                <div ref={accountMenuRef} className="relative inline-flex">
-                  <Tooltip
-                    content={
-                      isLoggedIn
-                        ? '点击打开采集页、核对登录状态或退出登录'
-                        : `已检测到本地缓存的 ${desc.displayName} 登录凭证，点击可唤醒采集页校验或清空 Cookie`
-                    }
-                  >
-                    <button
-                      type="button"
-                      aria-expanded={showAccountMenu}
-                      onClick={() => {
-                        if (!showAccountMenu) syncAccountMenuPos()
-                        setShowAccountMenu((v) => !v)
-                      }}
-                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-all cursor-pointer ${
+    <div className="space-y-3.5">
+      {/* 无框通透顶栏：左 平台身份态 | 中 居中悬浮白底胶囊 4-Tab | 右 核心扫描操作 + 记录 */}
+      <FloatingTopBar
+        left={
+          <>
+            {brandIcon}
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-[17px] font-bold tracking-tight text-slate-900 dark:text-slate-100 leading-tight">
+                  {desc.displayName}
+                </h1>
+                {checkingLogin ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 dark:border-white/10 bg-white/80 dark:bg-white/10 px-2.5 py-0.5 text-[11px] text-muted-foreground">
+                    <span className="h-1.5 w-1.5 rounded-full bg-slate-400 animate-pulse" />
+                    检查登录
+                  </span>
+                ) : isLoggedIn || hasSavedSession ? (
+                  <div ref={accountMenuRef} className="relative inline-flex">
+                    <Tooltip
+                      content={
                         isLoggedIn
-                          ? 'border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/18 hover:border-emerald-500/55 text-emerald-700 dark:text-emerald-300 shadow-[0_1px_2px_rgba(16,185,129,0.08)]'
-                          : 'border-teal-500/35 bg-teal-500/10 hover:bg-teal-500/18 hover:border-teal-500/55 text-teal-700 dark:text-teal-300 shadow-[0_1px_2px_rgba(20,184,166,0.08)]'
-                      }`}
+                          ? '点击打开采集页、核对登录状态或退出登录'
+                          : `已检测到本地缓存的 ${desc.displayName} 登录凭证，点击可唤醒采集页校验或清空 Cookie`
+                      }
                     >
-                      <span
-                        className={`h-1.5 w-1.5 rounded-full ${
-                          isLoggedIn ? 'bg-emerald-500' : 'bg-teal-500'
+                      <button
+                        type="button"
+                        aria-expanded={showAccountMenu}
+                        onClick={() => {
+                          if (!showAccountMenu) syncAccountMenuPos()
+                          setShowAccountMenu((v) => !v)
+                        }}
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-all cursor-pointer ${
+                          isLoggedIn
+                            ? 'border-emerald-500/35 bg-white/85 dark:bg-emerald-500/15 hover:bg-emerald-50 dark:hover:bg-emerald-500/25 hover:border-emerald-500/55 text-emerald-700 dark:text-emerald-300 shadow-[0_1px_2px_rgba(16,185,129,0.08)]'
+                            : 'border-teal-500/35 bg-white/85 dark:bg-teal-500/15 hover:bg-teal-50 dark:hover:bg-teal-500/25 hover:border-teal-500/55 text-teal-700 dark:text-teal-300 shadow-[0_1px_2px_rgba(20,184,166,0.08)]'
                         }`}
-                      />
-                      {openingLogin
-                        ? '唤醒浏览器中…'
-                        : isLoggedIn
-                        ? '已登录'
-                        : '已存凭证'}
-                      <BiChevronDown className={`text-xs opacity-80 transition-transform ${showAccountMenu ? 'rotate-180' : ''}`} />
-                    </button>
-                  </Tooltip>
-                  {showAccountMenu && accountMenuPos && typeof document !== 'undefined' && createPortal(
-                    <div
-                      ref={accountDropdownRef}
-                      style={{ top: `${accountMenuPos.top}px`, left: `${accountMenuPos.left}px` }}
-                      className="fixed z-[9999] w-60 origin-top-left rounded-xl border border-[#d7e0ec] dark:border-white/[0.14] bg-white dark:bg-[#1a2130] shadow-xl p-1.5 space-y-1 animate-in fade-in zoom-in-95 duration-150"
-                    >
-                      <div className="px-2.5 py-1.5 border-b border-slate-100 dark:border-white/10">
-                        <div className="text-xs font-semibold text-foreground flex items-center gap-1.5">
-                          <span className={`h-2 w-2 rounded-full ${isLoggedIn ? 'bg-emerald-500' : 'bg-teal-500'}`} />
-                          {isLoggedIn ? `${desc.shortLabel} 账号在线` : '本地凭证待命（休眠中）'}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            isLoggedIn ? 'bg-emerald-500' : 'bg-teal-500'
+                          }`}
+                        />
+                        {openingLogin
+                          ? '唤醒浏览器中…'
+                          : isLoggedIn
+                          ? '已登录'
+                          : '已存凭证'}
+                        <BiChevronDown className={`text-xs opacity-80 transition-transform ${showAccountMenu ? 'rotate-180' : ''}`} />
+                      </button>
+                    </Tooltip>
+                    {showAccountMenu && accountMenuPos && typeof document !== 'undefined' && createPortal(
+                      <div
+                        ref={accountDropdownRef}
+                        style={{ top: `${accountMenuPos.top}px`, left: `${accountMenuPos.left}px` }}
+                        className="fixed z-[9999] w-60 origin-top-left rounded-xl border border-[#d7e0ec] dark:border-white/[0.14] bg-white dark:bg-[#1a2130] shadow-xl p-1.5 space-y-1 animate-in fade-in zoom-in-95 duration-150"
+                      >
+                        <div className="px-2.5 py-1.5 border-b border-slate-100 dark:border-white/10">
+                          <div className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+                            <span className={`h-2 w-2 rounded-full ${isLoggedIn ? 'bg-emerald-500' : 'bg-teal-500'}`} />
+                            {isLoggedIn ? `${desc.shortLabel} 账号在线` : '本地凭证待命（休眠中）'}
+                          </div>
+                          <div className="text-[11px] text-muted-foreground mt-0.5">
+                            {isLoggedIn
+                              ? effectiveAutoDeliver
+                                ? `自动投递 · 上限 ${effectiveDailyLimit}/日`
+                                : '纯采集模式（不自动投递简历）'
+                              : '采集时自动唤醒，或点击下方打开查验'}
+                          </div>
                         </div>
-                        <div className="text-[11px] text-muted-foreground mt-0.5">
-                          {isLoggedIn
-                            ? effectiveAutoDeliver
-                              ? `自动投递 · 上限 ${effectiveDailyLimit}/日`
-                              : '纯采集模式（不自动投递简历）'
-                            : '采集时自动唤醒，或点击下方打开查验'}
-                        </div>
-                      </div>
+                        <button
+                          type="button"
+                          disabled={openingLogin || isDelivering}
+                          onClick={() => {
+                            setShowAccountMenu(false)
+                            void handleOpenLogin()
+                          }}
+                          className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/40 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                        >
+                          {openingLogin ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                          ) : (
+                            <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                          )}
+                          <span className="truncate">
+                            {isDelivering
+                              ? '采集运行中（请切至浏览器）'
+                              : isLoggedIn
+                              ? '打开 / 切回采集页'
+                              : '唤醒浏览器并校验登录'}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowAccountMenu(false)
+                            setShowLogoutDialog(true)
+                          }}
+                          className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors"
+                        >
+                          <BiLogOut className="text-sm shrink-0" />
+                          退出登录并清空 Cookie
+                        </button>
+                      </div>,
+                      document.body
+                    )}
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleOpenLogin}
+                    disabled={openingLogin}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/12 hover:bg-amber-500/20 hover:border-amber-500/60 text-amber-800 dark:text-amber-300 px-2.5 py-0.5 text-[11px] font-medium shadow-[0_1px_2px_rgba(245,158,11,0.08)] transition-all cursor-pointer"
+                  >
+                    <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                    {openingLogin ? '打开登录中…' : '未登录 · 点击扫码'}
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5 text-[11px] text-muted-foreground">
+                <span>{effectiveAutoDeliver ? `自动投递 (${effectiveDailyLimit}/日)` : '纯采集模式'}</span>
+                {desc.supportsMonitor && (
+                  <>
+                    <span className="opacity-40">·</span>
+                    <Tooltip content="点击管理定时增量监控计划">
                       <button
                         type="button"
-                        disabled={openingLogin || isDelivering}
-                        onClick={() => {
-                          setShowAccountMenu(false)
-                          void handleOpenLogin()
-                        }}
-                        className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/40 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                        onClick={handleOpenScheduleConfig}
+                        className={`inline-flex items-center gap-1 transition-colors cursor-pointer ${
+                          monitorStatus?.pausedByRisk
+                            ? 'rounded-full bg-amber-500/15 px-2 py-0.2 font-medium text-amber-800 dark:text-amber-300'
+                            : monitorStatus?.monitorEnabled || monitorEnabled
+                            ? 'rounded-full bg-[#00BEBD]/15 px-2 py-0.2 font-medium text-[#008483] dark:text-[#2dd4bf]'
+                            : 'hover:text-[#008483] dark:hover:text-[#2dd4bf]'
+                        }`}
                       >
-                        {openingLogin ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                        {monitorStatus?.pausedByRisk ? (
+                          <>
+                            <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                            监控风控暂停
+                          </>
+                        ) : monitorStatus?.monitorEnabled || monitorEnabled ? (
+                          <>
+                            <span className="h-1.5 w-1.5 rounded-full bg-[#00BEBD] animate-pulse" />
+                            定时每 {monitorStatus?.intervalMinutes ?? monitorIntervalMinutes} 分
+                            {monitorStatus?.nextScanAt ? ` · 下次 ${monitorStatus.nextScanAt.slice(11, 16)}` : ''}
+                          </>
                         ) : (
-                          <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                          '定时未开'
                         )}
-                        <span className="truncate">
-                          {isDelivering
-                            ? '采集运行中（请切至浏览器）'
-                            : isLoggedIn
-                            ? '打开 / 切回采集页'
-                            : '唤醒浏览器并校验登录'}
-                        </span>
                       </button>
+                    </Tooltip>
+                  </>
+                )}
+                {monitorStatus?.lastRun && (
+                  <>
+                    <span className="opacity-40 hidden 2xl:inline">·</span>
+                    <Tooltip content="点击展开最近执行记录与实时日志">
                       <button
                         type="button"
-                        onClick={() => {
-                          setShowAccountMenu(false)
-                          setShowLogoutDialog(true)
-                        }}
-                        className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors"
+                        onClick={() => setHistoryToggleSignal((n) => n + 1)}
+                        className="hidden 2xl:inline hover:text-foreground transition-colors tabular-nums cursor-pointer"
                       >
-                        <BiLogOut className="text-sm shrink-0" />
-                        退出登录并清空 Cookie
+                        上次 {monitorStatus.lastRun.finishedAt?.slice(11, 16) || '-'}（扫 {monitorStatus.lastRun.scannedCount} / 新 {monitorStatus.lastRun.newJobCount}）
                       </button>
-                    </div>,
-                    document.body
-                  )}
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={handleOpenLogin}
-                  disabled={openingLogin}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/12 hover:bg-amber-500/20 hover:border-amber-500/60 text-amber-800 dark:text-amber-300 px-2.5 py-0.5 text-[11px] font-medium shadow-[0_1px_2px_rgba(245,158,11,0.08)] transition-all cursor-pointer"
-                >
-                  <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-                  {openingLogin ? '打开登录中…' : '未登录 · 点击扫码'}
-                </button>
-              )}
+                    </Tooltip>
+                  </>
+                )}
+              </div>
             </div>
-
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5 text-[11px] text-muted-foreground">
-              <span>{effectiveAutoDeliver ? `自动投递 (${effectiveDailyLimit}/日)` : '纯采集模式'}</span>
-              {desc.supportsMonitor && (
-                <>
-                  <span className="opacity-40">·</span>
-                  <Tooltip content="点击管理定时增量监控计划">
-                    <button
-                      type="button"
-                      onClick={handleOpenScheduleConfig}
-                      className={`inline-flex items-center gap-1 transition-colors ${
-                        monitorStatus?.pausedByRisk
-                          ? 'rounded-full bg-amber-500/15 px-2 py-0.2 font-medium text-amber-800 dark:text-amber-300'
-                          : monitorStatus?.monitorEnabled || monitorEnabled
-                          ? 'rounded-full bg-blue-500/15 px-2 py-0.2 font-medium text-blue-700 dark:text-blue-300'
-                          : 'hover:text-blue-600 dark:hover:text-blue-400'
-                      }`}
-                    >
-                      {monitorStatus?.pausedByRisk ? (
-                        <>
-                          <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-                          监控风控暂停
-                        </>
-                      ) : monitorStatus?.monitorEnabled || monitorEnabled ? (
-                        <>
-                          <span className="h-1.5 w-1.5 rounded-full bg-blue-500 animate-pulse" />
-                          定时每 {monitorStatus?.intervalMinutes ?? monitorIntervalMinutes} 分
-                          {monitorStatus?.nextScanAt ? ` · 下次 ${monitorStatus.nextScanAt.slice(11, 16)}` : ''}
-                        </>
-                      ) : (
-                        '定时未开'
-                      )}
-                    </button>
-                  </Tooltip>
-                </>
+          </>
+        }
+        center={
+          <FloatingTabBar ariaLabel={`${desc.displayName}主视图切换`}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === 'charts'}
+              onClick={() => setActiveView('charts')}
+              className={floatingTabButtonClass(activeView === 'charts', 'teal')}
+            >
+              <BiBarChart className="text-base" />
+              <span>数据洞察</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === 'jobs'}
+              onClick={() => setActiveView('jobs')}
+              className={floatingTabButtonClass(activeView === 'jobs', 'teal')}
+            >
+              <BiListUl className="text-base" />
+              <span>岗位列表</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === 'advisor'}
+              onClick={() => setActiveView('advisor')}
+              className={floatingTabButtonClass(activeView === 'advisor', 'violet')}
+            >
+              <BiBrain className="text-base" />
+              <span>AI 参谋</span>
+              {advisorPoolMeta.active > 0 ? (
+                <Tooltip content={`队列运行中 ${advisorPoolMeta.active} 项`}>
+                  <span className="inline-flex h-2 w-2 rounded-full bg-violet-500 animate-pulse" />
+                </Tooltip>
+              ) : advisorPoolMeta.total > 0 ? (
+                <span className="rounded-full bg-violet-500/15 text-violet-700 dark:text-violet-300 px-1.5 py-0.2 text-[10.5px] font-bold tabular-nums">
+                  {advisorPoolMeta.total}
+                </span>
+              ) : null}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === 'config'}
+              onClick={() => setActiveView('config')}
+              className={floatingTabButtonClass(activeView === 'config', 'teal')}
+            >
+              <BiCog className="text-base" />
+              <span>平台配置</span>
+              {(monitorEnabled || autoDeliverEnabled) && (
+                <Tooltip content="已启用定时监控或自动投递">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#00BEBD]" />
+                </Tooltip>
               )}
-              {monitorStatus?.lastRun && (
-                <>
-                  <span className="opacity-40 hidden sm:inline">·</span>
-                  <Tooltip content="点击展开最近执行记录与实时日志">
-                    <button
-                      type="button"
-                      onClick={() => setHistoryToggleSignal((n) => n + 1)}
-                      className="hidden sm:inline hover:text-foreground transition-colors tabular-nums"
-                    >
-                      上次 {monitorStatus.lastRun.finishedAt?.slice(11, 16) || '-'}（扫 {monitorStatus.lastRun.scannedCount} / 新 {monitorStatus.lastRun.newJobCount}）
-                    </button>
-                  </Tooltip>
-                </>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* 中：统一 4 态主视图切换（数据洞察 / 岗位列表 / AI 参谋 / 平台配置） */}
-        <div
-          role="tablist"
-          aria-label={`${desc.displayName}主视图切换`}
-          className="relative z-10 inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl bg-[#eef2f7] dark:bg-[#0d111a] p-1 border border-[#dfe6f0] dark:border-white/[0.08]"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeView === 'charts'}
-            onClick={() => setActiveView('charts')}
-            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 xl:px-3.5 py-1.5 text-[13px] xl:text-sm font-medium transition-all ${
-              activeView === 'charts'
-                ? 'bg-white dark:bg-[#21293a] text-blue-700 dark:text-blue-300 font-semibold shadow-sm'
-                : 'text-slate-600 dark:text-slate-400 hover:text-foreground'
-            }`}
-          >
-            <BiBarChart className="text-base" />
-            <span>数据洞察</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeView === 'jobs'}
-            onClick={() => setActiveView('jobs')}
-            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 xl:px-3.5 py-1.5 text-[13px] xl:text-sm font-medium transition-all ${
-              activeView === 'jobs'
-                ? 'bg-white dark:bg-[#21293a] text-blue-700 dark:text-blue-300 font-semibold shadow-sm'
-                : 'text-slate-600 dark:text-slate-400 hover:text-foreground'
-            }`}
-          >
-            <BiListUl className="text-base" />
-            <span>岗位列表</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeView === 'advisor'}
-            onClick={() => setActiveView('advisor')}
-            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 xl:px-3.5 py-1.5 text-[13px] xl:text-sm font-medium transition-all ${
-              activeView === 'advisor'
-                ? 'bg-white dark:bg-[#21293a] text-violet-700 dark:text-violet-300 font-semibold shadow-sm'
-                : 'text-slate-600 dark:text-slate-400 hover:text-foreground'
-            }`}
-          >
-            <BiBrain className="text-base" />
-            <span>AI 参谋</span>
-            {advisorPoolMeta.active > 0 ? (
-              <Tooltip content={`队列运行中 ${advisorPoolMeta.active} 项`}>
-                <span className="inline-flex h-2 w-2 rounded-full bg-violet-500 animate-pulse" />
-              </Tooltip>
-            ) : advisorPoolMeta.total > 0 ? (
-              <span className="rounded-full bg-violet-500/15 text-violet-700 dark:text-violet-300 px-1.5 py-0.2 text-[10.5px] font-bold tabular-nums">
-                {advisorPoolMeta.total}
-              </span>
-            ) : null}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeView === 'config'}
-            onClick={() => setActiveView('config')}
-            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 xl:px-3.5 py-1.5 text-[13px] xl:text-sm font-medium transition-all ${
-              activeView === 'config'
-                ? 'bg-white dark:bg-[#21293a] text-blue-700 dark:text-blue-300 font-semibold shadow-sm'
-                : 'text-slate-600 dark:text-slate-400 hover:text-foreground'
-            }`}
-          >
-            <BiCog className="text-base" />
-            <span>平台配置</span>
-            {(monitorEnabled || autoDeliverEnabled) && (
-              <Tooltip content="已启用定时监控或自动投递">
-                <span className="h-1.5 w-1.5 rounded-full bg-blue-500" />
-              </Tooltip>
-            )}
-          </button>
-        </div>
-
-        {/* 右：核心运行操作 + 执行记录 + 保存配置 */}
-        <div className="relative z-10 flex items-center gap-2 shrink-0">
+            </button>
+          </FloatingTabBar>
+        }
+        right={
+          <>
           {checkingLogin ? (
-            <Button size="sm" disabled className="h-9 rounded-xl px-3.5 text-xs">
+            <Button size="sm" disabled className="h-9 rounded-full px-3.5 text-xs">
               <BiPlay className="mr-1" /> 检查登录…
             </Button>
           ) : !isLoggedIn && !hasSavedSession ? (
@@ -893,7 +872,7 @@ export default function PlatformWorkbenchShell({
               onClick={handleOpenLogin}
               disabled={openingLogin}
               size="sm"
-              className="h-9 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground px-3.5 text-xs shadow-sm"
+              className="h-9 rounded-full bg-primary hover:bg-primary/90 text-primary-foreground px-4 text-xs shadow-sm"
             >
               <BiPlay className="mr-1 text-sm" /> {openingLogin ? '正在打开…' : `去登录 ${desc.shortLabel}`}
             </Button>
@@ -902,7 +881,7 @@ export default function PlatformWorkbenchShell({
               onClick={handleStopTask}
               disabled={stoppingTask}
               size="sm"
-              className={`h-9 rounded-xl text-white px-3.5 text-xs shadow-sm ${
+              className={`h-9 rounded-full text-white px-4 text-xs shadow-sm ${
                 stoppingTask
                   ? 'bg-amber-500 hover:bg-amber-500 cursor-wait opacity-90'
                   : 'bg-rose-500 hover:bg-rose-600'
@@ -977,7 +956,7 @@ export default function PlatformWorkbenchShell({
             return (
             <div ref={runMenuRef} className="relative inline-flex items-center">
               <div
-                className={`inline-flex h-9 items-stretch rounded-xl shadow-sm overflow-hidden transition-colors ${
+                className={`inline-flex h-9 items-stretch rounded-full shadow-sm overflow-hidden transition-colors ${
                   effectiveRunMode === 'full'
                     ? 'bg-emerald-700 dark:bg-emerald-600 text-white'
                     : 'bg-primary text-primary-foreground'
@@ -1136,7 +1115,7 @@ export default function PlatformWorkbenchShell({
             <Button
               onClick={() => void handleStartFull()}
               size="sm"
-              className="h-9 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground px-3.5 text-xs shadow-sm"
+              className="h-9 rounded-full bg-primary hover:bg-primary/90 text-primary-foreground px-4 text-xs shadow-sm"
             >
               <BiPlay className="mr-1 text-sm" /> {effectiveAutoDeliver ? '开始采集投递' : '开始纯采集'}
             </Button>
@@ -1149,10 +1128,10 @@ export default function PlatformWorkbenchShell({
                 size="sm"
                 variant="outline"
                 onClick={() => setHistoryToggleSignal((n) => n + 1)}
-                className="h-9 rounded-xl px-3 text-xs gap-1.5"
+                className={`h-9 px-2.5 xl:px-3 text-xs gap-1.5 ${FLOATING_SECONDARY_BTN_CLASS}`}
               >
                 <BiHistory className="text-base text-slate-500 dark:text-slate-400" />
-                <span className="hidden sm:inline">记录</span>
+                <span className="hidden xl:inline">记录</span>
                 {missionMeta.recentRunCount > 0 && (
                   <span className="rounded-full bg-slate-100 dark:bg-white/10 px-1.5 py-0.2 text-[10.5px] tabular-nums text-foreground">
                     {missionMeta.recentRunCount}
@@ -1161,8 +1140,9 @@ export default function PlatformWorkbenchShell({
               </Button>
             </Tooltip>
           )}
-        </div>
-      </div>
+          </>
+        }
+      />
 
       {/* 轻量通知条 */}
       {notice && (
@@ -1207,47 +1187,56 @@ export default function PlatformWorkbenchShell({
         />
       )}
 
-      {activeView !== 'config' && (
-        <TrackFilterBar
-          tracks={platformTracks}
-          selectedTrackId={selectedTrackId}
-          onSelect={setSelectedTrackId}
-          activeScanningTrackId={monitorStatus?.activeTrackId ?? null}
-          boundTrackIds={boundTracks.filter((t) => t.enabled).map((t) => t.id)}
-          onOpenCollectionConfig={() => {
+      {(() => {
+        const directionBarProps = {
+          tracks: platformTracks,
+          selectedTrackId,
+          onSelect: setSelectedTrackId,
+          activeScanningTrackId: monitorStatus?.activeTrackId ?? null,
+          boundTrackIds: boundTracks.filter((t) => t.enabled).map((t) => t.id),
+          onOpenCollectionConfig: () => {
             setActiveView('config')
             if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' })
-          }}
-        />
-      )}
+          },
+        }
+        const embeddedDirectionBar = <TrackFilterBar embedded {...directionBarProps} />
 
-      {/* 4 个统一主视图 */}
-      {activeView === 'charts' && (
-        <AnalysisContent
-          platform={platform}
-          viewMode="charts"
-          selectedTrackId={selectedTrackId}
-          filters={sharedFilters}
-          onFiltersChange={setSharedFilters}
-          onNavigateToJobs={handleNavigateFromChartsToJobs}
-          externalRefreshSignal={dataRefreshSeq}
-        />
-      )}
+        return (
+          <>
+            {activeView === 'advisor' && <TrackFilterBar {...directionBarProps} />}
 
-      {activeView === 'jobs' && (
-        <AnalysisContent
-          platform={platform}
-          viewMode="jobs"
-          selectedTrackId={selectedTrackId}
-          filters={sharedFilters}
-          onFiltersChange={setSharedFilters}
-          onDataMutated={triggerMonitorRefresh}
-          externalGradesIntent={jobsGradesIntent}
-          externalRefreshSignal={dataRefreshSeq}
-          focusJobId={jobsFocusJobId}
-          onFocusJobConsumed={() => setJobsFocusJobId(null)}
-        />
-      )}
+            {/* 4 个统一主视图 */}
+            {activeView === 'charts' && (
+              <AnalysisContent
+                platform={platform}
+                viewMode="charts"
+                selectedTrackId={selectedTrackId}
+                directionBarSlot={embeddedDirectionBar}
+                filters={sharedFilters}
+                onFiltersChange={setSharedFilters}
+                onNavigateToJobs={handleNavigateFromChartsToJobs}
+                externalRefreshSignal={dataRefreshSeq}
+              />
+            )}
+
+            {activeView === 'jobs' && (
+              <AnalysisContent
+                platform={platform}
+                viewMode="jobs"
+                selectedTrackId={selectedTrackId}
+                directionBarSlot={embeddedDirectionBar}
+                filters={sharedFilters}
+                onFiltersChange={setSharedFilters}
+                onDataMutated={triggerMonitorRefresh}
+                externalGradesIntent={jobsGradesIntent}
+                externalRefreshSignal={dataRefreshSeq}
+                focusJobId={jobsFocusJobId}
+                onFocusJobConsumed={() => setJobsFocusJobId(null)}
+              />
+            )}
+          </>
+        )
+      })()}
 
       {activeView === 'advisor' && (
         <AiAdvisorPanel
