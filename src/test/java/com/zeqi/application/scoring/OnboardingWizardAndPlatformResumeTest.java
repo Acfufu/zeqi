@@ -383,6 +383,51 @@ class OnboardingWizardAndPlatformResumeTest {
     }
 
     @Test
+    void aiSmartFillDowngradesUnrelatedTrackWhenAllClaimedSkillsLackEvidence() throws Exception {
+        Env env = createEnv("smart_fill_ai_ungrounded.db");
+        env.trackService.ensureDefaultTrackExists();
+        var resume = env.resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()
+                .title("电商运营母版")
+                .structuredMarkdown("# 电商运营母版\n负责天猫与拼多多电商运营、数据分析和用户转化。")
+                .build()).resume();
+        var civilTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("基建施工")
+                .searchKeywords(List.of("工程制图", "土建预算"))
+                .build());
+
+        // 1. 模型误判 MEDIUM 且给出的技能在简历中全无证据 -> 降级 LOW，不回退塞入电商草稿技能、不绑定简历
+        env.trackService.setLlmCallerForTesting((sys, user, expectJson, timeout) -> new AiService.AiChatResult(
+                String.format("""
+                        {"tracks":[
+                          {"trackId":%d,"relevance":"MEDIUM","coreSkills":["CAD","土建预算"],"bonusSkills":["广联达"],"targetLevels":["SENIOR"],"reason":"误判相关"}
+                        ]}
+                        """, civilTrack.getId()),
+                "mock-model", "chat/completions", 50, 30, 80, 100L
+        ));
+        var hallucinated = env.trackService.smartFillTracksFromResume(SmartFillTracksFromResumeRequest.builder()
+                .resumeId(resume.getId()).trackIds(List.of(civilTrack.getId())).useAi(true).build());
+        assertEquals(0, hallucinated.getFilledCount());
+        assertEquals(1, hallucinated.getSkippedCrossDomainCount());
+        assertTrue(env.trackService.getProfileForTrack(civilTrack.getId()).getCoreSkills().isEmpty());
+        assertNull(env.trackService.getTrackDto(civilTrack.getId()).getResumeId());
+
+        // 2. 模型误判 MEDIUM 但未提取出任何技能且本地零命中 -> 同样降级 LOW
+        env.trackService.setLlmCallerForTesting((sys, user, expectJson, timeout) -> new AiService.AiChatResult(
+                String.format("""
+                        {"tracks":[
+                          {"trackId":%d,"relevance":"MEDIUM","coreSkills":[],"bonusSkills":[],"targetLevels":[],"reason":"空证据"}
+                        ]}
+                        """, civilTrack.getId()),
+                "mock-model", "chat/completions", 50, 30, 80, 100L
+        ));
+        var emptyEvidence = env.trackService.smartFillTracksFromResume(SmartFillTracksFromResumeRequest.builder()
+                .resumeId(resume.getId()).trackIds(List.of(civilTrack.getId())).useAi(true).build());
+        assertEquals(0, emptyEvidence.getFilledCount());
+        assertEquals(1, emptyEvidence.getSkippedCrossDomainCount());
+        assertNull(env.trackService.getTrackDto(civilTrack.getId()).getResumeId());
+    }
+
+    @Test
     void onlineResumeSourceDoesNotDependOnAUserEditableFileName() throws Exception {
         Env env = createEnv("platform-source.db");
         var local = env.resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()

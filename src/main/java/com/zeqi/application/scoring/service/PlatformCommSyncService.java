@@ -1322,7 +1322,7 @@ public class PlatformCommSyncService {
         boolean recentProgress = row != null && row.getLastActivityAt() != null
                 && !row.getLastActivityAt().isBefore(now.minusDays(7))
                 && isStrongProgress(dto.getCommStatus()) && !explicitSpam;
-        boolean protectedItem = dto.getUnreadCount() > 0 || recentProgress
+        boolean protectedItem = (dto.getUnreadCount() > 0 && !explicitSpam) || recentProgress
                 || dto.isMatchedLocalJob()
                 || COMM_INTERVIEW_INVITED.equals(dto.getCommStatus())
                 || CLAIM_AUTO_LINKED.equals(dto.getClaimStatus())

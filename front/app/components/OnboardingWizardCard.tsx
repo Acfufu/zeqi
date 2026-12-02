@@ -780,7 +780,10 @@ export default function OnboardingWizardCard({
                 <button
                   key={m}
                   type="button"
-                  onClick={() => setModel(m)}
+                  onClick={() => {
+                    aiDraftTouched.current = true
+                    setModel(m)
+                  }}
                   className={`rounded-md border px-2 py-0.5 text-[11px] transition-colors cursor-pointer ${
                     model === m
                       ? 'border-teal-600 bg-teal-600 text-white'
@@ -835,7 +838,10 @@ export default function OnboardingWizardCard({
               <Button
                 type="button"
                 size="sm"
-                onClick={() => setStep(2)}
+                onClick={() => {
+                  setAiSkipped(false)
+                  setStep(2)
+                }}
                 className="h-8 rounded-full bg-teal-600 hover:bg-teal-700 text-white px-4 text-xs"
               >
                 下一步

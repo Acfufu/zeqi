@@ -966,6 +966,32 @@ class PlatformCommSyncTest {
     }
 
     @Test
+    void unreadExplicitSpamIsFlaggedAsNoiseWhileRealUnreadReplyStaysUrgent(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        LocalDateTime now = LocalDateTime.now();
+
+        ingest(h, new FetchedCommItem("boss", "t-unread-spam", null, "星海互娱科技", null, null,
+                "杜女士", "人事经理", PlatformCommSyncService.COMM_REPLIED, "HR已回复", 2,
+                "哈喽，我司正在招聘不露脸语音男主播，零基础可培训，包住日结", true, now.minusMinutes(10), "刚刚", null, "BOSS_CHAT"), now);
+        ingest(h, new FetchedCommItem("boss", "t-unread-real", null, "青禾互动", null, "15-20K",
+                "周先生", "HRBP", PlatformCommSyncService.COMM_REPLIED, "HR已回复", 1,
+                "方便发份简历吗", true, now.minusMinutes(5), "刚刚", null, "BOSS_CHAT"), now);
+
+        var feed = h.syncService.loadSnapshotFeed("boss", "PENDING");
+        assertEquals(2, feed.items().size());
+        var realItem = feed.items().stream().filter(i -> "青禾互动".equals(i.getCompanyName())).findFirst().orElseThrow();
+        var spamItem = feed.items().stream().filter(i -> "星海互娱科技".equals(i.getCompanyName())).findFirst().orElseThrow();
+        assertFalse(realItem.isSuspectedNoise());
+        assertTrue(spamItem.isSuspectedNoise());
+
+        OffersBadgeSummaryDto badge = h.syncService.getBadgeSummary();
+        assertEquals("urgent", badge.getBadgeTone());
+        assertEquals(1, badge.getHighPriorityCount());
+        assertEquals(1, badge.getUnreadThreadCount());
+        assertEquals(1, badge.getSuspectedNoiseCount());
+    }
+
+    @Test
     void noiseTriageBoostsTrackMatchedOpportunitiesAndBatchDismissClearsSpam(@TempDir Path tempDir) {
         TestHarness h = createHarness(tempDir);
         // 注入活跃求职方向「拼多多运营」

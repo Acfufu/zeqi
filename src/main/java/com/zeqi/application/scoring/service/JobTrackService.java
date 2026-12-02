@@ -1769,9 +1769,23 @@ public class JobTrackService {
                 PreferenceProfileDto profile = getProfileForTrack(track.getId());
                 if (profile == null) continue;
 
-                TrackMatchDraft match = resolvedMatches != null && resolvedMatches.containsKey(track.getId())
+                boolean aiMatched = resolvedMatches != null && resolvedMatches.containsKey(track.getId());
+                TrackMatchDraft match = aiMatched
                         ? resolvedMatches.get(track.getId())
                         : matchTrackLocally(track, profile, finalResumeText, draft);
+                if (aiMatched && !"LOW".equalsIgnoreCase(match.relevance())
+                        && match.coreSkills().isEmpty() && match.bonusSkills().isEmpty()) {
+                    TrackMatchDraft localCheck = matchTrackLocally(track, profile, finalResumeText, draft);
+                    if ("LOW".equalsIgnoreCase(localCheck.relevance())) {
+                        match = new TrackMatchDraft(
+                                "LOW",
+                                List.of(),
+                                List.of(),
+                                List.of(),
+                                "当前简历中未找到与该方向相关的技能或经历证据，为防误填已保留空白"
+                        );
+                    }
+                }
 
                 boolean alreadyHasCoreSkills = profile.getCoreSkills() != null && !profile.getCoreSkills().isEmpty();
                 boolean alreadyHasResume = profile.getResumeText() != null && !profile.getResumeText().isBlank();
@@ -1817,10 +1831,8 @@ public class JobTrackService {
                     continue;
                 }
 
-                List<String> appliedCore = (!match.coreSkills().isEmpty()) ? match.coreSkills()
-                        : (draft.getCoreSkills() != null ? cleanKeywords(draft.getCoreSkills()) : List.of());
-                List<String> appliedBonus = (!match.bonusSkills().isEmpty()) ? match.bonusSkills()
-                        : (draft.getBonusSkills() != null ? cleanKeywords(draft.getBonusSkills()) : List.of());
+                List<String> appliedCore = match.coreSkills();
+                List<String> appliedBonus = match.bonusSkills();
 
                 if (overwriteExisting || !alreadyHasCoreSkills) {
                     profile.setCoreSkills(new ArrayList<>(appliedCore));
@@ -2101,6 +2113,8 @@ public class JobTrackService {
             if (tid <= 0) continue;
             String rel = item.optString("relevance", "MEDIUM").trim().toUpperCase(Locale.ROOT);
             if (!Set.of("HIGH", "MEDIUM", "LOW").contains(rel)) rel = "MEDIUM";
+            List<String> rawCore = cleanKeywords(jsonArrayToList(item.optJSONArray("coreSkills")));
+            List<String> rawBonus = cleanKeywords(jsonArrayToList(item.optJSONArray("bonusSkills")));
             List<String> core = groundedSkills(item.optJSONArray("coreSkills"), sanitizedResume, draft.getCoreSkills());
             if (core.size() > 12) core = core.subList(0, 12);
             List<String> bonus = groundedSkills(item.optJSONArray("bonusSkills"), sanitizedResume, draft.getBonusSkills());
@@ -2112,9 +2126,16 @@ public class JobTrackService {
                     .distinct()
                     .toList();
             String reason = trimLen(item.optString("reason", ""), 80);
+            if (!"LOW".equals(rel) && (!rawCore.isEmpty() || !rawBonus.isEmpty())
+                    && core.isEmpty() && bonus.isEmpty()) {
+                rel = "LOW";
+                levels = List.of();
+                reason = "模型提取的技能在当前简历中缺少证据，为防误填已保留空白";
+            }
             if ("LOW".equals(rel)) {
                 core = List.of();
                 bonus = List.of();
+                levels = List.of();
                 if (reason.isBlank()) reason = "该方向与当前简历跨度较大，已诚实保留空白";
             } else if (reason.isBlank()) {
                 reason = "已按当前简历真实经历定向提取 " + core.size() + " 项核心技能";
