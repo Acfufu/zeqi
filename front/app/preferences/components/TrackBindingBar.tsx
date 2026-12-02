@@ -161,6 +161,7 @@ export default function TrackBindingBar({
                 value={resumeId != null ? String(resumeId) : ''}
                 onChange={(e) => onChangeResumeId(e.target.value ? Number(e.target.value) : null)}
                 className="h-7 rounded-lg border-slate-200 dark:border-white/15 bg-white dark:bg-white/5 px-2.5 pr-7 text-xs font-medium text-foreground bg-[length:14px_14px] bg-[position:right_7px_center] privacy-mask-strong"
+                menuClassName="privacy-mask-strong"
               >
                 <option value="">跟随全局默认简历</option>
                 {masterResumes.map((r) => (

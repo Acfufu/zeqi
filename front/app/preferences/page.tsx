@@ -807,6 +807,13 @@ export default function PreferencesPage() {
   const saveOperationRef = useRef(0)
   const pendingResumeChoice = useRef<{ id: number } | null>(null)
   const setProfile = (next: PreferenceProfile | null) => {
+    if (
+      switchingTrackId !== null ||
+      (selectedTrackIdRef.current !== null &&
+        loadedProfileTrackIdRef.current !== selectedTrackIdRef.current)
+    ) {
+      return
+    }
     editVersionRef.current += 1
     setHasDirtyProfile(true)
     setProfileState(next)
@@ -832,6 +839,8 @@ export default function PreferencesPage() {
   const [tracks, setTracks] = useState<JobTrack[]>([])
   const [selectedTrackId, setSelectedTrackId] = useState<number | null>(null)
   const selectedTrackIdRef = useRef<number | null>(null)
+  const [loadedProfileTrackId, setLoadedProfileTrackId] = useState<number | null>(null)
+  const loadedProfileTrackIdRef = useRef<number | null>(null)
   const [industryPresets, setIndustryPresets] = useState<IndustryTrackPreset[]>([])
   const [createModalOpen, setCreateModalOpen] = useState(false)
   const [creatingTrack, setCreatingTrack] = useState(false)
@@ -846,6 +855,10 @@ export default function PreferencesPage() {
     () => tracks.find((t) => t.id === selectedTrackId) ?? tracks[0] ?? null,
     [tracks, selectedTrackId]
   )
+  const trackProfileReady =
+    switchingTrackId === null &&
+    !loadError &&
+    (selectedTrackId === null || loadedProfileTrackId === selectedTrackId)
 
   const updateTrackDraft = (patch: Partial<TrackMetaDraft>) => {
     trackDraftVersionRef.current += 1
@@ -885,7 +898,7 @@ export default function PreferencesPage() {
     refreshCityDistricts(profile.homeCity)
   }, [profile?.homeCity])
 
-  const hydrateProfileData = (data: PreferenceDataResponse) => {
+  const hydrateProfileData = (data: PreferenceDataResponse, trackId: number | null) => {
     const rawP = data.profile
     if (!rawP) return
     const p: PreferenceProfile = {
@@ -909,6 +922,8 @@ export default function PreferencesPage() {
       syncWithBossConfig: rawP.syncWithBossConfig !== false,
     }
     setProfileState(p)
+    setLoadedProfileTrackId(trackId)
+    loadedProfileTrackIdRef.current = trackId
     setHasDirtyProfile(false)
     setGreetingExpanded(false)
     if (Array.isArray(data.presets)) setPresets(data.presets)
@@ -947,13 +962,13 @@ export default function PreferencesPage() {
 
     // 切轨时绝不触发整页 loading 卸载（消除闪黑/滚动条跳动）：
     // 1. 立即乐观切换选中方向胶囊与绑定栏；
-    // 2. 命中本地缓存时 0ms 瞬切并后台静默校验；未命中时原地保持表单并轻柔过渡。
+    // 2. 命中本地缓存时 0ms 瞬切并后台静默校验；未命中时原地保持表单但锁定保存与编辑，杜绝甲方向配置串写进乙方向。
     if (hasLoadedPage && !showFullSpinner) {
       setSelectedTrackId(trackId)
       setRenamePopoverOpen(false)
       if (cached) {
         if (cached.track) setTrackDraft(buildTrackDraft(cached.track))
-        hydrateProfileData(cached.data)
+        hydrateProfileData(cached.data, trackId)
         setSwitchingTrackId(null)
       } else {
         const listHit = tracks.find((t) => t.id === trackId)
@@ -991,7 +1006,7 @@ export default function PreferencesPage() {
             )
           )
         }
-        hydrateProfileData(data)
+        hydrateProfileData(data, trackId)
       } else {
         if (!cached) {
           setLoadError(data.message || '加载求职岗位配置失败，请重试')
@@ -1041,7 +1056,7 @@ export default function PreferencesPage() {
       const data = await res.json()
       if (seq !== trackLoadSeqRef.current) return
       if (data.success && data.profile) {
-        hydrateProfileData(data)
+        hydrateProfileData(data, null)
       } else {
         setLoadError(data.message || '加载求职岗位配置失败，请重试')
       }
@@ -1202,6 +1217,19 @@ export default function PreferencesPage() {
   }, [profile])
 
   const handleSave = async (overrideProfile?: PreferenceProfile): Promise<boolean> => {
+    const savingTrackId = selectedTrackId
+    const trackMismatch =
+      savingTrackId !== null &&
+      (loadedProfileTrackId !== savingTrackId || loadedProfileTrackIdRef.current !== savingTrackId)
+    if (
+      saving ||
+      switchingTrackId !== null ||
+      Boolean(loadError) ||
+      savingTrackId !== selectedTrackIdRef.current ||
+      trackMismatch
+    ) {
+      return false
+    }
     const targetProfile = overrideProfile ?? profile
     if (!targetProfile) return false
     // 保存前做全 4 页必填项校验；若有遗漏则自动切到对应分页并高亮提醒
@@ -1219,8 +1247,6 @@ export default function PreferencesPage() {
         return false
       }
     }
-    const savingTrackId = selectedTrackId
-    if (savingTrackId !== selectedTrackIdRef.current || saving) return false
     if (savingTrackId && selectedTrack && trackDraft && hasDirtyTrackMeta) {
       if (!trackDraft.name.trim()) {
         setSaveNotice({ success: false, text: '请先填写求职岗位名称' })
@@ -1571,7 +1597,14 @@ export default function PreferencesPage() {
   }
 
   const handleApplyResumeChanges = async (changes: AppliedResumeChanges, saveImmediately: boolean) => {
-    if (!profile) return
+    if (
+      !profile ||
+      switchingTrackId !== null ||
+      (selectedTrackId !== null &&
+        (loadedProfileTrackId !== selectedTrackId || loadedProfileTrackIdRef.current !== selectedTrackId))
+    ) {
+      return
+    }
     const nextLevels =
       changes.targetLevels && changes.targetLevels.length > 0
         ? changes.targetLevels
@@ -1759,15 +1792,25 @@ export default function PreferencesPage() {
             />
             <Button
               onClick={() => void handleSave()}
-              disabled={saving}
+              disabled={saving || !trackProfileReady}
               size="sm"
               className="relative rounded-full h-9 bg-primary hover:bg-primary/90 text-primary-foreground px-3.5 text-xs font-medium shadow-sm whitespace-nowrap"
             >
-              <Save className="mr-1.5 h-3.5 w-3.5 shrink-0" />
+              {switchingTrackId !== null ? (
+                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin shrink-0" />
+              ) : (
+                <Save className="mr-1.5 h-3.5 w-3.5 shrink-0" />
+              )}
               <span className="max-w-[96px] xl:max-w-[104px] truncate">
-                {saving ? '保存中...' : displayTrackName ? `保存「${displayTrackName}」` : '保存配置'}
+                {saving
+                  ? '保存中...'
+                  : !trackProfileReady
+                  ? '加载方向中...'
+                  : displayTrackName
+                  ? `保存「${displayTrackName}」`
+                  : '保存配置'}
               </span>
-              {hasUnsavedChanges && !saving && (
+              {hasUnsavedChanges && !saving && trackProfileReady && (
                 <span
                   className="ml-1.5 inline-block h-1.5 w-1.5 rounded-full bg-amber-300 ring-2 ring-amber-300/40 shrink-0"
                   title="有未保存的修改"
@@ -1809,19 +1852,34 @@ export default function PreferencesPage() {
               platforms={activeDraft.platforms}
               resumeId={activeDraft.resumeId}
               quotaWeight={activeDraft.quotaWeight}
-              busyAction={busyTrackAction}
-              loadingResumeDraft={loadingResumeDraft}
+              busyAction={busyTrackAction ?? (!trackProfileReady ? 'switch' : null)}
+              loadingResumeDraft={loadingResumeDraft || !trackProfileReady}
               onChangePlatforms={(platforms) => updateTrackDraft({ platforms })}
               onChangeResumeId={(resumeId) => updateTrackDraft({ resumeId })}
               onChangeQuotaWeight={(quotaWeight) => updateTrackDraft({ quotaWeight })}
               onOpenRename={() => setRenamePopoverOpen(true)}
-              onOpenResumeReview={(rid) => void handleOpenResumeReviewById(rid)}
+              onOpenResumeReview={(rid) => {
+                if (!trackProfileReady) return
+                void handleOpenResumeReviewById(rid)
+              }}
               onDuplicateTrack={(t) => void handleDuplicateTrack(t)}
               onSetDefaultTrack={(t) => void handleSetDefaultTrack(t)}
               onToggleEnabled={(t) => void handleToggleTrackEnabled(t)}
               onDeleteTrack={(t) => void handleDeleteTrack(t)}
             />
           )}
+        </div>
+      )}
+
+      {!trackProfileReady && switchingTrackId !== null && (
+        <div
+          aria-busy="true"
+          className="flex items-center gap-2 rounded-xl border border-teal-500/30 bg-teal-500/10 px-4 py-2 text-xs text-teal-800 dark:text-teal-200"
+        >
+          <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+          <span>
+            正在加载「{displayTrackName || '目标方向'}」的求职意向配置，加载完成前已暂停编辑与保存，防止不同方向配置互相覆盖…
+          </span>
         </div>
       )}
 
@@ -2625,11 +2683,21 @@ export default function PreferencesPage() {
           type="button"
           size="sm"
           onClick={() => void handleSave()}
-          disabled={saving}
+          disabled={saving || !trackProfileReady}
           className="rounded-full h-9 bg-primary hover:bg-primary/90 text-primary-foreground px-5 text-xs font-medium shadow"
         >
-          <Save className="mr-1.5 h-3.5 w-3.5" />
-          {saving ? '保存中...' : displayTrackName ? `保存「${displayTrackName}」` : '保存配置'}
+          {switchingTrackId !== null ? (
+            <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Save className="mr-1.5 h-3.5 w-3.5" />
+          )}
+          {saving
+            ? '保存中...'
+            : !trackProfileReady
+            ? '加载方向中...'
+            : displayTrackName
+            ? `保存「${displayTrackName}」`
+            : '保存配置'}
         </Button>
       </div>
 

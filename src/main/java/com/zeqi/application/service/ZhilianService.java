@@ -181,10 +181,10 @@ public class ZhilianService {
     public ZhilianConfigEntity updateConfig(ZhilianConfigEntity config) {
         if (config == null) return null;
         if (config.getId() != null) {
-            ZhilianConfigEntity existing = zhilianConfigMapper.selectById(config.getId());
-            sanitizeCollectionPatch(config, existing);
-            config.setUpdatedAt(LocalDateTime.now());
-            zhilianConfigMapper.updateById(config);
+            boolean readsStoredDaily = config.getMonitorDailyDetailLimit() == null
+                    && (config.getMonitorDetailClickLimit() != null || config.getFullDetailClickLimit() != null);
+            ZhilianConfigEntity existing = readsStoredDaily ? zhilianConfigMapper.selectById(config.getId()) : null;
+            updateConfigPatch(config, existing, LocalDateTime.now());
             return zhilianConfigMapper.selectById(config.getId());
         }
         return saveOrUpdateFirstSelective(config);
@@ -225,11 +225,31 @@ public class ZhilianService {
             ZhilianConfigEntity toUpdate = new ZhilianConfigEntity();
             BeanUtils.copyProperties(incoming, toUpdate, "id", "createdAt", "updatedAt");
             toUpdate.setId(first.getId());
-            sanitizeCollectionPatch(toUpdate, first);
-            toUpdate.setUpdatedAt(now);
-            zhilianConfigMapper.updateById(toUpdate);
+            updateConfigPatch(toUpdate, first, now);
             return zhilianConfigMapper.selectById(first.getId());
         }
+    }
+
+    private void updateConfigPatch(ZhilianConfigEntity patch, ZhilianConfigEntity existing, LocalDateTime now) {
+        sanitizeCollectionPatch(patch, existing);
+        patch.setUpdatedAt(now);
+        Integer daily = patch.getMonitorDailyDetailLimit();
+        boolean clampMonitorInSql = daily != null && patch.getMonitorDetailClickLimit() == null;
+        boolean clampFullInSql = daily != null && patch.getFullDetailClickLimit() == null;
+        if (!clampMonitorInSql && !clampFullInSql) {
+            zhilianConfigMapper.updateById(patch);
+            return;
+        }
+        UpdateWrapper<ZhilianConfigEntity> update = new UpdateWrapper<ZhilianConfigEntity>().eq("id", patch.getId());
+        if (clampMonitorInSql) {
+            update.setSql("monitor_detail_click_limit = MIN(monitor_detail_click_limit, {0})",
+                    CollectionLimitPolicy.clampMonitorDetailClickLimit(Integer.MAX_VALUE, true, daily));
+        }
+        if (clampFullInSql) {
+            update.setSql("full_detail_click_limit = MIN(full_detail_click_limit, {0})",
+                    CollectionLimitPolicy.clampFullDetailClickLimit(Integer.MAX_VALUE, true, daily));
+        }
+        zhilianConfigMapper.update(patch, update);
     }
 
     private static void sanitizeCollectionPatch(ZhilianConfigEntity patch, ZhilianConfigEntity existing) {
@@ -264,15 +284,13 @@ public class ZhilianService {
         if (updatesDaily) {
             patch.setMonitorDailyDetailLimit(safeDaily);
         }
-        if (updatesDaily || patch.getMonitorDetailClickLimit() != null) {
-            Integer limit = patch.getMonitorDetailClickLimit();
-            if (limit == null && existing != null) limit = existing.getMonitorDetailClickLimit();
-            patch.setMonitorDetailClickLimit(CollectionLimitPolicy.clampMonitorDetailClickLimit(limit, true, safeDaily));
+        if (patch.getMonitorDetailClickLimit() != null) {
+            patch.setMonitorDetailClickLimit(CollectionLimitPolicy.clampMonitorDetailClickLimit(
+                    patch.getMonitorDetailClickLimit(), true, safeDaily));
         }
-        if (updatesDaily || patch.getFullDetailClickLimit() != null) {
-            Integer limit = patch.getFullDetailClickLimit();
-            if (limit == null && existing != null) limit = existing.getFullDetailClickLimit();
-            patch.setFullDetailClickLimit(CollectionLimitPolicy.clampFullDetailClickLimit(limit, true, safeDaily));
+        if (patch.getFullDetailClickLimit() != null) {
+            patch.setFullDetailClickLimit(CollectionLimitPolicy.clampFullDetailClickLimit(
+                    patch.getFullDetailClickLimit(), true, safeDaily));
         }
     }
 

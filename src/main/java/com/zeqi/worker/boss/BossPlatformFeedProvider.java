@@ -10,6 +10,7 @@ import static com.zeqi.application.scoring.dto.PlatformExpectationModels.*;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.service.PlatformExpectationProvider;
 import com.zeqi.application.scoring.service.PlatformFavoriteSyncer;
+import com.zeqi.application.service.BossService;
 import com.zeqi.application.service.PlatformRiskCooldown;
 import com.zeqi.worker.manager.PlaywrightManager;
 import lombok.RequiredArgsConstructor;
@@ -102,7 +103,7 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
                 String url = resp.url();
                 if (resp.status() == 200 && url != null && isExpectationCandidateUrl(url)) {
                     String body = resp.text();
-                    if (body != null && body.startsWith("{")) {
+                    if (parseExpectationSnapshot(body) != null) {
                         capturedPayloads.add(body);
                     }
                 }
@@ -122,52 +123,36 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
             return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_NOT_LOGGED_IN, "Boss 直聘登录态已失效，请重新登录");
         }
 
-        // 策略 1：解析被动抓包到的接口响应
-        List<DetectedExpectation> parsed = parseExpectationsFromPayloads(capturedPayloads);
-
-        // 策略 2：同源只读 fetch 探测候选期望接口
-        if (parsed.isEmpty()) {
+        List<DetectedExpectation> parsed = readExpectationSnapshot(capturedPayloads);
+        if (parsed == null) {
             List<String> directBodies = fetchCandidateJsonInPage(page, List.of(
                     "/wapi/zpgeek/pc/recommend/expect/list.json",
                     "/wapi/zpgeek/geek/getJobExpectList.json",
                     "/wapi/zpgeek/geek/expect/list.json",
                     "/wapi/zpgeek/pc/job/expect/list.json"
             ));
-            parsed = parseExpectationsFromPayloads(directBodies);
+            parsed = readExpectationSnapshot(directBodies);
         }
-
-        // 策略 3：解析推荐页 DOM 顶部求职期望标签
-        if (parsed.isEmpty()) {
-            parsed = extractExpectationsFromDom(page);
+        if (isBossSecurityVerify(page)) {
+            if (platformRiskCooldown != null) platformRiskCooldown.recordPause(ScoringModels.PLATFORM_BOSS, Instant.now());
+            return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_RISK_PAUSED,
+                    "探测自选期望时遇到安全验证，已暂停保护账号");
         }
-
-        // 策略 4：回退到 /web/geek/jobs 页面再次监听并解析 DOM
-        if (parsed.isEmpty()) {
-            capturedPayloads.clear();
-            page.navigate(BOSS_JOBS_URL, new Page.NavigateOptions()
-                    .setTimeout(25_000)
-                    .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-            waitUntil(page, () -> !capturedPayloads.isEmpty() || isBossSecurityVerify(page) || isBossLoginPage(page) || hasExpectDom(page), 6_000);
-            if (isBossSecurityVerify(page)) {
-                if (platformRiskCooldown != null) platformRiskCooldown.recordPause(ScoringModels.PLATFORM_BOSS, Instant.now());
-                return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_RISK_PAUSED, "探测自选期望时遇到安全验证，已暂停保护账号");
-            }
-            if (isBossLoginPage(page)) {
-                return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_NOT_LOGGED_IN, "Boss 直聘登录态已失效，请重新登录");
-            }
-            parsed = parseExpectationsFromPayloads(capturedPayloads);
-            if (parsed.isEmpty()) {
-                parsed = extractExpectationsFromDom(page);
-            }
+        if (isBossLoginPage(page)) {
+            return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_NOT_LOGGED_IN,
+                    "Boss 直聘登录态已失效，请重新登录");
         }
-
+        if (parsed == null) {
+            List<DetectedExpectation> fromDom = extractExpectationsFromDom(page);
+            if (!fromDom.isEmpty()) parsed = fromDom;
+        }
+        if (parsed == null) {
+            return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_ERROR,
+                    "未能确认 Boss 自选期望列表，请稍后重试");
+        }
         if (parsed.isEmpty()) {
-            log.info("Boss 自选求职期望探测完成（落地页={}）：未探测到期望条目", safePageUrl(page));
-            return ExpectationDetectionResult.success(
-                    ScoringModels.PLATFORM_BOSS,
-                    "未探测到 Boss 自选求职期望（可在 Boss 网页/App 添加求职期望后点击「立即同步」）",
-                    List.of()
-            );
+            return ExpectationDetectionResult.success(ScoringModels.PLATFORM_BOSS,
+                    "当前账号暂未配置 Boss 自选求职期望", List.of());
         }
         log.info("Boss 自选求职期望探测完成（落地页={}）：共探测到 {} 条", safePageUrl(page), parsed.size());
         return ExpectationDetectionResult.success(
@@ -206,33 +191,46 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
 
         Map<String, PlatformFavoriteItem> dedup = new LinkedHashMap<>();
         boolean confirmedApiOk = false;
+        boolean truncated = false;
+        boolean readApiPage = false;
 
         // 策略 1（实机校准主路径）：同源只读请求 /wapi/zprelation/interaction/geekGetJob?page=N&tag=4&isActive=true
         // 注意：Boss 实测 tag=4 代表“我感兴趣的/收藏”，且必须带 isActive=true（否则返回空），响应数组字段为 zpData.cardList
         for (int p = 1; p <= FAVORITE_MAX_PAGES; p++) {
             String apiUrl = "/wapi/zprelation/interaction/geekGetJob?page=" + p + "&tag=4&isActive=true";
             List<String> bodies = fetchCandidateJsonInPage(page, List.of(apiUrl));
-            if (bodies.isEmpty()) {
-                break;
+            if (isBossSecurityVerify(page)) {
+                if (platformRiskCooldown != null) platformRiskCooldown.recordPause(ScoringModels.PLATFORM_BOSS, Instant.now());
+                return FavoriteListFetchResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_RISK_PAUSED,
+                        "读取收藏列表时遇到安全验证，已暂停保护账号");
             }
-            String body = bodies.get(0);
-            if (!isSuccessfulFavoriteApiResponse(body)) {
-                break;
+            if (isBossLoginPage(page)) {
+                return FavoriteListFetchResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_NOT_LOGGED_IN,
+                        "Boss 直聘登录态已失效，请重新登录");
             }
-            confirmedApiOk = true;
-            List<PlatformFavoriteItem> pageItems = parseFavoritesFromJson(body);
+            FavoriteApiPage result = bodies.isEmpty() ? null : parseFavoriteApiPage(bodies.getFirst());
+            if (result == null) break;
+            readApiPage = true;
             int before = dedup.size();
-            for (PlatformFavoriteItem item : pageItems) {
-                dedup.putIfAbsent(item.externalJobKey(), item);
+            for (PlatformFavoriteItem item : result.items()) {
+                dedup.putIfAbsent(favoriteKey(item), item);
             }
-            if (pageItems.isEmpty() || dedup.size() == before || !hasMoreFavoritePages(body)) {
+            if (dedup.size() == before && (!result.items().isEmpty() || Boolean.TRUE.equals(result.hasMore()))) {
                 break;
             }
-            page.waitForTimeout(500);
+            if (Boolean.FALSE.equals(result.hasMore())) {
+                confirmedApiOk = true;
+                truncated = false;
+                break;
+            }
+            if (!Boolean.TRUE.equals(result.hasMore())) break;
+            truncated = true;
+            if (p < FAVORITE_MAX_PAGES) page.waitForTimeout(500);
         }
 
+        boolean favoriteTabClicked = false;
         // 策略 2（交互标签兜底）：点击个人中心「感兴趣」标签触发原生 XHR（只读列表页，绝不触碰任何聊天会话）
-        if (!confirmedApiOk && dedup.isEmpty()) {
+        if (!readApiPage && dedup.isEmpty()) {
             capturedPayloads.clear();
             try {
                 Object clicked = page.evaluate("""
@@ -248,82 +246,93 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
                     }
                     """);
                 if (Boolean.TRUE.equals(clicked)) {
+                    favoriteTabClicked = true;
                     waitUntil(page, () -> !capturedPayloads.isEmpty() || isBossSecurityVerify(page), 5_000);
                     if (isBossSecurityVerify(page)) {
                         if (platformRiskCooldown != null) platformRiskCooldown.recordPause(ScoringModels.PLATFORM_BOSS, Instant.now());
                         return FavoriteListFetchResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_RISK_PAUSED, "读取收藏列表时遇到安全验证，已暂停保护账号");
                     }
                     for (PlatformFavoriteItem item : parseFavoritesFromPayloads(capturedPayloads)) {
-                        dedup.putIfAbsent(item.externalJobKey(), item);
+                        dedup.putIfAbsent(favoriteKey(item), item);
                     }
                 }
             } catch (Exception ignored) {}
         }
 
-        // 策略 3：DOM 解析兜底
-        if (!confirmedApiOk && dedup.isEmpty()) {
+        // 策略 3：仅在进入收藏标签后读取页面卡片。
+        if (favoriteTabClicked && dedup.isEmpty()) {
             for (PlatformFavoriteItem item : extractFavoritesFromDom(page)) {
-                dedup.putIfAbsent(item.externalJobKey(), item);
+                dedup.putIfAbsent(favoriteKey(item), item);
             }
         }
 
         log.info("Boss 只读拉取感兴趣/收藏列表完成（落地页={}，接口确认={}）：共 {} 条",
                 safePageUrl(page), confirmedApiOk, dedup.size());
-        return FavoriteListFetchResult.success(
+        if (!readApiPage && dedup.isEmpty()) {
+            return FavoriteListFetchResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_ERROR,
+                    "未能确认 Boss 收藏列表，请稍后重试");
+        }
+        return new FavoriteListFetchResult(
                 ScoringModels.PLATFORM_BOSS,
+                STATUS_SUCCESS,
                 "已读取 Boss 收藏/感兴趣列表共 " + dedup.size() + " 条",
-                new ArrayList<>(dedup.values())
+                new ArrayList<>(dedup.values()),
+                truncated,
+                confirmedApiOk
         );
     }
 
     // ==================== 纯函数 JSON / DOM 解析器（支持单测覆盖） ====================
 
     public static List<DetectedExpectation> parseExpectationsFromPayloads(List<String> payloads) {
-        if (payloads == null || payloads.isEmpty()) return List.of();
-        Map<String, DetectedExpectation> out = new LinkedHashMap<>();
+        List<DetectedExpectation> snapshot = readExpectationSnapshot(payloads);
+        return snapshot != null ? snapshot : List.of();
+    }
+
+    private static List<DetectedExpectation> readExpectationSnapshot(List<String> payloads) {
+        if (payloads == null) return null;
+        List<DetectedExpectation> emptySnapshot = null;
         for (String payload : payloads) {
-            for (DetectedExpectation item : parseExpectationsFromJson(payload)) {
-                out.putIfAbsent(item.expectId(), item);
-            }
+            List<DetectedExpectation> snapshot = parseExpectationSnapshot(payload);
+            if (snapshot == null) continue;
+            if (!snapshot.isEmpty()) return snapshot;
+            emptySnapshot = snapshot;
         }
-        return new ArrayList<>(out.values());
+        return emptySnapshot;
     }
 
     public static List<DetectedExpectation> parseExpectationsFromJson(String json) {
-        if (json == null || json.isBlank()) return List.of();
+        List<DetectedExpectation> snapshot = parseExpectationSnapshot(json);
+        return snapshot != null ? snapshot : List.of();
+    }
+
+    private static List<DetectedExpectation> parseExpectationSnapshot(String json) {
+        if (json == null || json.isBlank()) return null;
         try {
             JsonNode root = MAPPER.readTree(json);
-            if (root == null) return List.of();
-            if (root.has("code") && root.path("code").asInt(0) != 0) {
-                return List.of();
-            }
-            JsonNode zpData = root.has("zpData") ? root.get("zpData") : root;
-            if (zpData == null || zpData.isNull()) return List.of();
-
-            List<JsonNode> arrays = new ArrayList<>();
-            for (String key : List.of("expectList", "jobExpectList", "expectPositionList", "geekExpectList", "list", "data")) {
-                JsonNode candidate = zpData.get(key);
-                if (candidate != null && candidate.isArray()) {
-                    arrays.add(candidate);
-                }
-            }
-            if (zpData.isArray()) {
-                arrays.add(zpData);
-            }
-
-            Map<String, DetectedExpectation> out = new LinkedHashMap<>();
-            for (JsonNode arr : arrays) {
-                for (JsonNode item : arr) {
+            if (root == null || !businessSucceeded(root)) return null;
+            JsonNode data = root.has("zpData") ? root.get("zpData") : root;
+            for (String key : List.of("expectList", "jobExpectList", "expectPositionList", "geekExpectList")) {
+                JsonNode array = data.path(key);
+                if (!array.isArray()) continue;
+                Map<String, DetectedExpectation> expectations = new LinkedHashMap<>();
+                for (JsonNode item : array) {
                     DetectedExpectation parsed = parseSingleExpectationNode(item);
-                    if (parsed != null) {
-                        out.putIfAbsent(parsed.expectId(), parsed);
-                    }
+                    if (parsed == null) return null;
+                    expectations.putIfAbsent(parsed.expectId(), parsed);
                 }
+                return new ArrayList<>(expectations.values());
             }
-            return new ArrayList<>(out.values());
+            return null;
         } catch (Exception e) {
-            return List.of();
+            return null;
         }
+    }
+
+    private static boolean businessSucceeded(JsonNode root) {
+        JsonNode code = root.path("code");
+        return (code.isIntegralNumber() && code.canConvertToInt() && code.intValue() == 0)
+                || (code.isTextual() && "0".equals(code.textValue()));
     }
 
     private static DetectedExpectation parseSingleExpectationNode(JsonNode node) {
@@ -381,7 +390,7 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
         Map<String, PlatformFavoriteItem> out = new LinkedHashMap<>();
         for (String payload : payloads) {
             for (PlatformFavoriteItem item : parseFavoritesFromJson(payload)) {
-                out.putIfAbsent(item.externalJobKey(), item);
+                out.putIfAbsent(favoriteKey(item), item);
             }
         }
         return new ArrayList<>(out.values());
@@ -468,7 +477,7 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
                     boolean platformClosed = (job.has("jobValidStatus") && job.path("jobValidStatus").asInt(1) != 1)
                             || job.path("invalidStatus").asInt(0) == 1
                             || (job.has("jobStatus") && job.path("jobStatus").asInt(1) == 0);
-                    out.putIfAbsent(eid.trim(), new PlatformFavoriteItem(
+                    out.putIfAbsent(BossService.buildBossJobKey(eid, uid, null), new PlatformFavoriteItem(
                             eid.trim(), uid, jobName, companyName, salary, location,
                             exp, deg, industry, scale, stage, hrName, hrTitle, hrActive, jobUrl, labelsJson,
                             platformClosed
@@ -651,26 +660,29 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
                 || url.contains("/wapi/zpgeek/user/collect");
     }
 
-    private static boolean isSuccessfulFavoriteApiResponse(String json) {
-        if (json == null || json.isBlank()) return false;
+    private record FavoriteApiPage(List<PlatformFavoriteItem> items, Boolean hasMore) {}
+
+    private static FavoriteApiPage parseFavoriteApiPage(String json) {
         try {
             JsonNode root = MAPPER.readTree(json);
-            if (root == null || root.path("code").asInt(-1) != 0) return false;
-            JsonNode zpData = root.path("zpData");
-            return zpData.isObject() && (zpData.has("cardList") || zpData.has("jobList") || zpData.has("list"));
+            if (root == null || !businessSucceeded(root)) return null;
+            JsonNode data = root.path("zpData");
+            for (String key : List.of("cardList", "jobList", "list")) {
+                JsonNode array = data.path(key);
+                if (!array.isArray()) continue;
+                List<PlatformFavoriteItem> items = parseFavoritesFromJson(json);
+                if (items.size() < array.size()) return null;
+                JsonNode hasMore = data.path("hasMore");
+                return new FavoriteApiPage(items, hasMore.isBoolean() ? hasMore.booleanValue() : null);
+            }
+            return null;
         } catch (Exception ignored) {
-            return false;
+            return null;
         }
     }
 
-    private static boolean hasMoreFavoritePages(String json) {
-        if (json == null || json.isBlank()) return false;
-        try {
-            JsonNode root = MAPPER.readTree(json);
-            return root != null && root.path("zpData").path("hasMore").asBoolean(false);
-        } catch (Exception ignored) {
-            return false;
-        }
+    private static String favoriteKey(PlatformFavoriteItem item) {
+        return BossService.buildBossJobKey(item.externalJobKey(), item.encryptUserId(), null);
     }
 
     private static String safePageUrl(Page page) {

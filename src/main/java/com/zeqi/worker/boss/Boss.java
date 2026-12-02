@@ -16,6 +16,7 @@ import com.zeqi.worker.utils.PlaywrightUtil;
 import com.microsoft.playwright.Frame;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
+import com.microsoft.playwright.Request;
 import com.microsoft.playwright.Response;
 import com.microsoft.playwright.options.FilePayload;
 import com.microsoft.playwright.options.WaitForSelectorState;
@@ -37,7 +38,9 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import static com.zeqi.worker.boss.Locators.*;
@@ -531,6 +534,8 @@ public class Boss {
                 if (bottomLocator.count() > 0 && "没有更多了".equals(bottomLocator.textContent())) {
                     shouldBreak = true;
                 }
+            } catch (SecurityVerifyPausedException e) {
+                throw e;
             } catch (Exception ignore) {
             }
 
@@ -555,6 +560,8 @@ public class Boss {
                             companyName = companyElements.nth(i).textContent();
                             message = messageElements.nth(i).textContent();
                             break;
+                        } catch (SecurityVerifyPausedException e) {
+                            throw e;
                         } catch (Exception e) {
                             retryCount++;
                             if (retryCount >= 2) {
@@ -584,6 +591,8 @@ public class Boss {
                             }
                         }
                     }
+                } catch (SecurityVerifyPausedException e) {
+                    throw e;
                 } catch (Exception e) {
                     log.error("寻找黑名单公司异常...", e);
                 }
@@ -596,6 +605,8 @@ public class Boss {
                 } else {
                     page.evaluate("window.scrollTo(0, document.body.scrollHeight);");
                 }
+            } catch (SecurityVerifyPausedException e) {
+                throw e;
             } catch (Exception e) {
                 log.error("滚动元素出错", e);
                 break;
@@ -679,9 +690,54 @@ public class Boss {
      *
      * @return 是否成功定位并激活目标期望标签（未找到时返回 false，避免将默认混合推荐流错标为该期望）
      */
+    private static final String EXPECTATION_TAB_PROBE_SCRIPT = """
+            ([targetId, targetName, targetCity]) => {
+              for (const old of document.querySelectorAll('[data-zeqi-expect-target]')) {
+                old.removeAttribute('data-zeqi-expect-target');
+              }
+              const selectors = '.expect-list a.expect-item, .expect-list a, .expect-list li, .expect-item, .recommend-expect-list a, .recommend-expect-list li, [data-expect-id]';
+              const items = Array.from(document.querySelectorAll(selectors));
+              const ACTIVE_RE = /(^|[\\s_-])(active|selected|current|cur|on)($|[\\s_-])/i;
+              let matchedById = null;
+              let matchedPosAndCity = null;
+              let matchedPosOnly = null;
+              for (const el of items) {
+                const dataId = (el.getAttribute('data-expect-id') || el.getAttribute('data-id') || '').trim();
+                const href = el.getAttribute('href');
+                const hrefId = href ? new URL(href, location.href).searchParams.get('expectId') : null;
+                const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                if (el.getClientRects().length === 0 || !text || text === '推荐') continue;
+                if (targetId && !targetId.startsWith('dom:') && !targetId.startsWith('pos:')
+                    && (dataId === targetId || hrefId === targetId)) {
+                  matchedById = el;
+                  break;
+                }
+                const hasRealTargetId = targetId && !targetId.startsWith('dom:') && !targetId.startsWith('pos:');
+                if (hasRealTargetId && (dataId || hrefId)) continue;
+                if (targetName && text.includes(targetName)) {
+                  if (targetCity && text.includes(targetCity)) {
+                    matchedPosAndCity ??= el;
+                  } else if (!targetCity) {
+                    matchedPosOnly ??= el;
+                  }
+                }
+              }
+              const matched = matchedById || matchedPosAndCity || matchedPosOnly;
+              if (!matched) return 'NOT_FOUND';
+              const active = el => el && (ACTIVE_RE.test(el.className || '')
+                  || el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-current') === 'true');
+              if (active(matched) || active(matched.closest('li,[role=tab]'))) {
+                return 'ALREADY_ACTIVE';
+              }
+              matched.setAttribute('data-zeqi-expect-target', '1');
+              return 'CLICK';
+            }
+            """;
+
     private boolean trySelectExpectationTab(
             com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity expect,
-            Map<String, Map<String, ListCardSnapshot>> listSnapshotsByEncryptId
+            Map<String, Map<String, ListCardSnapshot>> listSnapshotsByEncryptId,
+            Map<String, String> entryDetails
     ) {
         if (page == null || expect == null) return false;
         String posName = expect.getPositionName() != null ? expect.getPositionName().trim() : "";
@@ -690,87 +746,61 @@ public class Boss {
         String label = expect.getExpectLabel() != null && !expect.getExpectLabel().isBlank()
                 ? expect.getExpectLabel().trim() : posName;
         if (posName.isEmpty() && expectId.isEmpty()) return false;
-        try {
-            // 等待顶部自选期望栏渲染完成（最多 4 秒）
-            long deadline = System.currentTimeMillis() + 4_000;
-            while (System.currentTimeMillis() < deadline) {
-                Object ready = page.evaluate("() => document.querySelectorAll('.expect-list a.expect-item, .expect-list a, .expect-item').length > 0");
-                if (Boolean.TRUE.equals(ready)) break;
-                page.waitForTimeout(250);
-            }
 
-            Object status = page.evaluate("""
-                ([targetId, targetName, targetCity]) => {
-                  for (const old of document.querySelectorAll('[data-zeqi-expect-target]')) {
-                    old.removeAttribute('data-zeqi-expect-target');
-                  }
-                  const selectors = '.expect-list a.expect-item, .expect-list a, .expect-list li, .expect-item, .recommend-expect-list a, .recommend-expect-list li, [data-expect-id]';
-                  const items = Array.from(document.querySelectorAll(selectors));
-                  const ACTIVE_RE = /(^|[\\s_-])(active|selected|current|cur|on)($|[\\s_-])/i;
-                  let matchedById = null;
-                  let matchedPosAndCity = null;
-                  let matchedPosOnly = null;
-                  for (const el of items) {
-                    const dataId = (el.getAttribute('data-expect-id') || el.getAttribute('data-id') || '').trim();
-                    const href = el.getAttribute('href') || '';
-                    const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
-                    if (!text || text === '推荐') continue;
-                    if (targetId && !targetId.startsWith('dom:') && !targetId.startsWith('pos:')
-                        && (dataId === targetId || href.includes('expectId=' + targetId))) {
-                      matchedById = el;
-                      break;
+        List<String> target = List.of(expectId, posName, cityName);
+        Set<Request> refreshRequests = Collections.newSetFromMap(new IdentityHashMap<>());
+        AtomicBoolean clickStarted = new AtomicBoolean();
+        Consumer<Request> refreshListener = request -> {
+            if (clickStarted.get() && isBossJobListApiUrl(request.url())) refreshRequests.add(request);
+        };
+        boolean refreshListenerAttached = false;
+        try {
+            page.waitForSelector(".expect-list a, .expect-list li, .expect-item, .recommend-expect-list a, "
+                    + ".recommend-expect-list li, [data-expect-id]", new Page.WaitForSelectorOptions().setTimeout(4_000));
+            Object status = page.evaluate(EXPECTATION_TAB_PROBE_SCRIPT, target);
+            if ("ALREADY_ACTIVE".equals(status)) return true;
+            if (!"CLICK".equals(status)) return false;
+
+            listSnapshotsByEncryptId.clear();
+            entryDetails.clear();
+            Map<String, Map<String, ListCardSnapshot>> refreshed = new HashMap<>();
+            Locator tab = page.locator("[data-zeqi-expect-target='1']").first();
+            page.onRequest(refreshListener);
+            refreshListenerAttached = true;
+            Response response = page.waitForResponse(
+                    r -> isBossJobListApiUrl(r.url()) && refreshRequests.contains(r.request())
+                            && isSuccessfulHttpResponse(r) && collectListCardSnapshots(r.text(), refreshed),
+                    new Page.WaitForResponseOptions().setTimeout(8_000),
+                    () -> {
+                        clickStarted.set(true);
+                        tab.click(new Locator.ClickOptions().setTimeout(4_000));
                     }
-                    if (targetName && text.includes(targetName)) {
-                      if (targetCity && text.includes(targetCity) && !matchedPosAndCity) {
-                        matchedPosAndCity = el;
-                      } else if (!matchedPosOnly) {
-                        matchedPosOnly = el;
-                      }
-                    }
-                  }
-                  const matched = matchedById || matchedPosAndCity || matchedPosOnly;
-                  if (!matched) return 'NOT_FOUND';
-                  const cls = typeof matched.className === 'string' ? matched.className : '';
-                  if (ACTIVE_RE.test(cls) || matched.getAttribute('aria-selected') === 'true') {
-                    return 'ALREADY_ACTIVE';
-                  }
-                  matched.setAttribute('data-zeqi-expect-target', '1');
-                  return 'CLICK';
-                }
-                """, List.of(expectId, posName, cityName));
-            if ("ALREADY_ACTIVE".equals(status)) {
-                log.info("【自选期望·{}】Boss 期望标签已处于激活态（列表快照 {} 条）", label, listSnapshotsByEncryptId.size());
-                return true;
-            }
-            if ("CLICK".equals(status)) {
-                Locator tab = page.locator("[data-zeqi-expect-target='1']").first();
-                boolean refreshed = false;
-                try {
-                    Response resp = page.waitForResponse(
-                            r -> isBossJobListApiUrl(r.url()),
-                            new Page.WaitForResponseOptions().setTimeout(8_000),
-                            () -> tab.click(new Locator.ClickOptions().setTimeout(4_000))
-                    );
-                    if (resp != null && isSuccessfulHttpResponse(resp)) {
-                        listSnapshotsByEncryptId.clear();
-                        collectListCardSnapshots(resp.text(), listSnapshotsByEncryptId);
-                        refreshed = true;
-                    }
-                } catch (Throwable clickErr) {
-                    log.debug("【自选期望·{}】切换期望标签等待推荐流接口超时({})，尝试兜底点击", label, clickErr.getMessage());
-                    try { tab.click(new Locator.ClickOptions().setTimeout(3_000)); } catch (Throwable ignore2) {}
-                }
-                // 等待 Vue 完成新期望卡片列表 DOM 重绘
-                page.waitForTimeout(1_200);
-                log.info("【自选期望·{}】已切换至 Boss 自选期望标签（接口刷新={}，当前列表快照={} 条）",
-                        label, refreshed, listSnapshotsByEncryptId.size());
-                return true;
-            }
-            log.warn("【自选期望·{}】未在 Boss 页面顶部找到对应期望标签（可能已在平台侧修改或删除），本轮跳过避免误采默认混合推荐", label);
+            );
+            warnIfSecurityCheck(label);
+            if (response == null) return false;
+
+            page.waitForCondition(() -> "ALREADY_ACTIVE".equals(page.evaluate(EXPECTATION_TAB_PROBE_SCRIPT, target)),
+                    new Page.WaitForConditionOptions().setTimeout(2_000));
+            if (!"ALREADY_ACTIVE".equals(page.evaluate(EXPECTATION_TAB_PROBE_SCRIPT, target))) return false;
+            listSnapshotsByEncryptId.clear();
+            listSnapshotsByEncryptId.putAll(refreshed);
+            return true;
+        } catch (SecurityVerifyPausedException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            if (page.isClosed()) return false;
+            warnIfSecurityCheck(label);
+            log.warn("【自选期望·{}】未确认 Boss 期望标签已激活并刷新列表，本轮跳过：{}", label, e.getMessage());
             return false;
-        } catch (Throwable e) {
-            log.warn("【自选期望·{}】切换 Boss 期望标签异常: {}", label, e.getMessage());
-            return false;
+        } finally {
+            try {
+                if (refreshListenerAttached) page.offRequest(refreshListener);
+                page.evaluate("() => document.querySelectorAll('[data-zeqi-expect-target]').forEach(el => el.removeAttribute('data-zeqi-expect-target'))");
+            } catch (SecurityVerifyPausedException e) {
+                throw e;
+            } catch (RuntimeException e) {
+                log.debug("清理期望标签标记失败：{}", e.getMessage());
+            }
         }
     }
 
@@ -788,16 +818,21 @@ public class Boss {
             int postCount = 0;
             // 单个关键词/期望失败不该让整个投递任务中止，下面整段都包在 try 里
             Map<String, Map<String, ListCardSnapshot>> listSnapshotsByEncryptId = new ConcurrentHashMap<>();
-            java.util.function.Consumer<Response> jobListListener = resp -> {
+            Map<String, String> entryDetails = new HashMap<>();
+            Consumer<Response> entryDetailListener = response -> cacheEntryDetail(response, entryDetails);
+            Consumer<Response> jobListListener = resp -> {
                 try {
                     String rUrl = resp.url();
                     if (isBossJobListApiUrl(rUrl)
                             && isSuccessfulHttpResponse(resp)) {
                         collectListCardSnapshots(resp.text(), listSnapshotsByEncryptId);
                     }
+                } catch (SecurityVerifyPausedException e) {
+                    throw e;
                 } catch (Throwable ignore) {}
             };
             page.onResponse(jobListListener);
+            page.onResponse(entryDetailListener);
             try {
             // 预加载库内已有岗位映射，支持列表层零点击识别与 Diff
             Map<String, Map<String, BossJobDataEntity>> existingByEncryptId = new HashMap<>();
@@ -808,12 +843,14 @@ public class Boss {
                                 .putIfAbsent(BossService.buildBossJobKey(existingJob), existingJob);
                     }
                 }
+            } catch (SecurityVerifyPausedException e) {
+                throw e;
             } catch (Exception ignore) {}
 
             // 进列表页 + 等列表渲染，整段带重试
             openJobListWithRetry(keyword, url, cityCode);
             if (expectToActivate != null) {
-                if (!trySelectExpectationTab(expectToActivate, listSnapshotsByEncryptId)) {
+                if (!trySelectExpectationTab(expectToActivate, listSnapshotsByEncryptId, entryDetails)) {
                     return;
                 }
             }
@@ -823,7 +860,7 @@ public class Boss {
             if (executionMode == ExecutionMode.MONITOR_SCAN
                     && config != null
                     && Boolean.TRUE.equals(config.getMonitorPreferLatestSort())) {
-                usingLatestSort = trySwitchToLatestSort(keyword, listSnapshotsByEncryptId);
+                usingLatestSort = trySwitchToLatestSort(keyword, listSnapshotsByEncryptId, entryDetails::clear);
             }
 
             // 1. 基于 footer 出现滚动到底，确保加载全部岗位
@@ -891,6 +928,8 @@ public class Boss {
                         loadedAll = true;
                         break;
                     }
+                } catch (SecurityVerifyPausedException e) {
+                    throw e;
                 } catch (Exception e) {
                     if (!isStaleObjectError(e)) {
                         throw e;
@@ -946,6 +985,7 @@ public class Boss {
             String modeScopeSuffix = monitor
                     ? (usingLatestSort ? "|latest" : "")
                     : "|full";
+            page.offResponse(entryDetailListener);
             String cursorScope = cursorPrefix + modeScopeSuffix
                     + (activeTrackId == null ? "" : "|track=" + activeTrackId);
             int savedCursor = scanLimit > 0 ? bossService.getDetailCursor(cursorScope) : 0;
@@ -974,8 +1014,11 @@ public class Boss {
                 BossJobDataEntity existingJob = snapshots.size() > 1 ? null
                         : matchListObservation(cardEncryptId, listSnap, existing);
                 LocalDateTime scanNow = LocalDateTime.now();
+                String cachedDetail = i == 0 && snapshots.size() <= 1 ? entryDetails.get(cardEncryptId) : null;
+                int clicksNeeded = cachedDetail != null ? 0 : (i == 0 && count > 1 ? 2 : 1);
 
-                boolean alreadyDelivered = existingJob != null && "已投递".equals(existingJob.getDeliveryStatus());
+                BossJobDataEntity legacyJob = cardEncryptId != null ? existing.get(cardEncryptId) : null;
+                boolean alreadyDelivered = isDelivered(existingJob) || isDelivered(legacyJob);
                 boolean effectiveFullRefresh = isFullRefreshExistingEnabled()
                         || (!monitor && isAutoGreetEnabled() && !alreadyDelivered);
                 CardScanAction cardAction = decideCardScanAction(
@@ -989,7 +1032,8 @@ public class Boss {
                         dailyDetailClickLimit,
                         detailCooldownHours,
                         scanNow,
-                        effectiveFullRefresh
+                        effectiveFullRefresh,
+                        clicksNeeded
                 );
 
                 if (cardAction == CardScanAction.LIST_ONLY_REFRESH && existingJob != null) {
@@ -1020,10 +1064,7 @@ public class Boss {
                     continue;
                 }
 
-                int clicksNeeded = i == 0 && count > 1 ? 2 : 1;
-                if (cardAction == CardScanAction.DEFER_DETAIL
-                        || !hasDetailBudget(clicksNeeded, detailClickedCount, perRunDetailClickLimit,
-                                bossService.countTodayDetailFetches(), dailyDetailClickLimit)) {
+                if (cardAction == CardScanAction.DEFER_DETAIL) {
                     if (!deferred) {
                         bossService.setDetailCursor(cursorScope, i);
                         deferred = true;
@@ -1034,33 +1075,26 @@ public class Boss {
                     continue;
                 }
 
-                // 仅对纯新岗 / 列表层异动岗 / 停招重开岗 / 冷却到期的 S·A 优质岗执行详情页点击
-                Response detailResp = null;
-                try {
-                    if (i == 0 && count > 1) {
-                        // 第一个卡片默认展开不会触发请求：先切到第二个，再切回第一个，并在返回第一个时监听响应
-                        final Locator secondCard = cards.nth(1);
-                        clickDetailCard(secondCard);
-                        PlaywrightUtil.sleep(1);
-                        final Locator firstCard = cards.nth(0);
-                        detailResp = page.waitForResponse(r -> {
-                            try {
-                                return r.url() != null && r.url().contains("/wapi/zpgeek/job/detail.json")
-                                        && "GET".equalsIgnoreCase(r.request().method());
-                            } catch (Throwable ignore) { return false; }
-                        }, () -> clickDetailCard(firstCard));
-                    } else {
-                        final Locator cardToClick = cards.nth(i);
-                        detailResp = page.waitForResponse(r -> {
-                            try {
-                                return r.url() != null && r.url().contains("/wapi/zpgeek/job/detail.json")
-                                        && "GET".equalsIgnoreCase(r.request().method());
-                            } catch (Throwable ignore) { return false; }
-                        }, () -> clickDetailCard(cardToClick));
+                String detailBody = cachedDetail;
+                if (detailBody == null) {
+                    try {
+                        if (clicksNeeded == 2) {
+                            // 首卡默认展开时，切到第二张后再返回首卡，两次点击均计入预算。
+                            clickDetailCard(cards.nth(1));
+                            PlaywrightUtil.sleep(1);
+                            warnIfSecurityCheck(keyword);
+                        }
+                        Locator card = cards.nth(i);
+                        Response response = page.waitForResponse(Boss::isJobDetailResponse, () -> clickDetailCard(card));
+                        if (isSuccessfulHttpResponse(response)) detailBody = response.text();
+                    } catch (SecurityVerifyPausedException e) {
+                        throw e;
+                    } catch (RuntimeException e) {
+                        log.debug("未读到卡片详情响应：{}", e.getMessage());
                     }
-                } catch (Throwable ignore) {
+                    warnIfSecurityCheck(keyword);
+                    PlaywrightUtil.sleep(1);
                 }
-                PlaywrightUtil.sleep(1);
                 scannedCount++;
 
                 // 统一从请求返回的 JSON 中获取数据并做过滤
@@ -1074,9 +1108,9 @@ public class Boss {
                 String bossJobTitle = null;
                 ParsedJobDetail parsedDetail = null;
 
-                if (detailResp != null) {
+                if (detailBody != null) {
                     try {
-                        String body = detailResp.text();
+                        String body = detailBody;
                         // 从 JSON 构建用于投递与过滤的字段
                         org.json.JSONObject root = new org.json.JSONObject(body);
                         org.json.JSONObject zpData = root.optJSONObject("zpData");
@@ -1084,7 +1118,8 @@ public class Boss {
                         org.json.JSONObject brand = zpData != null ? zpData.optJSONObject("brandComInfo") : null;
                         org.json.JSONObject boss = zpData != null ? zpData.optJSONObject("bossInfo") : null;
                         String detailId = jobInfo != null ? jobInfo.optString("encryptId", null) : null;
-                        if (cardEncryptId != null && detailId != null && !cardEncryptId.equals(detailId.trim())) {
+                        if (jobInfo == null || (root.has("code") && root.optInt("code", -1) != 0)
+                                || (cardEncryptId != null && (detailId == null || !cardEncryptId.equals(detailId.trim())))) {
                             continue;
                         }
                         appendRawJson(body);
@@ -1112,6 +1147,8 @@ public class Boss {
                         if (brand != null) {
                             bossCompany = brand.optString("brandName", "");
                         }
+                    } catch (SecurityVerifyPausedException e) {
+                        throw e;
                     } catch (Throwable e) {
                         log.debug("点击卡片后解析岗位详情用于过滤失败：{}", e.getMessage());
                     }
@@ -1189,7 +1226,9 @@ public class Boss {
                     if (progressCallback != null) {
                         progressCallback.accept("监控记录：" + (jobName != null ? jobName : ""), i + 1, scanLimit);
                     }
-                } else if (alreadyDelivered && !effectiveFullRefresh) {
+                } else if (detailEntity == null || detailEntity.getId() == null) {
+                    log.debug("未能确认岗位详情，跳过自动打招呼");
+                } else if (alreadyDelivered || isDeliveredInStore(detailEntity.getId())) {
                     log.debug("已投递岗位仅更新详情 | 公司：{} | 岗位：{}", job.getCompanyName(), job.getJobName());
                 } else if (initialTodayDeliveredCount + resultList.size() >= resolveDailyGreetLimit()) {
                     hitDailyLimit = true;
@@ -1220,6 +1259,8 @@ public class Boss {
                         page.evaluate("window.scrollBy(0, 140);");
                         PlaywrightUtil.sleep(1);
                     }
+                } catch (SecurityVerifyPausedException e) {
+                    throw e;
                 } catch (Throwable ignore) {}
 
                 // 按 wait_time 降速，别把风控刷出来
@@ -1252,6 +1293,9 @@ public class Boss {
                 activeCursorScope = null;
                 try {
                     page.offResponse(jobListListener);
+                    page.offResponse(entryDetailListener);
+                } catch (SecurityVerifyPausedException e) {
+                    throw e;
                 } catch (Throwable ignore) {}
             }
     }
@@ -1302,8 +1346,26 @@ public class Boss {
             LocalDateTime now,
             boolean fullRefreshExisting
     ) {
+        return decideCardScanAction(mode, existing, snap, highGradeKeys, runDetailClicksUsed, runDetailClickLimit,
+                todayDetailClicksUsed, dailyDetailClickLimit, cooldownHours, now, fullRefreshExisting, 1);
+    }
+
+    static CardScanAction decideCardScanAction(
+            ExecutionMode mode,
+            BossJobDataEntity existing,
+            ListCardSnapshot snap,
+            Set<String> highGradeKeys,
+            int runDetailClicksUsed,
+            int runDetailClickLimit,
+            int todayDetailClicksUsed,
+            int dailyDetailClickLimit,
+            int cooldownHours,
+            LocalDateTime now,
+            boolean fullRefreshExisting,
+            int clicksNeeded
+    ) {
         boolean monitor = mode == ExecutionMode.MONITOR_SCAN;
-        boolean exhausted = !hasDetailBudget(1, runDetailClicksUsed, runDetailClickLimit,
+        boolean exhausted = clicksNeeded > 0 && !hasDetailBudget(clicksNeeded, runDetailClicksUsed, runDetailClickLimit,
                 todayDetailClicksUsed, dailyDetailClickLimit);
         if (existing == null) {
             return exhausted ? CardScanAction.DEFER_DETAIL : CardScanAction.FETCH_DETAIL_NEW;
@@ -1312,17 +1374,16 @@ public class Boss {
             return CardScanAction.LIST_ONLY_REFRESH;
         }
 
+        if (BossService.isPlatformClosed(existing)) {
+            return exhausted ? CardScanAction.DEFER_DETAIL : CardScanAction.FETCH_DETAIL_REOPENED;
+        }
+        if (hasListLayerConditionChanged(existing, snap)) {
+            return exhausted ? CardScanAction.DEFER_DETAIL : CardScanAction.FETCH_DETAIL_CHANGED;
+        }
+
         if (monitor) {
             if (exhausted || "已投递".equals(existing.getDeliveryStatus())) {
                 return CardScanAction.LIST_ONLY_REFRESH;
-            }
-            // 2. 曾确认停招的岗位重新冒出在搜索列表 -> 预算内核实是否重启
-            if (BossService.isPlatformClosed(existing)) {
-                return CardScanAction.FETCH_DETAIL_REOPENED;
-            }
-            // 3. 列表层已检测到薪资 / 经验 / 学历变化 -> 立即点详情同步并记录异动
-            if (snap != null && hasListLayerConditionChanged(existing, snap)) {
-                return CardScanAction.FETCH_DETAIL_CHANGED;
             }
             // 4. 监控模式：仅对 S/A 高优在招岗在冷却期满（默认 24h）且预算内抽检详情
             String jobKey = BossService.buildBossJobKey(existing);
@@ -1342,12 +1403,6 @@ public class Boss {
         // 深度建库模式（FULL_DELIVERY）
         if ("已投递".equals(existing.getDeliveryStatus()) && !fullRefreshExisting && hasCompleteDetail(existing)) {
             return CardScanAction.LIST_ONLY_REFRESH;
-        }
-        if (BossService.isPlatformClosed(existing)) {
-            return exhausted ? CardScanAction.DEFER_DETAIL : CardScanAction.FETCH_DETAIL_REOPENED;
-        }
-        if (snap != null && hasListLayerConditionChanged(existing, snap)) {
-            return exhausted ? CardScanAction.DEFER_DETAIL : CardScanAction.FETCH_DETAIL_CHANGED;
         }
         if (!hasCompleteDetail(existing) || fullRefreshExisting) {
             return exhausted ? CardScanAction.DEFER_DETAIL : CardScanAction.FETCH_DETAIL_FALLBACK;
@@ -1372,6 +1427,40 @@ public class Boss {
         }
         detailClickedCount++;
         card.click();
+    }
+
+    private boolean isDeliveredInStore(Long rowId) {
+        BossJobDataEntity current = bossService.getBossJobById(rowId);
+        return isDelivered(current);
+    }
+
+    private static boolean isDelivered(BossJobDataEntity job) {
+        return job != null && "已投递".equals(job.getDeliveryStatus());
+    }
+
+    private static boolean isJobDetailResponse(Response response) {
+        String url = response.url();
+        return url != null && url.contains("/wapi/zpgeek/job/detail.json")
+                && "GET".equalsIgnoreCase(response.request().method());
+    }
+
+    static void cacheEntryDetail(Response response, Map<String, String> entryDetails) {
+        try {
+            if (!isJobDetailResponse(response) || !isSuccessfulHttpResponse(response)) return;
+            String body = response.text();
+            JSONObject root = new JSONObject(body);
+            if (root.has("code") && root.optInt("code", -1) != 0) return;
+            JSONObject data = root.optJSONObject("zpData");
+            JSONObject job = data != null ? data.optJSONObject("jobInfo") : null;
+            if (job == null || (job.optString("postDescription", "").isBlank()
+                    && !BossService.isClosedRecruitmentStatus(job.optString("jobStatusDesc", null)))) return;
+            String id = job.optString("encryptId", "").trim();
+            if (!id.isEmpty()) entryDetails.put(id, body);
+        } catch (SecurityVerifyPausedException e) {
+            throw e;
+        } catch (RuntimeException ignored) {
+            // 导航时失效的响应和不可解析的正文不能替代正常详情点击。
+        }
     }
 
     public static BossJobDataEntity matchListObservation(
@@ -1421,6 +1510,7 @@ public class Boss {
             if (zpData == null) return false;
             org.json.JSONArray arr = zpData.optJSONArray("jobList");
             if (arr == null) return false;
+            int parsedCards = 0;
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject item = arr.optJSONObject(i);
                 if (item == null) continue;
@@ -1436,6 +1526,7 @@ public class Boss {
                     lng = null;
                     lat = null;
                 }
+                parsedCards++;
                 target.computeIfAbsent(eid.trim(), key -> new ConcurrentHashMap<>())
                         .put(BossService.buildBossJobKey(eid, uid, null), new ListCardSnapshot(
                         eid.trim(),
@@ -1449,7 +1540,9 @@ public class Boss {
                         lat
                 ));
             }
-            return true;
+            return arr.isEmpty() || parsedCards > 0;
+        } catch (SecurityVerifyPausedException e) {
+            throw e;
         } catch (Throwable ignore) {
             return false;
         }
@@ -1460,6 +1553,8 @@ public class Boss {
         try {
             int status = resp.status();
             return status >= 200 && status < 300;
+        } catch (SecurityVerifyPausedException e) {
+            throw e;
         } catch (Throwable ignore) {
             return false;
         }
@@ -1469,6 +1564,8 @@ public class Boss {
         if (resp == null) return -1;
         try {
             return resp.status();
+        } catch (SecurityVerifyPausedException e) {
+            throw e;
         } catch (Throwable ignore) {
             return -1;
         }
@@ -1492,6 +1589,8 @@ public class Boss {
                     }
                 }
             }
+        } catch (SecurityVerifyPausedException e) {
+            throw e;
         } catch (Throwable ignore) {}
         return null;
     }
@@ -1622,6 +1721,8 @@ public class Boss {
                 if (blackCompanies != null && blackCompanies.stream().anyMatch(companyName::contains)) filtered = true;
                 if (!filtered && blackJobs != null && blackJobs.stream().anyMatch(positionName::contains)) filtered = true;
                 if (!filtered && blackRecruiters != null && blackRecruiters.stream().anyMatch(hrPosition::contains)) filtered = true;
+            } catch (SecurityVerifyPausedException e) {
+                throw e;
             } catch (Throwable ignore) {}
 
             // HR活跃状态过滤：开启过滤且活跃描述包含“年”，则标记为已过滤，但仍入库
@@ -1663,11 +1764,15 @@ public class Boss {
                             log.info("复扫捕获岗位异动 {} 条 | 公司：{} | 岗位：{}", changesRecorded, entity.getCompanyName(), entity.getJobName());
                         }
                     }
+                } catch (SecurityVerifyPausedException e) {
+                    throw e;
                 } catch (Exception e) {
                     log.warn("岗位入库或刷新观测失败：{}", e.getMessage());
                 }
             }
             return new ParsedJobDetail(entity, isNewRecord, filtered, changesRecorded);
+        } catch (SecurityVerifyPausedException e) {
+            throw e;
         } catch (Throwable e) {
             log.debug("解析岗位详情 JSON 失败：{}", e.getMessage());
             return null;
@@ -1726,6 +1831,8 @@ public class Boss {
                 if (Double.isFinite(v) && v != 0.0) {
                     return v;
                 }
+            } catch (SecurityVerifyPausedException e) {
+                throw e;
             } catch (Exception ignore) {}
         }
         return null;
@@ -1781,6 +1888,8 @@ public class Boss {
             if (node.count() > 0 && node.innerText() != null) {
                 return node.innerText().trim();
             }
+        } catch (SecurityVerifyPausedException e) {
+            throw e;
         } catch (Exception e) {
             // ignore
         }
@@ -1791,6 +1900,8 @@ public class Boss {
     public List<String> safeAllText(Locator root, String selector) {
         try {
             return root.locator(selector).allInnerTexts();
+        } catch (SecurityVerifyPausedException e) {
+            throw e;
         } catch (Exception e) {
             return new ArrayList<>();
         }
@@ -1821,6 +1932,8 @@ public class Boss {
                     return p;
                 }
             }
+        } catch (SecurityVerifyPausedException e) {
+            throw e;
         } catch (Exception ignore) {
         }
         return null;
@@ -1986,6 +2099,12 @@ public class Boss {
      * 尝试在 Boss 岗位列表页切换为「最新」排序；若当前账号/网页版式无该排序入口，平滑回退默认推荐序。
      */
     boolean trySwitchToLatestSort(String keyword, Map<String, Map<String, ListCardSnapshot>> listSnapshotsByEncryptId) {
+        return trySwitchToLatestSort(keyword, listSnapshotsByEncryptId, () -> {});
+    }
+
+    private boolean trySwitchToLatestSort(String keyword,
+                                          Map<String, Map<String, ListCardSnapshot>> listSnapshotsByEncryptId,
+                                          Runnable clearEntryDetails) {
         if (page == null) return false;
         try {
             Object raw = page.evaluate(LATEST_SORT_PROBE_SCRIPT);
@@ -2014,6 +2133,7 @@ public class Boss {
                 listSnapshotsByEncryptId.clear();
             }
 
+            clearEntryDetails.run();
             Locator target = page.locator("[data-zeqi-latest-sort-target='1']").first();
             Response sortResp = null;
             try {
@@ -2021,6 +2141,8 @@ public class Boss {
                         r -> {
                             try {
                                 return isBossJobListApiUrl(r.url());
+                            } catch (SecurityVerifyPausedException e) {
+                                throw e;
                             } catch (Throwable ignore) {
                                 return false;
                             }
@@ -2028,6 +2150,8 @@ public class Boss {
                         new Page.WaitForResponseOptions().setTimeout(8_000),
                         () -> target.click(new Locator.ClickOptions().setTimeout(5_000))
                 );
+            } catch (SecurityVerifyPausedException e) {
+                throw e;
             } catch (Throwable clickErr) {
                 log.info("【{}】点击「{}」排序后未在 8 秒内收到新列表响应（{}），检查页面状态",
                         keyword, label, clickErr.getMessage());
@@ -2039,6 +2163,8 @@ public class Boss {
                 if (httpOk) {
                     try {
                         payloadOk = collectListCardSnapshots(sortResp.text(), listSnapshotsByEncryptId);
+                    } catch (SecurityVerifyPausedException e) {
+                        throw e;
                     } catch (Throwable ignore) {}
                 }
                 if (httpOk && payloadOk) {
@@ -2079,6 +2205,8 @@ public class Boss {
                     }
                     return true;
                 }
+            } catch (SecurityVerifyPausedException e) {
+                throw e;
             } catch (Throwable ignore) {}
 
             log.info("【{}】未能确认切换到「{}」排序，已自动回退默认推荐排序", keyword, label);
@@ -2094,6 +2222,8 @@ public class Boss {
         } finally {
             try {
                 page.evaluate("() => document.querySelectorAll('[data-zeqi-latest-sort-target]').forEach(el => el.removeAttribute('data-zeqi-latest-sort-target'))");
+            } catch (SecurityVerifyPausedException e) {
+                throw e;
             } catch (Throwable ignore) {}
         }
     }
@@ -2131,6 +2261,8 @@ public class Boss {
             page.waitForURL("**/web/geek/jobs**", new Page.WaitForURLOptions().setTimeout(15_000));
             log.info("【{}】已通过首页搜索框进入岗位列表：{}", keyword, page.url());
             return true;
+        } catch (SecurityVerifyPausedException e) {
+            throw e;
         } catch (Exception e) {
             log.warn("【{}】首页UI搜索失败，退回直接跳转：{}", keyword, e.getMessage());
             return false;
@@ -2183,6 +2315,8 @@ public class Boss {
                 .setTimeout(45_000);
         try {
             page.navigate(url, options);
+        } catch (SecurityVerifyPausedException e) {
+            throw e;
         } catch (Exception first) {
             // 导航期间页面自己又跳了一次时，Playwright 会抛 "Object doesn't exist: request@/frame@"，
             // 但页面其实已经到位了。先看落地 URL，别白白重试一遍。
@@ -2195,6 +2329,8 @@ public class Boss {
             PlaywrightUtil.sleep(1);
             try {
                 page.navigate(url, options);
+            } catch (SecurityVerifyPausedException e) {
+                throw e;
             } catch (Exception second) {
                 if (!landedOn(url)) {
                     throw second;
@@ -2216,6 +2352,8 @@ public class Boss {
             }
             String targetPath = targetUrl.split("\\?")[0];
             return current.startsWith(targetPath);
+        } catch (SecurityVerifyPausedException e) {
+            throw e;
         } catch (Exception e) {
             return false;
         }
@@ -2243,6 +2381,8 @@ public class Boss {
         try {
             page.waitForLoadState(com.microsoft.playwright.options.LoadState.DOMCONTENTLOADED,
                     new Page.WaitForLoadStateOptions().setTimeout(LOAD_STATE_TIMEOUT));
+        } catch (SecurityVerifyPausedException e) {
+            throw e;
         } catch (Exception ignore) {
             // 等不到就算了，后面的 locator 调用自己有超时
         }
@@ -2279,9 +2419,12 @@ public class Boss {
         for (int attempt = 1; attempt <= 2; attempt++) {
             try {
                 openJobList(keyword, targetUrl, cityCode);
-                waitForJobList();
+                waitForJobList(keyword);
                 return;
+            } catch (SecurityVerifyPausedException e) {
+                throw e;
             } catch (RuntimeException e) {
+                warnIfSecurityCheck(keyword);
                 last = e;
                 log.warn("【{}】进入岗位列表失败（第{}/2次）：{}", keyword, attempt,
                         e.getMessage() == null ? e.toString() : e.getMessage().split("\n")[0]);
@@ -2300,6 +2443,8 @@ public class Boss {
         for (int attempt = 1; attempt <= 3; attempt++) {
             try {
                 return page.locator(JOB_LIST_SELECTOR).count();
+            } catch (SecurityVerifyPausedException e) {
+                throw e;
             } catch (Exception e) {
                 if (!isStaleObjectError(e) || attempt == 3) {
                     if (isStaleObjectError(e)) {
@@ -2318,7 +2463,7 @@ public class Boss {
      * 等待岗位列表容器出现，带重试。
      * 页面在这期间可能还在跳转，一次失败不代表真的没有列表。
      */
-    private void waitForJobList() {
+    private void waitForJobList(String keyword) {
         // Boss 改版频繁，推荐页和搜索结果页的容器类名不一样。
         // 用逗号把候选选择器拼成一个，让 Playwright 一次性等"任意一个先出现"，
         // 不要逐个 8 秒串行试 —— 那样一轮就要 48 秒，页面正常时也慢得像卡死。
@@ -2334,9 +2479,13 @@ public class Boss {
             try {
                 page.waitForSelector(containers,
                         new Page.WaitForSelectorOptions().setTimeout(15_000));
+                warnIfSecurityCheck(keyword);
                 log.info("岗位列表容器已出现（第{}次尝试）", attempt);
                 return;
+            } catch (SecurityVerifyPausedException e) {
+                throw e;
             } catch (Exception e) {
+                warnIfSecurityCheck(keyword);
                 log.warn("等待岗位列表失败（第{}/3次），当前页面: {}", attempt, safeUrl());
                 settleAfterNavigation();
             }
@@ -2348,6 +2497,8 @@ public class Boss {
     private String safeUrl() {
         try {
             return page.url();
+        } catch (SecurityVerifyPausedException e) {
+            throw e;
         } catch (Exception e) {
             return "(取不到URL)";
         }
@@ -2369,6 +2520,8 @@ public class Boss {
                       return { title: document.title, url: location.href, candidates: uls };
                     }""");
             log.warn("列表页结构快照: {}", info);
+        } catch (SecurityVerifyPausedException e) {
+            throw e;
         } catch (Exception e) {
             log.warn("抓取列表页结构失败: {}", e.getMessage());
         }
@@ -2378,10 +2531,7 @@ public class Boss {
      * 落地后检查是否被弹到风控/验证页，日志里能直接看出是哪一步触发的。
      */
     private void warnIfSecurityCheck(String keyword) {
-        String url = page.url();
-        if (url == null) {
-            return;
-        }
+        String url = safeUrl();
         if (isSecurityVerifyUrl(url)) {
             log.warn("【{}】进入岗位列表时被跳转到验证页：{}", keyword, url);
             if (progressCallback != null) {
@@ -2629,6 +2779,8 @@ public class Boss {
                     String body = null;
                     try {
                         body = resp.text();
+                    } catch (SecurityVerifyPausedException e) {
+                        throw e;
                     } catch (Throwable ignore) {
                         // 某些情况下可能拿不到文本，忽略
                     }
@@ -2649,6 +2801,8 @@ public class Boss {
                         encryptIdToUserId.put(encryptId, encryptUserId);
                     }
                 }
+            } catch (SecurityVerifyPausedException e) {
+                throw e;
             } catch (Throwable e) {
                 log.debug("监听岗位详情响应处理异常：{}", e.getMessage());
             }
@@ -2750,6 +2904,8 @@ public class Boss {
             // 必须等到聊天记录中出现新的本人图片消息，并且上传/发送状态已经结束。
             // 这一步完成前不能关闭详情页，否则大图片或网络较慢时上传会被中断。
             return waitForImageMessageSent(page, imageMessageCountBefore, imagePath.getFileName().toString());
+        } catch (SecurityVerifyPausedException e) {
+            throw e;
         } catch (Throwable e) {
             log.error("发送图片简历失败：{}", e.getMessage(), e);
             return false;
@@ -2783,6 +2939,8 @@ public class Boss {
             String buttonText = Optional.ofNullable(chatButton.textContent()).orElse("").trim();
             chatButton.click(new Locator.ClickOptions().setTimeout(10_000));
             log.info("已点击【{}】，等待完整聊天页面的图片控件", buttonText.isEmpty() ? "继续沟通" : buttonText);
+        } catch (SecurityVerifyPausedException e) {
+            throw e;
         } catch (Throwable clickError) {
             // 点击可能已经触发导航，只是旧 frame 在回包时被销毁；继续通过新 Locator 探测 DOM。
             log.debug("点击沟通按钮时页面发生切换，将继续检查新聊天页面：{}", clickError.getMessage());
@@ -2808,6 +2966,8 @@ public class Boss {
                     return;
                 }
             }
+        } catch (SecurityVerifyPausedException e) {
+            throw e;
         } catch (Throwable closeError) {
             log.debug("关闭简化打招呼层失败，将直接尝试重新进入聊天：{}", closeError.getMessage());
         }
@@ -2823,6 +2983,8 @@ public class Boss {
                     return button;
                 }
             }
+        } catch (SecurityVerifyPausedException e) {
+            throw e;
         } catch (Throwable findError) {
             log.debug("查找沟通按钮失败：{}", findError.getMessage());
         }
@@ -2868,11 +3030,15 @@ public class Boss {
                                     .setTimeout(1_000));
                             return candidate;
                         }
+                    } catch (SecurityVerifyPausedException e) {
+                        throw e;
                     } catch (Throwable staleFrame) {
                         // 页面切换中的旧 frame 会失效，下一轮会重新获取 page.frames()。
                     }
                 }
             }
+        } catch (SecurityVerifyPausedException e) {
+            throw e;
         } catch (Throwable frameListError) {
             log.debug("检查图片上传控件时页面正在切换：{}", frameListError.getMessage());
         }
@@ -2882,6 +3048,8 @@ public class Boss {
     private String safePageUrl(Page page) {
         try {
             return page.url();
+        } catch (SecurityVerifyPausedException e) {
+            throw e;
         } catch (Throwable ignore) {
             return "无法读取";
         }
@@ -2921,6 +3089,8 @@ public class Boss {
                 } else {
                     stableSeconds = 0;
                 }
+            } catch (SecurityVerifyPausedException e) {
+                throw e;
             } catch (Throwable probeError) {
                 stableSeconds = 0;
                 log.debug("等待图片简历发送确认时读取聊天状态失败（第{}秒）：{}", second, probeError.getMessage());
@@ -2996,10 +3166,14 @@ public class Boss {
                     if (state.optBoolean("rootFound", false)) {
                         return state;
                     }
+                } catch (SecurityVerifyPausedException e) {
+                    throw e;
                 } catch (Throwable staleFrame) {
                     // frame 正在替换时忽略，本轮按未找到聊天记录处理。
                 }
             }
+        } catch (SecurityVerifyPausedException e) {
+            throw e;
         } catch (Throwable frameListError) {
             log.debug("读取聊天图片状态时页面正在切换：{}", frameListError.getMessage());
         }
@@ -3392,7 +3566,9 @@ public class Boss {
             if (buttonLocator.count() > 0 && buttonLocator.textContent().contains("登录")) {
                 return true;
             }
-        } catch (Exception e) {
+        } catch (SecurityVerifyPausedException e) {
+            throw e;
+        } catch (Exception loginProbeError) {
             try {
                 page.locator(PAGE_HEADER).waitFor();
                 Locator errorLoginLocator = page.locator(ERROR_PAGE_LOGIN);
@@ -3400,6 +3576,8 @@ public class Boss {
                     errorLoginLocator.click();
                 }
                 return true;
+            } catch (SecurityVerifyPausedException e) {
+                throw e;
             } catch (Exception ex) {
                 log.info("没有出现403访问异常");
             }

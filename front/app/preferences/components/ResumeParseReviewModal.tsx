@@ -60,7 +60,9 @@ type Props = {
   tracks?: JobTrack[]
   selectedTrackId?: number | null
   loadingTargetTrack?: boolean
+  targetLoadError?: string | null
   onSelectTrack?: (trackId: number) => void
+  onRetryLoadTarget?: () => void
   /** 隐藏「仅填入表单」按钮（简历中心无本地表单上下文时仅保留立即回填保存） */
   hideFillOnly?: boolean
   onClose: () => void
@@ -116,7 +118,9 @@ function ResumeParseReviewForm({
   tracks,
   selectedTrackId = null,
   loadingTargetTrack = false,
+  targetLoadError = null,
   onSelectTrack,
+  onRetryLoadTarget,
   hideFillOnly = false,
   onClose,
   onApply,
@@ -129,9 +133,10 @@ function ResumeParseReviewForm({
   const [strategies, setStrategies] = useState<Record<string, MergeStrategy>>({})
   const [expandMarkdown, setExpandMarkdown] = useState(false)
 
-  // 切换目标求职方向后，按新方向的当前配置重算默认勾选项与 Diff
-  const targetTrackSyncKey = `${selectedTrackId ?? 'default'}:${currentProfile.userDegree}:${currentProfile.homeCity}:${(currentProfile.targetRoles || []).join(',')}:${(currentProfile.coreSkills || []).length}`
+  // 切换目标求职方向或重新加载完成后，按新方向的当前配置重算默认勾选项与 Diff
+  const targetTrackSyncKey = `${selectedTrackId ?? 'default'}:${loadingTargetTrack ? 'loading' : 'ready'}:${targetLoadError ?? ''}:${currentProfile.userDegree}:${currentProfile.homeCity}:${(currentProfile.targetRoles || []).join(',')}:${(currentProfile.coreSkills || []).length}`
   useEffect(() => {
+    if (loadingTargetTrack || targetLoadError) return
     setSelected(computeInitialSelected(draft, currentProfile))
     setStrategies({})
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -403,9 +408,32 @@ function ResumeParseReviewForm({
                   </span>
                 )}
               </div>
-              {willAutoBind && activeTarget && (
+              {willAutoBind && activeTarget && !targetLoadError && (
                 <div className="text-[11px] text-muted-foreground">
                   确认回填后，将同步把本母版关联至「<span className="font-medium text-foreground">{activeTarget.name}</span>」并立即重算该方向岗位评分。
+                </div>
+              )}
+              {targetLoadError && (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300"
+                >
+                  <span className="flex items-center gap-1.5 min-w-0">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    <span>{targetLoadError}</span>
+                  </span>
+                  {onRetryLoadTarget && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={saving || loadingTargetTrack}
+                      onClick={onRetryLoadTarget}
+                      className="h-6 rounded-full border-red-500/40 bg-white/90 dark:bg-white/10 px-2.5 text-[11px] text-red-700 dark:text-red-200 hover:bg-red-500/15 shrink-0"
+                    >
+                      重试加载
+                    </Button>
+                  )}
                 </div>
               )}
             </div>
@@ -413,7 +441,12 @@ function ResumeParseReviewForm({
         })()}
 
         {/* 滚动对比体 */}
-        <div className={`flex-1 overflow-y-auto px-5 py-4 space-y-3 transition-opacity ${loadingTargetTrack ? 'opacity-50 pointer-events-none' : ''}`}>
+        <div
+          aria-busy={loadingTargetTrack}
+          className={`flex-1 overflow-y-auto px-5 py-4 space-y-3 transition-opacity ${
+            loadingTargetTrack || targetLoadError ? 'opacity-45 pointer-events-none select-none' : ''
+          }`}
+        >
           {payload.warnings && payload.warnings.length > 0 && (
             <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200 space-y-1">
               {payload.warnings.map((w, idx) => (
@@ -634,7 +667,7 @@ function ResumeParseReviewForm({
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={saving || loadingTargetTrack}
+                disabled={saving || loadingTargetTrack || Boolean(targetLoadError)}
                 onClick={() => onApply(buildChanges(), false)}
                 className="rounded-full px-3.5 text-xs"
               >
@@ -645,7 +678,7 @@ function ResumeParseReviewForm({
             <Button
               type="button"
               size="sm"
-              disabled={saving || loadingTargetTrack || selectedCount === 0}
+              disabled={saving || loadingTargetTrack || Boolean(targetLoadError) || selectedCount === 0}
               onClick={() => onApply(buildChanges(), true)}
               className="rounded-full bg-primary hover:bg-primary/90 text-primary-foreground px-4 text-xs font-medium shadow-sm"
             >

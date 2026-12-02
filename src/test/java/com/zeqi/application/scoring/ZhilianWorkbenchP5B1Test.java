@@ -1,5 +1,7 @@
 package com.zeqi.application.scoring;
 
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
 import com.zeqi.application.entity.ZhilianConfigEntity;
 import com.zeqi.application.entity.ZhilianJobDataEntity;
 import com.zeqi.application.mapper.ZhilianConfigMapper;
@@ -16,7 +18,10 @@ import com.zeqi.application.service.ZhilianService;
 import com.zeqi.worker.zhilian.ZhiLian;
 import com.zeqi.worker.zhilian.ZhilianConfig;
 import com.microsoft.playwright.Page;
+import org.apache.ibatis.mapping.Environment;
 import org.junit.jupiter.api.Test;
+import org.mybatis.spring.SqlSessionTemplate;
+import org.mybatis.spring.transaction.SpringManagedTransactionFactory;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 import org.sqlite.SQLiteDataSource;
@@ -70,24 +75,53 @@ class ZhilianWorkbenchP5B1Test {
     }
 
     @Test
-    void reducingDailyBudgetAlsoClampsBothRoundLimits() {
-        var mapper = mock(ZhilianConfigMapper.class);
-        var service = new ZhilianService(mapper, null, null, null);
-        var existing = new ZhilianConfigEntity();
-        existing.setId(1L);
-        existing.setMonitorDetailClickLimit(15);
-        existing.setFullDetailClickLimit(60);
-        when(mapper.selectOne(any())).thenReturn(existing);
+    void reducingDailyBudgetClampsCurrentStoredLimitsInsteadOfOverwritingWithStaleSnapshot() throws Exception {
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + tempDir.resolve("zhilian-budget.db"));
+        try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement()) {
+            stmt.executeUpdate("""
+                    CREATE TABLE zhilian_config (
+                        id INTEGER PRIMARY KEY, keywords TEXT, city_code TEXT, salary TEXT,
+                        auto_deliver INTEGER, monitor_enabled INTEGER, monitor_interval_minutes INTEGER,
+                        monitor_active_hours TEXT, monitor_max_scan INTEGER, full_max_scan INTEGER,
+                        monitor_detail_click_limit INTEGER, full_detail_click_limit INTEGER, full_refresh_existing INTEGER,
+                        monitor_daily_detail_limit INTEGER, monitor_detail_cooldown_hours INTEGER, monitor_rescan_grades TEXT,
+                        daily_deliver_limit INTEGER, enable_expect_feed INTEGER, enable_keyword_search INTEGER,
+                        created_at TEXT, updated_at TEXT
+                    )
+                    """);
+            stmt.executeUpdate("""
+                    INSERT INTO zhilian_config (id, auto_deliver, monitor_detail_click_limit, full_detail_click_limit)
+                    VALUES (1, 0, 4, 60)
+                    """);
+        }
+        MybatisConfiguration configuration = new MybatisConfiguration(
+                new Environment("zhilian-budget", new SpringManagedTransactionFactory(), ds));
+        configuration.addMapper(ZhilianConfigMapper.class);
+        var session = new SqlSessionTemplate(new MybatisSqlSessionFactoryBuilder().build(configuration));
+        var realMapper = session.getMapper(ZhilianConfigMapper.class);
+        var stale = new ZhilianConfigEntity();
+        stale.setId(1L);
+        stale.setAutoDeliver(1);
+        stale.setMonitorDetailClickLimit(15);
+        stale.setFullDetailClickLimit(60);
+        var service = spy(new ZhilianService(realMapper, null, null, null));
+        doReturn(stale).when(service).getFirstConfig();
 
         var limits = new ZhilianConfigEntity();
         limits.setMonitorDailyDetailLimit(10);
-        service.saveOrUpdateFirstSelective(limits);
-        var saved = ArgumentCaptor.forClass(ZhilianConfigEntity.class);
-        verify(mapper).updateById(saved.capture());
-        assertEquals(10, saved.getValue().getMonitorDailyDetailLimit());
-        assertEquals(10, saved.getValue().getMonitorDetailClickLimit());
-        assertEquals(10, saved.getValue().getFullDetailClickLimit());
-        assertNull(saved.getValue().getMonitorMaxScan());
+        var saved = service.saveOrUpdateFirstSelective(limits);
+        assertEquals(10, saved.getMonitorDailyDetailLimit());
+        assertEquals(4, saved.getMonitorDetailClickLimit());
+        assertEquals(10, saved.getFullDetailClickLimit());
+        assertEquals(0, saved.getAutoDeliver());
+
+        limits.setId(1L);
+        limits.setMonitorDetailClickLimit(25);
+        limits.setMonitorDailyDetailLimit(8);
+        saved = service.updateConfig(limits);
+        assertEquals(8, saved.getMonitorDetailClickLimit());
+        assertEquals(8, saved.getFullDetailClickLimit());
     }
 
     @Test

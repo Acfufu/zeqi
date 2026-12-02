@@ -67,6 +67,10 @@ public class PlatformExpectationBindingEntity {
     @TableField("dismissed")
     private Integer dismissed;
 
+    /** 用户已手动选择或解除轨道绑定。 */
+    @TableField("manual_bound")
+    private Integer manualBound;
+
     @TableField("last_detected_at")
     private LocalDateTime lastDetectedAt;
 

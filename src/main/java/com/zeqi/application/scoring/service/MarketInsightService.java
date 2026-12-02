@@ -406,13 +406,37 @@ public class MarketInsightService {
             boolean includeFiltered,
             Long trackId
     ) {
+        return collectSampleBundle(platformOrAll, platforms, deliveryStatuses, location, experience, degree,
+                minK, maxK, keyword, filterHeadhunter, windowDays, includeInactive,
+                industry, sourceKeyword, includeFiltered, trackId, null);
+    }
+
+    public InsightSampleBundle collectSampleBundle(
+            String platformOrAll,
+            List<String> platforms,
+            List<String> deliveryStatuses,
+            String location,
+            String experience,
+            String degree,
+            Double minK,
+            Double maxK,
+            String keyword,
+            boolean filterHeadhunter,
+            int windowDays,
+            boolean includeInactive,
+            String industry,
+            String sourceKeyword,
+            boolean includeFiltered,
+            Long trackId,
+            String sourceFilter
+    ) {
         boolean isAll = platformOrAll == null || platformOrAll.isBlank()
                 || "all".equalsIgnoreCase(platformOrAll.trim());
         if (isAll) {
             return collectCrossPlatformSampleBundle(
                     platforms, deliveryStatuses, location, experience, degree,
                     minK, maxK, keyword, filterHeadhunter, windowDays, includeInactive,
-                    industry, sourceKeyword, includeFiltered, trackId, null
+                    industry, sourceKeyword, includeFiltered, trackId, sourceFilter
             );
         }
         String normPlatform = ScoringModels.normalizePlatform(platformOrAll);
@@ -437,7 +461,7 @@ public class MarketInsightService {
                 normPlatform, allJobs, profile, deliveryStatuses, location, experience, degree,
                 minK, maxK, keyword, filterHeadhunter, windowDays, includeInactive, LocalDateTime.now(),
                 preScreenLookup.gradesByJobKey(), preScreenLookup.scoresByJobKey(),
-                industry, sourceKeyword, includeFiltered, null, capturedJobs
+                industry, sourceKeyword, includeFiltered, sourceFilter, capturedJobs
         );
         return new InsightSampleBundle(resp, capturedJobs, profile);
     }
@@ -992,8 +1016,7 @@ public class MarketInsightService {
                 } else if (com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_KEYWORD_SEARCH.equals(st)) {
                     kw++;
                 }
-                if (Integer.valueOf(1).equals(job.getIsPlatformFavorite())
-                        || com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_FAVORITE.equals(st)) {
+                if (com.zeqi.application.scoring.platform.CanonicalJob.isPlatformFavorite(job.getIsPlatformFavorite(), st)) {
                     fav++;
                 }
             }

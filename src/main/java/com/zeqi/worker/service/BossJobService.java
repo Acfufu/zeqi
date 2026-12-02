@@ -2,6 +2,8 @@ package com.zeqi.worker.service;
 
 import com.zeqi.application.entity.BossJobDataEntity;
 import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.entity.JobTrackEntity;
+import com.zeqi.application.scoring.service.JobTrackService;
 import com.zeqi.application.scoring.service.PreScreenScoringService;
 import com.zeqi.application.scoring.service.PreferenceProfileService;
 import com.zeqi.application.scoring.service.ResumeResolutionService.PreviewSelection;
@@ -13,6 +15,7 @@ import com.zeqi.worker.boss.BossConfig;
 import com.zeqi.worker.dto.JobProgressMessage;
 import com.zeqi.worker.manager.PlaywrightManager;
 import com.zeqi.worker.utils.Bot;
+import com.zeqi.worker.utils.CollectionLimitPolicy;
 import com.microsoft.playwright.Page;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -40,6 +43,32 @@ import java.util.function.Consumer;
 @Service
 @RequiredArgsConstructor
 public class BossJobService implements JobPlatformService {
+    static Map<Long, Integer> allocateTrackDetailBudgets(List<JobTrackEntity> tracks, int totalLimit) {
+        int minimum = CollectionLimitPolicy.MIN_DETAIL_CLICK_BOSS;
+        if (totalLimit < minimum) return JobTrackService.allocateFairBudgets(tracks, totalLimit);
+
+        Map<Long, Integer> allocation = JobTrackService.allocateFairBudgets(tracks, totalLimit / minimum);
+        allocation.replaceAll((id, units) -> units * minimum);
+        int remainder = totalLimit % minimum;
+        if (remainder > 0) {
+            for (var entry : allocation.entrySet()) {
+                if (entry.getValue() > 0) {
+                    entry.setValue(entry.getValue() + remainder);
+                    break;
+                }
+            }
+        }
+        return allocation;
+    }
+
+    private void markTrackRunCompleted(JobTrackService trackService, JobTrackEntity track) {
+        try {
+            trackService.markTrackRunCompleted(track.getId());
+        } catch (Exception e) {
+            log.debug("记录 Boss 轨道 {} 的运行时间失败：{}", track.getId(), e.getMessage());
+        }
+    }
+
     private static final String PLATFORM = "boss";
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss");
     private static final DateTimeFormatter DT_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
@@ -306,7 +335,8 @@ public class BossJobService implements JobPlatformService {
                 boss.prepare();
                 summary = playwrightManager.callOnPlaywright(() -> boss.executeWithSummary(securityVerifyHitsInRun));
             } else {
-                Map<Long, Integer> detailBudgets = com.zeqi.application.scoring.service.JobTrackService.allocateFairBudgets(executionTracks, effectivePerRunDetail);
+                Map<Long, Integer> detailBudgets = allocateTrackDetailBudgets(executionTracks, effectivePerRunDetail);
+                List<JobTrackEntity> tracksWithDetailBudget = new ArrayList<>();
                 int totalScanned = 0, totalNew = 0, totalQualified = 0, totalDelivered = 0;
                 int totalListRefreshed = 0, totalDetailClicked = 0, totalChanges = 0;
                 boolean anyRisk = false, anyDailyLimit = false, anyResult = false;
@@ -370,9 +400,12 @@ public class BossJobService implements JobPlatformService {
 
                     Boss.RunSummary sub = playwrightManager.callOnPlaywright(() -> boss.executeWithSummary(securityVerifyHitsInRun));
                     executedTracks.add(track);
-                    try {
-                        trackSvc.markTrackRunCompleted(track.getId());
-                    } catch (Exception ignore) {}
+                    // 无详情配额的轨道仍执行快扫，下轮优先获得完整的首卡点击预算。
+                    if (trackDetailLimit == 0) {
+                        markTrackRunCompleted(trackSvc, track);
+                    } else {
+                        tracksWithDetailBudget.add(track);
+                    }
 
                     if (sub != null) {
                         anyResult = true;
@@ -404,6 +437,9 @@ public class BossJobService implements JobPlatformService {
                             break;
                         }
                     }
+                }
+                for (JobTrackEntity track : tracksWithDetailBudget) {
+                    markTrackRunCompleted(trackSvc, track);
                 }
                 summary = anyResult ? new Boss.RunSummary(
                         mode, totalScanned, totalNew, totalQualified, totalDelivered,

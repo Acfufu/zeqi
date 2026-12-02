@@ -457,7 +457,8 @@ public class ScoringController {
             @RequestParam(value = "windowDays", required = false, defaultValue = "0") Integer windowDays,
             @RequestParam(value = "includeInactive", required = false, defaultValue = "false") Boolean includeInactive,
             @RequestParam(value = "includeFiltered", required = false, defaultValue = "false") Boolean includeFiltered,
-            @RequestParam(value = "trackId", required = false) Long trackId
+            @RequestParam(value = "trackId", required = false) Long trackId,
+            @RequestParam(value = "sourceFilter", required = false) String sourceFilter
     ) {
         if (marketSampleSummaryService == null) {
             return ResponseEntity.ok(MarketInsightModels.AiMarketSummaryDto.builder()
@@ -485,7 +486,8 @@ public class ScoringController {
                 industry,
                 sourceKeyword,
                 Boolean.TRUE.equals(includeFiltered),
-                trackId
+                trackId,
+                sourceFilter
         ));
     }
 

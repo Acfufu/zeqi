@@ -229,17 +229,30 @@ public class PlatformExpectationService {
         }
 
         List<DetectedExpectation> detected = dedupeDetected(result.expectations());
+        if (result.expectations() == null || detected.isEmpty() != STATUS_EMPTY.equals(status)) {
+            String message = "平台返回的期望列表无效，请稍后重试";
+            recordSyncFailure(platform, STATUS_ERROR, message);
+            return new ReconcileOutcome(false, 0, message);
+        }
         LocalDateTime now = LocalDateTime.now();
 
         // 在进入绑定表写事务前，先完成自动建轨与跨平台挂载（避免 SQLite 嵌套写事务冲突）
         List<PlatformExpectationBindingEntity> existingBefore = bindingMapper.selectList(
                 new QueryWrapper<PlatformExpectationBindingEntity>().eq("platform", platform)
         );
+        record BindingSnapshot(Long id, Long trackId, LocalDateTime updatedAt) {
+            BindingSnapshot(PlatformExpectationBindingEntity row) {
+                this(row.getId(), row.getTrackId(), row.getUpdatedAt());
+            }
+        }
+        Map<String, BindingSnapshot> bindingSnapshots = new HashMap<>();
         Map<String, PlatformExpectationBindingEntity> preExistingByExpectId = new LinkedHashMap<>();
         if (existingBefore != null) {
             for (PlatformExpectationBindingEntity row : existingBefore) {
                 if (row.getExpectId() != null) {
-                    preExistingByExpectId.put(row.getExpectId().trim(), row);
+                    String expectId = row.getExpectId().trim();
+                    preExistingByExpectId.put(expectId, row);
+                    bindingSnapshots.put(expectId, new BindingSnapshot(row));
                 }
             }
         }
@@ -254,8 +267,8 @@ public class PlatformExpectationService {
         for (DetectedExpectation item : detected) {
             String expectId = item.expectId().trim();
             PlatformExpectationBindingEntity existing = preExistingByExpectId.get(expectId);
-            boolean isDismissed = existing != null && Integer.valueOf(1).equals(existing.getDismissed());
-            if (isDismissed) {
+            if (existing != null && (Integer.valueOf(1).equals(existing.getDismissed())
+                    || Integer.valueOf(1).equals(existing.getManualBound()))) {
                 resolvedImports.put(expectId, new ResolvedImport(null, null, false));
                 continue;
             }
@@ -331,7 +344,9 @@ public class PlatformExpectationService {
 
         final int createdTrackCount = autoImportedTracks;
         boolean[] autoEnabledFlag = {false};
-        ScoringWriteLock.executeInWriteTransaction(transactionManager, this::primeWriteLock, () -> {
+        Set<Long> tracksToRescore = ScoringWriteLock.executeInWriteTransaction(transactionManager, this::primeWriteLock, () -> {
+            Set<Long> migratedTrackIds = new LinkedHashSet<>();
+            autoEnabledFlag[0] = false;
             List<PlatformExpectationBindingEntity> existingRows = bindingMapper.selectList(
                     new QueryWrapper<PlatformExpectationBindingEntity>().eq("platform", platform)
             );
@@ -351,6 +366,9 @@ public class PlatformExpectationService {
                 PlatformExpectationBindingEntity existing = existingByExpectId.get(expectId);
                 ResolvedImport resolved = resolvedImports.get(expectId);
                 if (existing != null) {
+                    boolean canChangeBinding = !Integer.valueOf(1).equals(existing.getDismissed())
+                            && !Integer.valueOf(1).equals(existing.getManualBound())
+                            && new BindingSnapshot(existing).equals(bindingSnapshots.get(expectId));
                     existing.setExpectLabel(buildExpectLabel(item));
                     existing.setPositionName(trimNullable(item.positionName()));
                     existing.setPositionCode(trimNullable(item.positionCode()));
@@ -363,12 +381,18 @@ public class PlatformExpectationService {
                     existing.setLastDetectedAt(now);
                     existing.setUpdatedAt(now);
                     // 若刚完成了旧默认轨解绑迁移或自动补绑，写入目标轨道 ID；绝不覆盖用户手动停用或 dismissed
-                    if (!Integer.valueOf(1).equals(existing.getDismissed())
-                            && resolved != null && resolved.targetTrackId() != null
-                            && !resolved.targetTrackId().equals(existing.getTrackId())) {
+                    boolean changedBinding = canChangeBinding && resolved != null && resolved.targetTrackId() != null
+                            && !resolved.targetTrackId().equals(existing.getTrackId());
+                    if (changedBinding) {
                         existing.setTrackId(resolved.targetTrackId());
                     }
                     bindingMapper.updateById(existing);
+                    if (changedBinding && resolved.migratedFromTrackId() != null
+                            && ScoringModels.PLATFORM_BOSS.equals(platform) && bossService != null
+                            && bossService.reassignExpectationJobsTrack(expectId, resolved.migratedFromTrackId(),
+                                    resolved.targetTrackId()) > 0) {
+                        migratedTrackIds.add(resolved.targetTrackId());
+                    }
                 } else {
                     PlatformExpectationBindingEntity created = new PlatformExpectationBindingEntity();
                     created.setPlatform(platform);
@@ -395,10 +419,8 @@ public class PlatformExpectationService {
             // 平台侧已移除的旧期望：只标 removed_on_platform=1 并自动停用采集，绝不删除本地轨道与历史数据
             for (PlatformExpectationBindingEntity row : existingByExpectId.values()) {
                 if (!seenIds.contains(row.getExpectId().trim()) && !Integer.valueOf(1).equals(row.getRemovedOnPlatform())) {
-                    row.setRemovedOnPlatform(1);
-                    row.setEnabled(0);
-                    row.setUpdatedAt(now);
-                    bindingMapper.updateById(row);
+                    bindingMapper.update(null, new UpdateWrapper<PlatformExpectationBindingEntity>()
+                            .eq("id", row.getId()).set("removed_on_platform", 1));
                 }
             }
 
@@ -433,32 +455,18 @@ public class PlatformExpectationService {
                 state.setUpdatedAt(now);
                 syncStateMapper.updateById(state);
             }
-            return null;
+            return migratedTrackIds;
         });
 
-        // 写事务外：将已采自选期望岗从旧默认轨迁入对应新方向轨，并立即按新方向薪资期望刷新规则预筛分
-        if (ScoringModels.PLATFORM_BOSS.equals(platform) && bossService != null) {
-            Set<Long> tracksToRescore = new LinkedHashSet<>();
-            for (Map.Entry<String, ResolvedImport> entry : resolvedImports.entrySet()) {
-                ResolvedImport r = entry.getValue();
-                if (r != null && r.migratedFromTrackId() != null && r.targetTrackId() != null
-                        && !r.migratedFromTrackId().equals(r.targetTrackId())) {
-                    int moved = bossService.reassignExpectationJobsTrack(entry.getKey(), r.migratedFromTrackId(), r.targetTrackId());
-                    if (moved > 0) {
-                        tracksToRescore.add(r.targetTrackId());
+        if (preScreenScoringService != null && jobTrackService != null) {
+            for (Long tid : tracksToRescore) {
+                try {
+                    ScoringModels.PreferenceProfileDto profile = jobTrackService.getProfileForTrack(tid);
+                    if (profile != null) {
+                        preScreenScoringService.rescoreJobsConsistent(platform, profile, tid);
                     }
-                }
-            }
-            if (!tracksToRescore.isEmpty() && preScreenScoringService != null && jobTrackService != null) {
-                for (Long tid : tracksToRescore) {
-                    try {
-                        ScoringModels.PreferenceProfileDto prof = jobTrackService.getProfileForTrack(tid);
-                        if (prof != null) {
-                            preScreenScoringService.rescoreJobsConsistent(platform, prof, tid);
-                        }
-                    } catch (Exception e) {
-                        log.debug("迁移自选期望岗位后重算新方向 {} 预筛分失败（忽略）: {}", tid, e.getMessage());
-                    }
+                } catch (Exception e) {
+                    log.debug("迁移自选期望岗位后重算新方向 {} 预筛分失败（忽略）: {}", tid, e.getMessage());
                 }
             }
         }
@@ -495,12 +503,12 @@ public class PlatformExpectationService {
                 .set("updated_at", LocalDateTime.now());
 
         if (Boolean.TRUE.equals(req.clearTrack())) {
-            uw.set("track_id", null);
+            uw.set("track_id", null).set("manual_bound", 1);
         } else if (req.trackId() != null) {
             if (jobTrackService != null && jobTrackService.getTrackEntityById(req.trackId()) == null) {
                 throw new IllegalArgumentException("目标求职岗位轨道不存在");
             }
-            uw.set("track_id", req.trackId());
+            uw.set("track_id", req.trackId()).set("manual_bound", 1);
             uw.set("dismissed", 0);
         }
         if (req.enabled() != null) {
@@ -554,6 +562,7 @@ public class PlatformExpectationService {
             bindingMapper.update(null, new UpdateWrapper<PlatformExpectationBindingEntity>()
                     .eq("id", binding.getId())
                     .set("track_id", createdTrack.getId())
+                    .set("manual_bound", 1)
                     .set("dismissed", 0)
                     .set(!removed, "enabled", 1)
                     .set("updated_at", LocalDateTime.now()));
@@ -647,7 +656,7 @@ public class PlatformExpectationService {
                         firstNonBlank(fetched.message(), "同步收藏失败"), 0, 0, 0, 0, 0, 0);
             }
             if (ScoringModels.PLATFORM_BOSS.equals(platform)) {
-                return reconcileBossFavorites(fetched.items());
+                return reconcileBossFavorites(fetched.items(), fetched.confirmedApiOk(), fetched.truncated());
             }
             return new FavoriteSyncResponse(false, platform, STATUS_UNSUPPORTED, "该平台收藏落库将在 P2-B 接入", fetched.items().size(), 0, 0, 0, 0, 0);
         } catch (Exception e) {
@@ -665,24 +674,27 @@ public class PlatformExpectationService {
      * 完成后触发本地 10 维规则初筛。
      */
     public FavoriteSyncResponse reconcileBossFavorites(List<PlatformFavoriteItem> rawItems) {
+        return reconcileBossFavorites(rawItems, false, false);
+    }
+
+    private FavoriteSyncResponse reconcileBossFavorites(
+            List<PlatformFavoriteItem> rawItems, boolean confirmedApiOk, boolean truncated
+    ) {
         if (bossService == null) {
             return new FavoriteSyncResponse(false, ScoringModels.PLATFORM_BOSS, STATUS_ERROR, "Boss 数据服务未就绪", 0, 0, 0, 0, 0, 0);
         }
         List<PlatformFavoriteItem> items = rawItems != null ? rawItems : List.of();
-        if (items.isEmpty()) {
-            return new FavoriteSyncResponse(true, ScoringModels.PLATFORM_BOSS, STATUS_SUCCESS,
-                    "当前账号「感兴趣/收藏」列表为空", 0, 0, 0, 0, 0, 0);
-        }
-
-        // 建立本地现有 Boss 岗位索引
+        boolean canRemove = confirmedApiOk && !truncated && rawItems != null
+                && items.stream().allMatch(item -> item != null && trimNullable(item.externalJobKey()) != null);
+        List<BossJobDataEntity> storedJobs = bossService.listAllBossJobs();
         Map<String, BossJobDataEntity> byJobKey = new HashMap<>();
-        Map<String, BossJobDataEntity> byEncryptId = new HashMap<>();
-        for (BossJobDataEntity row : bossService.listAllBossJobs()) {
+        Map<String, List<BossJobDataEntity>> byEncryptId = new HashMap<>();
+        for (BossJobDataEntity row : storedJobs) {
             if (row == null) continue;
             String key = BossService.buildBossJobKey(row);
             if (!key.isBlank()) byJobKey.putIfAbsent(key, row);
             if (row.getEncryptId() != null && !row.getEncryptId().isBlank()) {
-                byEncryptId.putIfAbsent(row.getEncryptId().trim(), row);
+                byEncryptId.computeIfAbsent(row.getEncryptId().trim(), keyId -> new ArrayList<>()).add(row);
             }
         }
 
@@ -691,11 +703,13 @@ public class PlatformExpectationService {
                 : JobTrackModels.DEFAULT_TRACK_ID;
         String defaultTrackJson = "[" + defaultTrackId + "]";
 
-        record BackfillCandidate(Long rowId, PlatformFavoriteItem item) {}
+        record BackfillCandidate(Long rowId, PlatformFavoriteItem item, String recruiterId) {}
         List<BackfillCandidate> missingJdQueue = new ArrayList<>();
         Set<Long> touchedRowIds = new LinkedHashSet<>();
 
         int newlyInserted = 0;
+        Set<Long> matchedFavoriteRows = new HashSet<>();
+        Set<String> ambiguousFavoriteIds = new HashSet<>();
         int existingMarked = 0;
         int closedSkipped = 0;
 
@@ -704,10 +718,27 @@ public class PlatformExpectationService {
             String eid = item.externalJobKey().trim();
             String uid = trimNullable(item.encryptUserId());
             String exactKey = BossService.buildBossJobKey(eid, uid, null);
-            BossJobDataEntity existing = byJobKey.get(exactKey);
-            if (existing == null) existing = byEncryptId.get(eid);
+            List<BossJobDataEntity> sameJobId = byEncryptId.getOrDefault(eid, List.of());
+            BossJobDataEntity existing;
+            if (uid == null) {
+                if (sameJobId.size() > 1) {
+                    ambiguousFavoriteIds.add(eid);
+                    continue;
+                }
+                existing = sameJobId.isEmpty() ? null : sameJobId.getFirst();
+            } else {
+                existing = byJobKey.get(exactKey);
+                if (existing == null) {
+                    List<BossJobDataEntity> legacyRows = sameJobId.stream()
+                            .filter(row -> trimNullable(row.getEncryptUserId()) == null).limit(2).toList();
+                    if (legacyRows.size() == 1 && !matchedFavoriteRows.contains(legacyRows.getFirst().getId())) {
+                        existing = legacyRows.getFirst();
+                    }
+                }
+            }
 
             if (existing != null && existing.getId() != null) {
+                if (!matchedFavoriteRows.add(existing.getId())) continue;
                 bossService.markBossJobFavorite(existing.getId(), true);
                 existingMarked++;
                 if (item.platformClosed()) {
@@ -716,7 +747,8 @@ public class PlatformExpectationService {
                 } else if (BossService.OBS_CLOSED_CONFIRMED.equalsIgnoreCase(existing.getObservationStatus())) {
                     closedSkipped++;
                 } else if (existing.getJobDescription() == null || existing.getJobDescription().isBlank()) {
-                    missingJdQueue.add(new BackfillCandidate(existing.getId(), item));
+                    missingJdQueue.add(new BackfillCandidate(existing.getId(), item,
+                            uid != null ? uid : trimNullable(existing.getEncryptUserId())));
                 }
             } else {
                 BossJobDataEntity entity = new BossJobDataEntity();
@@ -750,17 +782,34 @@ public class PlatformExpectationService {
                 entity.setIsPlatformFavorite(1);
                 bossService.insertBossJob(entity);
                 if (entity.getId() != null) {
-                    byEncryptId.put(eid, entity);
+                    byEncryptId.computeIfAbsent(eid, keyId -> new ArrayList<>()).add(entity);
+                    matchedFavoriteRows.add(entity.getId());
                     byJobKey.put(BossService.buildBossJobKey(entity), entity);
                     newlyInserted++;
                     touchedRowIds.add(entity.getId());
                     if (item.platformClosed()) {
                         closedSkipped++;
                     } else {
-                        missingJdQueue.add(new BackfillCandidate(entity.getId(), item));
+                        missingJdQueue.add(new BackfillCandidate(entity.getId(), item, uid));
                     }
                 }
             }
+        }
+
+        if (canRemove) {
+            for (BossJobDataEntity row : storedJobs) {
+                if (row != null && row.getId() != null
+                        && Integer.valueOf(1).equals(row.getIsPlatformFavorite())
+                        && !matchedFavoriteRows.contains(row.getId())
+                        && !ambiguousFavoriteIds.contains(trimNullable(row.getEncryptId()))) {
+                    bossService.markBossJobFavorite(row.getId(), false);
+                }
+            }
+        }
+        if (items.isEmpty() && !truncated) {
+            return new FavoriteSyncResponse(true, ScoringModels.PLATFORM_BOSS, STATUS_SUCCESS,
+                    canRemove ? "当前账号「感兴趣/收藏」列表为空" : "未能确认完整收藏列表",
+                    0, 0, 0, 0, 0, 0);
         }
 
         // 阶段 2：受限补抓缺失 JD（单次最多 15 条 + 严格共用每日详情总桶）
@@ -788,6 +837,14 @@ public class PlatformExpectationService {
                     stoppedByAuthOrRisk = true;
                     break;
                 }
+                String eid = cand.item().externalJobKey().trim();
+                String detailJobId = trimNullable(detail.externalJobKey());
+                String detailRecruiterId = trimNullable(detail.encryptUserId());
+                boolean ambiguousId = byEncryptId.getOrDefault(eid, List.of()).size() > 1;
+                if ((detailJobId != null && !eid.equals(detailJobId))
+                        || (cand.recruiterId() != null && detailRecruiterId != null
+                            && !cand.recruiterId().equals(detailRecruiterId))
+                        || (ambiguousId && (cand.recruiterId() == null || detailRecruiterId == null))) continue;
                 if (PlatformCommFetcher.STATUS_CLOSED.equals(detail.status())) {
                     bossService.markBossJobClosedWithoutTouchingUpdatedAt(cand.rowId());
                     detailsClosedInStage2++;
@@ -817,8 +874,12 @@ public class PlatformExpectationService {
 
         int remainingMissing = Math.max(0, missingJdQueue.size() - detailsBackfilled - detailsClosedInStage2);
         StringBuilder msg = new StringBuilder();
-        msg.append("已同步 ").append(items.size()).append(" 条平台收藏（新入库 ")
-                .append(newlyInserted).append(" 条，老岗打标 ").append(existingMarked)
+        if (truncated) {
+            msg.append("已同步最近 ").append(items.size()).append(" 条收藏，平台仍有更多收藏未继续翻页");
+        } else {
+            msg.append("已同步 ").append(items.size()).append(" 条平台收藏");
+        }
+        msg.append("（新入库 ").append(newlyInserted).append(" 条，老岗打标 ").append(existingMarked)
                 .append(" 条，补抓 JD ").append(detailsBackfilled).append(" 条");
         if (closedSkipped > 0) {
             msg.append("，其中 ").append(closedSkipped).append(" 条原岗已停招/关闭已跳过补抓");

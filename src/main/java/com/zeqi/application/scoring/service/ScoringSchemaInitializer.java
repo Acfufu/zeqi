@@ -1224,6 +1224,7 @@ public class ScoringSchemaInitializer {
                     enabled INTEGER NOT NULL DEFAULT 1,
                     removed_on_platform INTEGER NOT NULL DEFAULT 0,
                     dismissed INTEGER NOT NULL DEFAULT 0,
+                    manual_bound INTEGER DEFAULT 0,
                     last_detected_at TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -1232,6 +1233,7 @@ public class ScoringSchemaInitializer {
         Set<String> bindingCols = loadTableColumns(stmt, "platform_expectation_binding");
         if (!bindingCols.isEmpty()) {
             addColumnIfMissing(stmt, bindingCols, "platform_expectation_binding", "dismissed", "INTEGER NOT NULL DEFAULT 0");
+            addColumnIfMissing(stmt, bindingCols, "platform_expectation_binding", "manual_bound", "INTEGER DEFAULT 0");
         }
         stmt.executeUpdate("CREATE UNIQUE INDEX IF NOT EXISTS uk_platform_expectation_binding ON platform_expectation_binding (platform, expect_id)");
         stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_platform_expectation_track ON platform_expectation_binding (platform, track_id, enabled)");

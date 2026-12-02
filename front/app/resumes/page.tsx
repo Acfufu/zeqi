@@ -161,8 +161,11 @@ export default function ResumesCenterPage() {
   const [profileSnapshot, setProfileSnapshot] = useState<CurrentProfileSnapshot | null>(null)
   const [fullProfileRaw, setFullProfileRaw] = useState<Record<string, unknown> | null>(null)
   const [reviewTargetTrackId, setReviewTargetTrackId] = useState<number | null>(null)
+  const [reviewTargetLoadedTrackId, setReviewTargetLoadedTrackId] = useState<number | null>(null)
+  const reviewTargetLoadedTrackIdRef = useRef<number | null>(null)
   const [reviewTargetProfileRaw, setReviewTargetProfileRaw] = useState<Record<string, unknown> | null>(null)
   const [reviewTargetSnapshot, setReviewTargetSnapshot] = useState<CurrentProfileSnapshot | null>(null)
+  const [reviewTargetLoadError, setReviewTargetLoadError] = useState<string | null>(null)
   const [loadingReviewTrack, setLoadingReviewTrack] = useState(false)
   const reviewTrackReqRef = useRef(0)
   const [reviewPayload, setReviewPayload] = useState<ResumeReviewPayload | null>(null)
@@ -918,6 +921,11 @@ export default function ResumesCenterPage() {
   const loadReviewTrackProfile = async (trackId: number) => {
     const reqId = ++reviewTrackReqRef.current
     setReviewTargetTrackId(trackId)
+    setReviewTargetProfileRaw(null)
+    setReviewTargetSnapshot(null)
+    setReviewTargetLoadedTrackId(null)
+    reviewTargetLoadedTrackIdRef.current = null
+    setReviewTargetLoadError(null)
     setLoadingReviewTrack(true)
     try {
       const res = await fetch(`${API_BASE}/api/tracks/${trackId}`)
@@ -927,9 +935,17 @@ export default function ResumesCenterPage() {
         const p = data.profile as Record<string, unknown>
         setReviewTargetProfileRaw(p)
         setReviewTargetSnapshot(buildProfileSnapshot(p))
+        setReviewTargetLoadedTrackId(trackId)
+        reviewTargetLoadedTrackIdRef.current = trackId
+        setReviewTargetLoadError(null)
+      } else {
+        setReviewTargetLoadError(
+          data.message || `加载该求职方向配置失败（HTTP ${res.status}），为防覆盖已暂停回填，请重试`
+        )
       }
     } catch {
-      // 保留兜底快照，不阻塞弹窗
+      if (reqId !== reviewTrackReqRef.current) return
+      setReviewTargetLoadError('无法连接后端加载该求职方向配置，为防覆盖已暂停回填，请重试')
     } finally {
       if (reqId === reviewTrackReqRef.current) {
         setLoadingReviewTrack(false)
@@ -942,8 +958,7 @@ export default function ResumesCenterPage() {
     const boundTrack = tracks.find((t) => t.resumeId === detail.resume.id)
     const fallbackTrack = tracks.find((t) => t.isDefault) ?? tracks[0] ?? null
     const initialTrack = boundTrack ?? fallbackTrack
-    setReviewTargetProfileRaw(fullProfileRaw)
-    setReviewTargetSnapshot(profileSnapshot)
+    setReviewTargetLoadError(null)
     setReviewPayload({
       resume: detail.resume,
       draft: detail.draft,
@@ -952,14 +967,39 @@ export default function ResumesCenterPage() {
       sanitizedText: detail.sanitizedText,
     })
     if (initialTrack) {
+      setReviewTargetProfileRaw(null)
+      setReviewTargetSnapshot(null)
+      setReviewTargetLoadedTrackId(null)
+      reviewTargetLoadedTrackIdRef.current = null
       void loadReviewTrackProfile(initialTrack.id)
     } else {
       setReviewTargetTrackId(null)
+      setReviewTargetLoadedTrackId(null)
+      reviewTargetLoadedTrackIdRef.current = null
+      setReviewTargetProfileRaw(fullProfileRaw)
+      setReviewTargetSnapshot(profileSnapshot)
     }
   }
 
   const handleApplyToProfile = async (changes: AppliedResumeChanges) => {
-    const targetRaw = reviewTargetProfileRaw ?? fullProfileRaw
+    const hasTracks = tracks.length > 0
+    if (hasTracks) {
+      if (
+        reviewTargetTrackId == null ||
+        loadingReviewTrack ||
+        reviewTargetLoadError ||
+        !reviewTargetProfileRaw ||
+        reviewTargetLoadedTrackId !== reviewTargetTrackId ||
+        reviewTargetLoadedTrackIdRef.current !== reviewTargetTrackId
+      ) {
+        setNotice({
+          type: 'error',
+          text: reviewTargetLoadError || '目标求职方向配置尚未加载完成，请先重试加载后再回填。',
+        })
+        return
+      }
+    }
+    const targetRaw = hasTracks ? reviewTargetProfileRaw : fullProfileRaw
     if (!targetRaw) {
       setNotice({ type: 'error', text: '尚未加载求职意向配置，请稍后重试。' })
       return
@@ -2528,18 +2568,43 @@ export default function ResumesCenterPage() {
       />
 
       {/* 核对并同步回填至求职意向弹窗（支持切换目标求职方向） */}
-      {reviewPayload && (reviewTargetSnapshot ?? profileSnapshot) && (
+      {reviewPayload && (tracks.length > 0 || profileSnapshot) && (
         <ResumeParseReviewModal
           open={Boolean(reviewPayload)}
           payload={reviewPayload}
-          currentProfile={(reviewTargetSnapshot ?? profileSnapshot)!}
+          currentProfile={
+            reviewTargetSnapshot ??
+            (tracks.length === 0 && profileSnapshot
+              ? profileSnapshot
+              : {
+                  userDegree: '',
+                  targetLevels: [],
+                  targetRoles: [],
+                  coreSkills: [],
+                  bonusSkills: [],
+                  homeCity: '',
+                  resumeText: '',
+                  greetingIntroduce: '',
+                })
+          }
           tracks={tracks}
           selectedTrackId={reviewTargetTrackId}
           loadingTargetTrack={loadingReviewTrack}
+          targetLoadError={reviewTargetLoadError}
           onSelectTrack={(tid) => void loadReviewTrackProfile(tid)}
+          onRetryLoadTarget={
+            reviewTargetTrackId != null
+              ? () => void loadReviewTrackProfile(reviewTargetTrackId)
+              : undefined
+          }
           hideFillOnly
           saving={savingProfile}
-          onClose={() => setReviewPayload(null)}
+          onClose={() => {
+            reviewTrackReqRef.current++
+            setReviewPayload(null)
+            setReviewTargetLoadError(null)
+            setLoadingReviewTrack(false)
+          }}
           onApply={handleApplyToProfile}
         />
       )}

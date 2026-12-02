@@ -116,6 +116,30 @@ public class MarketSampleSummaryService {
             boolean includeFiltered,
             Long trackId
     ) {
+        return summarizeMarketSamples(platformOrAll, platforms, deliveryStatuses, location, experience, degree,
+                minK, maxK, keyword, filterHeadhunter, windowDays, includeInactive,
+                industry, sourceKeyword, includeFiltered, trackId, null);
+    }
+
+    public AiMarketSummaryDto summarizeMarketSamples(
+            String platformOrAll,
+            List<String> platforms,
+            List<String> deliveryStatuses,
+            String location,
+            String experience,
+            String degree,
+            Double minK,
+            Double maxK,
+            String keyword,
+            boolean filterHeadhunter,
+            int windowDays,
+            boolean includeInactive,
+            String industry,
+            String sourceKeyword,
+            boolean includeFiltered,
+            Long trackId,
+            String sourceFilter
+    ) {
         boolean configured = isAiConfigured();
         if (!configured) {
             return AiMarketSummaryDto.builder()
@@ -131,7 +155,7 @@ public class MarketSampleSummaryService {
         MarketInsightService.InsightSampleBundle bundle = marketInsightService.collectSampleBundle(
                 platformOrAll, platforms, deliveryStatuses, location, experience, degree,
                 minK, maxK, keyword, filterHeadhunter, windowDays, includeInactive,
-                industry, sourceKeyword, includeFiltered, trackId
+                industry, sourceKeyword, includeFiltered, trackId, sourceFilter
         );
         return summarizeFromBundle(bundle.response(), bundle.sampledJobs(), bundle.profile());
     }

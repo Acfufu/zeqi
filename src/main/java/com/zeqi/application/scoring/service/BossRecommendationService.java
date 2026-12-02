@@ -533,8 +533,7 @@ public class BossRecommendationService {
                 } else if (com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_KEYWORD_SEARCH.equals(st)) {
                     sourceCounts.merge(com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_KEYWORD_SEARCH, 1L, Long::sum);
                 }
-                if (Integer.valueOf(1).equals(job.getIsPlatformFavorite())
-                        || com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_FAVORITE.equals(st)) {
+                if (com.zeqi.application.scoring.platform.CanonicalJob.isPlatformFavorite(job.getIsPlatformFavorite(), st)) {
                     sourceCounts.merge(com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_FAVORITE, 1L, Long::sum);
                 }
             }
@@ -631,9 +630,8 @@ public class BossRecommendationService {
                     .sourceType(com.zeqi.application.scoring.platform.CanonicalJob.normalizeSourceType(job.getSourceType()))
                     .sourceExpectId(job.getSourceExpectId())
                     .sourceExpectLabel(job.getSourceExpectLabel())
-                    .platformFavorite(Integer.valueOf(1).equals(job.getIsPlatformFavorite())
-                            || com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_FAVORITE.equals(
-                                    com.zeqi.application.scoring.platform.CanonicalJob.normalizeSourceType(job.getSourceType())))
+                    .platformFavorite(com.zeqi.application.scoring.platform.CanonicalJob.isPlatformFavorite(
+                            job.getIsPlatformFavorite(), job.getSourceType()))
                     .matchedTrackIds(matchedTrackIds)
                     .activeTrackId(requestedTrackId != null ? requestedTrackId : bestTrackId)
                     .bestTrackId(bestTrackId)
@@ -885,9 +883,8 @@ public class BossRecommendationService {
                 .sourceType(com.zeqi.application.scoring.platform.CanonicalJob.normalizeSourceType(job.getSourceType()))
                 .sourceExpectId(job.getSourceExpectId())
                 .sourceExpectLabel(job.getSourceExpectLabel())
-                .platformFavorite(Integer.valueOf(1).equals(job.getIsPlatformFavorite())
-                        || com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_FAVORITE.equals(
-                                com.zeqi.application.scoring.platform.CanonicalJob.normalizeSourceType(job.getSourceType())))
+                .platformFavorite(com.zeqi.application.scoring.platform.CanonicalJob.isPlatformFavorite(
+                        job.getIsPlatformFavorite(), job.getSourceType()))
                 .createdAt(job.getCreatedAt())
                 .firstSeenAt(job.getFirstSeenAt())
                 .lastSeenAt(job.getLastSeenAt())
@@ -1237,8 +1234,7 @@ public class BossRecommendationService {
         if ("ALL".equals(norm)) return true;
         String st = com.zeqi.application.scoring.platform.CanonicalJob.normalizeSourceType(job.getSourceType());
         if (com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_FAVORITE.equals(norm)) {
-            return Integer.valueOf(1).equals(job.getIsPlatformFavorite())
-                    || com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_FAVORITE.equals(st);
+            return com.zeqi.application.scoring.platform.CanonicalJob.isPlatformFavorite(job.getIsPlatformFavorite(), st);
         }
         return norm.equals(st);
     }

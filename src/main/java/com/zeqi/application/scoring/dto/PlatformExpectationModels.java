@@ -143,13 +143,19 @@ public final class PlatformExpectationModels {
         }
     }
 
-    /** 平台收藏列表只读拉取结果 */
+    /** 平台收藏列表只读拉取结果。confirmedApiOk 表示接口已确认读到末页，可用于取消收藏对账。 */
     public record FavoriteListFetchResult(
             String platform,
             String status,
             String message,
-            List<PlatformFavoriteItem> items
+            List<PlatformFavoriteItem> items,
+            boolean truncated,
+            boolean confirmedApiOk
     ) {
+        public FavoriteListFetchResult(String platform, String status, String message, List<PlatformFavoriteItem> items) {
+            this(platform, status, message, items, false, false);
+        }
+
         public static FavoriteListFetchResult success(String platform, String message, List<PlatformFavoriteItem> items) {
             return new FavoriteListFetchResult(platform, STATUS_SUCCESS, message, items != null ? items : List.of());
         }

@@ -37,6 +37,10 @@ public class CanonicalJob {
         return SOURCE_KEYWORD_SEARCH;
     }
 
+    public static boolean isPlatformFavorite(Integer favorite, String sourceType) {
+        return favorite != null ? favorite == 1 : SOURCE_PLATFORM_FAVORITE.equals(normalizeSourceType(sourceType));
+    }
+
     private String platform;
     private Long id;
     private String jobKey;
@@ -144,7 +148,7 @@ public class CanonicalJob {
                 .sourceType(normalizeSourceType(e.getSourceType()))
                 .sourceExpectId(e.getSourceExpectId())
                 .sourceExpectLabel(e.getSourceExpectLabel())
-                .isPlatformFavorite(Integer.valueOf(1).equals(e.getIsPlatformFavorite()) ? 1 : 0)
+                .isPlatformFavorite(e.getIsPlatformFavorite())
                 .createdAt(e.getCreatedAt())
                 .updatedAt(e.getUpdatedAt())
                 .build();
@@ -203,7 +207,7 @@ public class CanonicalJob {
         v.setSourceType(normalizeSourceType(this.sourceType));
         v.setSourceExpectId(this.sourceExpectId);
         v.setSourceExpectLabel(this.sourceExpectLabel);
-        v.setIsPlatformFavorite(Integer.valueOf(1).equals(this.isPlatformFavorite) ? 1 : 0);
+        v.setIsPlatformFavorite(this.isPlatformFavorite);
         v.setCreatedAt(this.createdAt);
         v.setUpdatedAt(this.updatedAt);
         return v;

@@ -152,7 +152,7 @@ public class ZhilianPlatformJobAdapter implements PlatformJobAdapter {
                 .sourceType(CanonicalJob.normalizeSourceType(e.getSourceType()))
                 .sourceExpectId(e.getSourceExpectId())
                 .sourceExpectLabel(e.getSourceExpectLabel())
-                .isPlatformFavorite(Integer.valueOf(1).equals(e.getIsPlatformFavorite()) ? 1 : 0)
+                .isPlatformFavorite(e.getIsPlatformFavorite())
                 .longitude(e.getLongitude())
                 .latitude(e.getLatitude())
                 .businessDistrict(e.getBusinessDistrict())

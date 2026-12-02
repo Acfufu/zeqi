@@ -1,6 +1,8 @@
 package com.zeqi.application.scoring;
 
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.zeqi.application.entity.BossConfigEntity;
+import com.zeqi.application.scoring.controller.ScoringController;
 import com.zeqi.application.entity.BossJobDataEntity;
 import com.zeqi.application.scoring.dto.MarketInsightModels;
 import com.zeqi.application.scoring.dto.PlatformExpectationModels.*;
@@ -18,6 +20,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 import org.sqlite.SQLiteDataSource;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -31,6 +35,8 @@ import java.util.concurrent.atomic.AtomicLong;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
  * T-18（P2-A）：通用自选期望底座、登录 6h 节流、方案 A 对账边界、两阶段收藏同步与行情来源保护单测。
@@ -71,7 +77,7 @@ class PlatformExpectationP2ATest {
                 assertTrue(cols.contains("enable_keyword_search"), cfg + " 缺少 enable_keyword_search");
             }
             Set<String> bindingCols = readColumns(stmt, "platform_expectation_binding");
-            assertTrue(bindingCols.containsAll(List.of("platform", "expect_id", "expect_label", "track_id", "enabled", "removed_on_platform", "dismissed")));
+            assertTrue(bindingCols.containsAll(List.of("platform", "expect_id", "expect_label", "track_id", "enabled", "removed_on_platform", "dismissed", "manual_bound")));
             Set<String> syncCols = readColumns(stmt, "platform_expectation_sync_state");
             assertTrue(syncCols.containsAll(List.of("platform", "last_synced_at", "auto_enabled_once")));
         }
@@ -278,7 +284,8 @@ class PlatformExpectationP2ATest {
 
         when(commFetcher.fetchSingleJobDetail(eq("boss"), anyString(), anyString())).thenAnswer(inv ->
                 new PlatformCommFetcher.FetchedJobDetail(
-                        PlatformCommFetcher.STATUS_SUCCESS, "ok", inv.getArgument(2), "u1",
+                        PlatformCommFetcher.STATUS_SUCCESS, "ok", inv.getArgument(2),
+                        "hr_n_" + inv.<String>getArgument(2).substring("new_fav_".length()),
                         "收藏岗", "测试公司", "25-40K", "北京", "3-5年", "本科",
                         "互联网", "100-499人", "B轮", "朝阳区", "张女士", "HR", "刚刚活跃",
                         "完整补抓 JD 正文", "[\"双休\"]", inv.getArgument(1)
@@ -410,6 +417,256 @@ class PlatformExpectationP2ATest {
         assertTrue(closedItem.platformClosed());
     }
 
+    @Test
+    void legacyBindingsAreMigratedInPlaceWithManualFlagDefaultZero() throws Exception {
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + tempDir.resolve("legacy-bindings.db"));
+        ScoringSchemaInitializer initializer = new ScoringSchemaInitializer(ds);
+        initializer.ensureSchema();
+        try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement()) {
+            stmt.executeUpdate("ALTER TABLE platform_expectation_binding DROP COLUMN manual_bound");
+            stmt.executeUpdate("""
+                    INSERT INTO platform_expectation_binding (platform, expect_id, expect_label, created_at, updated_at)
+                    VALUES ('boss', 'legacy', 'legacy', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                    """);
+        }
+
+        initializer.ensureSchema();
+        initializer.ensureSchema();
+        try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement();
+             ResultSet rows = stmt.executeQuery("SELECT manual_bound FROM platform_expectation_binding WHERE expect_id='legacy'")) {
+            assertTrue(rows.next());
+            assertEquals(0, rows.getInt("manual_bound"));
+            assertFalse(rows.wasNull());
+        }
+    }
+
+    @Test
+    void failedDetectionLeavesBindingsAloneAndConfirmedRemovalPreservesUserChoice() {
+        InMemoryExpectationStore store = new InMemoryExpectationStore();
+        PlatformExpectationService service = new PlatformExpectationService(store.bindingMapper, store.syncStateMapper);
+        var active = binding(1L, "e", null, 0);
+        store.bindings.add(active);
+
+        service.reconcileDetectedExpectations("boss", ExpectationDetectionResult.ofError("boss", "ERROR", "invalid"));
+        assertEquals(0, active.getRemovedOnPlatform());
+        service.reconcileDetectedExpectations("boss", new ExpectationDetectionResult("boss", "SUCCESS", "missing", null));
+        assertEquals(0, active.getRemovedOnPlatform());
+        service.reconcileDetectedExpectations("boss", ExpectationDetectionResult.success("boss", "empty", List.of()));
+        assertEquals(1, active.getRemovedOnPlatform());
+        assertEquals(1, active.getEnabled());
+        service.reconcileDetectedExpectations("boss", engineerExpectation());
+        assertEquals(0, active.getRemovedOnPlatform());
+        assertEquals(1, active.getEnabled());
+    }
+
+    @Test
+    void manualBindingAndManualUnbindingAreRetainedAcrossSync() {
+        InMemoryExpectationStore store = new InMemoryExpectationStore();
+        PlatformExpectationService service = new PlatformExpectationService(store.bindingMapper, store.syncStateMapper);
+        JobTrackService tracks = mock(JobTrackService.class);
+        service.setJobTrackServiceForTesting(tracks);
+        var defaultTrack = makeTrack(1L, "Default", 1, "[]");
+        when(tracks.getTrackEntityById(1L)).thenReturn(defaultTrack);
+        when(tracks.listTrackEntities()).thenReturn(List.of(defaultTrack, makeTrack(2L, "Engineer", 0, "[]")));
+        var active = binding(1L, "e", null, 0);
+        store.bindings.add(active);
+
+        service.updateBinding(1L, new UpdateExpectationBindingRequest(1L, false, null));
+        assertEquals(1, active.getManualBound());
+        service.reconcileDetectedExpectations("boss", engineerExpectation());
+        assertEquals(1L, active.getTrackId());
+
+        service.updateBinding(1L, new UpdateExpectationBindingRequest(null, true, null));
+        service.reconcileDetectedExpectations("boss", engineerExpectation());
+        assertNull(active.getTrackId());
+        assertEquals(1, active.getManualBound());
+    }
+
+    @Test
+    void autoMigrationRechecksBindingInsideWriteLockAndMovesJobsOnlyWhenAccepted() {
+        InMemoryExpectationStore store = new InMemoryExpectationStore();
+        PlatformExpectationService service = new PlatformExpectationService(store.bindingMapper, store.syncStateMapper);
+        JobTrackService tracks = mock(JobTrackService.class);
+        BossService boss = mock(BossService.class);
+        service.setJobTrackServiceForTesting(tracks);
+        service.setBossServiceForTesting(boss);
+        when(tracks.listTrackEntities()).thenReturn(List.of(
+                makeTrack(1L, "Default", 1, "[]"), makeTrack(2L, "Engineer", 0, "[]")));
+        var active = binding(1L, "e", 1L, 0);
+        store.bindings.add(active);
+        doAnswer(invocation -> {
+            active.setManualBound(1);
+            return null;
+        }).when(tracks).ensureTrackBoundToPlatform(2L, "boss");
+
+        service.reconcileDetectedExpectations("boss", engineerExpectation());
+        assertEquals(1L, active.getTrackId());
+        verify(boss, never()).reassignExpectationJobsTrack(anyString(), anyLong(), anyLong());
+
+        active.setManualBound(0);
+        doNothing().when(tracks).ensureTrackBoundToPlatform(2L, "boss");
+        service.reconcileDetectedExpectations("boss", engineerExpectation());
+        assertEquals(2L, active.getTrackId());
+        verify(boss).reassignExpectationJobsTrack("e", 1L, 2L);
+    }
+
+    @Test
+    void favoriteMatchingUsesExactRecruiterAndOnlyUnambiguousLegacyFallbacks() {
+        InMemoryExpectationStore store = new InMemoryExpectationStore();
+        PlatformExpectationService service = new PlatformExpectationService(store.bindingMapper, store.syncStateMapper);
+        BossService boss = mock(BossService.class);
+        service.setBossServiceForTesting(boss);
+        var a = makeJob(1L, "same", "a", "10-20K", CanonicalJob.SOURCE_KEYWORD_SEARCH, 0);
+        var b = makeJob(2L, "same", "b", "10-20K", CanonicalJob.SOURCE_KEYWORD_SEARCH, 0);
+        var legacy = makeJob(3L, "legacy", "c", "10-20K", CanonicalJob.SOURCE_KEYWORD_SEARCH, 0);
+        var unique = makeJob(4L, "unique", "d", "10-20K", CanonicalJob.SOURCE_KEYWORD_SEARCH, 0);
+        a.setEncryptUserId("a");
+        b.setEncryptUserId("b");
+        legacy.setEncryptUserId(null);
+        when(boss.listAllBossJobs()).thenReturn(List.of(a, b, legacy, unique));
+
+        service.reconcileBossFavorites(List.of(favorite("same", "b", true), favorite("same", null, true),
+                favorite("same", "unknown", true), favorite("legacy", "new-hr", false),
+                favorite("unique", null, false)));
+        verify(boss, never()).markBossJobFavorite(1L, true);
+        verify(boss, never()).markBossJobClosedWithoutTouchingUpdatedAt(1L);
+        verify(boss).markBossJobClosedWithoutTouchingUpdatedAt(2L);
+        verify(boss).markBossJobFavorite(2L, true);
+        verify(boss).markBossJobFavorite(3L, true);
+        verify(boss).markBossJobFavorite(4L, true);
+        verify(boss).insertBossJob(argThat(j -> "same".equals(j.getEncryptId()) && "unknown".equals(j.getEncryptUserId())));
+    }
+
+    @Test
+    void detailBackfillDoesNotApplyAnotherRecruitersResponse() {
+        InMemoryExpectationStore store = new InMemoryExpectationStore();
+        PlatformExpectationService service = new PlatformExpectationService(store.bindingMapper, store.syncStateMapper);
+        BossService boss = mock(BossService.class);
+        service.setBossServiceForTesting(boss);
+        PlatformCommFetcher fetcher = mock(PlatformCommFetcher.class);
+        service.setCommFetcherForTesting(fetcher);
+        var row = makeJob(1L, "same", "a", "10-20K", CanonicalJob.SOURCE_KEYWORD_SEARCH, 0);
+        row.setEncryptUserId("a");
+        when(boss.listAllBossJobs()).thenReturn(List.of(row));
+        when(boss.reserveDetailAttempt(any(LocalDate.class), anyInt())).thenReturn(true);
+        var detail = mock(PlatformCommFetcher.FetchedJobDetail.class);
+        when(detail.status()).thenReturn(PlatformCommFetcher.STATUS_SUCCESS);
+        when(detail.externalJobKey()).thenReturn("same");
+        when(detail.encryptUserId()).thenReturn("b");
+        when(fetcher.fetchSingleJobDetail("boss", null, "same")).thenReturn(detail);
+
+        var result = service.reconcileBossFavorites(List.of(favorite("same", "a", false)));
+
+        verify(boss).markBossJobFavorite(1L, true);
+        verify(boss, never()).fillMissingFavoriteJobDetail(anyLong(), any());
+        assertEquals(0, result.detailsBackfilled());
+        assertEquals(1, result.remainingMissingDetails());
+    }
+
+    @Test
+    void onlyCompleteFavoriteSyncClearsMissingFlagsAndPreservesDeliveryTimestamp() throws Exception {
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + tempDir.resolve("favorite-reconcile.db"));
+        try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement()) {
+            stmt.executeUpdate("""
+                    CREATE TABLE boss_data (id INTEGER PRIMARY KEY, is_platform_favorite INTEGER,
+                      source_type TEXT, delivery_status TEXT, updated_at TEXT)
+                    """);
+            stmt.executeUpdate("INSERT INTO boss_data VALUES (1, 1, 'PLATFORM_FAVORITE', '已投递', '2026-01-01 10:00:00')");
+        }
+
+        InMemoryExpectationStore store = new InMemoryExpectationStore();
+        PlatformExpectationService service = new PlatformExpectationService(store.bindingMapper, store.syncStateMapper);
+        BossService boss = mock(BossService.class);
+        ReflectionTestUtils.setField(boss, "dataSource", ds);
+        doCallRealMethod().when(boss).markBossJobFavorite(anyLong(), anyBoolean());
+        service.setBossServiceForTesting(boss);
+        var old = makeJob(1L, "old", "old", "10-20K", CanonicalJob.SOURCE_PLATFORM_FAVORITE, 1);
+        when(boss.listAllBossJobs()).thenReturn(List.of(old));
+        PlatformFavoriteSyncer syncer = mock(PlatformFavoriteSyncer.class);
+        when(syncer.supportsFavoriteSync("boss")).thenReturn(true);
+        service.setFavoriteSyncersForTesting(List.of(syncer));
+
+        when(syncer.fetchFavoriteList("boss")).thenReturn(new FavoriteListFetchResult(
+                "boss", "SUCCESS", "ok", List.of(favorite("new", "hr", false)), true, true));
+        assertTrue(service.syncFavorites("boss").message().contains("已同步最近 1 条收藏，平台仍有更多收藏未继续翻页"));
+        when(syncer.fetchFavoriteList("boss")).thenReturn(FavoriteListFetchResult.success("boss", "unconfirmed", List.of()));
+        service.syncFavorites("boss");
+        verify(boss, never()).markBossJobFavorite(1L, false);
+
+        when(syncer.fetchFavoriteList("boss")).thenReturn(
+                new FavoriteListFetchResult("boss", "SUCCESS", "confirmed empty", List.of(), false, true));
+        assertTrue(service.syncFavorites("boss").success());
+        verify(boss).markBossJobFavorite(1L, false);
+        try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement();
+             ResultSet rows = stmt.executeQuery("SELECT * FROM boss_data WHERE id=1")) {
+            assertTrue(rows.next());
+            assertEquals(0, rows.getInt("is_platform_favorite"));
+            assertEquals("PLATFORM_FAVORITE", rows.getString("source_type"));
+            assertEquals("已投递", rows.getString("delivery_status"));
+            assertEquals("2026-01-01 10:00:00", rows.getString("updated_at"));
+        }
+    }
+
+    @Test
+    void aiSummaryUsesSourceFilterForStatsAndSamplesInBothRoutes() throws Exception {
+        BossService boss = mock(BossService.class);
+        var favorite = makeJob(1L, "fav", "favorite", "10-20K", CanonicalJob.SOURCE_PLATFORM_FAVORITE, 1);
+        var canceled = makeJob(2L, "canceled", "canceled", "30-40K", CanonicalJob.SOURCE_PLATFORM_FAVORITE, 0);
+        var legacy = makeJob(3L, "legacy", "legacy", "20-30K", CanonicalJob.SOURCE_PLATFORM_FAVORITE, 0);
+        legacy.setIsPlatformFavorite(null);
+        when(boss.listAllBossJobs()).thenReturn(List.of(favorite, canceled, legacy));
+
+        assertFalse(BossRecommendationService.matchesSourceFilter(CanonicalJob.fromBossEntity(canceled).toScoringView(), "PLATFORM_FAVORITE"));
+        assertTrue(BossRecommendationService.matchesSourceFilter(CanonicalJob.fromBossEntity(legacy).toScoringView(), "PLATFORM_FAVORITE"));
+
+        MarketSampleSummaryService service = spy(new MarketSampleSummaryService(new MarketInsightService(boss, null), null, null));
+        service.setLlmCallerForTesting((system, prompt, json, timeout) -> null);
+        doAnswer(invocation -> {
+            MarketInsightModels.MarketInsightResponse response = invocation.getArgument(0);
+            List<BossJobDataEntity> sampled = invocation.getArgument(1);
+            assertEquals("PLATFORM_FAVORITE", response.getMeta().getSourceFilter());
+            assertEquals(2, response.getMeta().getFavoriteSampleCount());
+            assertEquals(Set.of("fav", "legacy"), sampled.stream()
+                    .map(BossJobDataEntity::getEncryptId).collect(java.util.stream.Collectors.toSet()));
+            return MarketInsightModels.AiMarketSummaryDto.builder().success(true).build();
+        }).when(service).summarizeFromBundle(any(), anyList(), any());
+        ScoringController controller = new ScoringController(null, null, null, null, null, null, null,
+                null, null, null, null, null, null, null, null);
+        ReflectionTestUtils.setField(controller, "marketSampleSummaryService", service);
+        var mvc = MockMvcBuilders.standaloneSetup(controller).build();
+
+        mvc.perform(post("/api/scoring/boss/market-insights/ai-summary").param("sourceFilter", "PLATFORM_FAVORITE"))
+                .andExpect(status().isOk());
+        mvc.perform(post("/api/scoring/all/market-insights/ai-summary")
+                        .param("platforms", "boss").param("sourceFilter", "PLATFORM_FAVORITE"))
+                .andExpect(status().isOk());
+        verify(service, times(2)).summarizeFromBundle(any(), anyList(), any());
+    }
+
+    private static PlatformExpectationBindingEntity binding(long id, String expectId, Long trackId, int manual) {
+        var binding = new PlatformExpectationBindingEntity();
+        binding.setId(id);
+        binding.setPlatform("boss");
+        binding.setExpectId(expectId);
+        binding.setTrackId(trackId);
+        binding.setEnabled(1);
+        binding.setRemovedOnPlatform(0);
+        binding.setManualBound(manual);
+        return binding;
+    }
+
+    private static ExpectationDetectionResult engineerExpectation() {
+        return ExpectationDetectionResult.success("boss", "ok", List.of(
+                new DetectedExpectation("e", "Engineer", "Engineer", null, null, null, null, null, null)));
+    }
+
+    private static PlatformFavoriteItem favorite(String encryptId, String uid, boolean closed) {
+        return new PlatformFavoriteItem(encryptId, uid, "Title", "Company", "10-20K", null,
+                null, null, null, null, null, null, null, null, null, null, closed);
+    }
+
     // ==================== 辅助构造 ====================
 
     private static Set<String> readColumns(Statement stmt, String table) throws Exception {
@@ -477,6 +734,21 @@ class PlatformExpectationP2ATest {
                     }
                 }
                 return 0;
+            });
+            when(bindingMapper.update(isNull(), any())).thenAnswer(inv -> {
+                UpdateWrapper<PlatformExpectationBindingEntity> wrapper = inv.getArgument(1);
+                String set = wrapper.getSqlSet();
+                wrapper.getSqlSegment();
+                var params = wrapper.getParamNameValuePairs().values();
+                PlatformExpectationBindingEntity binding = bindings.stream()
+                        .filter(row -> params.contains(row.getId())).findFirst().orElseThrow();
+                if (set.contains("removed_on_platform=")) binding.setRemovedOnPlatform(1);
+                if (set.contains("manual_bound=")) binding.setManualBound(1);
+                if (set.contains("track_id=")) {
+                    Long trackId = (Long) params.stream().filter(v -> v instanceof Long).reduce((first, last) -> last).orElse(null);
+                    binding.setTrackId(params.contains(null) ? null : trackId);
+                }
+                return 1;
             });
             when(syncStateMapper.selectById(any())).thenAnswer(inv -> {
                 Object key = inv.getArgument(0);
