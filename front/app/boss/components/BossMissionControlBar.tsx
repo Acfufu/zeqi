@@ -60,9 +60,16 @@ export interface MonitorStatus {
   recentRuns?: RunHistoryItem[]
   todayDeliveredCount: number
   todayDetailFetchCount?: number
+  todayDetailRemaining?: number
+  inRiskCooldown?: boolean
   dailyGreetLimit: number
   monitorMaxScan?: number
+  fullMaxScan?: number
   monitorDetailClickLimit?: number
+  fullDetailClickLimit?: number
+  effectiveMonitorDetailClickLimit?: number
+  effectiveFullDetailClickLimit?: number
+  fullRefreshExisting?: boolean
   monitorDailyDetailLimit?: number
   monitorDetailCooldownHours?: number
   monitorRescanGrades?: string[]
@@ -105,7 +112,7 @@ function formatClockElapsed(sec: number): string {
 
 function formatModeLabel(mode?: string, autoGreet?: boolean): string {
   if (mode === "MONITOR_SCAN") return "增量快扫"
-  if (mode === "FULL_DELIVERY") return autoGreet ? "全量投递" : "全量采集"
+  if (mode === "FULL_DELIVERY") return autoGreet ? "深度投递" : "深度建库"
   if (mode === "SINGLE_DELIVER") return "单条打招呼"
   return "采集任务"
 }
@@ -317,7 +324,11 @@ const BossMissionControlBar = memo(function BossMissionControlBar({
               }
               setLiveLogs((prev) => {
                 // 新任务第一条消息时重置旧日志，保持本轮日志清爽
-                const reset = msg.includes("检查浏览器状态") || msg.startsWith("开始增量快扫") || msg.startsWith("开始全量")
+                const reset =
+                  msg.includes("检查浏览器状态") ||
+                  msg.startsWith("开始增量快扫") ||
+                  msg.startsWith("开始全量") ||
+                  msg.startsWith("开始深度")
                 const base = reset ? [] : prev
                 const next = [...base, entry]
                 return next.length > 120 ? next.slice(next.length - 120) : next
@@ -677,7 +688,7 @@ const BossMissionControlBar = memo(function BossMissionControlBar({
           <div className="flex flex-wrap items-center justify-between gap-2 pb-2 mb-2 border-b border-slate-200/80 dark:border-white/10">
             <div className="flex items-center gap-2">
               <span className="font-semibold text-foreground">最近执行记录</span>
-              <span className="text-[11px] text-muted-foreground hidden sm:inline">增量快扫 / 全量采集 / 定时监控统一归档</span>
+              <span className="text-[11px] text-muted-foreground hidden sm:inline">增量快扫 / 深度建库 / 定时监控统一归档</span>
             </div>
             <div className="flex items-center gap-2">
               {liveLogs.length > 0 && (
@@ -707,7 +718,7 @@ const BossMissionControlBar = memo(function BossMissionControlBar({
           </div>
           {recentRuns.length === 0 ? (
             <div className="py-4 text-center text-muted-foreground">
-              本次服务启动后暂无已完成记录；启动一次「增量快扫」或「全量采集」后将自动记录起止时间与结果。
+              本次服务启动后暂无已完成记录；启动一次「增量快扫」或「深度建库」后将自动记录起止时间与结果。
             </div>
           ) : (
             <div className="overflow-x-auto">

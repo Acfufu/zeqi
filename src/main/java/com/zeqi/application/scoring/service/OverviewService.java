@@ -669,7 +669,7 @@ public class OverviewService {
                 row.put("platformLabel", spec.shortLabel());
                 row.put("mode", r.mode());
                 String modeLabel = "FULL_DELIVERY".equals(r.mode())
-                        ? "全量采集"
+                        ? "深度建库"
                         : ("SCHEDULED".equals(r.triggerSource()) ? "定时巡检" : "增量快扫");
                 row.put("modeLabel", modeLabel);
                 row.put("startedAt", r.startedAt());

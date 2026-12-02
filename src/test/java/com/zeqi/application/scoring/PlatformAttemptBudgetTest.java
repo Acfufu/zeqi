@@ -4,8 +4,10 @@ import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
 import com.zeqi.application.mapper.LiepinMapper;
 import com.zeqi.application.mapper.ZhilianJobDataMapper;
+import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.service.ScoringSchemaInitializer;
 import com.zeqi.application.service.LiepinService;
+import com.zeqi.application.service.PlatformRiskCooldown;
 import com.zeqi.application.service.ZhilianService;
 import org.apache.ibatis.mapping.Environment;
 import org.junit.jupiter.api.BeforeEach;
@@ -17,7 +19,9 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.sqlite.SQLiteDataSource;
 
 import java.nio.file.Path;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -79,6 +83,20 @@ class PlatformAttemptBudgetTest {
         assertFalse(zhilian().reserveDetailAttempt(3));
         assertEquals(3, liepin().countTodayDetailFetches());
         assertEquals(3, zhilian().countTodayDetailFetches());
+    }
+
+    @Test
+    void riskCooldownSurvivesRestartAndIsScopedToThePlatform() {
+        var pausedAt = Instant.parse("2026-12-02T06:00:00Z");
+        var beforeExpiry = pausedAt.plus(24, ChronoUnit.HOURS).minusMillis(1);
+        new PlatformRiskCooldown(dataSource).recordPause(ScoringModels.PLATFORM_BOSS, pausedAt);
+        migrate();
+
+        var reopened = new PlatformRiskCooldown(dataSource);
+        reopened.recordPause(ScoringModels.PLATFORM_BOSS, pausedAt.minus(1, ChronoUnit.HOURS));
+        assertTrue(reopened.isActive(ScoringModels.PLATFORM_BOSS, beforeExpiry));
+        assertFalse(reopened.isActive(ScoringModels.PLATFORM_JOB51, beforeExpiry));
+        assertFalse(reopened.isActive(ScoringModels.PLATFORM_BOSS, beforeExpiry.plusMillis(1)));
     }
 
     @Test

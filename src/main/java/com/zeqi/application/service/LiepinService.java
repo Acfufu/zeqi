@@ -662,14 +662,20 @@ public class LiepinService {
         // Phase 5：默认安全纯采集模式（auto_deliver == 1 才允许自动聊一聊）
         config.setAutoDeliver(Integer.valueOf(1).equals(entity.getAutoDeliver()));
         config.setMonitorEnabled(Integer.valueOf(1).equals(entity.getMonitorEnabled()));
-        config.setMonitorIntervalMinutes(positiveOr(entity.getMonitorIntervalMinutes(), LiepinConfig.DEFAULT_MONITOR_INTERVAL_MINUTES, 10));
+        config.setMonitorIntervalMinutes(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorIntervalMinutes(entity.getMonitorIntervalMinutes()));
         config.setMonitorActiveHours(nonBlankOr(entity.getMonitorActiveHours(), LiepinConfig.DEFAULT_MONITOR_ACTIVE_HOURS));
-        config.setMonitorMaxScan(positiveOr(entity.getMonitorMaxScan(), LiepinConfig.DEFAULT_MONITOR_MAX_SCAN, 5));
-        config.setMonitorDetailClickLimit(nonNegativeOr(entity.getMonitorDetailClickLimit(), LiepinConfig.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT));
-        config.setMonitorDailyDetailLimit(nonNegativeOr(entity.getMonitorDailyDetailLimit(), LiepinConfig.DEFAULT_MONITOR_DAILY_DETAIL_LIMIT));
-        config.setMonitorDetailCooldownHours(positiveOr(entity.getMonitorDetailCooldownHours(), LiepinConfig.DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS, 1));
+        config.setMonitorMaxScan(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorMaxScan(entity.getMonitorMaxScan()));
+        config.setFullMaxScan(com.zeqi.worker.utils.CollectionLimitPolicy.clampFullMaxScan(entity.getFullMaxScan()));
+        int safeDailyDetail = com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDetailLimit(entity.getMonitorDailyDetailLimit(), true);
+        config.setMonitorDailyDetailLimit(safeDailyDetail);
+        config.setMonitorDetailClickLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorDetailClickLimit(
+                entity.getMonitorDetailClickLimit(), true, safeDailyDetail));
+        config.setFullDetailClickLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampFullDetailClickLimit(
+                entity.getFullDetailClickLimit(), true, safeDailyDetail));
+        config.setFullRefreshExisting(Integer.valueOf(1).equals(entity.getFullRefreshExisting()));
+        config.setMonitorDetailCooldownHours(com.zeqi.worker.utils.CollectionLimitPolicy.clampDetailCooldownHours(entity.getMonitorDetailCooldownHours()));
         config.setMonitorRescanGrades(parseRescanGrades(entity.getMonitorRescanGrades()));
-        config.setDailyDeliverLimit(positiveOr(entity.getDailyDeliverLimit(), LiepinConfig.DEFAULT_DAILY_DELIVER_LIMIT, 1));
+        config.setDailyDeliverLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(entity.getDailyDeliverLimit()));
         return config;
     }
 
@@ -703,6 +709,7 @@ public class LiepinService {
      * 更新配置
      */
     public LiepinConfigEntity updateConfig(LiepinConfigEntity config) {
+        sanitizeLiepinCollectionLimits(config);
         config.setUpdatedAt(LocalDateTime.now());
         liepinConfigMapper.updateById(config);
         return liepinMapper != null && config.getId() != null
@@ -710,7 +717,7 @@ public class LiepinService {
     }
 
     /**
-     * 保存或更新第一条配置（选择性更新全部 P5 监控与安全开关字段）
+     * 保存或更新第一条配置（选择性更新全部 P5 监控与安全开关字段，统一强制硬上限裁剪）
      */
     public LiepinConfigEntity saveOrUpdateFirstSelective(LiepinConfigEntity config) {
         LiepinConfigEntity existing = getFirstConfig();
@@ -718,14 +725,9 @@ public class LiepinService {
         if (existing == null) {
             if (config.getAutoDeliver() == null) config.setAutoDeliver(0);
             if (config.getMonitorEnabled() == null) config.setMonitorEnabled(0);
-            if (config.getMonitorIntervalMinutes() == null) config.setMonitorIntervalMinutes(LiepinConfig.DEFAULT_MONITOR_INTERVAL_MINUTES);
             if (config.getMonitorActiveHours() == null || config.getMonitorActiveHours().isBlank()) config.setMonitorActiveHours(LiepinConfig.DEFAULT_MONITOR_ACTIVE_HOURS);
-            if (config.getMonitorMaxScan() == null) config.setMonitorMaxScan(LiepinConfig.DEFAULT_MONITOR_MAX_SCAN);
-            if (config.getMonitorDetailClickLimit() == null) config.setMonitorDetailClickLimit(LiepinConfig.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT);
-            if (config.getMonitorDailyDetailLimit() == null) config.setMonitorDailyDetailLimit(LiepinConfig.DEFAULT_MONITOR_DAILY_DETAIL_LIMIT);
-            if (config.getMonitorDetailCooldownHours() == null) config.setMonitorDetailCooldownHours(LiepinConfig.DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS);
             if (config.getMonitorRescanGrades() == null || config.getMonitorRescanGrades().isBlank()) config.setMonitorRescanGrades("S,A");
-            if (config.getDailyDeliverLimit() == null) config.setDailyDeliverLimit(LiepinConfig.DEFAULT_DAILY_DELIVER_LIMIT);
+            sanitizeLiepinCollectionLimits(config);
             config.setCreatedAt(now);
             config.setUpdatedAt(now);
             liepinConfigMapper.insert(config);
@@ -739,14 +741,34 @@ public class LiepinService {
         if (config.getMonitorIntervalMinutes() != null) existing.setMonitorIntervalMinutes(config.getMonitorIntervalMinutes());
         if (config.getMonitorActiveHours() != null) existing.setMonitorActiveHours(config.getMonitorActiveHours());
         if (config.getMonitorMaxScan() != null) existing.setMonitorMaxScan(config.getMonitorMaxScan());
+        if (config.getFullMaxScan() != null) existing.setFullMaxScan(config.getFullMaxScan());
         if (config.getMonitorDetailClickLimit() != null) existing.setMonitorDetailClickLimit(config.getMonitorDetailClickLimit());
+        if (config.getFullDetailClickLimit() != null) existing.setFullDetailClickLimit(config.getFullDetailClickLimit());
+        if (config.getFullRefreshExisting() != null) existing.setFullRefreshExisting(config.getFullRefreshExisting());
         if (config.getMonitorDailyDetailLimit() != null) existing.setMonitorDailyDetailLimit(config.getMonitorDailyDetailLimit());
         if (config.getMonitorDetailCooldownHours() != null) existing.setMonitorDetailCooldownHours(config.getMonitorDetailCooldownHours());
         if (config.getMonitorRescanGrades() != null) existing.setMonitorRescanGrades(config.getMonitorRescanGrades());
         if (config.getDailyDeliverLimit() != null) existing.setDailyDeliverLimit(config.getDailyDeliverLimit());
+        sanitizeLiepinCollectionLimits(existing);
         existing.setUpdatedAt(now);
         liepinConfigMapper.updateById(existing);
         return liepinConfigMapper.selectById(existing.getId());
+    }
+
+    public static void sanitizeLiepinCollectionLimits(LiepinConfigEntity target) {
+        if (target == null) return;
+        int safeDaily = com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDetailLimit(target.getMonitorDailyDetailLimit(), true);
+        target.setMonitorIntervalMinutes(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorIntervalMinutes(target.getMonitorIntervalMinutes()));
+        target.setMonitorMaxScan(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorMaxScan(target.getMonitorMaxScan()));
+        target.setFullMaxScan(com.zeqi.worker.utils.CollectionLimitPolicy.clampFullMaxScan(target.getFullMaxScan()));
+        target.setMonitorDailyDetailLimit(safeDaily);
+        target.setMonitorDetailClickLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorDetailClickLimit(
+                target.getMonitorDetailClickLimit(), true, safeDaily));
+        target.setFullDetailClickLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampFullDetailClickLimit(
+                target.getFullDetailClickLimit(), true, safeDaily));
+        target.setFullRefreshExisting(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(target.getFullRefreshExisting()));
+        target.setMonitorDetailCooldownHours(com.zeqi.worker.utils.CollectionLimitPolicy.clampDetailCooldownHours(target.getMonitorDetailCooldownHours()));
+        target.setDailyDeliverLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(target.getDailyDeliverLimit()));
     }
 
     // ==================== Option相关方法 ====================

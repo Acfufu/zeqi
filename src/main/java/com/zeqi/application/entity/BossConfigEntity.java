@@ -65,9 +65,15 @@ public class BossConfigEntity {
     private String monitorActiveHours;
     /** 监控模式每关键词最多扫描岗位数（默认40） */
     private Integer monitorMaxScan;
+    /** 深度建库模式每关键词最多扫描岗位数（默认120） */
+    private Integer fullMaxScan;
     /** 监控模式单轮详情点击上限（默认15） */
     private Integer monitorDetailClickLimit;
-    /** 监控模式每日详情点击上限（默认150） */
+    /** 深度建库模式单轮详情点击上限（默认60） */
+    private Integer fullDetailClickLimit;
+    /** 深度建库模式是否强制重刷已有完整详情的老岗（1=开启，0=默认关闭仅抓新岗与缺详情岗） */
+    private Integer fullRefreshExisting;
+    /** 监控模式每日详情点击上限（默认150，全模式共享） */
     private Integer monitorDailyDetailLimit;
     /** 监控模式高优老岗详情复查冷却时长（小时，默认24） */
     private Integer monitorDetailCooldownHours;

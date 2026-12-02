@@ -1,6 +1,8 @@
 package com.zeqi.application.scoring;
 
+import com.zeqi.application.entity.ZhilianConfigEntity;
 import com.zeqi.application.entity.ZhilianJobDataEntity;
+import com.zeqi.application.mapper.ZhilianConfigMapper;
 import com.zeqi.application.mapper.ZhilianJobDataMapper;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.entity.JobAnalysisTaskEntity;
@@ -40,6 +42,53 @@ class ZhilianWorkbenchP5B1Test {
 
     @TempDir
     Path tempDir;
+
+    @Test
+    void applyingPreferencesDoesNotWriteBackUnrelatedSettings() {
+        var mapper = mock(ZhilianConfigMapper.class);
+        var service = new ZhilianService(mapper, null, null, null);
+        var existing = new ZhilianConfigEntity();
+        existing.setId(1L);
+        existing.setAutoDeliver(1);
+        existing.setMonitorEnabled(1);
+        existing.setMonitorDailyDetailLimit(150);
+        existing.setMonitorDetailClickLimit(15);
+        existing.setFullDetailClickLimit(60);
+        when(mapper.selectOne(any())).thenReturn(existing);
+
+        var preferences = new ZhilianConfigEntity();
+        preferences.setKeywords("产品经理");
+        service.saveOrUpdateFirstSelective(preferences);
+        var saved = ArgumentCaptor.forClass(ZhilianConfigEntity.class);
+        verify(mapper).updateById(saved.capture());
+        assertEquals(1L, saved.getValue().getId());
+        assertEquals("产品经理", saved.getValue().getKeywords());
+        assertNull(saved.getValue().getAutoDeliver());
+        assertNull(saved.getValue().getMonitorEnabled());
+        assertNull(saved.getValue().getMonitorDailyDetailLimit());
+        assertNull(saved.getValue().getFullDetailClickLimit());
+    }
+
+    @Test
+    void reducingDailyBudgetAlsoClampsBothRoundLimits() {
+        var mapper = mock(ZhilianConfigMapper.class);
+        var service = new ZhilianService(mapper, null, null, null);
+        var existing = new ZhilianConfigEntity();
+        existing.setId(1L);
+        existing.setMonitorDetailClickLimit(15);
+        existing.setFullDetailClickLimit(60);
+        when(mapper.selectOne(any())).thenReturn(existing);
+
+        var limits = new ZhilianConfigEntity();
+        limits.setMonitorDailyDetailLimit(10);
+        service.saveOrUpdateFirstSelective(limits);
+        var saved = ArgumentCaptor.forClass(ZhilianConfigEntity.class);
+        verify(mapper).updateById(saved.capture());
+        assertEquals(10, saved.getValue().getMonitorDailyDetailLimit());
+        assertEquals(10, saved.getValue().getMonitorDetailClickLimit());
+        assertEquals(10, saved.getValue().getFullDetailClickLimit());
+        assertNull(saved.getValue().getMonitorMaxScan());
+    }
 
     @Test
     void parseSearchApiJsonExtractsRichMetadataAndNormalizesUrl() {

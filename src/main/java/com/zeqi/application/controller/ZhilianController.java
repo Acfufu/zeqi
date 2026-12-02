@@ -151,15 +151,10 @@ public class ZhilianController {
             config = new ZhilianConfigEntity();
             config.setAutoDeliver(0);
             config.setMonitorEnabled(0);
-            config.setMonitorIntervalMinutes(30);
             config.setMonitorActiveHours("09:00-21:00");
-            config.setMonitorMaxScan(40);
-            config.setMonitorDetailClickLimit(15);
-            config.setMonitorDailyDetailLimit(150);
-            config.setMonitorDetailCooldownHours(24);
             config.setMonitorRescanGrades("S,A");
-            config.setDailyDeliverLimit(30);
         }
+        com.zeqi.application.service.ZhilianService.sanitizeZhilianCollectionLimits(config, null);
 
         Map<String, List<Map<String, String>>> options = new HashMap<>();
         options.put("city", zhilianService.getOptionsByType("city").stream().map(e -> {

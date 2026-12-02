@@ -240,7 +240,7 @@ export default function CrossPlatformMarketPage() {
   )
 
   const primaryPlatformForListJump = useMemo<PlatformId>(() => {
-    return selectedPlatforms.toSorted((a, b) =>
+    return [...selectedPlatforms].sort((a, b) =>
       (platformBreakdownMap.get(b)?.uniqueJobCount ?? 0) - (platformBreakdownMap.get(a)?.uniqueJobCount ?? 0)
         || ALL_PLATFORMS.indexOf(a) - ALL_PLATFORMS.indexOf(b)
     )[0] ?? 'boss'

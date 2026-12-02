@@ -853,8 +853,8 @@ export default function PreferencesPage() {
 
   const hasDirtyTrackMeta = useMemo(() => {
     if (!selectedTrack || !trackDraft) return false
-    const origPlatforms = normalizeTrackPlatforms(selectedTrack.platforms).toSorted()
-    const nextPlatforms = normalizeTrackPlatforms(trackDraft.platforms).toSorted()
+    const origPlatforms = [...normalizeTrackPlatforms(selectedTrack.platforms)].sort()
+    const nextPlatforms = [...normalizeTrackPlatforms(trackDraft.platforms)].sort()
     return (
       trackDraft.name.trim() !== (selectedTrack.name || '').trim() ||
       trackDraft.colorTag !== (selectedTrack.colorTag || 'celadon') ||

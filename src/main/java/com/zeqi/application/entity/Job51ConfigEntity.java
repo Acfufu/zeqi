@@ -38,10 +38,19 @@ public class Job51ConfigEntity {
     /** 监控模式每关键词最多扫描岗位数（默认40） */
     private Integer monitorMaxScan;
 
+    /** 深度建库模式每关键词最多扫描岗位数（默认120） */
+    private Integer fullMaxScan;
+
     /** 监控模式单轮详情抓取上限（默认15） */
     private Integer monitorDetailClickLimit;
 
-    /** 监控模式每日详情抓取上限（默认150） */
+    /** 深度建库模式单轮详情抓取上限（默认60） */
+    private Integer fullDetailClickLimit;
+
+    /** 保留字段，用于兼容配置结构。只有 Boss 支持强制重刷，本平台仅补抓缺少 JD 的岗位。 */
+    private Integer fullRefreshExisting;
+
+    /** 监控模式每日详情抓取上限（默认150，全模式共享） */
     private Integer monitorDailyDetailLimit;
 
     /** 详情复查冷却时长（小时，默认24） */

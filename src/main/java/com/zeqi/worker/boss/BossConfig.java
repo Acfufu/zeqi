@@ -119,17 +119,20 @@ public class BossConfig {
      */
     private String waitTime;
 
-    public static final int DEFAULT_MONITOR_INTERVAL_MINUTES = 30;
+    public static final int DEFAULT_MONITOR_INTERVAL_MINUTES = com.zeqi.worker.utils.CollectionLimitPolicy.DEFAULT_MONITOR_INTERVAL_MINUTES;
     public static final String DEFAULT_MONITOR_ACTIVE_HOURS = "09:00-21:00";
-    public static final int DEFAULT_MONITOR_MAX_SCAN = 40;
-    public static final int DEFAULT_MONITOR_DETAIL_CLICK_LIMIT = 15;
-    public static final int DEFAULT_MONITOR_DAILY_DETAIL_LIMIT = 150;
-    public static final int DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS = 24;
+    public static final int DEFAULT_MONITOR_MAX_SCAN = com.zeqi.worker.utils.CollectionLimitPolicy.DEFAULT_MONITOR_MAX_SCAN;
+    public static final int DEFAULT_FULL_MAX_SCAN = com.zeqi.worker.utils.CollectionLimitPolicy.DEFAULT_FULL_MAX_SCAN;
+    public static final int DEFAULT_MONITOR_DETAIL_CLICK_LIMIT = com.zeqi.worker.utils.CollectionLimitPolicy.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT;
+    public static final int DEFAULT_FULL_DETAIL_CLICK_LIMIT = com.zeqi.worker.utils.CollectionLimitPolicy.DEFAULT_FULL_DETAIL_CLICK_LIMIT;
+    public static final int DEFAULT_MONITOR_DAILY_DETAIL_LIMIT = com.zeqi.worker.utils.CollectionLimitPolicy.DEFAULT_DAILY_DETAIL_LIMIT;
+    public static final int DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS = com.zeqi.worker.utils.CollectionLimitPolicy.DEFAULT_DETAIL_COOLDOWN_HOURS;
+    public static final boolean DEFAULT_FULL_REFRESH_EXISTING = com.zeqi.worker.utils.CollectionLimitPolicy.DEFAULT_FULL_REFRESH_EXISTING;
     public static final String DEFAULT_MONITOR_RESCAN_GRADES = "S,A";
     public static final String RESCAN_GRADES_NONE = "NONE";
     public static final List<String> ALLOWED_RESCAN_GRADES = List.of("S", "A", "B", "C", "D");
     public static final boolean DEFAULT_MONITOR_PREFER_LATEST_SORT = false;
-    public static final int DEFAULT_DAILY_GREET_LIMIT = 30;
+    public static final int DEFAULT_DAILY_GREET_LIMIT = com.zeqi.worker.utils.CollectionLimitPolicy.DEFAULT_DAILY_DELIVER_LIMIT;
 
     /**
      * HR未上线状态
@@ -146,9 +149,15 @@ public class BossConfig {
     private String monitorActiveHours = DEFAULT_MONITOR_ACTIVE_HOURS;
     /** 监控模式每个关键词最多扫描卡片数 */
     private Integer monitorMaxScan = DEFAULT_MONITOR_MAX_SCAN;
+    /** 深度建库模式每个关键词最多扫描卡片数 */
+    private Integer fullMaxScan = DEFAULT_FULL_MAX_SCAN;
     /** 监控模式单轮详情点击上限 */
     private Integer monitorDetailClickLimit = DEFAULT_MONITOR_DETAIL_CLICK_LIMIT;
-    /** 监控模式每日详情点击上限 */
+    /** 深度建库模式单轮详情点击上限 */
+    private Integer fullDetailClickLimit = DEFAULT_FULL_DETAIL_CLICK_LIMIT;
+    /** 深度建库模式是否强制重刷已有完整详情的老岗（默认 false：仅抓新岗/缺 JD/变动/重开） */
+    private Boolean fullRefreshExisting = DEFAULT_FULL_REFRESH_EXISTING;
+    /** 全模式共享的每日详情点击总上限 */
     private Integer monitorDailyDetailLimit = DEFAULT_MONITOR_DAILY_DETAIL_LIMIT;
     /** 监控模式高优老岗详情复查冷却时长（小时） */
     private Integer monitorDetailCooldownHours = DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS;

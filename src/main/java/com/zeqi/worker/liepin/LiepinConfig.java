@@ -9,13 +9,16 @@ import java.util.List;
  */
 @Data
 public class LiepinConfig {
-    public static final int DEFAULT_MONITOR_INTERVAL_MINUTES = 30;
+    public static final int DEFAULT_MONITOR_INTERVAL_MINUTES = com.zeqi.worker.utils.CollectionLimitPolicy.DEFAULT_MONITOR_INTERVAL_MINUTES;
     public static final String DEFAULT_MONITOR_ACTIVE_HOURS = "09:00-21:00";
-    public static final int DEFAULT_MONITOR_MAX_SCAN = 40;
-    public static final int DEFAULT_MONITOR_DETAIL_CLICK_LIMIT = 15;
-    public static final int DEFAULT_MONITOR_DAILY_DETAIL_LIMIT = 150;
-    public static final int DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS = 24;
-    public static final int DEFAULT_DAILY_DELIVER_LIMIT = 30;
+    public static final int DEFAULT_MONITOR_MAX_SCAN = com.zeqi.worker.utils.CollectionLimitPolicy.DEFAULT_MONITOR_MAX_SCAN;
+    public static final int DEFAULT_FULL_MAX_SCAN = com.zeqi.worker.utils.CollectionLimitPolicy.DEFAULT_FULL_MAX_SCAN;
+    public static final int DEFAULT_MONITOR_DETAIL_CLICK_LIMIT = com.zeqi.worker.utils.CollectionLimitPolicy.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT;
+    public static final int DEFAULT_FULL_DETAIL_CLICK_LIMIT = com.zeqi.worker.utils.CollectionLimitPolicy.DEFAULT_FULL_DETAIL_CLICK_LIMIT;
+    public static final int DEFAULT_MONITOR_DAILY_DETAIL_LIMIT = com.zeqi.worker.utils.CollectionLimitPolicy.DEFAULT_DAILY_DETAIL_LIMIT;
+    public static final int DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS = com.zeqi.worker.utils.CollectionLimitPolicy.DEFAULT_DETAIL_COOLDOWN_HOURS;
+    public static final boolean DEFAULT_FULL_REFRESH_EXISTING = com.zeqi.worker.utils.CollectionLimitPolicy.DEFAULT_FULL_REFRESH_EXISTING;
+    public static final int DEFAULT_DAILY_DELIVER_LIMIT = com.zeqi.worker.utils.CollectionLimitPolicy.DEFAULT_DAILY_DELIVER_LIMIT;
 
     /** 搜索关键词列表 */
     private List<String> keywords;
@@ -41,10 +44,20 @@ public class LiepinConfig {
     /** 增量快扫每关键词最大扫描岗位数 */
     private Integer monitorMaxScan = DEFAULT_MONITOR_MAX_SCAN;
 
-    /** 单轮详情抓取上限 */
+    /** 深度建库每关键词最大扫描岗位数 */
+    private Integer fullMaxScan = DEFAULT_FULL_MAX_SCAN;
+
+    /** 增量快扫单轮详情抓取上限 */
     private Integer monitorDetailClickLimit = DEFAULT_MONITOR_DETAIL_CLICK_LIMIT;
 
-    /** 每日详情抓取上限 */
+    /** 深度建库单轮详情抓取上限 */
+    private Integer fullDetailClickLimit = DEFAULT_FULL_DETAIL_CLICK_LIMIT;
+
+    /** 深度建库模式是否强制重刷已有完整详情的老岗 */
+    /** 保留字段，用于兼容配置结构。只有 Boss 支持强制重刷，本平台仅补抓缺少 JD 的岗位。 */
+    private Boolean fullRefreshExisting = DEFAULT_FULL_REFRESH_EXISTING;
+
+    /** 全模式共享每日详情抓取上限 */
     private Integer monitorDailyDetailLimit = DEFAULT_MONITOR_DAILY_DETAIL_LIMIT;
 
     /** 详情复查冷却时长（小时） */

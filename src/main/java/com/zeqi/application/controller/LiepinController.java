@@ -423,11 +423,15 @@ public class LiepinController {
             config.setMonitorActiveHours(LiepinConfig.DEFAULT_MONITOR_ACTIVE_HOURS);
         }
         if (config.getMonitorMaxScan() == null) config.setMonitorMaxScan(LiepinConfig.DEFAULT_MONITOR_MAX_SCAN);
+        if (config.getFullMaxScan() == null) config.setFullMaxScan(LiepinConfig.DEFAULT_FULL_MAX_SCAN);
         if (config.getMonitorDetailClickLimit() == null) config.setMonitorDetailClickLimit(LiepinConfig.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT);
+        if (config.getFullDetailClickLimit() == null) config.setFullDetailClickLimit(LiepinConfig.DEFAULT_FULL_DETAIL_CLICK_LIMIT);
+        if (config.getFullRefreshExisting() == null) config.setFullRefreshExisting(0);
         if (config.getMonitorDailyDetailLimit() == null) config.setMonitorDailyDetailLimit(LiepinConfig.DEFAULT_MONITOR_DAILY_DETAIL_LIMIT);
         if (config.getMonitorDetailCooldownHours() == null) config.setMonitorDetailCooldownHours(LiepinConfig.DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS);
         if (config.getMonitorRescanGrades() == null || config.getMonitorRescanGrades().isBlank()) config.setMonitorRescanGrades("S,A");
         if (config.getDailyDeliverLimit() == null) config.setDailyDeliverLimit(LiepinConfig.DEFAULT_DAILY_DELIVER_LIMIT);
+        com.zeqi.application.service.LiepinService.sanitizeLiepinCollectionLimits(config);
     }
 
     private Map<String, Object> buildGlobalDefaults() {

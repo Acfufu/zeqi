@@ -7,6 +7,7 @@ import com.zeqi.application.scoring.service.ApplicationTrackerService;
 import com.zeqi.application.scoring.service.PreScreenScoringService;
 import com.zeqi.application.scoring.service.PreferenceProfileService;
 import com.zeqi.application.service.ConfigService;
+import com.zeqi.application.service.PlatformRiskCooldown;
 import com.zeqi.application.service.Job51Service;
 import com.zeqi.worker.dto.JobProgressMessage;
 import com.zeqi.worker.job51.Job51;
@@ -21,6 +22,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
@@ -43,6 +45,7 @@ public class Job51JobService implements JobPlatformService {
     private final ObjectProvider<Job51> job51Provider;
     private final ConfigService configService;
     private final Job51Service job51Service;
+    private final PlatformRiskCooldown platformRiskCooldown;
 
     @Autowired(required = false)
     private ObjectProvider<PreferenceProfileService> preferenceProfileServiceProvider;
@@ -77,6 +80,10 @@ public class Job51JobService implements JobPlatformService {
     private volatile Integer currentProgressCurrent = null;
     private volatile Integer currentProgressTotal = null;
     private final Deque<BossJobService.RunHistoryItem> recentRuns = new ArrayDeque<>();
+
+    public boolean isInRiskCooldown() {
+        return platformRiskCooldown.isActive(SCORING_PLATFORM, Instant.now());
+    }
 
     @Override
     public void executeDelivery(Consumer<JobProgressMessage> progressCallback) {
@@ -180,10 +187,11 @@ public class Job51JobService implements JobPlatformService {
             }
 
             Job51Config baseConfig = configService.getJob51Config();
+            boolean isMonitorMode = mode == Job51.ExecutionMode.MONITOR_SCAN;
             boolean effectiveAutoDeliver = Job51.resolveEffectiveAutoDeliver(baseConfig, requestedAutoDeliver);
-            String modeLabel = mode == Job51.ExecutionMode.MONITOR_SCAN
+            String modeLabel = isMonitorMode
                     ? "增量快扫"
-                    : (effectiveAutoDeliver ? "全量采集并投递" : "全量纯采集");
+                    : (effectiveAutoDeliver ? "深度采集并投递" : "深度建库采集");
 
             enteredTaskBody = true;
             startedAt = LocalDateTime.now();
@@ -201,13 +209,23 @@ public class Job51JobService implements JobPlatformService {
                 cb.accept(JobProgressMessage.warning(PLAYWRIGHT_PLATFORM, "51job 当前未选择参与采集的求职岗位，请先在「平台配置」中勾选至少 1 个求职岗位"));
                 return null;
             }
-            int baseScan = baseConfig.getMonitorMaxScan() != null ? baseConfig.getMonitorMaxScan() : Job51Config.DEFAULT_MONITOR_MAX_SCAN;
-            int baseDetail = baseConfig.getMonitorDetailClickLimit() != null ? baseConfig.getMonitorDetailClickLimit() : Job51Config.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT;
+            int dailyDetail = com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDetailLimit(
+                    baseConfig.getMonitorDailyDetailLimit(), true);
+            int baseScan = isMonitorMode
+                    ? com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorMaxScan(baseConfig.getMonitorMaxScan())
+                    : com.zeqi.worker.utils.CollectionLimitPolicy.clampFullMaxScan(baseConfig.getFullMaxScan());
+            int rawBaseDetail = isMonitorMode
+                    ? com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorDetailClickLimit(
+                            baseConfig.getMonitorDetailClickLimit(), true, dailyDetail)
+                    : com.zeqi.worker.utils.CollectionLimitPolicy.clampFullDetailClickLimit(
+                            baseConfig.getFullDetailClickLimit(), true, dailyDetail);
+            int baseDetail = com.zeqi.worker.utils.CollectionLimitPolicy.resolveEffectivePerRunDetailLimit(
+                    rawBaseDetail, isInRiskCooldown());
             Map<Long, Integer> scanBudgets = com.zeqi.application.scoring.service.JobTrackService.allocateFairBudgets(executionTracks, baseScan);
-            if (mode == Job51.ExecutionMode.MONITOR_SCAN && !executionTracks.isEmpty()) {
+            if (!executionTracks.isEmpty()) {
                 executionTracks = executionTracks.stream().filter(t -> scanBudgets.get(t.getId()) > 0).toList();
                 if (executionTracks.isEmpty()) {
-                    cb.accept(JobProgressMessage.warning(PLAYWRIGHT_PLATFORM, "本轮快扫额度为 0，已跳过"));
+                    cb.accept(JobProgressMessage.warning(PLAYWRIGHT_PLATFORM, "本轮扫描额度为 0，已跳过"));
                     return null;
                 }
             }
@@ -239,6 +257,11 @@ public class Job51JobService implements JobPlatformService {
                         cb.accept(JobProgressMessage.info(PLAYWRIGHT_PLATFORM, message));
                     }
                 };
+                if (isMonitorMode) {
+                    baseConfig.setMonitorDetailClickLimit(baseDetail);
+                } else {
+                    baseConfig.setFullDetailClickLimit(baseDetail);
+                }
                 Job51 job51 = job51Provider.getObject();
                 job51.setPage(page);
                 job51.setConfig(baseConfig);
@@ -257,8 +280,13 @@ public class Job51JobService implements JobPlatformService {
                     var track = executionTracks.get(idx);
                     var trackProfile = trackSvc.getProfileForTrack(track.getId());
                     Job51Config runtimeConfig = trackSvc.buildRuntimeJob51Config(baseConfig, track, trackProfile);
-                    runtimeConfig.setMonitorMaxScan(scanBudgets.get(track.getId()));
-                    runtimeConfig.setMonitorDetailClickLimit(detailBudgets.get(track.getId()));
+                    if (isMonitorMode) {
+                        runtimeConfig.setMonitorMaxScan(scanBudgets.get(track.getId()));
+                        runtimeConfig.setMonitorDetailClickLimit(detailBudgets.get(track.getId()));
+                    } else {
+                        runtimeConfig.setFullMaxScan(scanBudgets.get(track.getId()));
+                        runtimeConfig.setFullDetailClickLimit(detailBudgets.get(track.getId()));
+                    }
                     currentActiveTrackId = track.getId();
                     currentActiveTrackName = track.getName();
                     currentActiveTrackIndex = idx + 1;
@@ -310,6 +338,9 @@ public class Job51JobService implements JobPlatformService {
                     }
                 }
                 summary = anyRes ? new Job51.RunSummary(scanned, newJobs, qualified, delivered, listRef, detailClk, changes, hitRisk, hitLimit, stopped, allNewIds, failedKw, lastErr, Map.copyOf(trackNewJobs)) : null;
+            }
+            if (summary != null && summary.hitSecurityVerify()) {
+                platformRiskCooldown.recordPause(SCORING_PLATFORM, Instant.now());
             }
 
             if (summary != null && (summary.newJobCount() > 0 || summary.listRefreshedCount() > 0)) {

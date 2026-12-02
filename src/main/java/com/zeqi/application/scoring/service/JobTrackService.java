@@ -851,8 +851,11 @@ public class JobTrackService {
         copy.setMonitorIntervalMinutes(base.getMonitorIntervalMinutes());
         copy.setMonitorActiveHours(base.getMonitorActiveHours());
         copy.setMonitorMaxScan(base.getMonitorMaxScan());
+        copy.setFullMaxScan(base.getFullMaxScan());
         copy.setMonitorPreferLatestSort(base.getMonitorPreferLatestSort());
         copy.setMonitorDetailClickLimit(base.getMonitorDetailClickLimit());
+        copy.setFullDetailClickLimit(base.getFullDetailClickLimit());
+        copy.setFullRefreshExisting(base.getFullRefreshExisting());
         copy.setMonitorDailyDetailLimit(base.getMonitorDailyDetailLimit());
         copy.setMonitorDetailCooldownHours(base.getMonitorDetailCooldownHours());
         copy.setMonitorRescanGrades(base.getMonitorRescanGrades());
@@ -888,7 +891,10 @@ public class JobTrackService {
         copy.setMonitorIntervalMinutes(base.getMonitorIntervalMinutes());
         copy.setMonitorActiveHours(base.getMonitorActiveHours());
         copy.setMonitorMaxScan(base.getMonitorMaxScan());
+        copy.setFullMaxScan(base.getFullMaxScan());
         copy.setMonitorDetailClickLimit(base.getMonitorDetailClickLimit());
+        copy.setFullDetailClickLimit(base.getFullDetailClickLimit());
+        copy.setFullRefreshExisting(base.getFullRefreshExisting());
         copy.setMonitorDailyDetailLimit(base.getMonitorDailyDetailLimit());
         copy.setMonitorDetailCooldownHours(base.getMonitorDetailCooldownHours());
         copy.setMonitorRescanGrades(base.getMonitorRescanGrades());
@@ -924,7 +930,10 @@ public class JobTrackService {
         copy.setMonitorIntervalMinutes(base.getMonitorIntervalMinutes());
         copy.setMonitorActiveHours(base.getMonitorActiveHours());
         copy.setMonitorMaxScan(base.getMonitorMaxScan());
+        copy.setFullMaxScan(base.getFullMaxScan());
         copy.setMonitorDetailClickLimit(base.getMonitorDetailClickLimit());
+        copy.setFullDetailClickLimit(base.getFullDetailClickLimit());
+        copy.setFullRefreshExisting(base.getFullRefreshExisting());
         copy.setMonitorDailyDetailLimit(base.getMonitorDailyDetailLimit());
         copy.setMonitorDetailCooldownHours(base.getMonitorDetailCooldownHours());
         copy.setMonitorRescanGrades(base.getMonitorRescanGrades());
@@ -960,7 +969,10 @@ public class JobTrackService {
         copy.setMonitorIntervalMinutes(base.getMonitorIntervalMinutes());
         copy.setMonitorActiveHours(base.getMonitorActiveHours());
         copy.setMonitorMaxScan(base.getMonitorMaxScan());
+        copy.setFullMaxScan(base.getFullMaxScan());
         copy.setMonitorDetailClickLimit(base.getMonitorDetailClickLimit());
+        copy.setFullDetailClickLimit(base.getFullDetailClickLimit());
+        copy.setFullRefreshExisting(base.getFullRefreshExisting());
         copy.setMonitorDailyDetailLimit(base.getMonitorDailyDetailLimit());
         copy.setMonitorDetailCooldownHours(base.getMonitorDetailCooldownHours());
         copy.setMonitorRescanGrades(base.getMonitorRescanGrades());

@@ -24,8 +24,17 @@ import AnalysisContent, { BossFilterState, DEFAULT_BOSS_FILTER, readJobFilterPar
 import AiAdvisorPanel from '@/app/boss/analysis/AiAdvisorPanel'
 import TrackFilterBar from '@/app/components/TrackFilterBar'
 import PlatformBoundTracksCard from '@/app/components/PlatformBoundTracksCard'
+import CollectionBudgetPresetsBar from '@/app/components/CollectionBudgetPresetsBar'
 import type { JobTrack } from '@/app/preferences/components/job-track-types'
 import { API_BASE } from '@/lib/api'
+import {
+  COLLECTION_LIMIT_BOUNDS,
+  clampInt,
+  effectiveDetailClickLimit,
+  formatScanQuotaPhrase,
+  getCollectionLimitWarnings,
+  normalizeCollectionLimits,
+} from '@/lib/collection-limits'
 import { fetchBossResumePreview, type BossResumePreview } from './resume-preview'
 
 interface BossConfig {
@@ -53,7 +62,10 @@ interface BossConfig {
   monitorIntervalMinutes?: number
   monitorActiveHours?: string
   monitorMaxScan?: number
+  fullMaxScan?: number
   monitorDetailClickLimit?: number
+  fullDetailClickLimit?: number
+  fullRefreshExisting?: number
   monitorDailyDetailLimit?: number
   monitorDetailCooldownHours?: number
   monitorRescanGrades?: string
@@ -143,7 +155,10 @@ export default function BossPage() {
     monitorIntervalMinutes: 30,
     monitorActiveHours: '09:00-21:00',
     monitorMaxScan: 40,
+    fullMaxScan: 120,
     monitorDetailClickLimit: 15,
+    fullDetailClickLimit: 60,
+    fullRefreshExisting: 0,
     monitorDailyDetailLimit: 150,
     monitorDetailCooldownHours: 24,
     monitorRescanGrades: 'S,A',
@@ -151,6 +166,19 @@ export default function BossPage() {
     dailyGreetLimit: 30,
   })
   const [showMonitorAdvanced, setShowMonitorAdvanced] = useState(false)
+  const [savedCollectionConfig, setSavedCollectionConfig] = useState(() => ({
+    ...normalizeCollectionLimits({}, false),
+    monitorPreferLatestSort: 0,
+  }))
+  const latestCollectionConfigSignalRef = useRef(-Infinity)
+  const applySavedCollectionConfig = (source: Partial<BossConfig>, observedAt: number) => {
+    if (observedAt < latestCollectionConfigSignalRef.current) return
+    latestCollectionConfigSignalRef.current = observedAt
+    setSavedCollectionConfig({
+      ...normalizeCollectionLimits(source, false),
+      monitorPreferLatestSort: source.monitorPreferLatestSort ?? 0,
+    })
+  }
   const [monitorStatus, setMonitorStatus] = useState<MonitorStatus | null>(null)
   const [effectiveAutoGreet, setEffectiveAutoGreet] = useState(false)
   const latestAutoGreetSignalRef = useRef(-Infinity)
@@ -551,6 +579,7 @@ export default function BossPage() {
       setResumeImageCacheBuster(Date.now())
 
       if (data.config) {
+        applySavedCollectionConfig(data.config, requestStartedAt)
         applyEffectiveAutoGreet(Number(data.config.autoGreet ?? 0) === 1, requestStartedAt)
         // 规范化城市编码：后端可能返回单值或括号列表，此处取第一个值用于下拉回显
         const normalizeCityCode = (raw?: string): string => {
@@ -577,6 +606,7 @@ export default function BossPage() {
           ? Boolean(matchedExplicit.hasImageResume)
           : Boolean(fetchedResolved?.hasImage || fetchedResumeImage.exists)
 
+        const safeBossLimits = normalizeCollectionLimits(data.config, false)
         setConfig({
           ...data.config,
           allowRepeatChat: data.config.allowRepeatChat ?? 0,
@@ -588,15 +618,28 @@ export default function BossPage() {
           sendImgResume: initialHasImg ? (data.config.sendImgResume ?? 0) : 0,
           autoGreet: data.config.autoGreet ?? 0,
           monitorEnabled: data.config.monitorEnabled ?? 0,
-          monitorIntervalMinutes: data.config.monitorIntervalMinutes ?? 30,
+          monitorIntervalMinutes: clampInt(
+            data.config.monitorIntervalMinutes,
+            COLLECTION_LIMIT_BOUNDS.monitorIntervalMinutes.default,
+            COLLECTION_LIMIT_BOUNDS.monitorIntervalMinutes.min,
+            COLLECTION_LIMIT_BOUNDS.monitorIntervalMinutes.max
+          ),
           monitorActiveHours: data.config.monitorActiveHours ?? '09:00-21:00',
-          monitorMaxScan: data.config.monitorMaxScan ?? 40,
-          monitorDetailClickLimit: data.config.monitorDetailClickLimit ?? 15,
-          monitorDailyDetailLimit: data.config.monitorDailyDetailLimit ?? 150,
-          monitorDetailCooldownHours: data.config.monitorDetailCooldownHours ?? 24,
+          ...safeBossLimits,
+          monitorDetailCooldownHours: clampInt(
+            data.config.monitorDetailCooldownHours,
+            COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.default,
+            COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.min,
+            COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.max
+          ),
           monitorRescanGrades: data.config.monitorRescanGrades ?? 'S,A',
           monitorPreferLatestSort: data.config.monitorPreferLatestSort ?? 0,
-          dailyGreetLimit: data.config.dailyGreetLimit ?? 30,
+          dailyGreetLimit: clampInt(
+            data.config.dailyGreetLimit,
+            COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.default,
+            COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.min,
+            COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max
+          ),
         })
         // 将后端存储的关键词（可能是 JSON 数组或括号列表）转为展示用逗号分隔文本
         const toDisplayKeywords = (raw?: string): string => {
@@ -732,10 +775,32 @@ export default function BossPage() {
       // 组装要保存的负载：多选使用括号列表
       const effectiveDefaultResumeId =
         overrides && 'defaultResumeId' in overrides ? overrides.defaultResumeId : config.defaultResumeId
-      const payload: BossConfig = {
+      const mergedConfig: BossConfig = {
         ...config,
-        // 覆盖字段（用于失焦时使用当前控件值，避免异步状态滞后）
         ...(overrides || {}),
+      }
+      const safeBossLimits = normalizeCollectionLimits(mergedConfig, false)
+      const payload: BossConfig = {
+        ...mergedConfig,
+        ...safeBossLimits,
+        monitorIntervalMinutes: clampInt(
+          mergedConfig.monitorIntervalMinutes,
+          COLLECTION_LIMIT_BOUNDS.monitorIntervalMinutes.default,
+          COLLECTION_LIMIT_BOUNDS.monitorIntervalMinutes.min,
+          COLLECTION_LIMIT_BOUNDS.monitorIntervalMinutes.max
+        ),
+        monitorDetailCooldownHours: clampInt(
+          mergedConfig.monitorDetailCooldownHours,
+          COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.default,
+          COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.min,
+          COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.max
+        ),
+        dailyGreetLimit: clampInt(
+          mergedConfig.dailyGreetLimit,
+          COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.default,
+          COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.min,
+          COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max
+        ),
         // 显式传 0 表示清除 Boss 覆盖、恢复自动跟随「简历中心」全局默认
         defaultResumeId:
           effectiveDefaultResumeId && effectiveDefaultResumeId > 0 ? effectiveDefaultResumeId : 0,
@@ -757,7 +822,9 @@ export default function BossPage() {
       })
 
       if (response.ok) {
-        applyEffectiveAutoGreet(payload.autoGreet === 1, performance.now())
+        const savedAt = performance.now()
+        applySavedCollectionConfig(payload, savedAt)
+        applyEffectiveAutoGreet(payload.autoGreet === 1, savedAt)
         // 统一保存 Cookie（Boss）
         try {
           await fetch(`${API_BASE}/api/cookie/save?platform=boss`, { method: 'POST' })
@@ -1008,8 +1075,7 @@ export default function BossPage() {
 
   const countdownText = formatNextScanCountdown(monitorStatus?.nextScanAt, nowClockMs)
   const selectedRescanGrades = parseRescanGrades(config.monitorRescanGrades)
-  const highDetailBudgetRisk =
-    (config.monitorDetailClickLimit ?? 15) > 40 || (config.monitorDailyDetailLimit ?? 150) > 300
+  const collectionLimitWarnings = getCollectionLimitWarnings(config)
   const toggleRescanGrade = (grade: string) => {
     const exists = selectedRescanGrades.includes(grade)
     const next = exists
@@ -1318,14 +1384,27 @@ export default function BossPage() {
             const activeSelectedTrack =
               selectedTrackId != null ? platformTracks.find((t) => t.id === selectedTrackId) ?? null : null
             const effectiveRunMode = runMode === 'single' && !activeSelectedTrack ? 'monitor' : runMode
-            const fullActionShort = effectiveAutoGreet ? '全量投递' : '全量采集'
+            const fullActionShort = effectiveAutoGreet ? '深度投递' : '深度建库'
+            const inRiskCooldown = Boolean(monitorStatus?.inRiskCooldown)
+            const dailyDetailCap = savedCollectionConfig.monitorDailyDetailLimit
+            const effectiveMonitorDetail = effectiveDetailClickLimit(savedCollectionConfig.monitorDetailClickLimit, inRiskCooldown)
+            const effectiveFullDetail = effectiveDetailClickLimit(savedCollectionConfig.fullDetailClickLimit, inRiskCooldown)
+            const todayDetailRemaining = Math.max(0, dailyDetailCap - (monitorStatus?.todayDetailFetchCount ?? 0))
+            const preferLatestSort = savedCollectionConfig.monitorPreferLatestSort === 1
+            const monitorScanHint = formatScanQuotaPhrase(savedCollectionConfig.monitorMaxScan, activeTrackNames.length)
+            const fullScanHint = formatScanQuotaPhrase(savedCollectionConfig.fullMaxScan, activeTrackNames.length)
+            const fullRefreshHint = savedCollectionConfig.fullRefreshExisting === 1
+              ? '按预算重刷老岗'
+              : effectiveAutoGreet
+              ? '按预算补抓详情并处理待投递岗位'
+              : '跳过完整且未变动的老岗'
             const primaryLabel = scanningNow
               ? '启动中…'
               : effectiveRunMode === 'single' && activeSelectedTrack
               ? `单扫 · ${activeSelectedTrack.name}`
               : effectiveRunMode === 'full'
               ? activeTrackNames.length === 1
-                ? `${effectiveAutoGreet ? '全投' : '全量'} · ${activeTrackNames[0]}`
+                ? `${effectiveAutoGreet ? '深投' : '深度'} · ${activeTrackNames[0]}`
                 : activeTrackNames.length > 1
                 ? `${fullActionShort} (${activeTrackNames.length}轨)`
                 : platformTracks.length > 0
@@ -1350,8 +1429,8 @@ export default function BossPage() {
                 : ''
             const primaryTooltip =
               effectiveRunMode === 'full'
-                ? `${targetHint}点击开始${effectiveAutoGreet ? '全量采集并投递' : '全量深度采集'}（不受 ${config.monitorMaxScan ?? 40} 条上限限制）`
-                : `${targetHint}点击开始增量快扫 · 每词仅扫前 ${config.monitorMaxScan ?? 40} 岗${config.monitorPreferLatestSort === 1 ? ' · 优先最新排序' : ''} · 低风控`
+                ? `${targetHint}点击开始${effectiveAutoGreet ? '深度采集并投递' : '深度建库采集'} · ${fullScanHint} · 详情上限 ${effectiveFullDetail}/轮 · 今日剩余 ${todayDetailRemaining}/${dailyDetailCap}`
+                : `${targetHint}点击开始增量快扫 · ${monitorScanHint}${preferLatestSort ? ' · 优先最新排序' : ''} · 低风控`
             const primaryBgClass =
               effectiveRunMode === 'full'
                 ? 'bg-emerald-700 dark:bg-emerald-600 text-white'
@@ -1468,7 +1547,7 @@ export default function BossPage() {
                     </div>
                     <p className="mt-1 text-xs text-muted-foreground leading-relaxed">
                       {activeTrackNames.length > 0 ? `本轮扫描：${activeTrackNames.join('、')} · ` : ''}
-                      每词仅抓前 {config.monitorMaxScan ?? 40} 岗{config.monitorPreferLatestSort === 1 ? '（优先尝试切「最新」排序）' : ''}，老岗零点击刷新，详情上限 {config.monitorDetailClickLimit ?? 15}/轮 · {config.monitorDailyDetailLimit ?? 150}/日；遇安全验证立即暂停保护账号。
+                      {monitorScanHint}{preferLatestSort ? '（优先尝试切「最新」排序）' : ''}，老岗零点击刷新，详情上限 {effectiveMonitorDetail}/轮{inRiskCooldown ? '（风控冷却减半）' : ''} · 今日剩余 {todayDetailRemaining}/{dailyDetailCap}；遇安全验证立即暂停保护账号。
                     </p>
                   </button>
 
@@ -1486,7 +1565,7 @@ export default function BossPage() {
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-sm font-semibold text-foreground flex items-center gap-1.5">
-                        <BiPlay className="text-emerald-600 dark:text-emerald-400" /> {effectiveAutoGreet ? '全量采集并投递' : '全量深度采集'}{activeTrackNames.length > 1 ? `（${activeTrackNames.length} 轨）` : ''}
+                        <BiPlay className="text-emerald-600 dark:text-emerald-400" /> {effectiveAutoGreet ? '深度采集并投递' : '深度建库采集'}{activeTrackNames.length > 1 ? `（${activeTrackNames.length} 轨）` : ''}
                       </span>
                       <span className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium shrink-0 ${
                         effectiveRunMode === 'full'
@@ -1498,7 +1577,7 @@ export default function BossPage() {
                     </div>
                     <p className="mt-1 text-xs text-muted-foreground leading-relaxed">
                       {activeTrackNames.length > 0 ? `本轮采集：${activeTrackNames.join('、')} · ` : ''}
-                      滚动抓取已选岗位全部可加载职位（不受 {config.monitorMaxScan ?? 40} 条上限限制）并全面更新老岗；遇验证最多等待 5 分钟。
+                      {fullScanHint}，{fullRefreshHint}，详情上限 {effectiveFullDetail}/轮{inRiskCooldown ? '（冷却减半）' : ''} · 今日剩余 {todayDetailRemaining}/{dailyDetailCap}；首次遇验证最多等 5 分钟，同轮第 2 次自动熔断护号。
                     </p>
                   </button>
 
@@ -1742,9 +1821,24 @@ export default function BossPage() {
                             <Input
                               id="monitorIntervalMinutes"
                               type="number"
-                              min={10}
+                              min={COLLECTION_LIMIT_BOUNDS.monitorIntervalMinutes.min}
+                              max={COLLECTION_LIMIT_BOUNDS.monitorIntervalMinutes.max}
                               value={config.monitorIntervalMinutes ?? 30}
-                              onChange={e => setConfig(prev => ({ ...prev, monitorIntervalMinutes: Math.max(10, Number(e.target.value) || 10) }))}
+                              onChange={e => {
+                                const v = Number(e.target.value)
+                                if (Number.isFinite(v)) setConfig(prev => ({ ...prev, monitorIntervalMinutes: Math.max(0, Math.trunc(v)) }))
+                              }}
+                              onBlur={() =>
+                                setConfig(prev => ({
+                                  ...prev,
+                                  monitorIntervalMinutes: clampInt(
+                                    prev.monitorIntervalMinutes,
+                                    30,
+                                    COLLECTION_LIMIT_BOUNDS.monitorIntervalMinutes.min,
+                                    COLLECTION_LIMIT_BOUNDS.monitorIntervalMinutes.max
+                                  ),
+                                }))
+                              }
                             />
                           </div>
                           <div className="space-y-1.5">
@@ -1766,7 +1860,7 @@ export default function BossPage() {
                 )}
               </Card>
 
-              {/* 卡片 2：采集策略与风控预算（常驻独立区，手动快扫与定时监控共用，不随定时开关跳位） */}
+              {/* 卡片 2：采集策略与风控预算（常驻独立区，快扫、深度建库与定时共用，不随定时开关跳位） */}
               <Card>
                 <CardHeader className="pb-3">
                   <CardTitle className="flex flex-wrap items-center gap-2 text-base">
@@ -1774,54 +1868,102 @@ export default function BossPage() {
                     <span>采集策略与风控预算</span>
                     <InfoTip
                       maxWidth={340}
-                      content="以下扫描深度、排序偏好与详情页点击预算由顶部手动「增量快扫」与「定时增量监控」共同遵守，无论定时开关是否开启均可随时调整。"
+                      content="以下扫描上限、排序偏好与详情页点击预算由顶部「增量快扫」、「深度建库采集」与「定时增量监控」共同遵守；超出安全硬顶将自动裁剪保护账号。"
                     />
                     <span className="inline-flex items-center rounded-full bg-slate-100 dark:bg-white/10 text-muted-foreground px-2.5 py-0.5 text-[11px] font-medium">
-                      快扫与定时共用
+                      快扫 · 深度 · 定时共用
                     </span>
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="space-y-3.5">
+                  <CollectionBudgetPresetsBar
+                    values={config}
+                    inRiskCooldown={Boolean(monitorStatus?.inRiskCooldown)}
+                    onApplyPreset={(preset) =>
+                      setConfig((prev) => ({
+                        ...prev,
+                        ...normalizeCollectionLimits({ ...prev, ...preset }, false),
+                      }))
+                    }
+                  />
+
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <div className="rounded-xl border border-[#d7e0ec]/80 dark:border-white/10 bg-[#f8fafc] dark:bg-white/[0.03] px-3.5 py-2.5 flex items-center justify-between gap-3">
                       <div className="inline-flex items-center gap-1.5 min-w-0">
                         <Label htmlFor="monitorMaxScan" className="text-xs font-medium whitespace-nowrap">
-                          单轮每词扫描上限
+                          增量快扫每词上限（岗）
                         </Label>
-                        <InfoTip content="按「抓取筛选」里的每个关键词逐词最多扫 N 岗；老岗走 0 点击刷新，调高至 80~150 可覆盖更深列表。" />
+                        <InfoTip content="增量快扫/定时监控按每个关键词逐词最多扫 N 岗（范围 5~150，老岗走 0 点击刷新，多轨轮转时自动平摊）。" />
                       </div>
                       <Input
                         id="monitorMaxScan"
                         type="number"
-                        min={5}
+                        min={COLLECTION_LIMIT_BOUNDS.monitorMaxScan.min}
+                        max={COLLECTION_LIMIT_BOUNDS.monitorMaxScan.max}
                         value={config.monitorMaxScan ?? 40}
-                        onChange={e => setConfig(prev => ({ ...prev, monitorMaxScan: Math.max(5, Number(e.target.value) || 5) }))}
+                        onChange={e => {
+                          const v = Number(e.target.value)
+                          if (Number.isFinite(v)) setConfig(prev => ({ ...prev, monitorMaxScan: Math.max(0, Math.trunc(v)) }))
+                        }}
+                        onBlur={() =>
+                          setConfig(prev => ({
+                            ...prev,
+                            ...normalizeCollectionLimits(prev, false),
+                          }))
+                        }
                         className="h-8 w-24 text-right tabular-nums"
                       />
                     </div>
 
                     <div className="rounded-xl border border-[#d7e0ec]/80 dark:border-white/10 bg-[#f8fafc] dark:bg-white/[0.03] px-3.5 py-2.5 flex items-center justify-between gap-3">
                       <div className="inline-flex items-center gap-1.5 min-w-0">
-                        <Label htmlFor="monitorPreferLatestSort" className="text-xs font-medium cursor-pointer">
-                          优先尝试切换「最新」排序（兼容回退）
+                        <Label htmlFor="fullMaxScan" className="text-xs font-medium whitespace-nowrap">
+                          深度建库每词上限（岗）
                         </Label>
-                        <InfoTip
-                          maxWidth={340}
-                          content="开启后，增量快扫与定时监控进入搜索列表页时优先尝试点击 Boss 网页「最新」排序控件；若当前账号或网页版本不提供该入口，将自动平滑回退默认推荐排序并在实时日志提示。"
-                        />
+                        <InfoTip content="深度建库采集按每个关键词逐词最多滚动加载 N 岗（范围 20~300，默认 120），截断 300+ 尾部低相关岗位，多轨时自动平摊。" />
                       </div>
-                      <Switch
-                        id="monitorPreferLatestSort"
-                        checked={config.monitorPreferLatestSort === 1}
-                        onCheckedChange={(checked) =>
-                          setConfig((prev) => ({
+                      <Input
+                        id="fullMaxScan"
+                        type="number"
+                        min={COLLECTION_LIMIT_BOUNDS.fullMaxScan.min}
+                        max={COLLECTION_LIMIT_BOUNDS.fullMaxScan.max}
+                        value={config.fullMaxScan ?? 120}
+                        onChange={e => {
+                          const v = Number(e.target.value)
+                          if (Number.isFinite(v)) setConfig(prev => ({ ...prev, fullMaxScan: Math.max(0, Math.trunc(v)) }))
+                        }}
+                        onBlur={() =>
+                          setConfig(prev => ({
                             ...prev,
-                            monitorPreferLatestSort: checked ? 1 : 0,
+                            ...normalizeCollectionLimits(prev, false),
                           }))
                         }
-                        aria-label="优先尝试切换最新排序"
+                        className="h-8 w-24 text-right tabular-nums"
                       />
                     </div>
+                  </div>
+
+                  <div className="rounded-xl border border-[#d7e0ec]/80 dark:border-white/10 bg-[#f8fafc] dark:bg-white/[0.03] px-3.5 py-2.5 flex items-center justify-between gap-3">
+                    <div className="inline-flex items-center gap-1.5 min-w-0">
+                      <Label htmlFor="monitorPreferLatestSort" className="text-xs font-medium cursor-pointer">
+                        优先尝试切换「最新」排序（兼容回退）
+                      </Label>
+                      <InfoTip
+                        maxWidth={340}
+                        content="开启后，增量快扫与定时监控进入搜索列表页时优先尝试点击 Boss 网页「最新」排序控件；若当前账号或网页版本不提供该入口，将自动平滑回退默认推荐排序并在实时日志提示。"
+                      />
+                    </div>
+                    <Switch
+                      id="monitorPreferLatestSort"
+                      checked={config.monitorPreferLatestSort === 1}
+                      onCheckedChange={(checked) =>
+                        setConfig((prev) => ({
+                          ...prev,
+                          monitorPreferLatestSort: checked ? 1 : 0,
+                        }))
+                      }
+                      aria-label="优先尝试切换最新排序"
+                    />
                   </div>
 
                   {/* 统一折叠区：低风控复扫预算与老岗抽检策略 */}
@@ -1830,31 +1972,65 @@ export default function BossPage() {
                     onOpenChange={setShowMonitorAdvanced}
                     variant="nested"
                     icon={<BiSlider className="text-sm" />}
-                    title="低风控复扫预算与老岗抽检策略"
-                    summary={`单轮 ${config.monitorDetailClickLimit ?? 15} · 每日 ${monitorStatus?.todayDetailFetchCount ?? 0}/${config.monitorDailyDetailLimit ?? 150} · 冷却 ${config.monitorDetailCooldownHours ?? 24}h · 抽检 ${selectedRescanGrades.length > 0 ? selectedRescanGrades.join('/') : '关'}`}
+                    title="低风控详情预算与老岗抽检策略"
+                    summary={`快扫 ${config.monitorDetailClickLimit ?? 15}/轮 · 深度 ${config.fullDetailClickLimit ?? 60}/轮 · 每日 ${monitorStatus?.todayDetailFetchCount ?? 0}/${config.monitorDailyDetailLimit ?? 150} · 冷却 ${config.monitorDetailCooldownHours ?? 24}h · 抽检 ${selectedRescanGrades.length > 0 ? selectedRescanGrades.join('/') : '关'}`}
                     expandLabel="展开预算"
                     collapseLabel="收起"
                   >
-                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
                       <div className="space-y-1.5">
                         <div className="flex h-5 items-center gap-1.5">
                           <Label htmlFor="monitorDetailClickLimit" className="text-xs font-medium">
-                            单轮详情点击上限
+                            快扫单轮详情上限
                           </Label>
                           <InfoTip
                             maxWidth={320}
-                            content="整轮扫描所有关键词共享的详情页点开次数上限（老岗 0 点击刷新不耗额度；超额纯新岗自动记断点顺延到下一轮）。触发滑块风控后 24 小时内自动减半降速，日常建议 15~40。"
+                            content="增量快扫/定时监控整轮共享的详情页点开次数上限（2~50，不高于每日上限；老岗 0 点击不耗额度，超额纯新岗自动记断点顺延）。触发风控后 24 小时内自动减半。"
                           />
                         </div>
                         <Input
                           id="monitorDetailClickLimit"
                           type="number"
-                          min={1}
+                          min={COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.minBoss}
+                          max={COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.max}
                           value={config.monitorDetailClickLimit ?? 15}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const v = Number(e.target.value)
+                            if (Number.isFinite(v)) setConfig((prev) => ({ ...prev, monitorDetailClickLimit: Math.max(0, Math.trunc(v)) }))
+                          }}
+                          onBlur={() =>
                             setConfig((prev) => ({
                               ...prev,
-                              monitorDetailClickLimit: Math.max(1, Number(e.target.value) || 1),
+                              ...normalizeCollectionLimits(prev, false),
+                            }))
+                          }
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="flex h-5 items-center gap-1.5">
+                          <Label htmlFor="fullDetailClickLimit" className="text-xs font-medium">
+                            深度单轮详情上限
+                          </Label>
+                          <InfoTip
+                            maxWidth={320}
+                            content="深度建库采集整轮共享的详情页点开次数上限（2~150，不高于每日上限；超额自动记断点顺延，默认跳过已有完整 JD 老岗）。触发风控后 24 小时内自动减半。"
+                          />
+                        </div>
+                        <Input
+                          id="fullDetailClickLimit"
+                          type="number"
+                          min={COLLECTION_LIMIT_BOUNDS.fullDetailClickLimit.minBoss}
+                          max={COLLECTION_LIMIT_BOUNDS.fullDetailClickLimit.max}
+                          value={config.fullDetailClickLimit ?? 60}
+                          onChange={(e) => {
+                            const v = Number(e.target.value)
+                            if (Number.isFinite(v)) setConfig((prev) => ({ ...prev, fullDetailClickLimit: Math.max(0, Math.trunc(v)) }))
+                          }}
+                          onBlur={() =>
+                            setConfig((prev) => ({
+                              ...prev,
+                              ...normalizeCollectionLimits(prev, false),
                             }))
                           }
                         />
@@ -1864,26 +2040,31 @@ export default function BossPage() {
                         <div className="flex h-5 items-center justify-between gap-2">
                           <div className="inline-flex items-center gap-1.5">
                             <Label htmlFor="monitorDailyDetailLimit" className="text-xs font-medium">
-                              每日详情点击上限
+                              每日详情总上限
                             </Label>
                             <InfoTip
                               maxWidth={320}
-                              content="当日所有监控/快扫轮次共享的详情点击总预算（持久化记入本地数据库，重启不重置）。建议 150~300，过高易增加 Boss 滑块验证频率。"
+                              content="当日快扫、定时监控与深度建库共享的详情点击总保险丝（2~300，持久化落库重启不重置）。建议 100~240，过高易增加 Boss 滑块验证频率。"
                             />
                           </div>
                           <span className="text-[11px] text-muted-foreground tabular-nums">
-                            今日已用 <strong className="text-foreground">{monitorStatus?.todayDetailFetchCount ?? 0}</strong>
+                            已用 <strong className="text-foreground">{monitorStatus?.todayDetailFetchCount ?? 0}</strong>
                           </span>
                         </div>
                         <Input
                           id="monitorDailyDetailLimit"
                           type="number"
-                          min={1}
+                          min={COLLECTION_LIMIT_BOUNDS.monitorDailyDetailLimit.minBoss}
+                          max={COLLECTION_LIMIT_BOUNDS.monitorDailyDetailLimit.max}
                           value={config.monitorDailyDetailLimit ?? 150}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const v = Number(e.target.value)
+                            if (Number.isFinite(v)) setConfig((prev) => ({ ...prev, monitorDailyDetailLimit: Math.max(0, Math.trunc(v)) }))
+                          }}
+                          onBlur={() =>
                             setConfig((prev) => ({
                               ...prev,
-                              monitorDailyDetailLimit: Math.max(1, Number(e.target.value) || 1),
+                              ...normalizeCollectionLimits(prev, false),
                             }))
                           }
                         />
@@ -1902,16 +2083,49 @@ export default function BossPage() {
                         <Input
                           id="monitorDetailCooldownHours"
                           type="number"
-                          min={1}
+                          min={COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.min}
+                          max={COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.max}
                           value={config.monitorDetailCooldownHours ?? 24}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const v = Number(e.target.value)
+                            if (Number.isFinite(v)) setConfig((prev) => ({ ...prev, monitorDetailCooldownHours: Math.max(0, Math.trunc(v)) }))
+                          }}
+                          onBlur={() =>
                             setConfig((prev) => ({
                               ...prev,
-                              monitorDetailCooldownHours: Math.max(1, Number(e.target.value) || 1),
+                              monitorDetailCooldownHours: clampInt(
+                                prev.monitorDetailCooldownHours,
+                                24,
+                                COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.min,
+                                COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.max
+                              ),
                             }))
                           }
                         />
                       </div>
+                    </div>
+
+                    <div className="rounded-xl border border-[#d7e0ec]/80 dark:border-white/10 bg-[#f8fafc] dark:bg-white/[0.03] px-3.5 py-2.5 flex items-center justify-between gap-3">
+                      <div className="inline-flex items-center gap-1.5 min-w-0">
+                        <Label htmlFor="fullRefreshExisting" className="text-xs font-medium cursor-pointer">
+                          深度建库时强制重刷已有完整详情的老岗（默认关闭）
+                        </Label>
+                        <InfoTip
+                          maxWidth={340}
+                          content="默认关闭：深度建库采集跳过已存有完整 JD 且条件未变的老岗（仅零点击刷新在招状态），将宝贵详情额度留给纯新岗与缺失 JD 岗。仅在你需要强制全量重刷历史 JD 时临时开启。"
+                        />
+                      </div>
+                      <Switch
+                        id="fullRefreshExisting"
+                        checked={config.fullRefreshExisting === 1}
+                        onCheckedChange={(checked) =>
+                          setConfig((prev) => ({
+                            ...prev,
+                            fullRefreshExisting: checked ? 1 : 0,
+                          }))
+                        }
+                        aria-label="深度建库时强制重刷已有完整详情的老岗"
+                      />
                     </div>
 
                     <div className="space-y-2 pt-1 border-t border-slate-200/70 dark:border-white/10">
@@ -1976,9 +2190,14 @@ export default function BossPage() {
                       </div>
                     </div>
 
-                    {highDetailBudgetRisk && (
-                      <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-800 dark:text-amber-300 leading-relaxed">
-                        ⚠️ 当前详情点击预算偏高（建议单轮 ≤ 40、每日 ≤ 300）：短时间高频点开岗位详情容易触发 Boss 滑块安全验证；若触发风控，系统会自动暂停并在 24 小时内将单轮预算减半保护。
+                    {collectionLimitWarnings.length > 0 && (
+                      <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-800 dark:text-amber-300 leading-relaxed space-y-0.5">
+                        {collectionLimitWarnings.map((w) => (
+                          <div key={w}>· {w}</div>
+                        ))}
+                        <div className="opacity-85 pt-0.5">
+                          提示：若触发 Boss 滑块验证，系统会自动保护并在 24 小时内将单轮详情预算减半。
+                        </div>
                       </div>
                     )}
                   </CollapsibleSection>
@@ -2033,9 +2252,24 @@ export default function BossPage() {
                       <Input
                         id="dailyGreetLimit"
                         type="number"
-                        min={1}
+                        min={COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.min}
+                        max={COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max}
                         value={config.dailyGreetLimit ?? 30}
-                        onChange={e => setConfig(prev => ({ ...prev, dailyGreetLimit: Math.max(1, Number(e.target.value) || 1) }))}
+                        onChange={e => {
+                          const v = Number(e.target.value)
+                          if (Number.isFinite(v)) setConfig(prev => ({ ...prev, dailyGreetLimit: Math.max(0, Math.trunc(v)) }))
+                        }}
+                        onBlur={() =>
+                          setConfig(prev => ({
+                            ...prev,
+                            dailyGreetLimit: clampInt(
+                              prev.dailyGreetLimit,
+                              30,
+                              COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.min,
+                              COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max
+                            ),
+                          }))
+                        }
                       />
                     </div>
 

@@ -102,14 +102,20 @@ public class Job51Service {
         // Phase 5：默认安全纯采集模式（auto_deliver == 1 才允许自动投递）
         config.setAutoDeliver(Integer.valueOf(1).equals(entity.getAutoDeliver()));
         config.setMonitorEnabled(Integer.valueOf(1).equals(entity.getMonitorEnabled()));
-        config.setMonitorIntervalMinutes(positiveOr(entity.getMonitorIntervalMinutes(), Job51Config.DEFAULT_MONITOR_INTERVAL_MINUTES, 10));
+        config.setMonitorIntervalMinutes(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorIntervalMinutes(entity.getMonitorIntervalMinutes()));
         config.setMonitorActiveHours(nonBlankOr(entity.getMonitorActiveHours(), Job51Config.DEFAULT_MONITOR_ACTIVE_HOURS));
-        config.setMonitorMaxScan(positiveOr(entity.getMonitorMaxScan(), Job51Config.DEFAULT_MONITOR_MAX_SCAN, 5));
-        config.setMonitorDetailClickLimit(nonNegativeOr(entity.getMonitorDetailClickLimit(), Job51Config.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT));
-        config.setMonitorDailyDetailLimit(nonNegativeOr(entity.getMonitorDailyDetailLimit(), Job51Config.DEFAULT_MONITOR_DAILY_DETAIL_LIMIT));
-        config.setMonitorDetailCooldownHours(positiveOr(entity.getMonitorDetailCooldownHours(), Job51Config.DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS, 1));
+        config.setMonitorMaxScan(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorMaxScan(entity.getMonitorMaxScan()));
+        config.setFullMaxScan(com.zeqi.worker.utils.CollectionLimitPolicy.clampFullMaxScan(entity.getFullMaxScan()));
+        int safeDailyDetail = com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDetailLimit(entity.getMonitorDailyDetailLimit(), true);
+        config.setMonitorDailyDetailLimit(safeDailyDetail);
+        config.setMonitorDetailClickLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorDetailClickLimit(
+                entity.getMonitorDetailClickLimit(), true, safeDailyDetail));
+        config.setFullDetailClickLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampFullDetailClickLimit(
+                entity.getFullDetailClickLimit(), true, safeDailyDetail));
+        config.setFullRefreshExisting(Integer.valueOf(1).equals(entity.getFullRefreshExisting()));
+        config.setMonitorDetailCooldownHours(com.zeqi.worker.utils.CollectionLimitPolicy.clampDetailCooldownHours(entity.getMonitorDetailCooldownHours()));
         config.setMonitorRescanGrades(parseRescanGrades(entity.getMonitorRescanGrades()));
-        config.setDailyDeliverLimit(positiveOr(entity.getDailyDeliverLimit(), Job51Config.DEFAULT_DAILY_DELIVER_LIMIT, 1));
+        config.setDailyDeliverLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(entity.getDailyDeliverLimit()));
         return config;
     }
 
@@ -314,7 +320,7 @@ public class Job51Service {
         return saveOrUpdateFirstSelective(config);
     }
 
-    /** 保存或选择性更新第一条配置（涵盖全部 P5 监控与安全开关字段） */
+    /** 保存或选择性更新第一条配置（涵盖全部 P5 监控与安全开关字段，统一强制硬上限裁剪） */
     public Job51ConfigEntity saveOrUpdateFirstSelective(Job51ConfigEntity incoming) {
         Job51ConfigEntity first = getFirstConfig();
         LocalDateTime now = LocalDateTime.now();
@@ -325,14 +331,18 @@ public class Job51Service {
             toInsert.setSalary(incoming.getSalary());
             toInsert.setAutoDeliver(incoming.getAutoDeliver() != null ? incoming.getAutoDeliver() : 0);
             toInsert.setMonitorEnabled(incoming.getMonitorEnabled() != null ? incoming.getMonitorEnabled() : 0);
-            toInsert.setMonitorIntervalMinutes(incoming.getMonitorIntervalMinutes() != null ? incoming.getMonitorIntervalMinutes() : Job51Config.DEFAULT_MONITOR_INTERVAL_MINUTES);
+            toInsert.setMonitorIntervalMinutes(incoming.getMonitorIntervalMinutes());
             toInsert.setMonitorActiveHours(nonBlank(incoming.getMonitorActiveHours()) ? incoming.getMonitorActiveHours() : Job51Config.DEFAULT_MONITOR_ACTIVE_HOURS);
-            toInsert.setMonitorMaxScan(incoming.getMonitorMaxScan() != null ? incoming.getMonitorMaxScan() : Job51Config.DEFAULT_MONITOR_MAX_SCAN);
-            toInsert.setMonitorDetailClickLimit(incoming.getMonitorDetailClickLimit() != null ? incoming.getMonitorDetailClickLimit() : Job51Config.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT);
-            toInsert.setMonitorDailyDetailLimit(incoming.getMonitorDailyDetailLimit() != null ? incoming.getMonitorDailyDetailLimit() : Job51Config.DEFAULT_MONITOR_DAILY_DETAIL_LIMIT);
-            toInsert.setMonitorDetailCooldownHours(incoming.getMonitorDetailCooldownHours() != null ? incoming.getMonitorDetailCooldownHours() : Job51Config.DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS);
+            toInsert.setMonitorMaxScan(incoming.getMonitorMaxScan());
+            toInsert.setFullMaxScan(incoming.getFullMaxScan());
+            toInsert.setMonitorDetailClickLimit(incoming.getMonitorDetailClickLimit());
+            toInsert.setFullDetailClickLimit(incoming.getFullDetailClickLimit());
+            toInsert.setFullRefreshExisting(incoming.getFullRefreshExisting());
+            toInsert.setMonitorDailyDetailLimit(incoming.getMonitorDailyDetailLimit());
+            toInsert.setMonitorDetailCooldownHours(incoming.getMonitorDetailCooldownHours());
             toInsert.setMonitorRescanGrades(nonBlank(incoming.getMonitorRescanGrades()) ? incoming.getMonitorRescanGrades() : "S,A");
-            toInsert.setDailyDeliverLimit(incoming.getDailyDeliverLimit() != null ? incoming.getDailyDeliverLimit() : Job51Config.DEFAULT_DAILY_DELIVER_LIMIT);
+            toInsert.setDailyDeliverLimit(incoming.getDailyDeliverLimit());
+            sanitizeJob51CollectionLimits(toInsert);
             toInsert.setCreatedAt(now);
             toInsert.setUpdatedAt(now);
             job51ConfigMapper.insert(toInsert);
@@ -346,14 +356,34 @@ public class Job51Service {
         if (incoming.getMonitorIntervalMinutes() != null) first.setMonitorIntervalMinutes(incoming.getMonitorIntervalMinutes());
         if (incoming.getMonitorActiveHours() != null) first.setMonitorActiveHours(incoming.getMonitorActiveHours());
         if (incoming.getMonitorMaxScan() != null) first.setMonitorMaxScan(incoming.getMonitorMaxScan());
+        if (incoming.getFullMaxScan() != null) first.setFullMaxScan(incoming.getFullMaxScan());
         if (incoming.getMonitorDetailClickLimit() != null) first.setMonitorDetailClickLimit(incoming.getMonitorDetailClickLimit());
+        if (incoming.getFullDetailClickLimit() != null) first.setFullDetailClickLimit(incoming.getFullDetailClickLimit());
+        if (incoming.getFullRefreshExisting() != null) first.setFullRefreshExisting(incoming.getFullRefreshExisting());
         if (incoming.getMonitorDailyDetailLimit() != null) first.setMonitorDailyDetailLimit(incoming.getMonitorDailyDetailLimit());
         if (incoming.getMonitorDetailCooldownHours() != null) first.setMonitorDetailCooldownHours(incoming.getMonitorDetailCooldownHours());
         if (incoming.getMonitorRescanGrades() != null) first.setMonitorRescanGrades(incoming.getMonitorRescanGrades());
         if (incoming.getDailyDeliverLimit() != null) first.setDailyDeliverLimit(incoming.getDailyDeliverLimit());
+        sanitizeJob51CollectionLimits(first);
         first.setUpdatedAt(now);
         job51ConfigMapper.updateById(first);
         return job51ConfigMapper.selectById(first.getId());
+    }
+
+    public static void sanitizeJob51CollectionLimits(Job51ConfigEntity target) {
+        if (target == null) return;
+        int safeDaily = com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDetailLimit(target.getMonitorDailyDetailLimit(), true);
+        target.setMonitorIntervalMinutes(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorIntervalMinutes(target.getMonitorIntervalMinutes()));
+        target.setMonitorMaxScan(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorMaxScan(target.getMonitorMaxScan()));
+        target.setFullMaxScan(com.zeqi.worker.utils.CollectionLimitPolicy.clampFullMaxScan(target.getFullMaxScan()));
+        target.setMonitorDailyDetailLimit(safeDaily);
+        target.setMonitorDetailClickLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorDetailClickLimit(
+                target.getMonitorDetailClickLimit(), true, safeDaily));
+        target.setFullDetailClickLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampFullDetailClickLimit(
+                target.getFullDetailClickLimit(), true, safeDaily));
+        target.setFullRefreshExisting(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(target.getFullRefreshExisting()));
+        target.setMonitorDetailCooldownHours(com.zeqi.worker.utils.CollectionLimitPolicy.clampDetailCooldownHours(target.getMonitorDetailCooldownHours()));
+        target.setDailyDeliverLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(target.getDailyDeliverLimit()));
     }
 
     // ==================== 51job 岗位数据表、观测 Upsert 与持久化预算 ====================

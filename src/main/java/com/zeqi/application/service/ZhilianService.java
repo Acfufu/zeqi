@@ -11,10 +11,12 @@ import com.zeqi.application.mapper.ZhilianOptionMapper;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.service.JobChangeLogService;
 import com.zeqi.application.util.JobLabels;
+import com.zeqi.worker.utils.CollectionLimitPolicy;
 import com.zeqi.worker.zhilian.ZhilianConfig;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.BeanUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -100,14 +102,20 @@ public class ZhilianService {
         // Phase 5：默认纯采集模式（auto_deliver == 1 才允许自动投递）
         config.setAutoDeliver(Integer.valueOf(1).equals(entity.getAutoDeliver()));
         config.setMonitorEnabled(Integer.valueOf(1).equals(entity.getMonitorEnabled()));
-        config.setMonitorIntervalMinutes(positiveOr(entity.getMonitorIntervalMinutes(), ZhilianConfig.DEFAULT_MONITOR_INTERVAL_MINUTES, 10));
+        config.setMonitorIntervalMinutes(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorIntervalMinutes(entity.getMonitorIntervalMinutes()));
         config.setMonitorActiveHours(nonBlankOr(entity.getMonitorActiveHours(), ZhilianConfig.DEFAULT_MONITOR_ACTIVE_HOURS));
-        config.setMonitorMaxScan(positiveOr(entity.getMonitorMaxScan(), ZhilianConfig.DEFAULT_MONITOR_MAX_SCAN, 5));
-        config.setMonitorDetailClickLimit(nonNegativeOr(entity.getMonitorDetailClickLimit(), ZhilianConfig.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT));
-        config.setMonitorDailyDetailLimit(nonNegativeOr(entity.getMonitorDailyDetailLimit(), ZhilianConfig.DEFAULT_MONITOR_DAILY_DETAIL_LIMIT));
-        config.setMonitorDetailCooldownHours(positiveOr(entity.getMonitorDetailCooldownHours(), ZhilianConfig.DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS, 1));
+        config.setMonitorMaxScan(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorMaxScan(entity.getMonitorMaxScan()));
+        config.setFullMaxScan(com.zeqi.worker.utils.CollectionLimitPolicy.clampFullMaxScan(entity.getFullMaxScan()));
+        int safeDailyDetail = com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDetailLimit(entity.getMonitorDailyDetailLimit(), true);
+        config.setMonitorDailyDetailLimit(safeDailyDetail);
+        config.setMonitorDetailClickLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorDetailClickLimit(
+                entity.getMonitorDetailClickLimit(), true, safeDailyDetail));
+        config.setFullDetailClickLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampFullDetailClickLimit(
+                entity.getFullDetailClickLimit(), true, safeDailyDetail));
+        config.setFullRefreshExisting(Integer.valueOf(1).equals(entity.getFullRefreshExisting()));
+        config.setMonitorDetailCooldownHours(com.zeqi.worker.utils.CollectionLimitPolicy.clampDetailCooldownHours(entity.getMonitorDetailCooldownHours()));
         config.setMonitorRescanGrades(parseRescanGrades(entity.getMonitorRescanGrades()));
-        config.setDailyDeliverLimit(positiveOr(entity.getDailyDeliverLimit(), ZhilianConfig.DEFAULT_DAILY_DELIVER_LIMIT, 1));
+        config.setDailyDeliverLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(entity.getDailyDeliverLimit()));
         return config;
     }
 
@@ -171,6 +179,8 @@ public class ZhilianService {
     public ZhilianConfigEntity updateConfig(ZhilianConfigEntity config) {
         if (config == null) return null;
         if (config.getId() != null) {
+            ZhilianConfigEntity existing = zhilianConfigMapper.selectById(config.getId());
+            sanitizeCollectionPatch(config, existing);
             config.setUpdatedAt(LocalDateTime.now());
             zhilianConfigMapper.updateById(config);
             return zhilianConfigMapper.selectById(config.getId());
@@ -179,7 +189,7 @@ public class ZhilianService {
     }
 
     /**
-     * 保存或选择性更新第一条记录（仅覆盖非空字段，新建时默认安全纯采集配置）
+     * 保存或选择性更新第一条记录（仅覆盖非空字段，新建时默认安全纯采集配置，统一强制硬上限裁剪）
      */
     public ZhilianConfigEntity saveOrUpdateFirstSelective(ZhilianConfigEntity incoming) {
         ZhilianConfigEntity first = getFirstConfig();
@@ -191,39 +201,104 @@ public class ZhilianService {
             toInsert.setSalary(incoming.getSalary());
             toInsert.setAutoDeliver(incoming.getAutoDeliver() != null ? incoming.getAutoDeliver() : 0);
             toInsert.setMonitorEnabled(incoming.getMonitorEnabled() != null ? incoming.getMonitorEnabled() : 0);
-            toInsert.setMonitorIntervalMinutes(incoming.getMonitorIntervalMinutes() != null ? incoming.getMonitorIntervalMinutes() : ZhilianConfig.DEFAULT_MONITOR_INTERVAL_MINUTES);
+            toInsert.setMonitorIntervalMinutes(incoming.getMonitorIntervalMinutes());
             toInsert.setMonitorActiveHours(nonBlankOr(incoming.getMonitorActiveHours(), ZhilianConfig.DEFAULT_MONITOR_ACTIVE_HOURS));
-            toInsert.setMonitorMaxScan(incoming.getMonitorMaxScan() != null ? incoming.getMonitorMaxScan() : ZhilianConfig.DEFAULT_MONITOR_MAX_SCAN);
-            toInsert.setMonitorDetailClickLimit(incoming.getMonitorDetailClickLimit() != null ? incoming.getMonitorDetailClickLimit() : ZhilianConfig.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT);
-            toInsert.setMonitorDailyDetailLimit(incoming.getMonitorDailyDetailLimit() != null ? incoming.getMonitorDailyDetailLimit() : ZhilianConfig.DEFAULT_MONITOR_DAILY_DETAIL_LIMIT);
-            toInsert.setMonitorDetailCooldownHours(incoming.getMonitorDetailCooldownHours() != null ? incoming.getMonitorDetailCooldownHours() : ZhilianConfig.DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS);
+            toInsert.setMonitorMaxScan(incoming.getMonitorMaxScan());
+            toInsert.setFullMaxScan(incoming.getFullMaxScan());
+            toInsert.setMonitorDetailClickLimit(incoming.getMonitorDetailClickLimit());
+            toInsert.setFullDetailClickLimit(incoming.getFullDetailClickLimit());
+            toInsert.setFullRefreshExisting(incoming.getFullRefreshExisting());
+            toInsert.setMonitorDailyDetailLimit(incoming.getMonitorDailyDetailLimit());
+            toInsert.setMonitorDetailCooldownHours(incoming.getMonitorDetailCooldownHours());
             toInsert.setMonitorRescanGrades(nonBlankOr(incoming.getMonitorRescanGrades(), "S,A"));
-            toInsert.setDailyDeliverLimit(incoming.getDailyDeliverLimit() != null ? incoming.getDailyDeliverLimit() : ZhilianConfig.DEFAULT_DAILY_DELIVER_LIMIT);
+            toInsert.setDailyDeliverLimit(incoming.getDailyDeliverLimit());
+            sanitizeZhilianCollectionLimits(toInsert, null);
             toInsert.setCreatedAt(now);
             toInsert.setUpdatedAt(now);
             zhilianConfigMapper.insert(toInsert);
             return getFirstConfig();
         } else {
             ZhilianConfigEntity toUpdate = new ZhilianConfigEntity();
+            BeanUtils.copyProperties(incoming, toUpdate, "id", "createdAt", "updatedAt");
             toUpdate.setId(first.getId());
-            if (incoming.getKeywords() != null) toUpdate.setKeywords(incoming.getKeywords());
-            if (incoming.getCityCode() != null) toUpdate.setCityCode(incoming.getCityCode());
-            if (incoming.getSalary() != null) toUpdate.setSalary(incoming.getSalary());
-            if (incoming.getAutoDeliver() != null) toUpdate.setAutoDeliver(incoming.getAutoDeliver());
-            if (incoming.getMonitorEnabled() != null) toUpdate.setMonitorEnabled(incoming.getMonitorEnabled());
-            if (incoming.getMonitorIntervalMinutes() != null) toUpdate.setMonitorIntervalMinutes(incoming.getMonitorIntervalMinutes());
-            if (incoming.getMonitorActiveHours() != null) toUpdate.setMonitorActiveHours(incoming.getMonitorActiveHours());
-            if (incoming.getMonitorMaxScan() != null) toUpdate.setMonitorMaxScan(incoming.getMonitorMaxScan());
-            if (incoming.getMonitorDetailClickLimit() != null) toUpdate.setMonitorDetailClickLimit(incoming.getMonitorDetailClickLimit());
-            if (incoming.getMonitorDailyDetailLimit() != null) toUpdate.setMonitorDailyDetailLimit(incoming.getMonitorDailyDetailLimit());
-            if (incoming.getMonitorDetailCooldownHours() != null) toUpdate.setMonitorDetailCooldownHours(incoming.getMonitorDetailCooldownHours());
-            if (incoming.getMonitorRescanGrades() != null) toUpdate.setMonitorRescanGrades(incoming.getMonitorRescanGrades());
-            if (incoming.getDailyDeliverLimit() != null) toUpdate.setDailyDeliverLimit(incoming.getDailyDeliverLimit());
-            toUpdate.setCreatedAt(first.getCreatedAt());
+            sanitizeCollectionPatch(toUpdate, first);
             toUpdate.setUpdatedAt(now);
             zhilianConfigMapper.updateById(toUpdate);
             return zhilianConfigMapper.selectById(first.getId());
         }
+    }
+
+    private static void sanitizeCollectionPatch(ZhilianConfigEntity patch, ZhilianConfigEntity existing) {
+        if (patch.getMonitorIntervalMinutes() != null) {
+            patch.setMonitorIntervalMinutes(CollectionLimitPolicy.clampMonitorIntervalMinutes(patch.getMonitorIntervalMinutes()));
+        }
+        if (patch.getMonitorMaxScan() != null) {
+            patch.setMonitorMaxScan(CollectionLimitPolicy.clampMonitorMaxScan(patch.getMonitorMaxScan()));
+        }
+        if (patch.getFullMaxScan() != null) {
+            patch.setFullMaxScan(CollectionLimitPolicy.clampFullMaxScan(patch.getFullMaxScan()));
+        }
+        if (patch.getMonitorDetailCooldownHours() != null) {
+            patch.setMonitorDetailCooldownHours(CollectionLimitPolicy.clampDetailCooldownHours(patch.getMonitorDetailCooldownHours()));
+        }
+        if (patch.getDailyDeliverLimit() != null) {
+            patch.setDailyDeliverLimit(CollectionLimitPolicy.clampDailyDeliverLimit(patch.getDailyDeliverLimit()));
+        }
+        if (patch.getFullRefreshExisting() != null) {
+            patch.setFullRefreshExisting(CollectionLimitPolicy.normalizeBooleanFlag(patch.getFullRefreshExisting()));
+        }
+
+        boolean updatesDaily = patch.getMonitorDailyDetailLimit() != null;
+        int safeDaily = CollectionLimitPolicy.clampDailyDetailLimit(updatesDaily ? patch.getMonitorDailyDetailLimit()
+                : existing != null ? existing.getMonitorDailyDetailLimit() : null, true);
+        if (updatesDaily) {
+            patch.setMonitorDailyDetailLimit(safeDaily);
+        }
+        if (updatesDaily || patch.getMonitorDetailClickLimit() != null) {
+            Integer limit = patch.getMonitorDetailClickLimit();
+            if (limit == null && existing != null) limit = existing.getMonitorDetailClickLimit();
+            patch.setMonitorDetailClickLimit(CollectionLimitPolicy.clampMonitorDetailClickLimit(limit, true, safeDaily));
+        }
+        if (updatesDaily || patch.getFullDetailClickLimit() != null) {
+            Integer limit = patch.getFullDetailClickLimit();
+            if (limit == null && existing != null) limit = existing.getFullDetailClickLimit();
+            patch.setFullDetailClickLimit(CollectionLimitPolicy.clampFullDetailClickLimit(limit, true, safeDaily));
+        }
+    }
+
+    public static void sanitizeZhilianCollectionLimits(ZhilianConfigEntity target, ZhilianConfigEntity fallback) {
+        if (target == null) return;
+        Integer rawInterval = target.getMonitorIntervalMinutes() != null
+                ? target.getMonitorIntervalMinutes() : (fallback != null ? fallback.getMonitorIntervalMinutes() : null);
+        Integer rawMaxScan = target.getMonitorMaxScan() != null
+                ? target.getMonitorMaxScan() : (fallback != null ? fallback.getMonitorMaxScan() : null);
+        Integer rawFullMaxScan = target.getFullMaxScan() != null
+                ? target.getFullMaxScan() : (fallback != null ? fallback.getFullMaxScan() : null);
+        Integer rawDaily = target.getMonitorDailyDetailLimit() != null
+                ? target.getMonitorDailyDetailLimit() : (fallback != null ? fallback.getMonitorDailyDetailLimit() : null);
+        Integer rawMonitorDetail = target.getMonitorDetailClickLimit() != null
+                ? target.getMonitorDetailClickLimit() : (fallback != null ? fallback.getMonitorDetailClickLimit() : null);
+        Integer rawFullDetail = target.getFullDetailClickLimit() != null
+                ? target.getFullDetailClickLimit() : (fallback != null ? fallback.getFullDetailClickLimit() : null);
+        Integer rawFullRefresh = target.getFullRefreshExisting() != null
+                ? target.getFullRefreshExisting() : (fallback != null ? fallback.getFullRefreshExisting() : null);
+        Integer rawCooldown = target.getMonitorDetailCooldownHours() != null
+                ? target.getMonitorDetailCooldownHours() : (fallback != null ? fallback.getMonitorDetailCooldownHours() : null);
+        Integer rawDailyDeliver = target.getDailyDeliverLimit() != null
+                ? target.getDailyDeliverLimit() : (fallback != null ? fallback.getDailyDeliverLimit() : null);
+
+        int safeDaily = com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDetailLimit(rawDaily, true);
+        target.setMonitorIntervalMinutes(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorIntervalMinutes(rawInterval));
+        target.setMonitorMaxScan(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorMaxScan(rawMaxScan));
+        target.setFullMaxScan(com.zeqi.worker.utils.CollectionLimitPolicy.clampFullMaxScan(rawFullMaxScan));
+        target.setMonitorDailyDetailLimit(safeDaily);
+        target.setMonitorDetailClickLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorDetailClickLimit(
+                rawMonitorDetail, true, safeDaily));
+        target.setFullDetailClickLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampFullDetailClickLimit(
+                rawFullDetail, true, safeDaily));
+        target.setFullRefreshExisting(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(rawFullRefresh));
+        target.setMonitorDetailCooldownHours(com.zeqi.worker.utils.CollectionLimitPolicy.clampDetailCooldownHours(rawCooldown));
+        target.setDailyDeliverLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(rawDailyDeliver));
     }
 
     // ========== Option 辅助 ==========

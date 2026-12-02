@@ -83,6 +83,7 @@ public class BossConfigController {
         if (config == null) {
             config = new BossConfigEntity();
         }
+        com.zeqi.application.service.BossService.sanitizeBossCollectionLimits(config, null);
 
         // 获取所有选项并按类型分组
         if (config.getRepeatChatMessages() == null) {
@@ -213,16 +214,8 @@ public class BossConfigController {
             config.setJobType(name);
         }
 
-        // 监控低风控复扫预算与排序开关标准化（避免 updateById 路径写入非法值）
-        if (config.getMonitorDetailClickLimit() != null) {
-            config.setMonitorDetailClickLimit(Math.max(1, config.getMonitorDetailClickLimit()));
-        }
-        if (config.getMonitorDailyDetailLimit() != null) {
-            config.setMonitorDailyDetailLimit(Math.max(1, config.getMonitorDailyDetailLimit()));
-        }
-        if (config.getMonitorDetailCooldownHours() != null) {
-            config.setMonitorDetailCooldownHours(Math.max(1, config.getMonitorDetailCooldownHours()));
-        }
+        // 监控与深度采集硬上限标准化（避免 updateById 路径写入越界值）
+        com.zeqi.application.service.BossService.sanitizeBossCollectionLimits(config, bossService.getFirstConfig());
         if (config.getMonitorRescanGrades() != null) {
             config.setMonitorRescanGrades(com.zeqi.worker.boss.BossConfig.normalizeRescanGradesForStorage(config.getMonitorRescanGrades()));
         }

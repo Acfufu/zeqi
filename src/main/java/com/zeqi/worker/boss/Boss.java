@@ -37,6 +37,7 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import static com.zeqi.worker.boss.Locators.*;
@@ -213,6 +214,9 @@ public class Boss {
     private int listRefreshedCount = 0;
     private int detailClickedCount = 0;
     private int changeDetectedCount = 0;
+    private AtomicInteger securityVerifyHitsInRun = new AtomicInteger();
+    private String activeCursorScope = null;
+    private int activeCardCursorIndex = 0;
     private boolean hitSecurityVerify = false;
     private boolean hitDailyLimit = false;
     private final List<NewJobDigest> qualifiedNewJobs = new ArrayList<>();
@@ -270,11 +274,18 @@ public class Boss {
      * 执行一轮扫描（按 executionMode 与 autoGreet 开关决定是否自动打招呼），返回结构化汇总。
      */
     public RunSummary executeWithSummary() {
+        return executeWithSummary(new AtomicInteger());
+    }
+
+    public RunSummary executeWithSummary(AtomicInteger securityVerifyHitsInRun) {
         scannedCount = 0;
         newJobCount = 0;
         listRefreshedCount = 0;
         detailClickedCount = 0;
         changeDetectedCount = 0;
+        this.securityVerifyHitsInRun = securityVerifyHitsInRun;
+        activeCursorScope = null;
+        activeCardCursorIndex = 0;
         hitSecurityVerify = false;
         hitDailyLimit = false;
         qualifiedNewJobs.clear();
@@ -436,9 +447,20 @@ public class Boss {
 
     private int resolveMonitorMaxScan() {
         if (config != null && config.getMonitorMaxScan() != null) {
-            return Math.max(0, config.getMonitorMaxScan());
+            return Math.max(0, Math.min(com.zeqi.worker.utils.CollectionLimitPolicy.MAX_MONITOR_MAX_SCAN, config.getMonitorMaxScan()));
         }
         return BossConfig.DEFAULT_MONITOR_MAX_SCAN;
+    }
+
+    private int resolveFullMaxScan() {
+        if (config != null && config.getFullMaxScan() != null) {
+            return Math.max(0, Math.min(com.zeqi.worker.utils.CollectionLimitPolicy.MAX_FULL_MAX_SCAN, config.getFullMaxScan()));
+        }
+        return BossConfig.DEFAULT_FULL_MAX_SCAN;
+    }
+
+    private boolean isFullRefreshExistingEnabled() {
+        return config != null && Boolean.TRUE.equals(config.getFullRefreshExisting());
     }
 
     private int resolveDailyGreetLimit() {
@@ -636,9 +658,12 @@ public class Boss {
                     // 获取卡片数量变化，判断是否需要强制触底
                     Locator cardsProbe = page.locator("//ul[contains(@class, 'rec-job-list')]//li[contains(@class, 'job-card-box')]");
                     int currentCount = cardsProbe.count();
-                    if (executionMode == ExecutionMode.MONITOR_SCAN && currentCount >= resolveMonitorMaxScan()) {
-                        log.info("【{}】监控模式已加载 {} 个岗位（达到单轮上限 {}），停止继续滚动",
-                                keyword, currentCount, resolveMonitorMaxScan());
+                    int targetMaxScan = executionMode == ExecutionMode.MONITOR_SCAN
+                            ? resolveMonitorMaxScan() : resolveFullMaxScan();
+                    if (currentCount >= targetMaxScan) {
+                        log.info("【{}】{}已加载 {} 个岗位（达到单轮每词上限 {}），停止继续滚动",
+                                keyword, executionMode == ExecutionMode.MONITOR_SCAN ? "监控模式" : "深度建库模式",
+                                currentCount, targetMaxScan);
                         loadedAll = true;
                         break;
                     }
@@ -684,12 +709,12 @@ public class Boss {
             page.evaluate("window.scrollTo(0, 0);");
             PlaywrightUtil.sleep(1);
 
-            // 3. 逐个遍历所有岗位
+            // 3. 逐个遍历岗位（快扫与深度建库模式均受对应每词上限保护）
             Locator cards = page.locator("//ul[contains(@class, 'rec-job-list')]//li[contains(@class, 'job-card-box')]");
             int count = cards.count();
-            int scanLimit = executionMode == ExecutionMode.MONITOR_SCAN
-                    ? Math.min(count, resolveMonitorMaxScan())
-                    : count;
+            int targetMaxScan = executionMode == ExecutionMode.MONITOR_SCAN
+                    ? resolveMonitorMaxScan() : resolveFullMaxScan();
+            int scanLimit = Math.min(count, targetMaxScan);
 
             // 冷启动基线识别：通过抽样当前列表卡片与已有库内记录的重合率，区分“首次建库/新关键词基线” vs “增量复扫新冒出的岗位”
             int probedCards = 0;
@@ -712,14 +737,18 @@ public class Boss {
                     existingByEncryptId.size(), probedCards, matchedExisting);
 
             boolean monitor = executionMode == ExecutionMode.MONITOR_SCAN;
-            String cursorScope = usingLatestSort
-                    ? (cityCode + "|" + keyword + "|latest")
-                    : (cityCode + "|" + keyword);
-            int savedCursor = monitor && scanLimit > 0 ? bossService.getDetailCursor(cursorScope) : 0;
+            String modeScopeSuffix = monitor
+                    ? (usingLatestSort ? "|latest" : "")
+                    : "|full";
+            String cursorScope = cityCode + "|" + keyword + modeScopeSuffix
+                    + (activeTrackId == null ? "" : "|track=" + activeTrackId);
+            int savedCursor = scanLimit > 0 ? bossService.getDetailCursor(cursorScope) : 0;
             int startIndex = scanLimit > 0 ? Math.floorMod(savedCursor, scanLimit) : 0;
             boolean deferred = false;
             for (int step = 0; step < scanLimit; step++) {
                 int i = (startIndex + step) % scanLimit;
+                activeCursorScope = cursorScope;
+                activeCardCursorIndex = i;
                 // 检查是否需要停止
                 if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
                     if (progressCallback != null) progressCallback.accept("用户取消任务", i, scanLimit);
@@ -740,6 +769,9 @@ public class Boss {
                         : matchListObservation(cardEncryptId, listSnap, existing);
                 LocalDateTime scanNow = LocalDateTime.now();
 
+                boolean alreadyDelivered = existingJob != null && "已投递".equals(existingJob.getDeliveryStatus());
+                boolean effectiveFullRefresh = isFullRefreshExistingEnabled()
+                        || (!monitor && isAutoGreetEnabled() && !alreadyDelivered);
                 CardScanAction cardAction = decideCardScanAction(
                         executionMode,
                         existingJob,
@@ -747,10 +779,11 @@ public class Boss {
                         highGradeJobKeys,
                         detailClickedCount,
                         perRunDetailClickLimit,
-                        monitor ? bossService.countTodayDetailFetches() : 0,
+                        bossService.countTodayDetailFetches(),
                         dailyDetailClickLimit,
                         detailCooldownHours,
-                        scanNow
+                        scanNow,
+                        effectiveFullRefresh
                 );
 
                 if (cardAction == CardScanAction.LIST_ONLY_REFRESH && existingJob != null) {
@@ -779,12 +812,15 @@ public class Boss {
                 }
 
                 int clicksNeeded = i == 0 && count > 1 ? 2 : 1;
-                if (monitor && (cardAction == CardScanAction.DEFER_DETAIL
+                if (cardAction == CardScanAction.DEFER_DETAIL
                         || !hasDetailBudget(clicksNeeded, detailClickedCount, perRunDetailClickLimit,
-                                bossService.countTodayDetailFetches(), dailyDetailClickLimit))) {
+                                bossService.countTodayDetailFetches(), dailyDetailClickLimit)) {
                     if (!deferred) {
                         bossService.setDetailCursor(cursorScope, i);
                         deferred = true;
+                        log.info("【{}】详情点击预算已达上限（本轮 {}/{} · 今日 {}/{}），已记录断点 #{} 顺延至下轮续采",
+                                keyword, detailClickedCount, perRunDetailClickLimit,
+                                bossService.countTodayDetailFetches(), dailyDetailClickLimit, i);
                     }
                     continue;
                 }
@@ -943,6 +979,8 @@ public class Boss {
                     if (progressCallback != null) {
                         progressCallback.accept("监控记录：" + (jobName != null ? jobName : ""), i + 1, scanLimit);
                     }
+                } else if (alreadyDelivered && !effectiveFullRefresh) {
+                    log.debug("已投递岗位仅更新详情 | 公司：{} | 岗位：{}", job.getCompanyName(), job.getJobName());
                 } else if (initialTodayDeliveredCount + resultList.size() >= resolveDailyGreetLimit()) {
                     hitDailyLimit = true;
                     log.info("已达到今日自动打招呼上限（{}），本条仅记录不自动打招呼 | 公司：{} | 岗位：{}",
@@ -1001,6 +1039,7 @@ public class Boss {
                     progressCallback.accept("关键词[" + keyword + "]失败已跳过：" + friendly, 0, 0);
                 }
             } finally {
+                activeCursorScope = null;
                 try {
                     page.offResponse(jobListListener);
                 } catch (Throwable ignore) {}
@@ -1009,13 +1048,7 @@ public class Boss {
     }
 
     /**
-     * 两级低风控复扫核心决策函数（纯函数，便于单元测试覆盖全部分支）：
-     * - 纯新岗 -> 点详情
-     * - 列表层捕获薪资/经验/学历变动 -> 点详情核对并写 job_change_log
-     * - 已确认停招岗再次出现在搜索列表 -> 点详情核实是否重启招聘
-     * - 已忽略 / 已投递老岗 -> 永远 0 点击仅列表刷新
-     * - S/A 高优在招老岗且已超 24h 冷却期（且未超本轮/每日详情预算）-> 抽检详情
-     * - 其余老岗 -> 0 点击列表刷新，把详情请求与风控风险压降 70%~90%
+     * 两级低风控复扫核心决策函数（兼容旧 10 参签名，默认深度建库模式跳过已有完整 JD 的老岗）。
      */
     public static CardScanAction decideCardScanAction(
             ExecutionMode mode,
@@ -1029,45 +1062,94 @@ public class Boss {
             int cooldownHours,
             LocalDateTime now
     ) {
+        return decideCardScanAction(
+                mode, existing, snap, highGradeKeys,
+                runDetailClicksUsed, runDetailClickLimit,
+                todayDetailClicksUsed, dailyDetailClickLimit,
+                cooldownHours, now, false
+        );
+    }
+
+    /**
+     * 两级低风控复扫核心决策函数（纯函数，便于单元测试覆盖全部分支）：
+     * - 快扫与深度建库模式均受单轮详情上限与共享每日详情上限保护；
+     * - 纯新岗 -> 预算内点详情，超额记断点顺延；
+     * - 列表层捕获薪资/经验/学历变动 -> 点详情核对并写 job_change_log；
+     * - 已确认停招岗再次出现在搜索列表 -> 点详情核实是否重启招聘；
+     * - 已手动归档 / 已忽略老岗 -> 永远 0 点击仅列表刷新；
+     * - 深度建库模式（fullRefreshExisting=false 默认）：已有完整 JD 且无变动的老岗走 0 点击刷新，仅对缺 JD 岗/新岗/变动岗/重开岗点详情；
+     * - 监控模式：仅对 S/A 高优在招岗在冷却期满（默认 24h）且预算内抽检详情。
+     */
+    public static CardScanAction decideCardScanAction(
+            ExecutionMode mode,
+            BossJobDataEntity existing,
+            ListCardSnapshot snap,
+            Set<String> highGradeKeys,
+            int runDetailClicksUsed,
+            int runDetailClickLimit,
+            int todayDetailClicksUsed,
+            int dailyDetailClickLimit,
+            int cooldownHours,
+            LocalDateTime now,
+            boolean fullRefreshExisting
+    ) {
         boolean monitor = mode == ExecutionMode.MONITOR_SCAN;
-        boolean exhausted = monitor && !hasDetailBudget(1, runDetailClicksUsed, runDetailClickLimit,
+        boolean exhausted = !hasDetailBudget(1, runDetailClicksUsed, runDetailClickLimit,
                 todayDetailClicksUsed, dailyDetailClickLimit);
         if (existing == null) {
             return exhausted ? CardScanAction.DEFER_DETAIL : CardScanAction.FETCH_DETAIL_NEW;
         }
-        if (BossService.isManuallyArchived(existing)
-                || (monitor && (exhausted || BossService.isUserIgnored(existing) || "已投递".equals(existing.getDeliveryStatus())))) {
+        if (BossService.isManuallyArchived(existing) || BossService.isUserIgnored(existing)) {
             return CardScanAction.LIST_ONLY_REFRESH;
         }
 
-        // 2. 曾确认停招的岗位重新冒出在搜索列表 -> 预算内核实是否重启
+        if (monitor) {
+            if (exhausted || "已投递".equals(existing.getDeliveryStatus())) {
+                return CardScanAction.LIST_ONLY_REFRESH;
+            }
+            // 2. 曾确认停招的岗位重新冒出在搜索列表 -> 预算内核实是否重启
+            if (BossService.isPlatformClosed(existing)) {
+                return CardScanAction.FETCH_DETAIL_REOPENED;
+            }
+            // 3. 列表层已检测到薪资 / 经验 / 学历变化 -> 立即点详情同步并记录异动
+            if (snap != null && hasListLayerConditionChanged(existing, snap)) {
+                return CardScanAction.FETCH_DETAIL_CHANGED;
+            }
+            // 4. 监控模式：仅对 S/A 高优在招岗在冷却期满（默认 24h）且预算内抽检详情
+            String jobKey = BossService.buildBossJobKey(existing);
+            boolean isHighGrade = highGradeKeys != null && highGradeKeys.contains(jobKey);
+            if (!isHighGrade) {
+                return CardScanAction.LIST_ONLY_REFRESH;
+            }
+            LocalDateTime lastDetail = existing.getLastDetailFetchedAt();
+            LocalDateTime refNow = now != null ? now : LocalDateTime.now();
+            int safeCooldown = Math.max(1, cooldownHours);
+            if (lastDetail == null || lastDetail.isBefore(refNow.minusHours(safeCooldown))) {
+                return CardScanAction.FETCH_DETAIL_COOLDOWN_EXPIRED;
+            }
+            return CardScanAction.LIST_ONLY_REFRESH;
+        }
+
+        // 深度建库模式（FULL_DELIVERY）
+        if ("已投递".equals(existing.getDeliveryStatus()) && !fullRefreshExisting && hasCompleteDetail(existing)) {
+            return CardScanAction.LIST_ONLY_REFRESH;
+        }
         if (BossService.isPlatformClosed(existing)) {
-            return CardScanAction.FETCH_DETAIL_REOPENED;
+            return exhausted ? CardScanAction.DEFER_DETAIL : CardScanAction.FETCH_DETAIL_REOPENED;
         }
-
-        // 3. 列表层已检测到薪资 / 经验 / 学历变化 -> 立即点详情同步并记录异动
         if (snap != null && hasListLayerConditionChanged(existing, snap)) {
-            return CardScanAction.FETCH_DETAIL_CHANGED;
+            return exhausted ? CardScanAction.DEFER_DETAIL : CardScanAction.FETCH_DETAIL_CHANGED;
         }
-
-        // 4. 全量采集模式下（未忽略且未关闭）保持逐条同步详情
-        if (mode != ExecutionMode.MONITOR_SCAN) {
-            return CardScanAction.FETCH_DETAIL_FALLBACK;
-        }
-
-        // 5. 监控模式：仅对 S/A 高优在招岗在冷却期满（默认 24h）且预算内抽检详情
-        String jobKey = BossService.buildBossJobKey(existing);
-        boolean isHighGrade = highGradeKeys != null && highGradeKeys.contains(jobKey);
-        if (!isHighGrade) {
-            return CardScanAction.LIST_ONLY_REFRESH;
-        }
-        LocalDateTime lastDetail = existing.getLastDetailFetchedAt();
-        LocalDateTime refNow = now != null ? now : LocalDateTime.now();
-        int safeCooldown = Math.max(1, cooldownHours);
-        if (lastDetail == null || lastDetail.isBefore(refNow.minusHours(safeCooldown))) {
-            return CardScanAction.FETCH_DETAIL_COOLDOWN_EXPIRED;
+        if (!hasCompleteDetail(existing) || fullRefreshExisting) {
+            return exhausted ? CardScanAction.DEFER_DETAIL : CardScanAction.FETCH_DETAIL_FALLBACK;
         }
         return CardScanAction.LIST_ONLY_REFRESH;
+    }
+
+    public static boolean hasCompleteDetail(BossJobDataEntity existing) {
+        return existing != null
+                && existing.getJobDescription() != null
+                && !existing.getJobDescription().isBlank();
     }
 
     public static boolean hasDetailBudget(int attempts, int used, int runLimit, int today, int dayLimit) {
@@ -1075,9 +1157,8 @@ public class Boss {
     }
 
     private void clickDetailCard(Locator card) {
-        if (executionMode == ExecutionMode.MONITOR_SCAN
-                && (detailClickedCount >= perRunDetailClickLimit
-                    || !bossService.reserveDetailAttempt(java.time.LocalDate.now(), dailyDetailClickLimit))) {
+        if (detailClickedCount >= perRunDetailClickLimit
+                || !bossService.reserveDetailAttempt(java.time.LocalDate.now(), dailyDetailClickLimit)) {
             throw new IllegalStateException("详情点击额度已用完");
         }
         detailClickedCount++;
@@ -3011,24 +3092,51 @@ public class Boss {
                 || url.contains("security-check");
     }
 
+    /**
+     * 判断当前安全验证触发次数是否应立即触发熔断保护：
+     * - 增量快扫（MONITOR_SCAN）：第 1 次立即熔断暂停；
+     * - 深度建库（FULL_DELIVERY）：第 1 次允许人工过验证，单轮累计第 2 次立即熔断中止以防账号持续撞风控。
+     */
+    public static boolean shouldTripVerifyCircuitBreaker(ExecutionMode mode, int verifyHitsInRun) {
+        if (mode == ExecutionMode.MONITOR_SCAN) {
+            return verifyHitsInRun >= 1;
+        }
+        return verifyHitsInRun >= com.zeqi.worker.utils.CollectionLimitPolicy.FULL_MODE_VERIFY_CIRCUIT_BREAKER_THRESHOLD;
+    }
+
+    private void persistActiveCursorCheckpoint() {
+        if (activeCursorScope != null && bossService != null) {
+            try {
+                bossService.setDetailCursor(activeCursorScope, activeCardCursorIndex);
+            } catch (Throwable ignore) {}
+        }
+    }
+
     private void waitForSliderVerify(Page page) {
         hitSecurityVerify = true;
-        Bot.sendBossSecurityAlert("请在本机浏览器完成安全验证。"
-                + (executionMode == ExecutionMode.MONITOR_SCAN
-                ? "本轮定时监控已暂停，验证后可点击「立即扫描」恢复。"
-                : "手动任务最多等待 5 分钟，验证后自动继续。"));
+        int verifyHits = securityVerifyHitsInRun.incrementAndGet();
 
-        if (executionMode == ExecutionMode.MONITOR_SCAN) {
-            throw new SecurityVerifyPausedException("监控模式遇到Boss安全校验，自动暂停");
+        if (shouldTripVerifyCircuitBreaker(executionMode, verifyHits)) {
+            persistActiveCursorCheckpoint();
+            if (executionMode == ExecutionMode.MONITOR_SCAN) {
+                Bot.sendBossSecurityAlert("请在本机浏览器完成安全验证。本轮增量快扫/定时监控已暂停，验证后可点击「增量快扫」恢复。");
+                throw new SecurityVerifyPausedException("监控模式遇到Boss安全校验，自动暂停");
+            }
+            String reason = "深度建库模式本轮已累计触发 " + verifyHits + " 次Boss安全校验，已自动熔断暂停并保留断点，请在浏览器完成验证后稍后再续采";
+            Bot.sendBossSecurityAlert(reason);
+            throw new SecurityVerifyPausedException(reason);
         }
 
-        // 手动模式：轮询检测页面是否已离开验证页（避免 System.in.read() 阻塞后台 Web 线程）
+        Bot.sendBossSecurityAlert("请在本机浏览器完成安全验证。深度建库任务最多等待 5 分钟，验证后自动继续（若本轮再次触发将自动熔断保护账号）。");
+
+        // 手动深度模式首次验证：轮询检测页面是否已离开验证页（避免 System.in.read() 阻塞后台 Web 线程）
         long start = System.currentTimeMillis();
         if (progressCallback != null) {
-            progressCallback.accept("请手动完成Boss直聘滑块验证，通过后将自动继续...", 0, 0);
+            progressCallback.accept("请手动完成Boss直聘滑块验证，通过后将自动继续（若本轮再次触发将自动熔断）...", 0, 0);
         }
         while (true) {
             if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
+                persistActiveCursorCheckpoint();
                 throw new SecurityVerifyPausedException("用户在滑块验证期间取消任务");
             }
             String url = safePageUrl(page);
@@ -3039,6 +3147,7 @@ public class Boss {
                 return;
             }
             if ((System.currentTimeMillis() - start) > 5 * 60 * 1000) {
+                persistActiveCursorCheckpoint();
                 throw new SecurityVerifyPausedException("滑块验证超时（超过5分钟）");
             }
             PlaywrightUtil.sleep(2);

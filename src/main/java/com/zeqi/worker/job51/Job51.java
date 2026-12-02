@@ -191,6 +191,7 @@ public class Job51 {
     private int deliveredCount = 0;
     private int listRefreshedCount = 0;
     private int detailClickedCount = 0;
+    private ExecutionMode activeExecutionMode = ExecutionMode.FULL_DELIVERY;
     private int changeDetectedCount = 0;
     private int failedKeywordCount = 0;
     private String lastScanError = null;
@@ -258,10 +259,11 @@ public class Job51 {
         }
 
         ExecutionMode effectiveMode = mode != null ? mode : ExecutionMode.FULL_DELIVERY;
+        this.activeExecutionMode = effectiveMode;
         boolean effectiveAutoDeliver = resolveEffectiveAutoDeliver(config, requestedAutoDeliver);
         String modeLabel = effectiveMode == ExecutionMode.MONITOR_SCAN
                 ? "增量快扫"
-                : (effectiveAutoDeliver ? "全量采集并投递" : "全量纯采集");
+                : (effectiveAutoDeliver ? "深度采集并投递" : "深度建库采集");
 
         log.info("51job {} 任务开始（configAutoDeliver={}, requested={}, effective={}）...",
                 modeLabel, Boolean.TRUE.equals(config.getAutoDeliver()), requestedAutoDeliver, effectiveAutoDeliver);
@@ -881,9 +883,11 @@ public class Job51 {
         if (cleanKeyword.isEmpty()) return;
 
         int maxScanForKeyword = mode == ExecutionMode.MONITOR_SCAN
-                ? Math.max(0, config.getMonitorMaxScan() != null ? config.getMonitorMaxScan() : Job51Config.DEFAULT_MONITOR_MAX_SCAN)
-                : Integer.MAX_VALUE;
-        int maxPages = mode == ExecutionMode.MONITOR_SCAN ? 5 : 30;
+                ? Math.max(0, Math.min(com.zeqi.worker.utils.CollectionLimitPolicy.MAX_MONITOR_MAX_SCAN,
+                        config.getMonitorMaxScan() != null ? config.getMonitorMaxScan() : Job51Config.DEFAULT_MONITOR_MAX_SCAN))
+                : Math.max(0, Math.min(com.zeqi.worker.utils.CollectionLimitPolicy.MAX_FULL_MAX_SCAN,
+                        config.getFullMaxScan() != null ? config.getFullMaxScan() : Job51Config.DEFAULT_FULL_MAX_SCAN));
+        int maxPages = mode == ExecutionMode.MONITOR_SCAN ? 5 : 20;
         int scannedForKeyword = 0;
 
         try {
@@ -1327,10 +1331,15 @@ public class Job51 {
 
     private void fetchDetailsWithinBudget(List<Job51Entity> candidates) {
         if (candidates == null || candidates.isEmpty() || page == null) return;
-        int roundCap = config.getMonitorDetailClickLimit() != null
-                ? config.getMonitorDetailClickLimit() : Job51Config.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT;
-        int dailyCap = config.getMonitorDailyDetailLimit() != null
-                ? config.getMonitorDailyDetailLimit() : Job51Config.DEFAULT_MONITOR_DAILY_DETAIL_LIMIT;
+        int dailyCap = com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDetailLimit(
+                config.getMonitorDailyDetailLimit(), true);
+        int rawRoundCap = activeExecutionMode == ExecutionMode.MONITOR_SCAN
+                ? (config.getMonitorDetailClickLimit() != null ? config.getMonitorDetailClickLimit() : Job51Config.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT)
+                : (config.getFullDetailClickLimit() != null ? config.getFullDetailClickLimit() : Job51Config.DEFAULT_FULL_DETAIL_CLICK_LIMIT);
+        int maxAllowedRound = activeExecutionMode == ExecutionMode.MONITOR_SCAN
+                ? com.zeqi.worker.utils.CollectionLimitPolicy.MAX_MONITOR_DETAIL_CLICK_LIMIT
+                : com.zeqi.worker.utils.CollectionLimitPolicy.MAX_FULL_DETAIL_CLICK_LIMIT;
+        int roundCap = Math.max(0, Math.min(rawRoundCap, Math.min(maxAllowedRound, dailyCap)));
         if (roundCap <= 0 || dailyCap <= 0) return;
 
         for (Job51Entity job : candidates) {

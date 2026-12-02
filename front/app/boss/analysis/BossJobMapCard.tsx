@@ -166,7 +166,7 @@ function resolveHubLabel(p: MapJobPoint): string {
 }
 
 function sortJobsInsideCluster(points: MapJobPoint[]): MapJobPoint[] {
-  return points.toSorted((a, b) => {
+  return [...points].sort((a, b) => {
     const sa = a.totalScore ?? -1
     const sb = b.totalScore ?? -1
     if (sb !== sa) return sb - sa

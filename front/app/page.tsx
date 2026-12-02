@@ -447,7 +447,7 @@ export default function HomeOverviewPage() {
     for (const item of allPriorityItems) {
       if (!map.has(item.platform)) map.set(item.platform, item.platformLabel)
     }
-    return Array.from(map.entries()).toSorted(
+    return Array.from(map.entries()).sort(
       ([a], [b]) => PLATFORM_ORDER[normalizePlatformId(a)] - PLATFORM_ORDER[normalizePlatformId(b)]
     )
   }, [allPriorityItems])
@@ -776,7 +776,7 @@ export default function HomeOverviewPage() {
           savedSession: live.isLoggedIn ? false : Boolean(live.savedSession ?? pf.savedSession),
         }
       })
-      .toSorted((a, b) => PLATFORM_ORDER[normalizePlatformId(a.code)] - PLATFORM_ORDER[normalizePlatformId(b.code)])
+      .sort((a, b) => PLATFORM_ORDER[normalizePlatformId(a.code)] - PLATFORM_ORDER[normalizePlatformId(b.code)])
   }, [data?.platforms, liveLoginState])
   const liveLoggedInCount = useMemo(
     () => platforms.filter((p) => p.isLoggedIn).length,
@@ -817,7 +817,7 @@ export default function HomeOverviewPage() {
 
   const primaryHref = useMemo(() => {
     if (platforms.length === 0) return '/boss'
-    const sorted = platforms.toSorted(
+    const sorted = [...platforms].sort(
       (a, b) => (b.activeJobs - a.activeJobs) || (b.totalJobs - a.totalJobs)
     )
     if ((sorted[0]?.activeJobs ?? 0) > 0 || (sorted[0]?.totalJobs ?? 0) > 0) {

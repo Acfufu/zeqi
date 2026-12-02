@@ -103,8 +103,17 @@ public class BossService {
             if (tableExists && !names.contains("monitor_max_scan")) {
                 statement.executeUpdate("ALTER TABLE boss_config ADD COLUMN monitor_max_scan INTEGER NOT NULL DEFAULT 40");
             }
+            if (tableExists && !names.contains("full_max_scan")) {
+                statement.executeUpdate("ALTER TABLE boss_config ADD COLUMN full_max_scan INTEGER NOT NULL DEFAULT 120");
+            }
             if (tableExists && !names.contains("monitor_detail_click_limit")) {
                 statement.executeUpdate("ALTER TABLE boss_config ADD COLUMN monitor_detail_click_limit INTEGER NOT NULL DEFAULT 15");
+            }
+            if (tableExists && !names.contains("full_detail_click_limit")) {
+                statement.executeUpdate("ALTER TABLE boss_config ADD COLUMN full_detail_click_limit INTEGER NOT NULL DEFAULT 60");
+            }
+            if (tableExists && !names.contains("full_refresh_existing")) {
+                statement.executeUpdate("ALTER TABLE boss_config ADD COLUMN full_refresh_existing INTEGER NOT NULL DEFAULT 0");
             }
             if (tableExists && !names.contains("monitor_daily_detail_limit")) {
                 statement.executeUpdate("ALTER TABLE boss_config ADD COLUMN monitor_daily_detail_limit INTEGER NOT NULL DEFAULT 150");
@@ -305,6 +314,7 @@ public class BossService {
         if (clearDefaultResume) {
             config.setDefaultResumeId(null);
         }
+        sanitizeBossCollectionLimits(config, getFirstConfig());
         config.setUpdatedAt(LocalDateTime.now());
         bossConfigMapper.updateById(config);
         if (clearDefaultResume && config.getId() != null) {
@@ -325,7 +335,8 @@ public class BossService {
         LocalDateTime now = LocalDateTime.now();
 
         if (existing == null) {
-            // 表为空，插入新记录
+            // 表为空，插入新记录并补齐硬上限安全默认值
+            sanitizeBossCollectionLimits(partial, null);
             partial.setCreatedAt(now);
             partial.setUpdatedAt(now);
             bossConfigMapper.insert(partial);
@@ -364,15 +375,14 @@ public class BossService {
         if (partial.getMonitorIntervalMinutes() != null) existing.setMonitorIntervalMinutes(partial.getMonitorIntervalMinutes());
         if (partial.getMonitorActiveHours() != null) existing.setMonitorActiveHours(partial.getMonitorActiveHours());
         if (partial.getMonitorMaxScan() != null) existing.setMonitorMaxScan(partial.getMonitorMaxScan());
-        if (partial.getMonitorDetailClickLimit() != null) {
-            existing.setMonitorDetailClickLimit(Math.max(1, partial.getMonitorDetailClickLimit()));
+        if (partial.getFullMaxScan() != null) existing.setFullMaxScan(partial.getFullMaxScan());
+        if (partial.getMonitorDetailClickLimit() != null) existing.setMonitorDetailClickLimit(partial.getMonitorDetailClickLimit());
+        if (partial.getFullDetailClickLimit() != null) existing.setFullDetailClickLimit(partial.getFullDetailClickLimit());
+        if (partial.getFullRefreshExisting() != null) {
+            existing.setFullRefreshExisting(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(partial.getFullRefreshExisting()));
         }
-        if (partial.getMonitorDailyDetailLimit() != null) {
-            existing.setMonitorDailyDetailLimit(Math.max(1, partial.getMonitorDailyDetailLimit()));
-        }
-        if (partial.getMonitorDetailCooldownHours() != null) {
-            existing.setMonitorDetailCooldownHours(Math.max(1, partial.getMonitorDetailCooldownHours()));
-        }
+        if (partial.getMonitorDailyDetailLimit() != null) existing.setMonitorDailyDetailLimit(partial.getMonitorDailyDetailLimit());
+        if (partial.getMonitorDetailCooldownHours() != null) existing.setMonitorDetailCooldownHours(partial.getMonitorDetailCooldownHours());
         if (partial.getMonitorRescanGrades() != null) {
             existing.setMonitorRescanGrades(BossConfig.normalizeRescanGradesForStorage(partial.getMonitorRescanGrades()));
         }
@@ -381,9 +391,55 @@ public class BossService {
         }
         if (partial.getDailyGreetLimit() != null) existing.setDailyGreetLimit(partial.getDailyGreetLimit());
 
+        sanitizeBossCollectionLimits(existing, null);
         existing.setUpdatedAt(now);
         bossConfigMapper.updateById(existing);
         return existing;
+    }
+
+    /**
+     * 统一按 CollectionLimitPolicy 对 Boss 采集与风控数量上限做硬边界裁剪与单轮 ≤ 每日联动。
+     */
+    public static void sanitizeBossCollectionLimits(BossConfigEntity target, BossConfigEntity fallback) {
+        if (target == null) return;
+        Integer rawInterval = target.getMonitorIntervalMinutes() != null
+                ? target.getMonitorIntervalMinutes()
+                : (fallback != null ? fallback.getMonitorIntervalMinutes() : null);
+        Integer rawMaxScan = target.getMonitorMaxScan() != null
+                ? target.getMonitorMaxScan()
+                : (fallback != null ? fallback.getMonitorMaxScan() : null);
+        Integer rawFullMaxScan = target.getFullMaxScan() != null
+                ? target.getFullMaxScan()
+                : (fallback != null ? fallback.getFullMaxScan() : null);
+        Integer rawDailyDetail = target.getMonitorDailyDetailLimit() != null
+                ? target.getMonitorDailyDetailLimit()
+                : (fallback != null ? fallback.getMonitorDailyDetailLimit() : null);
+        Integer rawMonitorDetail = target.getMonitorDetailClickLimit() != null
+                ? target.getMonitorDetailClickLimit()
+                : (fallback != null ? fallback.getMonitorDetailClickLimit() : null);
+        Integer rawFullDetail = target.getFullDetailClickLimit() != null
+                ? target.getFullDetailClickLimit()
+                : (fallback != null ? fallback.getFullDetailClickLimit() : null);
+        Integer rawCooldown = target.getMonitorDetailCooldownHours() != null
+                ? target.getMonitorDetailCooldownHours()
+                : (fallback != null ? fallback.getMonitorDetailCooldownHours() : null);
+        Integer rawDailyGreet = target.getDailyGreetLimit() != null
+                ? target.getDailyGreetLimit()
+                : (fallback != null ? fallback.getDailyGreetLimit() : null);
+        Integer rawFullRefresh = target.getFullRefreshExisting() != null
+                ? target.getFullRefreshExisting()
+                : (fallback != null ? fallback.getFullRefreshExisting() : null);
+
+        int safeDaily = com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDetailLimit(rawDailyDetail, false);
+        target.setMonitorIntervalMinutes(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorIntervalMinutes(rawInterval));
+        target.setMonitorMaxScan(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorMaxScan(rawMaxScan));
+        target.setFullMaxScan(com.zeqi.worker.utils.CollectionLimitPolicy.clampFullMaxScan(rawFullMaxScan));
+        target.setMonitorDailyDetailLimit(safeDaily);
+        target.setMonitorDetailClickLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorDetailClickLimit(rawMonitorDetail, false, safeDaily));
+        target.setFullDetailClickLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampFullDetailClickLimit(rawFullDetail, false, safeDaily));
+        target.setFullRefreshExisting(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(rawFullRefresh));
+        target.setMonitorDetailCooldownHours(com.zeqi.worker.utils.CollectionLimitPolicy.clampDetailCooldownHours(rawCooldown));
+        target.setDailyGreetLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(rawDailyGreet));
     }
 
     /**
@@ -463,32 +519,26 @@ public class BossService {
         // HR不在线状态（括号列表字符串）
         config.setDeadStatus(parseListString(entity.getDeadStatus()));
 
-        // 监控与自动打招呼开关
+        // 监控与自动打招呼开关（统一经 CollectionLimitPolicy 做硬上限裁剪与单轮 ≤ 每日联动）
         config.setAutoGreet(Integer.valueOf(1).equals(entity.getAutoGreet()));
         config.setMonitorEnabled(Integer.valueOf(1).equals(entity.getMonitorEnabled()));
-        int interval = entity.getMonitorIntervalMinutes() != null
-                ? entity.getMonitorIntervalMinutes() : BossConfig.DEFAULT_MONITOR_INTERVAL_MINUTES;
-        config.setMonitorIntervalMinutes(Math.max(10, interval));
+        config.setMonitorIntervalMinutes(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorIntervalMinutes(entity.getMonitorIntervalMinutes()));
         String activeHours = (entity.getMonitorActiveHours() != null && !entity.getMonitorActiveHours().isBlank())
                 ? entity.getMonitorActiveHours().trim() : BossConfig.DEFAULT_MONITOR_ACTIVE_HOURS;
         config.setMonitorActiveHours(activeHours);
-        int maxScan = entity.getMonitorMaxScan() != null
-                ? entity.getMonitorMaxScan() : BossConfig.DEFAULT_MONITOR_MAX_SCAN;
-        config.setMonitorMaxScan(Math.max(5, maxScan));
-        int detailClickLimit = entity.getMonitorDetailClickLimit() != null
-                ? entity.getMonitorDetailClickLimit() : BossConfig.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT;
-        config.setMonitorDetailClickLimit(Math.max(1, detailClickLimit));
-        int dailyDetailLimit = entity.getMonitorDailyDetailLimit() != null
-                ? entity.getMonitorDailyDetailLimit() : BossConfig.DEFAULT_MONITOR_DAILY_DETAIL_LIMIT;
-        config.setMonitorDailyDetailLimit(Math.max(1, dailyDetailLimit));
-        int detailCooldownHours = entity.getMonitorDetailCooldownHours() != null
-                ? entity.getMonitorDetailCooldownHours() : BossConfig.DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS;
-        config.setMonitorDetailCooldownHours(Math.max(1, detailCooldownHours));
+        config.setMonitorMaxScan(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorMaxScan(entity.getMonitorMaxScan()));
+        config.setFullMaxScan(com.zeqi.worker.utils.CollectionLimitPolicy.clampFullMaxScan(entity.getFullMaxScan()));
+        int safeDailyDetailLimit = com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDetailLimit(entity.getMonitorDailyDetailLimit(), false);
+        config.setMonitorDailyDetailLimit(safeDailyDetailLimit);
+        config.setMonitorDetailClickLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorDetailClickLimit(
+                entity.getMonitorDetailClickLimit(), false, safeDailyDetailLimit));
+        config.setFullDetailClickLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampFullDetailClickLimit(
+                entity.getFullDetailClickLimit(), false, safeDailyDetailLimit));
+        config.setFullRefreshExisting(Integer.valueOf(1).equals(entity.getFullRefreshExisting()));
+        config.setMonitorDetailCooldownHours(com.zeqi.worker.utils.CollectionLimitPolicy.clampDetailCooldownHours(entity.getMonitorDetailCooldownHours()));
         config.setMonitorRescanGrades(BossConfig.parseRescanGrades(entity.getMonitorRescanGrades()));
         config.setMonitorPreferLatestSort(Integer.valueOf(1).equals(entity.getMonitorPreferLatestSort()));
-        int dailyLimit = entity.getDailyGreetLimit() != null
-                ? entity.getDailyGreetLimit() : BossConfig.DEFAULT_DAILY_GREET_LIMIT;
-        config.setDailyGreetLimit(Math.max(1, dailyLimit));
+        config.setDailyGreetLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(entity.getDailyGreetLimit()));
 
         log.info("已从 boss_config 加载Boss配置，并完成括号列表解析");
         return config;

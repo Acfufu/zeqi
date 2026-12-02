@@ -1,0 +1,192 @@
+/**
+ * 四平台统一的采集数量上限、3 档一键预设与联动裁剪工具（与后端 CollectionLimitPolicy 严格对齐）。
+ */
+
+export const COLLECTION_LIMIT_BOUNDS = {
+  monitorMaxScan: { min: 5, default: 40, softWarn: 100, max: 150 },
+  fullMaxScan: { min: 20, default: 120, softWarn: 200, max: 300 },
+  monitorDetailClickLimit: { minBoss: 2, minOther: 0, default: 15, softWarn: 30, max: 50 },
+  fullDetailClickLimit: { minBoss: 2, minOther: 0, default: 60, softWarn: 100, max: 150 },
+  monitorDailyDetailLimit: { minBoss: 2, minOther: 0, default: 150, softWarn: 250, max: 300 },
+  monitorDetailCooldownHours: { min: 1, default: 24, max: 168 },
+  monitorIntervalMinutes: { min: 10, default: 30, max: 360 },
+  dailyDeliverLimit: { min: 1, default: 30, softWarn: 60, max: 100 },
+} as const
+
+export type CollectionPresetKey = 'CONSERVATIVE' | 'BALANCED' | 'DEEP_BUILD'
+
+export interface CollectionLimitValues {
+  monitorMaxScan: number
+  fullMaxScan: number
+  monitorDetailClickLimit: number
+  fullDetailClickLimit: number
+  monitorDailyDetailLimit: number
+  fullRefreshExisting?: number
+}
+
+export interface CollectionPresetSpec {
+  key: CollectionPresetKey
+  label: string
+  badge: string
+  description: string
+  values: Omit<CollectionLimitValues, 'fullRefreshExisting'>
+}
+
+export const COLLECTION_LIMIT_PRESETS: readonly CollectionPresetSpec[] = [
+  {
+    key: 'CONSERVATIVE',
+    label: '保守防风控',
+    badge: '新号推荐',
+    description: '快扫 30 · 深度 80 · 详情 10/40/日100',
+    values: {
+      monitorMaxScan: 30,
+      fullMaxScan: 80,
+      monitorDetailClickLimit: 10,
+      fullDetailClickLimit: 40,
+      monitorDailyDetailLimit: 100,
+    },
+  },
+  {
+    key: 'BALANCED',
+    label: '日常均衡',
+    badge: '默认推荐',
+    description: '快扫 40 · 深度 120 · 详情 15/60/日150',
+    values: {
+      monitorMaxScan: 40,
+      fullMaxScan: 120,
+      monitorDetailClickLimit: 15,
+      fullDetailClickLimit: 60,
+      monitorDailyDetailLimit: 150,
+    },
+  },
+  {
+    key: 'DEEP_BUILD',
+    label: '首次建库加速',
+    badge: '摸底推荐',
+    description: '快扫 60 · 深度 180 · 详情 25/90/日240',
+    values: {
+      monitorMaxScan: 60,
+      fullMaxScan: 180,
+      monitorDetailClickLimit: 25,
+      fullDetailClickLimit: 90,
+      monitorDailyDetailLimit: 240,
+    },
+  },
+] as const
+
+export function clampInt(raw: number | undefined | null, fallback: number, min: number, max: number): number {
+  if (raw == null || !Number.isFinite(raw)) return fallback
+  const n = Math.trunc(raw)
+  return Math.max(min, Math.min(max, n))
+}
+
+/**
+ * 统一裁剪采集数量与详情预算，并强制保证「单轮详情上限 ≤ 每日详情总上限」。
+ */
+export function normalizeCollectionLimits(
+  input: Partial<CollectionLimitValues>,
+  allowZeroDetail: boolean
+): CollectionLimitValues {
+  const detailMin = allowZeroDetail
+    ? COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.minOther
+    : COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.minBoss
+
+  const monitorMaxScan = clampInt(
+    input.monitorMaxScan,
+    COLLECTION_LIMIT_BOUNDS.monitorMaxScan.default,
+    COLLECTION_LIMIT_BOUNDS.monitorMaxScan.min,
+    COLLECTION_LIMIT_BOUNDS.monitorMaxScan.max
+  )
+  const fullMaxScan = clampInt(
+    input.fullMaxScan,
+    COLLECTION_LIMIT_BOUNDS.fullMaxScan.default,
+    COLLECTION_LIMIT_BOUNDS.fullMaxScan.min,
+    COLLECTION_LIMIT_BOUNDS.fullMaxScan.max
+  )
+  const monitorDailyDetailLimit = clampInt(
+    input.monitorDailyDetailLimit,
+    COLLECTION_LIMIT_BOUNDS.monitorDailyDetailLimit.default,
+    detailMin,
+    COLLECTION_LIMIT_BOUNDS.monitorDailyDetailLimit.max
+  )
+
+  const rawMonitorDetail = clampInt(
+    input.monitorDetailClickLimit,
+    COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.default,
+    detailMin,
+    COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.max
+  )
+  const rawFullDetail = clampInt(
+    input.fullDetailClickLimit,
+    COLLECTION_LIMIT_BOUNDS.fullDetailClickLimit.default,
+    detailMin,
+    COLLECTION_LIMIT_BOUNDS.fullDetailClickLimit.max
+  )
+
+  return {
+    monitorMaxScan,
+    fullMaxScan,
+    monitorDetailClickLimit: Math.min(rawMonitorDetail, monitorDailyDetailLimit),
+    fullDetailClickLimit: Math.min(rawFullDetail, monitorDailyDetailLimit),
+    monitorDailyDetailLimit,
+    fullRefreshExisting: input.fullRefreshExisting === 1 ? 1 : 0,
+  }
+}
+
+export function matchCollectionPreset(
+  values: Partial<CollectionLimitValues>
+): CollectionPresetKey | 'CUSTOM' {
+  for (const preset of COLLECTION_LIMIT_PRESETS) {
+    const p = preset.values
+    if (
+      (values.monitorMaxScan ?? COLLECTION_LIMIT_BOUNDS.monitorMaxScan.default) === p.monitorMaxScan &&
+      (values.fullMaxScan ?? COLLECTION_LIMIT_BOUNDS.fullMaxScan.default) === p.fullMaxScan &&
+      (values.monitorDetailClickLimit ?? COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.default) === p.monitorDetailClickLimit &&
+      (values.fullDetailClickLimit ?? COLLECTION_LIMIT_BOUNDS.fullDetailClickLimit.default) === p.fullDetailClickLimit &&
+      (values.monitorDailyDetailLimit ?? COLLECTION_LIMIT_BOUNDS.monitorDailyDetailLimit.default) === p.monitorDailyDetailLimit
+    ) {
+      return preset.key
+    }
+  }
+  return 'CUSTOM'
+}
+
+export function getCollectionLimitWarnings(values: Partial<CollectionLimitValues>): string[] {
+  const warnings: string[] = []
+  const monitorMaxScan = values.monitorMaxScan ?? COLLECTION_LIMIT_BOUNDS.monitorMaxScan.default
+  const fullMaxScan = values.fullMaxScan ?? COLLECTION_LIMIT_BOUNDS.fullMaxScan.default
+  const monitorDetail = values.monitorDetailClickLimit ?? COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.default
+  const fullDetail = values.fullDetailClickLimit ?? COLLECTION_LIMIT_BOUNDS.fullDetailClickLimit.default
+  const dailyDetail = values.monitorDailyDetailLimit ?? COLLECTION_LIMIT_BOUNDS.monitorDailyDetailLimit.default
+
+  if (monitorMaxScan > COLLECTION_LIMIT_BOUNDS.monitorMaxScan.softWarn) {
+    warnings.push(`增量快扫每词上限偏高（当前 ${monitorMaxScan}，建议 ≤ ${COLLECTION_LIMIT_BOUNDS.monitorMaxScan.softWarn}）`)
+  }
+  if (fullMaxScan > COLLECTION_LIMIT_BOUNDS.fullMaxScan.softWarn) {
+    warnings.push(`深度建库每词上限偏高（当前 ${fullMaxScan}，建议 ≤ ${COLLECTION_LIMIT_BOUNDS.fullMaxScan.softWarn}）`)
+  }
+  if (monitorDetail > COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.softWarn) {
+    warnings.push(`快扫单轮详情偏高（当前 ${monitorDetail}，建议 ≤ ${COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.softWarn}）`)
+  }
+  if (fullDetail > COLLECTION_LIMIT_BOUNDS.fullDetailClickLimit.softWarn) {
+    warnings.push(`深度单轮详情偏高（当前 ${fullDetail}，建议 ≤ ${COLLECTION_LIMIT_BOUNDS.fullDetailClickLimit.softWarn}）`)
+  }
+  if (dailyDetail > COLLECTION_LIMIT_BOUNDS.monitorDailyDetailLimit.softWarn) {
+    warnings.push(`每日总详情上限偏高（当前 ${dailyDetail}，建议 ≤ ${COLLECTION_LIMIT_BOUNDS.monitorDailyDetailLimit.softWarn}）`)
+  }
+  if (values.fullRefreshExisting === 1) {
+    warnings.push('已开启「深度建库强制重刷完整老岗」：会重复点击已入库岗位详情，耗时与滑块验证风险明显增加')
+  }
+  return warnings
+}
+
+export function effectiveDetailClickLimit(configured: number, inRiskCooldown: boolean): number {
+  return inRiskCooldown ? Math.min(configured, Math.max(5, Math.floor(configured / 2))) : configured
+}
+
+export function formatScanQuotaPhrase(totalCap: number, activeTrackCount: number): string {
+  if (activeTrackCount > 1) {
+    return `${activeTrackCount} 轨按权重分配，每词合计上限 ${totalCap} 岗`
+  }
+  return `每词最多采前 ${totalCap} 岗`
+}

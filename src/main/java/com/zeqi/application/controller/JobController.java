@@ -377,11 +377,15 @@ public class JobController {
             config.setMonitorActiveHours(Job51Config.DEFAULT_MONITOR_ACTIVE_HOURS);
         }
         if (config.getMonitorMaxScan() == null) config.setMonitorMaxScan(Job51Config.DEFAULT_MONITOR_MAX_SCAN);
+        if (config.getFullMaxScan() == null) config.setFullMaxScan(Job51Config.DEFAULT_FULL_MAX_SCAN);
         if (config.getMonitorDetailClickLimit() == null) config.setMonitorDetailClickLimit(Job51Config.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT);
+        if (config.getFullDetailClickLimit() == null) config.setFullDetailClickLimit(Job51Config.DEFAULT_FULL_DETAIL_CLICK_LIMIT);
+        if (config.getFullRefreshExisting() == null) config.setFullRefreshExisting(0);
         if (config.getMonitorDailyDetailLimit() == null) config.setMonitorDailyDetailLimit(Job51Config.DEFAULT_MONITOR_DAILY_DETAIL_LIMIT);
         if (config.getMonitorDetailCooldownHours() == null) config.setMonitorDetailCooldownHours(Job51Config.DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS);
         if (config.getMonitorRescanGrades() == null || config.getMonitorRescanGrades().isBlank()) config.setMonitorRescanGrades("S,A");
         if (config.getDailyDeliverLimit() == null) config.setDailyDeliverLimit(Job51Config.DEFAULT_DAILY_DELIVER_LIMIT);
+        com.zeqi.application.service.Job51Service.sanitizeJob51CollectionLimits(config);
     }
 
     private Map<String, Object> buildGlobalDefaults() {

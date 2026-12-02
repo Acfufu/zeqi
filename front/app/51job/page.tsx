@@ -11,6 +11,13 @@ import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { InfoTip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
+import {
+  COLLECTION_LIMIT_BOUNDS,
+  clampInt,
+  getCollectionLimitWarnings,
+  normalizeCollectionLimits,
+} from '@/lib/collection-limits'
+import CollectionBudgetPresetsBar from '@/app/components/CollectionBudgetPresetsBar'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { PlatformWorkbenchShell } from '@/app/components/workbench'
 
@@ -24,7 +31,10 @@ interface Job51Config {
   monitorIntervalMinutes?: number
   monitorActiveHours?: string
   monitorMaxScan?: number
+  fullMaxScan?: number
   monitorDetailClickLimit?: number
+  fullDetailClickLimit?: number
+  fullRefreshExisting?: number
   monitorDailyDetailLimit?: number
   monitorDetailCooldownHours?: number
   monitorRescanGrades?: string
@@ -47,7 +57,10 @@ const DEFAULT_JOB51_CONFIG: Job51Config = {
   monitorIntervalMinutes: 30,
   monitorActiveHours: '09:00-21:00',
   monitorMaxScan: 40,
+  fullMaxScan: 120,
   monitorDetailClickLimit: 15,
+  fullDetailClickLimit: 60,
+  fullRefreshExisting: 0,
   monitorDailyDetailLimit: 150,
   monitorDetailCooldownHours: 24,
   monitorRescanGrades: 'S,A',
@@ -131,6 +144,7 @@ function normalizeLoadedConfig(
     .filter(Boolean)
     .slice(0, MAX_SALARY_SELECTIONS)
 
+  const safeLimits = normalizeCollectionLimits(raw, true)
   const normalized: Job51Config = {
     ...DEFAULT_JOB51_CONFIG,
     ...raw,
@@ -139,14 +153,27 @@ function normalizeLoadedConfig(
     salary: JSON.stringify(salaryCodes),
     autoDeliver: raw.autoDeliver ?? 0,
     monitorEnabled: raw.monitorEnabled ?? 0,
-    monitorIntervalMinutes: raw.monitorIntervalMinutes ?? 30,
+    monitorIntervalMinutes: clampInt(
+      raw.monitorIntervalMinutes,
+      COLLECTION_LIMIT_BOUNDS.monitorIntervalMinutes.default,
+      COLLECTION_LIMIT_BOUNDS.monitorIntervalMinutes.min,
+      COLLECTION_LIMIT_BOUNDS.monitorIntervalMinutes.max
+    ),
     monitorActiveHours: raw.monitorActiveHours || '09:00-21:00',
-    monitorMaxScan: raw.monitorMaxScan ?? 40,
-    monitorDetailClickLimit: raw.monitorDetailClickLimit ?? 15,
-    monitorDailyDetailLimit: raw.monitorDailyDetailLimit ?? 150,
-    monitorDetailCooldownHours: raw.monitorDetailCooldownHours ?? 24,
+    ...safeLimits,
+    monitorDetailCooldownHours: clampInt(
+      raw.monitorDetailCooldownHours,
+      COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.default,
+      COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.min,
+      COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.max
+    ),
     monitorRescanGrades: raw.monitorRescanGrades || 'S,A',
-    dailyDeliverLimit: raw.dailyDeliverLimit ?? 30,
+    dailyDeliverLimit: clampInt(
+      raw.dailyDeliverLimit,
+      COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.default,
+      COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.min,
+      COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max
+    ),
   }
   return { normalized, selectedSalaryCodes: salaryCodes }
 }
@@ -221,8 +248,28 @@ export default function Job51Page() {
         .map((code) => salaryOptions.find((o) => o.code === code)?.name || code)
         .filter(Boolean)
 
+      const safeLimits = normalizeCollectionLimits(config, true)
       const payload = {
         ...config,
+        ...safeLimits,
+        monitorIntervalMinutes: clampInt(
+          config.monitorIntervalMinutes,
+          COLLECTION_LIMIT_BOUNDS.monitorIntervalMinutes.default,
+          COLLECTION_LIMIT_BOUNDS.monitorIntervalMinutes.min,
+          COLLECTION_LIMIT_BOUNDS.monitorIntervalMinutes.max
+        ),
+        monitorDetailCooldownHours: clampInt(
+          config.monitorDetailCooldownHours,
+          COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.default,
+          COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.min,
+          COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.max
+        ),
+        dailyDeliverLimit: clampInt(
+          config.dailyDeliverLimit,
+          COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.default,
+          COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.min,
+          COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max
+        ),
         keywords: serializeKeywordsForDb(config.keywords),
         jobArea: JSON.stringify(areaNames),
         salary: JSON.stringify(salaryNames),
@@ -270,7 +317,9 @@ export default function Job51Page() {
       monitorEnabled={savedConfig.monitorEnabled === 1}
       monitorIntervalMinutes={savedConfig.monitorIntervalMinutes ?? 30}
       monitorMaxScan={savedConfig.monitorMaxScan ?? 40}
+      fullMaxScan={savedConfig.fullMaxScan ?? 120}
       monitorDetailClickLimit={savedConfig.monitorDetailClickLimit ?? 15}
+      fullDetailClickLimit={savedConfig.fullDetailClickLimit ?? 60}
       monitorDailyDetailLimit={savedConfig.monitorDailyDetailLimit ?? 150}
       configSavedSeq={configSavedSeq}
       renderConfigSaveAction={({ triggerMonitorRefresh }) => (
@@ -291,7 +340,7 @@ export default function Job51Page() {
           )}
         </Button>
       )}
-      renderConfigPanel={({ triggerMonitorRefresh }) => (
+      renderConfigPanel={({ monitorStatus, triggerMonitorRefresh }) => (
         <div className="space-y-4">
 
           {hasUnsavedChanges && (
@@ -425,7 +474,7 @@ export default function Job51Page() {
                 )}
               </Card>
 
-              {/* 卡片 2：采集策略与风控预算（常驻独立区，快扫与定时共用） */}
+              {/* 卡片 2：采集策略与风控预算（常驻独立区，快扫、深度建库与定时共用） */}
               <Card>
                 <CardHeader className="pb-3">
                   <CardTitle className="flex flex-wrap items-center gap-2 text-base">
@@ -433,35 +482,79 @@ export default function Job51Page() {
                     <span>采集策略与风控预算</span>
                     <InfoTip
                       maxWidth={340}
-                      content="以下扫描深度与详情页补抓预算由手动「增量快扫」与「定时增量监控」共同遵守，无论定时开关是否开启均可随时调整。"
+                      content="增量快扫、定时监控与深度建库采集共用下列上限与每日详情总预算；超出安全硬顶时将自动裁剪保护账号。"
                     />
                     <span className="inline-flex items-center rounded-full bg-slate-100 dark:bg-white/10 text-muted-foreground px-2.5 py-0.5 text-[11px] font-medium">
-                      快扫与定时共用
+                      快扫 · 深度 · 定时共用
                     </span>
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="space-y-3.5">
-                  <div className="rounded-xl border border-[#d7e0ec]/80 dark:border-white/10 bg-[#f8fafc] dark:bg-white/[0.03] px-3.5 py-2.5 flex items-center justify-between gap-3">
-                    <div className="inline-flex items-center gap-1.5 min-w-0">
-                      <Label htmlFor="job51MonitorMaxScan" className="text-xs font-medium whitespace-nowrap">
-                        每关键词快扫上限（岗）
-                      </Label>
-                      <InfoTip content="每次增量快扫或定时监控按关键词逐词最多扫描的岗位数量，建议 40~120。" />
+                  <CollectionBudgetPresetsBar
+                    values={config}
+                    inRiskCooldown={Boolean(monitorStatus?.inRiskCooldown)}
+                    onApplyPreset={(preset) =>
+                      setConfig((c) => ({
+                        ...c,
+                        ...normalizeCollectionLimits({ ...c, ...preset }, true),
+                      }))
+                    }
+                  />
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="rounded-xl border border-[#d7e0ec]/80 dark:border-white/10 bg-[#f8fafc] dark:bg-white/[0.03] px-3.5 py-2.5 flex items-center justify-between gap-3">
+                      <div className="inline-flex items-center gap-1.5 min-w-0">
+                        <Label htmlFor="job51MonitorMaxScan" className="text-xs font-medium whitespace-nowrap">
+                          增量快扫每词上限（岗）
+                        </Label>
+                        <InfoTip content="每次增量快扫或定时监控按关键词逐词最多扫描的岗位数（硬上限 150，日常建议 30~80）。" />
+                      </div>
+                      <Input
+                        id="job51MonitorMaxScan"
+                        type="number"
+                        min={COLLECTION_LIMIT_BOUNDS.monitorMaxScan.min}
+                        max={COLLECTION_LIMIT_BOUNDS.monitorMaxScan.max}
+                        value={config.monitorMaxScan ?? 40}
+                        onChange={(e) => {
+                          const v = Number(e.target.value)
+                          if (Number.isFinite(v)) setConfig((c) => ({ ...c, monitorMaxScan: Math.max(0, Math.trunc(v)) }))
+                        }}
+                        onBlur={() =>
+                          setConfig((c) => ({
+                            ...c,
+                            ...normalizeCollectionLimits(c, true),
+                          }))
+                        }
+                        className="h-8 w-24 text-right tabular-nums"
+                      />
                     </div>
-                    <Input
-                      id="job51MonitorMaxScan"
-                      type="number"
-                      min={5}
-                      max={200}
-                      value={config.monitorMaxScan ?? 40}
-                      onChange={(e) =>
-                        setConfig((c) => ({
-                          ...c,
-                          monitorMaxScan: Math.max(5, Number(e.target.value) || 40),
-                        }))
-                      }
-                      className="h-8 w-24 text-right tabular-nums"
-                    />
+
+                    <div className="rounded-xl border border-[#d7e0ec]/80 dark:border-white/10 bg-[#f8fafc] dark:bg-white/[0.03] px-3.5 py-2.5 flex items-center justify-between gap-3">
+                      <div className="inline-flex items-center gap-1.5 min-w-0">
+                        <Label htmlFor="job51FullMaxScan" className="text-xs font-medium whitespace-nowrap">
+                          深度建库每词上限（岗）
+                        </Label>
+                        <InfoTip content="深度建库采集按关键词逐词最多翻页采集的岗位数（范围 20~300，默认 120），截断尾部低相关岗位。" />
+                      </div>
+                      <Input
+                        id="job51FullMaxScan"
+                        type="number"
+                        min={COLLECTION_LIMIT_BOUNDS.fullMaxScan.min}
+                        max={COLLECTION_LIMIT_BOUNDS.fullMaxScan.max}
+                        value={config.fullMaxScan ?? 120}
+                        onChange={(e) => {
+                          const v = Number(e.target.value)
+                          if (Number.isFinite(v)) setConfig((c) => ({ ...c, fullMaxScan: Math.max(0, Math.trunc(v)) }))
+                        }}
+                        onBlur={() =>
+                          setConfig((c) => ({
+                            ...c,
+                            ...normalizeCollectionLimits(c, true),
+                          }))
+                        }
+                        className="h-8 w-24 text-right tabular-nums"
+                      />
+                    </div>
                   </div>
 
                   <CollapsibleSection
@@ -470,57 +563,110 @@ export default function Job51Page() {
                     variant="nested"
                     icon={<BiSlider className="text-sm" />}
                     title="低风控详情 JD 补抓预算"
-                    summary={`单轮 ${config.monitorDetailClickLimit ?? 15} · 每日 ${config.monitorDailyDetailLimit ?? 150} · 冷却 ${config.monitorDetailCooldownHours ?? 24}h`}
+                    summary={`快扫 ${config.monitorDetailClickLimit ?? 15}/轮 · 深度 ${config.fullDetailClickLimit ?? 60}/轮 · 每日 ${monitorStatus?.todayDetailFetchCount ?? 0}/${config.monitorDailyDetailLimit ?? 150} · 冷却 ${config.monitorDetailCooldownHours ?? 24}h`}
                     expandLabel="展开预算"
                     collapseLabel="收起"
                   >
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                       <div className="space-y-1.5">
-                        <Label className="text-xs">单轮详情 JD 补抓上限</Label>
+                        <div className="flex h-5 items-center gap-1.5">
+                          <Label className="text-xs">快扫单轮详情上限</Label>
+                          <InfoTip content="增量快扫/定时监控单轮最多补抓详情页次数（0~50，且不高于每日上限）。" />
+                        </div>
                         <Input
                           type="number"
-                          min={0}
-                          max={50}
+                          min={COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.minOther}
+                          max={COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.max}
                           value={config.monitorDetailClickLimit ?? 15}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const v = Number(e.target.value)
+                            if (Number.isFinite(v)) setConfig((c) => ({ ...c, monitorDetailClickLimit: Math.max(0, Math.trunc(v)) }))
+                          }}
+                          onBlur={() =>
                             setConfig((c) => ({
                               ...c,
-                              monitorDetailClickLimit: Math.max(0, Number(e.target.value) || 0),
+                              ...normalizeCollectionLimits(c, true),
                             }))
                           }
                         />
                       </div>
                       <div className="space-y-1.5">
-                        <Label className="text-xs">每日详情 JD 补抓上限</Label>
+                        <div className="flex h-5 items-center gap-1.5">
+                          <Label className="text-xs">深度单轮详情上限</Label>
+                          <InfoTip content="深度建库采集单轮最多补抓详情页次数（0~150，且不高于每日上限）。" />
+                        </div>
                         <Input
                           type="number"
-                          min={0}
-                          max={300}
+                          min={COLLECTION_LIMIT_BOUNDS.fullDetailClickLimit.minOther}
+                          max={COLLECTION_LIMIT_BOUNDS.fullDetailClickLimit.max}
+                          value={config.fullDetailClickLimit ?? 60}
+                          onChange={(e) => {
+                            const v = Number(e.target.value)
+                            if (Number.isFinite(v)) setConfig((c) => ({ ...c, fullDetailClickLimit: Math.max(0, Math.trunc(v)) }))
+                          }}
+                          onBlur={() =>
+                            setConfig((c) => ({
+                              ...c,
+                              ...normalizeCollectionLimits(c, true),
+                            }))
+                          }
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <div className="flex h-5 items-center justify-between gap-2">
+                          <Label className="text-xs">每日详情总上限</Label>
+                          <span className="text-[11px] text-muted-foreground tabular-nums">
+                            已用 <strong className="text-foreground">{monitorStatus?.todayDetailFetchCount ?? 0}</strong>
+                          </span>
+                        </div>
+                        <Input
+                          type="number"
+                          min={COLLECTION_LIMIT_BOUNDS.monitorDailyDetailLimit.minOther}
+                          max={COLLECTION_LIMIT_BOUNDS.monitorDailyDetailLimit.max}
                           value={config.monitorDailyDetailLimit ?? 150}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const v = Number(e.target.value)
+                            if (Number.isFinite(v)) setConfig((c) => ({ ...c, monitorDailyDetailLimit: Math.max(0, Math.trunc(v)) }))
+                          }}
+                          onBlur={() =>
                             setConfig((c) => ({
                               ...c,
-                              monitorDailyDetailLimit: Math.max(0, Number(e.target.value) || 0),
+                              ...normalizeCollectionLimits(c, true),
                             }))
                           }
                         />
                       </div>
                       <div className="space-y-1.5">
-                        <Label className="text-xs">详情复查冷却（小时）</Label>
+                        <div className="flex h-5 items-center gap-1.5">
+                          <Label className="text-xs">详情复查冷却（小时）</Label>
+                        </div>
                         <Input
                           type="number"
-                          min={1}
-                          max={168}
+                          min={COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.min}
+                          max={COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.max}
                           value={config.monitorDetailCooldownHours ?? 24}
                           onChange={(e) =>
                             setConfig((c) => ({
                               ...c,
-                              monitorDetailCooldownHours: Math.max(1, Number(e.target.value) || 24),
+                              monitorDetailCooldownHours: clampInt(
+                                Number(e.target.value),
+                                24,
+                                COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.min,
+                                COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.max
+                              ),
                             }))
                           }
                         />
                       </div>
                     </div>
+
+                    {getCollectionLimitWarnings(config).length > 0 && (
+                      <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-800 dark:text-amber-300 leading-relaxed space-y-0.5">
+                        {getCollectionLimitWarnings(config).map((w) => (
+                          <div key={w}>· {w}</div>
+                        ))}
+                      </div>
+                    )}
                   </CollapsibleSection>
                 </CardContent>
               </Card>

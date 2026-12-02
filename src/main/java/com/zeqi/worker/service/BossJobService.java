@@ -7,6 +7,7 @@ import com.zeqi.application.scoring.service.PreferenceProfileService;
 import com.zeqi.application.scoring.service.ResumeResolutionService.PreviewSelection;
 import com.zeqi.application.service.BossService;
 import com.zeqi.application.service.ConfigService;
+import com.zeqi.application.service.PlatformRiskCooldown;
 import com.zeqi.worker.boss.Boss;
 import com.zeqi.worker.boss.BossConfig;
 import com.zeqi.worker.dto.JobProgressMessage;
@@ -19,6 +20,7 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayDeque;
@@ -27,6 +29,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 /**
@@ -59,6 +62,7 @@ public class BossJobService implements JobPlatformService {
     private final PlaywrightManager playwrightManager;
     private final ConfigService configService;
     private final BossService bossService;
+    private final PlatformRiskCooldown platformRiskCooldown;
     private final ObjectProvider<Boss> bossProvider;
     private final ObjectProvider<PreferenceProfileService> preferenceProfileServiceProvider;
     private final ObjectProvider<PreScreenScoringService> preScreenScoringServiceProvider;
@@ -81,7 +85,6 @@ public class BossJobService implements JobPlatformService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.zeqi.worker.scheduler.PlatformMonitorCoordinator monitorCoordinator;
 
-    private volatile LocalDateTime lastRiskPausedAt = null;
 
     private final PlatformTaskState taskState = new PlatformTaskState();
     // 本次任务的开始时间（毫秒），用于判断任务是不是卡死了
@@ -222,13 +225,17 @@ public class BossJobService implements JobPlatformService {
                 cb.accept(JobProgressMessage.warning(PLATFORM, "Boss直聘当前未选择参与采集的求职岗位，请先在「平台配置」中勾选至少 1 个求职岗位"));
                 return null;
             }
-            int configuredMaxScan = baseConfig.getMonitorMaxScan() != null
-                    ? Math.max(0, baseConfig.getMonitorMaxScan()) : BossConfig.DEFAULT_MONITOR_MAX_SCAN;
+            boolean isMonitorMode = mode == Boss.ExecutionMode.MONITOR_SCAN;
+            int configuredDailyDetail = com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDetailLimit(
+                    baseConfig.getMonitorDailyDetailLimit(), false);
+            int configuredMaxScan = isMonitorMode
+                    ? com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorMaxScan(baseConfig.getMonitorMaxScan())
+                    : com.zeqi.worker.utils.CollectionLimitPolicy.clampFullMaxScan(baseConfig.getFullMaxScan());
             Map<Long, Integer> scanBudgets = com.zeqi.application.scoring.service.JobTrackService.allocateFairBudgets(executionTracks, configuredMaxScan);
-            if (mode == Boss.ExecutionMode.MONITOR_SCAN && !executionTracks.isEmpty()) {
+            if (!executionTracks.isEmpty()) {
                 executionTracks = executionTracks.stream().filter(t -> scanBudgets.get(t.getId()) > 0).toList();
                 if (executionTracks.isEmpty()) {
-                    cb.accept(JobProgressMessage.warning(PLATFORM, "本轮快扫额度为 0，已跳过"));
+                    cb.accept(JobProgressMessage.warning(PLATFORM, "本轮扫描额度为 0，已跳过"));
                     return null;
                 }
             }
@@ -246,24 +253,26 @@ public class BossJobService implements JobPlatformService {
             String trackHeading = multiTrackMode
                     ? "（共 " + executionTracks.size() + " 个启用求职岗位串行轮转）"
                     : (executionTracks.size() == 1 ? "（岗位：" + executionTracks.get(0).getName() + "）" : "");
-            String startMsg = mode == Boss.ExecutionMode.MONITOR_SCAN
+            String startMsg = isMonitorMode
                     ? (Boolean.TRUE.equals(baseConfig.getAutoGreet()) ? "开始增量快扫（自动打招呼已开启）" : "开始增量快扫（纯采集推送，不自动打招呼）") + trackHeading + "..."
-                    : (Boolean.TRUE.equals(baseConfig.getAutoGreet()) ? "开始全量投递任务" : "开始全量采集（自动打招呼未开启，本次仅采集不打招呼）") + trackHeading + "...";
+                    : (Boolean.TRUE.equals(baseConfig.getAutoGreet()) ? "开始深度采集并投递" : "开始深度建库采集（纯采集模式，默认跳过完整老岗）") + trackHeading + "...";
             cb.accept(JobProgressMessage.info(PLATFORM, startMsg));
 
             int todayDelivered = bossService.countTodayDeliveredJobs();
-            boolean inRiskCooldown = lastRiskPausedAt != null && lastRiskPausedAt.isAfter(LocalDateTime.now().minusHours(24));
-            int configuredPerRunDetail = baseConfig.getMonitorDetailClickLimit() != null
-                    ? baseConfig.getMonitorDetailClickLimit() : Boss.DEFAULT_MONITOR_MAX_DETAIL_CLICKS;
+            boolean inRiskCooldown = isInRiskCooldown();
+            int configuredPerRunDetail = isMonitorMode
+                    ? com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorDetailClickLimit(
+                            baseConfig.getMonitorDetailClickLimit(), false, configuredDailyDetail)
+                    : com.zeqi.worker.utils.CollectionLimitPolicy.clampFullDetailClickLimit(
+                            baseConfig.getFullDetailClickLimit(), false, configuredDailyDetail);
             int effectivePerRunDetail = resolveEffectivePerRunDetailLimit(configuredPerRunDetail, inRiskCooldown);
-            int configuredDailyDetail = baseConfig.getMonitorDailyDetailLimit() != null
-                    ? Math.max(1, baseConfig.getMonitorDailyDetailLimit()) : Boss.DEFAULT_DAILY_DETAIL_LIMIT;
-            int configuredCooldownHours = baseConfig.getMonitorDetailCooldownHours() != null
-                    ? Math.max(1, baseConfig.getMonitorDetailCooldownHours()) : Boss.DEFAULT_DETAIL_COOLDOWN_HOURS;
+            int configuredCooldownHours = com.zeqi.worker.utils.CollectionLimitPolicy.clampDetailCooldownHours(
+                    baseConfig.getMonitorDetailCooldownHours());
             List<String> rescanGrades = baseConfig.getMonitorRescanGrades() != null
                     ? baseConfig.getMonitorRescanGrades() : List.of("S", "A");
 
             Boss.RunSummary summary;
+            var securityVerifyHitsInRun = new AtomicInteger();
             Map<Long, List<Long>> trackNewJobs = new java.util.LinkedHashMap<>();
             List<com.zeqi.application.scoring.entity.JobTrackEntity> executedTracks = new ArrayList<>();
 
@@ -288,7 +297,7 @@ public class BossJobService implements JobPlatformService {
                 boss.setProgressCallback(bossCallback);
                 boss.setShouldStopCallback(this::shouldStop);
                 boss.prepare();
-                summary = playwrightManager.callOnPlaywright(boss::executeWithSummary);
+                summary = playwrightManager.callOnPlaywright(() -> boss.executeWithSummary(securityVerifyHitsInRun));
             } else {
                 Map<Long, Integer> detailBudgets = com.zeqi.application.scoring.service.JobTrackService.allocateFairBudgets(executionTracks, effectivePerRunDetail);
                 int totalScanned = 0, totalNew = 0, totalQualified = 0, totalDelivered = 0;
@@ -305,8 +314,13 @@ public class BossJobService implements JobPlatformService {
                     BossConfig runtimeConfig = trackSvc.buildRuntimeBossConfig(baseConfig, track, trackProfile);
                     int trackDetailLimit = detailBudgets.get(track.getId());
                     int trackScanLimit = scanBudgets.get(track.getId());
-                    runtimeConfig.setMonitorMaxScan(trackScanLimit);
-                    runtimeConfig.setMonitorDetailClickLimit(trackDetailLimit);
+                    if (isMonitorMode) {
+                        runtimeConfig.setMonitorMaxScan(trackScanLimit);
+                        runtimeConfig.setMonitorDetailClickLimit(trackDetailLimit);
+                    } else {
+                        runtimeConfig.setFullMaxScan(trackScanLimit);
+                        runtimeConfig.setFullDetailClickLimit(trackDetailLimit);
+                    }
                     currentActiveTrackId = track.getId();
                     currentActiveTrackName = track.getName();
                     currentActiveTrackIndex = idx + 1;
@@ -344,7 +358,7 @@ public class BossJobService implements JobPlatformService {
                     boss.setShouldStopCallback(this::shouldStop);
                     boss.prepare();
 
-                    Boss.RunSummary sub = playwrightManager.callOnPlaywright(boss::executeWithSummary);
+                    Boss.RunSummary sub = playwrightManager.callOnPlaywright(() -> boss.executeWithSummary(securityVerifyHitsInRun));
                     executedTracks.add(track);
                     try {
                         trackSvc.markTrackRunCompleted(track.getId());
@@ -388,6 +402,9 @@ public class BossJobService implements JobPlatformService {
                 ) : null;
             }
             boolean wasStopped = shouldStop();
+            if (summary != null && summary.hitSecurityVerify()) {
+                platformRiskCooldown.recordPause(PLATFORM, Instant.now());
+            }
 
             if (summary != null && summary.deliveredCount() > 0 && applicationTrackerServiceProvider != null) {
                 try {
@@ -433,7 +450,9 @@ public class BossJobService implements JobPlatformService {
 
             LocalDateTime finishedAt = LocalDateTime.now();
             long durationSec = Math.max(0L, Duration.between(startedAt, finishedAt).getSeconds());
-            String modeLabel = mode == Boss.ExecutionMode.MONITOR_SCAN ? "增量快扫" : "全量采集";
+            String modeLabel = mode == Boss.ExecutionMode.MONITOR_SCAN
+                    ? "增量快扫"
+                    : (Boolean.TRUE.equals(baseConfig.getAutoGreet()) ? "深度采集并投递" : "深度建库采集");
 
             if (summary != null) {
                 String runStatus;
@@ -445,7 +464,6 @@ public class BossJobService implements JobPlatformService {
                                 .collect(java.util.stream.Collectors.joining(" / "));
                 String trackParen = trackScopeLabel.isEmpty() ? "" : "（岗位：" + trackScopeLabel + "）";
                 if (summary.hitSecurityVerify()) {
-                    lastRiskPausedAt = LocalDateTime.now();
                     runStatus = "RISK_PAUSED";
                     doneText = String.format("%s遇安全验证暂停%s：已扫 %d 条，新发现 %d 条",
                             modeLabel, trackParen, summary.scannedCount(), summary.newJobCount());
@@ -870,14 +888,17 @@ public class BossJobService implements JobPlatformService {
     }
 
     /**
+     * 当前是否处于风控触发后的 24h 降速冷却期内。
+     */
+    public boolean isInRiskCooldown() {
+        return platformRiskCooldown.isActive(PLATFORM, Instant.now());
+    }
+
+    /**
      * 计算单轮有效详情点击上限：风控触发后的 24h 冷却期内自动降速减半（且不高于用户配置值）。
      */
     public static int resolveEffectivePerRunDetailLimit(int configuredLimit, boolean inRiskCooldown) {
-        int safeLimit = Math.max(0, configuredLimit);
-        if (!inRiskCooldown) {
-            return safeLimit;
-        }
-        return Math.min(safeLimit, Math.max(5, safeLimit / 2));
+        return com.zeqi.worker.utils.CollectionLimitPolicy.resolveEffectivePerRunDetailLimit(configuredLimit, inRiskCooldown);
     }
 
     private java.util.Set<String> loadRescanBossJobKeys(List<String> grades, Long trackId) {

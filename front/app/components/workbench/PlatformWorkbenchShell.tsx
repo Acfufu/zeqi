@@ -19,6 +19,7 @@ import { Button } from '@/components/ui/button'
 import { Tooltip } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { API_BASE } from '@/lib/api'
+import { effectiveDetailClickLimit, formatScanQuotaPhrase } from '@/lib/collection-limits'
 import { getPlatformDescriptor, type PlatformId } from '@/lib/platforms'
 import { createSSEWithBackoff } from '@/lib/sse'
 import AnalysisContent, {
@@ -48,9 +49,13 @@ export interface PlatformWorkbenchShellProps {
   monitorIntervalMinutes?: number
   /** 每关键词快扫上限 */
   monitorMaxScan?: number
-  /** 每轮详情上限 */
+  /** 深度建库每关键词上限 */
+  fullMaxScan?: number
+  /** 快扫单轮详情上限 */
   monitorDetailClickLimit?: number
-  /** 每日详情上限 */
+  /** 深度建库单轮详情上限 */
+  fullDetailClickLimit?: number
+  /** 全模式共享每日详情上限 */
   monitorDailyDetailLimit?: number
   /** 配置保存成功递增序号（用于即时优先使用刚保存的模式并刷新监控快照，避免旧快照竞态） */
   configSavedSeq?: number
@@ -76,7 +81,9 @@ export default function PlatformWorkbenchShell({
   monitorEnabled = false,
   monitorIntervalMinutes = 30,
   monitorMaxScan = 40,
+  fullMaxScan = 120,
   monitorDetailClickLimit = 15,
+  fullDetailClickLimit = 60,
   monitorDailyDetailLimit = 150,
   configSavedSeq = 0,
   onOpenMonitorConfig,
@@ -917,14 +924,21 @@ export default function PlatformWorkbenchShell({
             const activeSelectedTrack =
               selectedTrackId != null ? platformTracks.find((t) => t.id === selectedTrackId) ?? null : null
             const effectiveRunMode = runMode === 'single' && !activeSelectedTrack ? 'monitor' : runMode
-            const fullActionShort = effectiveAutoDeliver ? '全量投递' : '全量采集'
+            const fullActionShort = effectiveAutoDeliver ? '深度投递' : '深度建库'
+            const inRiskCooldown = Boolean(monitorStatus?.inRiskCooldown)
+            const effectiveMonitorDetail = effectiveDetailClickLimit(monitorDetailClickLimit, inRiskCooldown)
+            const effectiveFullDetail = effectiveDetailClickLimit(fullDetailClickLimit, inRiskCooldown)
+            const todayDetailUsed = monitorStatus?.todayDetailFetchCount ?? 0
+            const todayDetailRemaining = Math.max(0, monitorDailyDetailLimit - todayDetailUsed)
+            const monitorScanHint = formatScanQuotaPhrase(monitorMaxScan, activeTrackNames.length)
+            const fullScanHint = formatScanQuotaPhrase(fullMaxScan, activeTrackNames.length)
             const primaryLabel = scanningNow
               ? '启动中…'
               : effectiveRunMode === 'single' && activeSelectedTrack
               ? `单扫 · ${activeSelectedTrack.name}`
               : effectiveRunMode === 'full'
               ? activeTrackNames.length === 1
-                ? `${effectiveAutoDeliver ? '全投' : '全量'} · ${activeTrackNames[0]}`
+                ? `${effectiveAutoDeliver ? '深投' : '深度'} · ${activeTrackNames[0]}`
                 : activeTrackNames.length > 1
                 ? `${fullActionShort} (${activeTrackNames.length}轨)`
                 : platformTracks.length > 0
@@ -949,8 +963,8 @@ export default function PlatformWorkbenchShell({
                 : ''
             const primaryTooltip =
               effectiveRunMode === 'full'
-                ? `${targetHint}点击开始${effectiveAutoDeliver ? '全量采集并投递' : '全量深度采集'}`
-                : `${targetHint}点击开始增量快扫 · 每词仅扫前 ${monitorMaxScan} 岗 · 自动去重刷新 · 低风控`
+                ? `${targetHint}点击开始${effectiveAutoDeliver ? '深度采集并投递' : '深度建库采集'} · ${fullScanHint} · 详情上限 ${effectiveFullDetail}/轮`
+                : `${targetHint}点击开始增量快扫 · ${monitorScanHint} · 自动去重刷新 · 低风控`
             const handlePrimaryClick = () => {
               if (effectiveRunMode === 'full') {
                 void handleStartFull()
@@ -1068,7 +1082,7 @@ export default function PlatformWorkbenchShell({
                     </div>
                     <p className="mt-1 text-xs text-muted-foreground leading-relaxed">
                       {activeTrackNames.length > 0 ? `本轮扫描：${activeTrackNames.join('、')} · ` : ''}
-                      每词仅扫前 {monitorMaxScan} 岗，老岗自动去重刷新在招时长与薪资异动，详情补抓上限 {monitorDetailClickLimit}/轮 · {monitorDailyDetailLimit}/日。
+                      {monitorScanHint}，老岗自动去重刷新在招时长与薪资异动，详情上限 {effectiveMonitorDetail}/轮{inRiskCooldown ? '（风控冷却减半）' : ''} · 今日剩余 {todayDetailRemaining}/{monitorDailyDetailLimit}。
                     </p>
                   </button>
 
@@ -1087,7 +1101,7 @@ export default function PlatformWorkbenchShell({
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-sm font-semibold text-foreground flex items-center gap-1.5">
                         <BiPlay className="text-emerald-600 dark:text-emerald-400" />
-                        {effectiveAutoDeliver ? '全量采集并投递' : '全量深度采集'}{activeTrackNames.length > 1 ? `（${activeTrackNames.length} 轨）` : ''}
+                        {effectiveAutoDeliver ? '深度采集并投递' : '深度建库采集'}{activeTrackNames.length > 1 ? `（${activeTrackNames.length} 轨）` : ''}
                       </span>
                       <span className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium shrink-0 ${
                         effectiveRunMode === 'full'
@@ -1099,7 +1113,7 @@ export default function PlatformWorkbenchShell({
                     </div>
                     <p className="mt-1 text-xs text-muted-foreground leading-relaxed">
                       {activeTrackNames.length > 0 ? `本轮采集：${activeTrackNames.join('、')} · ` : ''}
-                      完整翻页抓取已选岗位的所有在招职位并写入本地评分库（{effectiveAutoDeliver ? '已开启自动投递' : '纯采集，不自动投递'}）。
+                      {fullScanHint}，仅对新岗与缺 JD 老岗按预算补抓详情（上限 {effectiveFullDetail}/轮{inRiskCooldown ? ' · 冷却减半' : ''} · 今日剩余 {todayDetailRemaining}/{monitorDailyDetailLimit}，{effectiveAutoDeliver ? '已开启自动投递' : '纯采集不投递'}）。
                     </p>
                   </button>
 

@@ -228,14 +228,22 @@ public class LiepinMonitorScheduler {
         boolean autoDeliver = config != null && Boolean.TRUE.equals(config.getAutoDeliver());
         int dailyLimit = config != null && config.getDailyDeliverLimit() != null
                 ? config.getDailyDeliverLimit() : LiepinConfig.DEFAULT_DAILY_DELIVER_LIMIT;
-        int monitorMaxScan = config != null && config.getMonitorMaxScan() != null
-                ? config.getMonitorMaxScan() : LiepinConfig.DEFAULT_MONITOR_MAX_SCAN;
-        int monitorDetailClickLimit = config != null && config.getMonitorDetailClickLimit() != null
-                ? config.getMonitorDetailClickLimit() : LiepinConfig.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT;
-        int monitorDailyDetailLimit = config != null && config.getMonitorDailyDetailLimit() != null
-                ? config.getMonitorDailyDetailLimit() : LiepinConfig.DEFAULT_MONITOR_DAILY_DETAIL_LIMIT;
-        int monitorDetailCooldownHours = config != null && config.getMonitorDetailCooldownHours() != null
-                ? config.getMonitorDetailCooldownHours() : LiepinConfig.DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS;
+        int monitorMaxScan = com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorMaxScan(
+                config != null ? config.getMonitorMaxScan() : null);
+        int fullMaxScan = com.zeqi.worker.utils.CollectionLimitPolicy.clampFullMaxScan(
+                config != null ? config.getFullMaxScan() : null);
+        int monitorDailyDetailLimit = com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDetailLimit(
+                config != null ? config.getMonitorDailyDetailLimit() : null, true);
+        int monitorDetailClickLimit = com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorDetailClickLimit(
+                config != null ? config.getMonitorDetailClickLimit() : null, true, monitorDailyDetailLimit);
+        int fullDetailClickLimit = com.zeqi.worker.utils.CollectionLimitPolicy.clampFullDetailClickLimit(
+                config != null ? config.getFullDetailClickLimit() : null, true, monitorDailyDetailLimit);
+        boolean fullRefreshExisting = config != null && Boolean.TRUE.equals(config.getFullRefreshExisting());
+        int monitorDetailCooldownHours = com.zeqi.worker.utils.CollectionLimitPolicy.clampDetailCooldownHours(
+                config != null ? config.getMonitorDetailCooldownHours() : null);
+        boolean inRiskCooldown = liepinJobService.isInRiskCooldown();
+        long todayDetailFetchCount = liepinService.countTodayDetailFetches();
+        long todayDetailRemaining = Math.max(0L, (long) monitorDailyDetailLimit - todayDetailFetchCount);
         List<String> monitorRescanGrades = config != null && config.getMonitorRescanGrades() != null
                 ? config.getMonitorRescanGrades() : List.of("S", "A");
 
@@ -300,11 +308,20 @@ public class LiepinMonitorScheduler {
         status.put("lastRun", lastRun);
         status.put("recentRuns", liepinJobService.getRecentRuns());
         status.put("todayDeliveredCount", liepinService.countTodayDeliveredJobs());
-        status.put("todayDetailFetchCount", liepinService.countTodayDetailFetches());
+        status.put("todayDetailFetchCount", todayDetailFetchCount);
+        status.put("todayDetailRemaining", todayDetailRemaining);
+        status.put("inRiskCooldown", inRiskCooldown);
         status.put("dailyDeliverLimit", dailyLimit);
         status.put("dailyGreetLimit", dailyLimit);
         status.put("monitorMaxScan", monitorMaxScan);
+        status.put("fullMaxScan", fullMaxScan);
         status.put("monitorDetailClickLimit", monitorDetailClickLimit);
+        status.put("fullDetailClickLimit", fullDetailClickLimit);
+        status.put("effectiveMonitorDetailClickLimit",
+                com.zeqi.worker.utils.CollectionLimitPolicy.resolveEffectivePerRunDetailLimit(monitorDetailClickLimit, inRiskCooldown));
+        status.put("effectiveFullDetailClickLimit",
+                com.zeqi.worker.utils.CollectionLimitPolicy.resolveEffectivePerRunDetailLimit(fullDetailClickLimit, inRiskCooldown));
+        status.put("fullRefreshExisting", fullRefreshExisting);
         status.put("monitorDailyDetailLimit", monitorDailyDetailLimit);
         status.put("monitorDetailCooldownHours", monitorDetailCooldownHours);
         status.put("monitorRescanGrades", monitorRescanGrades);

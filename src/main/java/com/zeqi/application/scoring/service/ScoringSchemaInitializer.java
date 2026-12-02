@@ -38,6 +38,12 @@ public class ScoringSchemaInitializer {
             stmt.executeUpdate("CREATE TABLE IF NOT EXISTS boss_detail_budget (day TEXT PRIMARY KEY, attempts INTEGER NOT NULL)");
             stmt.executeUpdate("CREATE TABLE IF NOT EXISTS boss_detail_cursor (scope TEXT PRIMARY KEY, next_index INTEGER NOT NULL)");
             stmt.executeUpdate("""
+                    CREATE TABLE IF NOT EXISTS platform_risk_cooldown (
+                        platform TEXT PRIMARY KEY,
+                        last_paused_at_ms INTEGER NOT NULL
+                    )
+                    """);
+            stmt.executeUpdate("""
                     CREATE TABLE IF NOT EXISTS platform_attempt_budget (
                         platform TEXT NOT NULL,
                         kind TEXT NOT NULL,
@@ -319,7 +325,10 @@ public class ScoringSchemaInitializer {
         addColumnIfMissing(stmt, cols, table, "monitor_interval_minutes", "INTEGER NOT NULL DEFAULT 30");
         addColumnIfMissing(stmt, cols, table, "monitor_active_hours", "TEXT DEFAULT '09:00-21:00'");
         addColumnIfMissing(stmt, cols, table, "monitor_max_scan", "INTEGER NOT NULL DEFAULT 40");
+        addColumnIfMissing(stmt, cols, table, "full_max_scan", "INTEGER NOT NULL DEFAULT 120");
         addColumnIfMissing(stmt, cols, table, "monitor_detail_click_limit", "INTEGER NOT NULL DEFAULT 15");
+        addColumnIfMissing(stmt, cols, table, "full_detail_click_limit", "INTEGER NOT NULL DEFAULT 60");
+        addColumnIfMissing(stmt, cols, table, "full_refresh_existing", "INTEGER NOT NULL DEFAULT 0");
         addColumnIfMissing(stmt, cols, table, "monitor_daily_detail_limit", "INTEGER NOT NULL DEFAULT 150");
         addColumnIfMissing(stmt, cols, table, "monitor_detail_cooldown_hours", "INTEGER NOT NULL DEFAULT 24");
         addColumnIfMissing(stmt, cols, table, "monitor_rescan_grades", "TEXT DEFAULT 'S,A'");

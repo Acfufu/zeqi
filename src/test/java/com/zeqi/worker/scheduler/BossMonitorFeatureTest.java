@@ -7,6 +7,7 @@ import com.zeqi.application.entity.BossJobDataEntity;
 import com.zeqi.application.mapper.BossConfigMapper;
 import com.zeqi.application.service.BossService;
 import com.zeqi.application.service.ConfigService;
+import com.zeqi.application.service.PlatformRiskCooldown;
 import com.zeqi.worker.boss.BossConfig;
 import com.zeqi.worker.manager.PlaywrightManager;
 import com.zeqi.worker.service.BossJobService;
@@ -99,8 +100,8 @@ class BossMonitorFeatureTest {
         entity.setMonitorIntervalMinutes(2); // 过小会被兜底到 10
         entity.setMonitorActiveHours("09:30-20:30");
         entity.setMonitorMaxScan(1); // 过小会被兜底到 5
-        entity.setMonitorDetailClickLimit(0); // 过小会被兜底到 1
-        entity.setMonitorDailyDetailLimit(-5); // 过小会被兜底到 1
+        entity.setMonitorDetailClickLimit(0); // 过小会被兜底到 2
+        entity.setMonitorDailyDetailLimit(-5); // 过小会被兜底到 2
         entity.setMonitorDetailCooldownHours(0); // 过小会被兜底到 1
         entity.setMonitorRescanGrades("b, s, a, invalid");
         entity.setMonitorPreferLatestSort(1);
@@ -114,8 +115,8 @@ class BossMonitorFeatureTest {
         assertEquals(10, cfg.getMonitorIntervalMinutes());
         assertEquals("09:30-20:30", cfg.getMonitorActiveHours());
         assertEquals(5, cfg.getMonitorMaxScan());
-        assertEquals(1, cfg.getMonitorDetailClickLimit());
-        assertEquals(1, cfg.getMonitorDailyDetailLimit());
+        assertEquals(2, cfg.getMonitorDetailClickLimit());
+        assertEquals(2, cfg.getMonitorDailyDetailLimit());
         assertEquals(1, cfg.getMonitorDetailCooldownHours());
         assertEquals(List.of("S", "A", "B"), cfg.getMonitorRescanGrades());
         assertTrue(cfg.getMonitorPreferLatestSort());
@@ -151,7 +152,7 @@ class BossMonitorFeatureTest {
         BossConfig config = new BossConfig();
         config.setAutoGreet(true);
         when(configService.getBossConfig()).thenReturn(config);
-        var service = new BossJobService(browser, configService, mock(BossService.class), null, null, null);
+        var service = new BossJobService(browser, configService, mock(BossService.class), mock(PlatformRiskCooldown.class), null, null, null);
         var scheduler = new BossMonitorScheduler(configService, null, service, browser);
 
         assertFalse(service.autoGreetingModeMatches(false));
@@ -173,7 +174,7 @@ class BossMonitorFeatureTest {
         }).when(browser).ensurePlatformReady("boss");
         BossService data = mock(BossService.class);
         when(data.getBossJobById(11L)).thenReturn(new BossJobDataEntity());
-        var service = new BossJobService(browser, null, data, null, null, null);
+        var service = new BossJobService(browser, null, data, mock(PlatformRiskCooldown.class), null, null, null);
         var coordinator = new PlatformMonitorCoordinator();
         org.springframework.test.util.ReflectionTestUtils.setField(service, "monitorCoordinator", coordinator);
 
@@ -262,7 +263,7 @@ class BossMonitorFeatureTest {
         PlaywrightManager pm = mock(PlaywrightManager.class);
         when(pm.isLoggedIn("boss")).thenReturn(true);
 
-        BossJobService jobService = new BossJobService(pm, configService, bossService, null, null, null);
+        BossJobService jobService = new BossJobService(pm, configService, bossService, mock(PlatformRiskCooldown.class), null, null, null);
         jobService.recordRunHistory(new BossJobService.RunHistoryItem(
                 "MONITOR_SCAN", "SCHEDULED", "COMPLETED",
                 "2026-11-25 22:00:00", "2026-11-25 22:01:12", 72L,
