@@ -11,7 +11,7 @@ export const BRAND = {
   englishName: process.env.APP_ENGLISH_NAME || 'ZeQi',
   slogan: process.env.APP_SLOGAN || '良禽择善木而栖',
   subtitle: 'AI 求职决策工作台',
-  version: process.env.APP_VERSION || '1.1.2',
+  version: process.env.APP_VERSION || '1.1.3',
 } as const
 
 export const SEEN_CHANGELOG_VERSION_KEY = 'zeqi_seen_changelog_version_v1'
@@ -59,6 +59,36 @@ export const CHANGELOG_CATEGORY_META: Record<
 }
 
 export const CHANGELOG: ChangelogRelease[] = [
+  {
+    version: '1.1.3',
+    date: '2026-12-04',
+    title: '平台登录识别、求职方向自动刷新与采集设置优化',
+    summary:
+      '修复 51job 登录识别与 Boss 直聘已保存凭证的误提示。平台同步完成后自动更新方向列表，跨平台关键词附带来源标识。',
+    highlight: true,
+    items: [
+      {
+        category: 'fix',
+        text: '修复 51job 扫码后登录状态未及时更新，以及 Boss 直聘错误显示「已保存凭证」的问题',
+      },
+      {
+        category: 'improve',
+        text: '平台同步完成后自动更新方向列表，切回页面时补齐变更，并保留未保存的设置',
+      },
+      {
+        category: 'ui',
+        text: '各平台工作台显示本平台已启用的采集方向，其他平台导入的关键词在「关键词补搜方向」标明来源',
+      },
+      {
+        category: 'fix',
+        text: '改善猎聘城市识别和方向地点继承，保留已设置的城市，清理未使用的出厂示例方向',
+      },
+      {
+        category: 'improve',
+        text: 'Boss 直聘分别提示本轮和每日详情采集上限，并说明如何从断点继续采集',
+      },
+    ],
+  },
   {
     version: '1.1.2',
     date: '2026-12-03',
