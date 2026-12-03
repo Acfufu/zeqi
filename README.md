@@ -16,13 +16,11 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm_Noncommercial_1.0.0-2A6F68?style=flat&labelColor=2C3E3B" alt="License: PolyForm Noncommercial 1.0.0" /></a>
 </p>
 
-<!-- 仓库转为 Public 且发布 Release 后，取消下方注释即可显示实时 Release / Stars / CI 状态：
 <p align="center">
   <a href="https://github.com/banbanzhige/zeqi/releases"><img src="https://img.shields.io/github/v/release/banbanzhige/zeqi?style=flat&label=Release&color=196B67&labelColor=2C3E3B" alt="Release" /></a>
   <a href="https://github.com/banbanzhige/zeqi/stargazers"><img src="https://img.shields.io/github/stars/banbanzhige/zeqi?style=flat&label=Stars&color=C84B37&labelColor=2C3E3B" alt="Stars" /></a>
   <a href="https://github.com/banbanzhige/zeqi/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/banbanzhige/zeqi/ci.yml?style=flat&label=CI&color=0F766E&labelColor=2C3E3B" alt="CI" /></a>
 </p>
--->
 
 <p align="center">
   <a href="#who">适用人群</a> &nbsp;·&nbsp;
