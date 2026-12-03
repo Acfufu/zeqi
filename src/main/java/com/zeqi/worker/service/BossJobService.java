@@ -353,7 +353,7 @@ public class BossJobService implements JobPlatformService {
                 List<JobTrackEntity> tracksWithDetailBudget = new ArrayList<>();
                 int totalScanned = 0, totalNew = 0, totalQualified = 0, totalDelivered = 0;
                 int totalListRefreshed = 0, totalDetailClicked = 0, totalChanges = 0;
-                boolean anyRisk = false, anyDailyLimit = false, anyResult = false;
+                boolean anyRisk = false, anyDailyLimit = false, anyDetailBudgetCap = false, anyResult = false;
                 List<Boss.NewJobDigest> allQualifiedDigests = new ArrayList<>();
                 List<Long> allNewIds = new ArrayList<>();
                 int runningDelivered = todayDelivered;
@@ -433,6 +433,7 @@ public class BossJobService implements JobPlatformService {
                         totalChanges += sub.changeDetectedCount();
                         anyRisk |= sub.hitSecurityVerify();
                         anyDailyLimit |= sub.hitDailyLimit();
+                        anyDetailBudgetCap |= sub.hitDetailBudgetCap();
                         if (sub.qualifiedNewJobs() != null) allQualifiedDigests.addAll(sub.qualifiedNewJobs());
                         if (sub.newJobIds() != null && !sub.newJobIds().isEmpty()) {
                             allNewIds.addAll(sub.newJobIds());
@@ -459,7 +460,7 @@ public class BossJobService implements JobPlatformService {
                         mode, totalScanned, totalNew, totalQualified, totalDelivered,
                         anyRisk, anyDailyLimit, allQualifiedDigests,
                         totalListRefreshed, totalDetailClicked, totalChanges, allNewIds, Map.copyOf(trackNewJobs)
-                ) : null;
+                ).withHitDetailBudgetCap(anyDetailBudgetCap) : null;
             }
             boolean wasStopped = shouldStop();
             if (summary != null && summary.hitSecurityVerify()) {
@@ -542,8 +543,11 @@ public class BossJobService implements JobPlatformService {
                                     summary.detailClickedCount(),
                                     summary.changeDetectedCount() > 0 ? ("，捕获异动 " + summary.changeDetectedCount() + " 条") : "")
                             : (summary.changeDetectedCount() > 0 ? String.format("（捕获异动 %d 条）", summary.changeDetectedCount()) : "");
+                    String budgetCapNote = summary.hitDetailBudgetCap()
+                            ? "（已达详情保护上限并保存断点，再次快扫自动续采，可在「平台配置」调高）"
+                            : "";
                     doneText = String.format(
-                            "%s完成%s：扫描 %d 条%s，新发现 %d 条（符合条件 %d 条），自动打招呼 %d 条%s",
+                            "%s完成%s：扫描 %d 条%s，新发现 %d 条（符合条件 %d 条），自动打招呼 %d 条%s%s",
                             modeLabel,
                             trackParen,
                             summary.scannedCount(),
@@ -551,7 +555,8 @@ public class BossJobService implements JobPlatformService {
                             summary.newJobCount(),
                             summary.qualifiedNewJobCount(),
                             summary.deliveredCount(),
-                            summary.hitDailyLimit() ? "（已达今日上限）" : ""
+                            summary.hitDailyLimit() ? "（已达今日上限）" : "",
+                            budgetCapNote
                     );
                     cb.accept(JobProgressMessage.success(PLATFORM, doneText));
                 }

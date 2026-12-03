@@ -158,7 +158,7 @@ export default function BossPage() {
     monitorActiveHours: '09:00-21:00',
     monitorMaxScan: 40,
     fullMaxScan: 120,
-    monitorDetailClickLimit: 15,
+    monitorDetailClickLimit: 25,
     fullDetailClickLimit: 60,
     fullRefreshExisting: 0,
     monitorDailyDetailLimit: 150,
@@ -2052,7 +2052,7 @@ export default function BossPage() {
                     variant="nested"
                     icon={<BiSlider className="text-sm" />}
                     title="低风控详情预算与老岗抽检策略"
-                    summary={`快扫 ${config.monitorDetailClickLimit ?? 15}/轮 · 深度 ${config.fullDetailClickLimit ?? 60}/轮 · 每日 ${monitorStatus?.todayDetailFetchCount ?? 0}/${config.monitorDailyDetailLimit ?? 150} · 冷却 ${config.monitorDetailCooldownHours ?? 24}h · 抽检 ${selectedRescanGrades.length > 0 ? selectedRescanGrades.join('/') : '关'}`}
+                    summary={`快扫 ${config.monitorDetailClickLimit ?? 25}/轮 · 深度 ${config.fullDetailClickLimit ?? 60}/轮 · 每日 ${monitorStatus?.todayDetailFetchCount ?? 0}/${config.monitorDailyDetailLimit ?? 150} · 冷却 ${config.monitorDetailCooldownHours ?? 24}h · 抽检 ${selectedRescanGrades.length > 0 ? selectedRescanGrades.join('/') : '关'}`}
                     expandLabel="展开预算"
                     collapseLabel="收起"
                   >
@@ -2072,7 +2072,7 @@ export default function BossPage() {
                           type="number"
                           min={COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.minBoss}
                           max={COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.max}
-                          value={config.monitorDetailClickLimit ?? 15}
+                          value={config.monitorDetailClickLimit ?? 25}
                           onChange={(e) => {
                             const v = Number(e.target.value)
                             if (Number.isFinite(v)) setConfig((prev) => ({ ...prev, monitorDetailClickLimit: Math.max(0, Math.trunc(v)) }))

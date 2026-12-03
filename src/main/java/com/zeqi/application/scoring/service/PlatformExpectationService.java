@@ -586,8 +586,13 @@ public class PlatformExpectationService {
             ScoringModels.PreferenceProfileDto profile = preferenceProfileService.getProfileById(createdTrack.getProfileId());
             if (profile != null) {
                 boolean changed = false;
-                if (cityName != null && !cityName.isBlank()) {
-                    profile.setHomeCity(cityName.trim());
+                String effectiveCity = cityName != null && !cityName.isBlank()
+                        ? cityName.trim()
+                        : inferConsensusCityFromExistingTracks(existingTracks);
+                if (effectiveCity != null && !effectiveCity.isBlank()
+                        && !effectiveCity.equals(trimNullable(profile.getHomeCity()))) {
+                    profile.setHomeCity(effectiveCity);
+                    profile.setPreferredDistricts(new ArrayList<>());
                     changed = true;
                 }
                 if (salaryMinK != null && salaryMinK > 0) {
@@ -609,6 +614,32 @@ public class PlatformExpectationService {
             }
         }
         return createdTrack;
+    }
+
+    /**
+     * 当某平台自选意向未带城市（如猎聘搜索页意向标签）时，若已有非默认求职轨道一致指向同一城市，
+     * 优先继承该共识城市，避免盲目沿用出厂默认占位城市。
+     */
+    private String inferConsensusCityFromExistingTracks(List<JobTrackEntity> existingTracks) {
+        if (preferenceProfileService == null || existingTracks == null || existingTracks.isEmpty()) {
+            return null;
+        }
+        Set<String> cities = new LinkedHashSet<>();
+        for (JobTrackEntity track : existingTracks) {
+            if (track == null || Integer.valueOf(1).equals(track.getIsDefault()) || track.getProfileId() == null) {
+                continue;
+            }
+            ScoringModels.PreferenceProfileDto prof = preferenceProfileService.getProfileById(track.getProfileId());
+            String city = prof != null ? trimNullable(prof.getHomeCity()) : null;
+            if (city == null || "全国".equals(city) || "不限".equals(city)) {
+                continue;
+            }
+            cities.add(city);
+            if (cities.size() > 1) {
+                return null;
+            }
+        }
+        return cities.size() == 1 ? cities.iterator().next() : null;
     }
 
     // ==================== 收藏 / 感兴趣两阶段同步 ====================

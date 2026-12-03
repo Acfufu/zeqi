@@ -1086,6 +1086,30 @@ public class PlaywrightManager {
     }
 
     /**
+     * 遍历前 maxInspect 个匹配节点，返回第一个可见元素。
+     * 避免新版 SPA 首页在 DOM 前部放入隐藏的兼容兜底节点（如 51job 的 v-show="isIE"）导致 .first() 永远不可见。
+     */
+    private Locator findFirstVisibleMatch(Locator locator, int maxInspect) {
+        if (locator == null) {
+            return null;
+        }
+        try {
+            int count = locator.count();
+            if (count <= 0) {
+                return null;
+            }
+            int limit = Math.min(count, Math.max(1, maxInspect));
+            for (int i = 0; i < limit; i++) {
+                Locator candidate = (i == 0) ? locator.first() : locator.nth(i);
+                if (candidate != null && isVisibleQuick(candidate)) {
+                    return candidate;
+                }
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    /**
      * 只读观测 51job 登录三态（SIGNED_IN / SIGNED_OUT / UNKNOWN），
      * 掉线时可及时回写未登录态，且短暂加载中不抖动误判。
      */
@@ -1100,24 +1124,24 @@ public class PlaywrightManager {
                 return Job51LoginState.SIGNED_OUT;
             }
 
-            // 明确未登录特征：顶部「登录/注册」按钮或登录入口可见
+            // 明确未登录特征：顶部「登录/注册」按钮或登录入口可见（跳过隐藏的 IE 兼容占位节点）
             try {
-                Locator loginBtn = page.locator(
+                Locator loginBtn = findFirstVisibleMatch(page.locator(
                         "span.login.loginBtnClick, a[href*='login.51job.com'], [data-sensor-id='sensor_login_wechatScan']"
-                ).first();
-                if (loginBtn.count() > 0 && isVisibleQuick(loginBtn)) {
+                ), 8);
+                if (loginBtn != null) {
                     return Job51LoginState.SIGNED_OUT;
                 }
             } catch (Exception ignored) {}
 
-            // 明确已登录特征：进入个人中心域，或顶部显示用户名 / 我的 51job 入口
+            // 明确已登录特征：进入个人中心/简历中心域，或顶部显示可见的用户名 / 我的 51job / 在线简历入口
             String lowerUrl = currentUrl.toLowerCase(Locale.ROOT);
-            if (lowerUrl.contains("i.51job.com") || lowerUrl.contains("/pc/my/")) {
+            if (lowerUrl.contains("i.51job.com") || lowerUrl.contains("/pc/my/") || lowerUrl.contains("/resume/center")) {
                 return Job51LoginState.SIGNED_IN;
             }
             try {
-                Locator userAnchor = page.locator("a.uname.e_icon.at").first();
-                if (userAnchor.count() > 0 && isVisibleQuick(userAnchor)) {
+                Locator userAnchor = findFirstVisibleMatch(page.locator("a.uname.e_icon.at"), 4);
+                if (userAnchor != null) {
                     String txt = userAnchor.textContent();
                     if (txt == null || !txt.contains("登录")) {
                         return Job51LoginState.SIGNED_IN;
@@ -1126,14 +1150,15 @@ public class PlaywrightManager {
                 }
             } catch (Exception ignored) {}
             try {
-                Locator myJobLink = page.locator("a[href*='/pc/my/myjob']").first();
-                if (myJobLink.count() > 0 && isVisibleQuick(myJobLink)) {
+                Locator myJobLink = findFirstVisibleMatch(
+                        page.locator("a[href*='/pc/my/myjob'], a[href*='www.51job.com/resume/center']"), 8);
+                if (myJobLink != null) {
                     return Job51LoginState.SIGNED_IN;
                 }
             } catch (Exception ignored) {}
             try {
-                Locator userInfo = page.locator(".user-info, .username").first();
-                if (userInfo.count() > 0 && isVisibleQuick(userInfo)) {
+                Locator userInfo = findFirstVisibleMatch(page.locator(".user-info, .username"), 8);
+                if (userInfo != null) {
                     String txt = userInfo.textContent();
                     if (txt != null && !txt.isBlank() && !txt.contains("登录")) {
                         return Job51LoginState.SIGNED_IN;

@@ -768,9 +768,19 @@ const BossMissionControlBar = memo(function BossMissionControlBar({
                           {run.scannedCount} / <strong className="text-emerald-600 dark:text-emerald-400">{run.newJobCount}</strong> / {run.qualifiedNewJobCount} / {run.deliveredCount}
                         </td>
                         <td className="py-1.5 whitespace-nowrap">
-                          <span className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${badge.cls}`}>
-                            {badge.text}
-                          </span>
+                          <div className="inline-flex items-center gap-1.5">
+                            <span className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${badge.cls}`}>
+                              {badge.text}
+                            </span>
+                            {run.summaryMessage?.includes("详情保护上限") && (
+                              <span
+                                title={run.summaryMessage}
+                                className="rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30 px-2 py-0.5 text-[10px] font-medium"
+                              >
+                                已达详情保护上限 · 断点待续采
+                              </span>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     )

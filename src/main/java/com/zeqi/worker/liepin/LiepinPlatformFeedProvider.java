@@ -312,8 +312,19 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
         if (positionName == null || positionName.isBlank()) return null;
 
         String expectId = PlatformWebReadUtils.firstText(node, "expectId", "id");
-        String cityName = PlatformWebReadUtils.firstText(node, "dqName", "cityName", "dq", "workCity", "city");
-        String cityCode = PlatformWebReadUtils.firstText(node, "dqCode", "cityCode", "dqId");
+        String cityName = PlatformWebReadUtils.firstText(node,
+                "dqName", "expectDqName", "cityName", "expectCityName", "expectCity", "dq", "workCity", "city");
+        if (cityName == null || cityName.isBlank()) {
+            JsonNode dqArr = PlatformWebReadUtils.firstArray(node, "dqNames", "expectDqNames", "expectDqList", "dqList", "cityList", "cities");
+            List<String> cityNames = PlatformWebReadUtils.extractStringList(dqArr, "name", "dqName", "cityName", "label");
+            if (!cityNames.isEmpty()) cityName = cityNames.getFirst();
+        }
+        String cityCode = PlatformWebReadUtils.firstText(node, "dqCode", "expectDqCode", "cityCode", "expectCityCode", "dqId");
+        if (cityCode == null || cityCode.isBlank()) {
+            JsonNode codeArr = PlatformWebReadUtils.firstArray(node, "dqCodes", "expectDqCodes", "expectDqList", "dqList", "cityList");
+            List<String> codes = PlatformWebReadUtils.extractStringList(codeArr, "code", "dqCode", "cityCode", "value");
+            if (!codes.isEmpty()) cityCode = codes.getFirst();
+        }
         String salaryDesc = PlatformWebReadUtils.firstText(node, "salaryDesc", "expectSalary", "salaryShow", "salary");
         Integer minK = PlatformWebReadUtils.parseOptionalPositiveInt(node, "expectSalaryLower", "minSalary", "lowSalary", "salaryLower");
         Integer maxK = PlatformWebReadUtils.parseOptionalPositiveInt(node, "expectSalaryUpper", "maxSalary", "highSalary", "salaryUpper");

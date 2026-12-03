@@ -563,6 +563,45 @@ class PlatformExpectationP2ATest {
     }
 
     @Test
+    void liepinExpectationWithoutCityInheritsConsensusCityFromExistingPlatformTracksInsteadOfShanghai() {
+        InMemoryExpectationStore store = new InMemoryExpectationStore();
+        PlatformExpectationService service = new PlatformExpectationService(store.bindingMapper, store.syncStateMapper);
+        JobTrackService tracks = mock(JobTrackService.class);
+        PreferenceProfileService profiles = mock(PreferenceProfileService.class);
+        service.setJobTrackServiceForTesting(tracks);
+        ReflectionTestUtils.setField(service, "preferenceProfileService", profiles);
+
+        var defaultTrack = makeTrack(1L, "大模型", 1, "[]");
+        defaultTrack.setProfileId(1L);
+        var bossTrack = makeTrack(2L, "国内电商运营", 0, "[\"boss\"]");
+        bossTrack.setProfileId(2L);
+        var zhilianTrack = makeTrack(3L, "数据分析师", 0, "[\"zhilian\"]");
+        zhilianTrack.setProfileId(3L);
+        when(tracks.listTrackEntities()).thenReturn(List.of(defaultTrack, bossTrack, zhilianTrack));
+
+        var shanghaiDefault = ScoringModels.PreferenceProfileDto.builder().id(1L).homeCity("上海").build();
+        var nanningBoss = ScoringModels.PreferenceProfileDto.builder().id(2L).homeCity("南宁").build();
+        var nanningZhilian = ScoringModels.PreferenceProfileDto.builder().id(3L).homeCity("南宁").build();
+        var createdProfile = ScoringModels.PreferenceProfileDto.builder().id(7L).homeCity("上海").build();
+        when(profiles.getProfileById(1L)).thenReturn(shanghaiDefault);
+        when(profiles.getProfileById(2L)).thenReturn(nanningBoss);
+        when(profiles.getProfileById(3L)).thenReturn(nanningZhilian);
+        when(profiles.getProfileById(7L)).thenReturn(createdProfile);
+
+        var createdDto = com.zeqi.application.scoring.dto.JobTrackModels.JobTrackDto.builder()
+                .id(7L).name("电商运营").profileId(7L).build();
+        when(tracks.createTrack(any())).thenReturn(createdDto);
+        when(tracks.getTrackDto(7L)).thenReturn(createdDto);
+
+        var liepinNoCity = new DetectedExpectation("liepin:电商运营@all", "电商运营", "电商运营", null, null, null, null, null, null);
+        service.reconcileDetectedExpectations("liepin",
+                ExpectationDetectionResult.success("liepin", "ok", List.of(liepinNoCity), false));
+
+        assertEquals("南宁", createdProfile.getHomeCity());
+        verify(profiles).saveProfileById(eq(7L), eq(createdProfile), eq(false));
+    }
+
+    @Test
     void sharedBossInsertSerializesRecruiterKeyCheckAndPreservesExistingDelivery() throws Exception {
         BossJobDataMapper mapper = mock(BossJobDataMapper.class);
         BossService service = new BossService(null, null, null, null, mapper, null);

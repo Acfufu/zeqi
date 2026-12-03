@@ -106,4 +106,28 @@ class PlaywrightManagerJob51LoginTest {
         when(loginPage.url()).thenReturn("https://login.51job.com/login.php");
         assertFalse(mgr.trigger51jobLoginOnPage(loginPage));
     }
+
+    @Test
+    void detectsLoggedInHomepageWhenHiddenIeFallbackPrecedesVisibleUserInfo() {
+        PlaywrightManager mgr = new PlaywrightManager();
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.url()).thenReturn("https://www.51job.com/");
+        when(page.locator(anyString())).thenReturn(empty);
+
+        // 模拟新版 51job 首页：第 1 个 .user-info 是隐藏的 IE 兼容节点，第 2 个才是 Chrome 可见的用户名容器
+        Locator hiddenIeNode = mock(Locator.class);
+        when(hiddenIeNode.isVisible(any())).thenReturn(false);
+        Locator visibleChromeNode = mock(Locator.class);
+        when(visibleChromeNode.isVisible(any())).thenReturn(true);
+        when(visibleChromeNode.textContent()).thenReturn("测试用户");
+
+        Locator dualUserInfo = mock(Locator.class);
+        when(dualUserInfo.count()).thenReturn(2);
+        when(dualUserInfo.first()).thenReturn(hiddenIeNode);
+        when(dualUserInfo.nth(1)).thenReturn(visibleChromeNode);
+        when(page.locator(".user-info, .username")).thenReturn(dualUserInfo);
+
+        assertEquals(PlaywrightManager.Job51LoginState.SIGNED_IN, mgr.observe51jobLogin(page));
+    }
 }

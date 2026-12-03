@@ -114,21 +114,38 @@ public class Boss {
             int changeDetectedCount,
             List<Long> newJobIds,
             Map<Long, List<Long>> newJobIdsByTrack,
-            boolean stoppedByUser
+            boolean stoppedByUser,
+            boolean hitDetailBudgetCap
     ) {
+        public RunSummary(ExecutionMode mode, int scannedCount, int newJobCount, int qualifiedNewJobCount,
+                          int deliveredCount, boolean hitSecurityVerify, boolean hitDailyLimit,
+                          List<NewJobDigest> qualifiedNewJobs, int listRefreshedCount, int detailClickedCount,
+                          int changeDetectedCount, List<Long> newJobIds, Map<Long, List<Long>> newJobIdsByTrack,
+                          boolean stoppedByUser) {
+            this(mode, scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount, hitSecurityVerify,
+                    hitDailyLimit, qualifiedNewJobs, listRefreshedCount, detailClickedCount, changeDetectedCount,
+                    newJobIds, newJobIdsByTrack, stoppedByUser, false);
+        }
+
         public RunSummary(ExecutionMode mode, int scannedCount, int newJobCount, int qualifiedNewJobCount,
                           int deliveredCount, boolean hitSecurityVerify, boolean hitDailyLimit,
                           List<NewJobDigest> qualifiedNewJobs, int listRefreshedCount, int detailClickedCount,
                           int changeDetectedCount, List<Long> newJobIds, Map<Long, List<Long>> newJobIdsByTrack) {
             this(mode, scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount, hitSecurityVerify,
                     hitDailyLimit, qualifiedNewJobs, listRefreshedCount, detailClickedCount, changeDetectedCount,
-                    newJobIds, newJobIdsByTrack, false);
+                    newJobIds, newJobIdsByTrack, false, false);
         }
 
         public RunSummary asStoppedByUser() {
             return new RunSummary(mode, scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount,
                     hitSecurityVerify, hitDailyLimit, qualifiedNewJobs, listRefreshedCount, detailClickedCount,
-                    changeDetectedCount, newJobIds, newJobIdsByTrack, true);
+                    changeDetectedCount, newJobIds, newJobIdsByTrack, true, hitDetailBudgetCap);
+        }
+
+        public RunSummary withHitDetailBudgetCap(boolean cap) {
+            return new RunSummary(mode, scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount,
+                    hitSecurityVerify, hitDailyLimit, qualifiedNewJobs, listRefreshedCount, detailClickedCount,
+                    changeDetectedCount, newJobIds, newJobIdsByTrack, stoppedByUser, cap);
         }
 
         public RunSummary(
@@ -240,6 +257,7 @@ public class Boss {
     private int activeCardCursorIndex = 0;
     private boolean hitSecurityVerify = false;
     private boolean hitDailyLimit = false;
+    private boolean hitDetailBudgetCap = false;
     private final List<NewJobDigest> qualifiedNewJobs = new ArrayList<>();
     private final Set<Long> newJobIds = new LinkedHashSet<>();
 
@@ -309,6 +327,7 @@ public class Boss {
         activeCardCursorIndex = 0;
         hitSecurityVerify = false;
         hitDailyLimit = false;
+        hitDetailBudgetCap = false;
         qualifiedNewJobs.clear();
         newJobIds.clear();
         resultList.clear();
@@ -389,7 +408,7 @@ public class Boss {
                 detailClickedCount,
                 changeDetectedCount,
                 List.copyOf(newJobIds)
-        );
+        ).withHitDetailBudgetCap(hitDetailBudgetCap);
     }
 
     /**
@@ -1081,12 +1100,21 @@ public class Boss {
                 }
 
                 if (cardAction == CardScanAction.DEFER_DETAIL) {
+                    hitDetailBudgetCap = true;
                     if (!deferred) {
                         bossService.setDetailCursor(cursorScope, i);
                         deferred = true;
-                        log.info("【{}】详情点击预算已达上限（本轮 {}/{} · 今日 {}/{}），已记录断点 #{} 顺延至下轮续采",
-                                keyword, detailClickedCount, perRunDetailClickLimit,
-                                bossService.countTodayDetailFetches(), dailyDetailClickLimit, i);
+                        int todayUsed = bossService.countTodayDetailFetches();
+                        boolean reachedDaily = todayUsed >= dailyDetailClickLimit;
+                        String capNotice = reachedDaily
+                                ? String.format("已达今日详情抓取保护上限（%d/%d），已记录断点 #%d，明日可续采（可在「平台配置」调高）",
+                                        todayUsed, dailyDetailClickLimit, i + 1)
+                                : String.format("已达本轮详情保护上限（本轮 %d/%d · 今日 %d/%d），已记录断点 #%d，再次点快扫自动续采（可在「平台配置」调高）",
+                                        detailClickedCount, perRunDetailClickLimit, todayUsed, dailyDetailClickLimit, i + 1);
+                        log.info("【{}】{}", keyword, capNotice);
+                        if (progressCallback != null) {
+                            progressCallback.accept(capNotice, i + 1, scanLimit);
+                        }
                     }
                     continue;
                 }

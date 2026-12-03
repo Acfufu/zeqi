@@ -293,6 +293,40 @@ class OnboardingWizardAndPlatformResumeTest {
     }
 
     @Test
+    void onboardingCityChangeUpdatesUnselectedTrackStuckOnOldDefaultCityWithoutTouchingExplicitOtherCity() throws Exception {
+        Env env = createEnv("onboarding_city_propagation.db");
+        var defaultTrack = env.trackService.ensureDefaultTrackExists();
+        var defaultProf = env.trackService.getProfileForTrack(defaultTrack.getId());
+        defaultProf.setHomeCity("上海");
+        env.profileService.saveProfileById(defaultTrack.getProfileId(), defaultProf, true);
+
+        var selectedTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("国内电商运营").platforms(List.of("boss")).searchKeywords(List.of("国内电商运营")).build());
+        var liepinDefaultCloneTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("电商运营").platforms(List.of("liepin")).searchKeywords(List.of("电商运营")).build());
+        var explicitBeijingTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("北京产品").platforms(List.of("boss")).searchKeywords(List.of("产品经理")).build());
+        var bjProf = env.trackService.getProfileForTrack(explicitBeijingTrack.getId());
+        bjProf.setHomeCity("北京");
+        env.profileService.saveProfileById(explicitBeijingTrack.getProfileId(), bjProf, false);
+
+        // 用户在向导第 4 步将城市从旧默认「上海」改为「南宁」，且仅勾选了「国内电商运营」
+        env.trackService.applyOnboardingPreferences(ApplyOnboardingPreferencesRequest.builder()
+                .presetMode("BALANCED")
+                .trackIds(List.of(selectedTrack.getId()))
+                .homeCity("南宁")
+                .overwriteTrackCity(true)
+                .build());
+
+        assertEquals("南宁", env.trackService.getProfileForTrack(defaultTrack.getId()).getHomeCity());
+        assertEquals("南宁", env.trackService.getProfileForTrack(selectedTrack.getId()).getHomeCity());
+        assertEquals("南宁", env.trackService.getProfileForTrack(liepinDefaultCloneTrack.getId()).getHomeCity(),
+                "未勾选但仍停留在旧默认占位城市「上海」的猎聘轨道应同步刷新为「南宁」");
+        assertEquals("北京", env.trackService.getProfileForTrack(explicitBeijingTrack.getId()).getHomeCity(),
+                "用户已明确设置的异地轨道「北京」不得被覆盖");
+    }
+
+    @Test
     void smartFillFromResumePopulatesRelevantTrackAndHonestlySkipsCrossDomainTrack() throws Exception {
         Env env = createEnv("smart_fill_resume.db");
         env.trackService.ensureDefaultTrackExists();

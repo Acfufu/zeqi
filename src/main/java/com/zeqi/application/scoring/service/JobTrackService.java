@@ -1952,6 +1952,13 @@ public class JobTrackService {
         List<String> cleanDistricts = req.getPreferredDistricts() != null ? cleanKeywords(req.getPreferredDistricts()) : null;
         String cleanDegree = req.getUserDegree() != null ? req.getUserDegree().trim() : "";
         List<String> cleanExcludes = req.getExcludeKeywords() != null ? cleanKeywords(req.getExcludeKeywords()) : null;
+        String priorDefaultCity = "";
+        if (defaultTrack != null && defaultTrack.getId() != null) {
+            PreferenceProfileDto defaultProf = getProfileForTrack(defaultTrack.getId());
+            if (defaultProf != null && defaultProf.getHomeCity() != null) {
+                priorDefaultCity = defaultProf.getHomeCity().trim();
+            }
+        }
 
         List<Long> updatedIds = new ArrayList<>();
         List<Long> weightsOnlyTrackIds = new ArrayList<>();
@@ -2031,6 +2038,24 @@ public class JobTrackService {
             var outcome = preferenceProfileService.saveProfileById(track.getProfileId(), prof, false);
             if (outcome.weightsOnlyChanged()) weightsOnlyTrackIds.add(track.getId());
             updatedIds.add(track.getId());
+        }
+
+        // 若用户在向导中把期望城市从旧默认占位城市（如上海）改为了真实目标城市，顺手刷新其他仍停留在旧默认城市/空白城市的未勾选轨道，
+        // 绝不覆盖用户已明确设置过的其他异地轨道。
+        if (!cleanCity.isBlank() && !cleanCity.equals(priorDefaultCity)) {
+            for (JobTrackEntity other : allTracks) {
+                if (other == null || other.getId() == null || toUpdate.containsKey(other.getId())) {
+                    continue;
+                }
+                PreferenceProfileDto otherProf = getProfileForTrack(other.getId());
+                if (otherProf == null) continue;
+                String otherCity = otherProf.getHomeCity() != null ? otherProf.getHomeCity().trim() : "";
+                if (otherCity.isBlank() || otherCity.equals(priorDefaultCity)) {
+                    otherProf.setHomeCity(cleanCity);
+                    otherProf.setPreferredDistricts(cleanDistricts != null ? new ArrayList<>(cleanDistricts) : new ArrayList<>());
+                    preferenceProfileService.saveProfileById(other.getProfileId(), otherProf, false);
+                }
+            }
         }
 
         return ApplyOnboardingPreferencesResponse.builder()

@@ -26,8 +26,8 @@ public final class CollectionLimitPolicy {
     public static final int MIN_DETAIL_CLICK_BOSS = 2;
     public static final int MIN_DETAIL_CLICK_OTHER = 0;
 
-    public static final int DEFAULT_MONITOR_DETAIL_CLICK_LIMIT = 15;
-    public static final int SOFT_WARN_MONITOR_DETAIL_CLICK_LIMIT = 30;
+    public static final int DEFAULT_MONITOR_DETAIL_CLICK_LIMIT = 25;
+    public static final int SOFT_WARN_MONITOR_DETAIL_CLICK_LIMIT = 40;
     public static final int MAX_MONITOR_DETAIL_CLICK_LIMIT = 50;
 
     public static final int DEFAULT_FULL_DETAIL_CLICK_LIMIT = 60;
@@ -69,9 +69,9 @@ public final class CollectionLimitPolicy {
             int dailyDetailLimit
     ) {}
 
-    public static final Preset PRESET_CONSERVATIVE = new Preset("CONSERVATIVE", 30, 80, 10, 40, 100);
-    public static final Preset PRESET_BALANCED = new Preset("BALANCED", 40, 120, 15, 60, 150);
-    public static final Preset PRESET_DEEP_BUILD = new Preset("DEEP_BUILD", 60, 180, 25, 90, 240);
+    public static final Preset PRESET_CONSERVATIVE = new Preset("CONSERVATIVE", 30, 80, 15, 40, 100);
+    public static final Preset PRESET_BALANCED = new Preset("BALANCED", 40, 120, 25, 60, 150);
+    public static final Preset PRESET_DEEP_BUILD = new Preset("DEEP_BUILD", 60, 180, 40, 90, 240);
 
     public static int clampMonitorMaxScan(Integer raw) {
         if (raw == null) return DEFAULT_MONITOR_MAX_SCAN;

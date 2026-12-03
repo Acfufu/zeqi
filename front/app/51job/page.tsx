@@ -60,7 +60,7 @@ const DEFAULT_JOB51_CONFIG: Job51Config = {
   monitorActiveHours: '09:00-21:00',
   monitorMaxScan: 40,
   fullMaxScan: 120,
-  monitorDetailClickLimit: 15,
+  monitorDetailClickLimit: 25,
   fullDetailClickLimit: 60,
   fullRefreshExisting: 0,
   monitorDailyDetailLimit: 150,
@@ -324,7 +324,7 @@ export default function Job51Page() {
       monitorIntervalMinutes={savedConfig.monitorIntervalMinutes ?? 30}
       monitorMaxScan={savedConfig.monitorMaxScan ?? 40}
       fullMaxScan={savedConfig.fullMaxScan ?? 120}
-      monitorDetailClickLimit={savedConfig.monitorDetailClickLimit ?? 15}
+      monitorDetailClickLimit={savedConfig.monitorDetailClickLimit ?? 25}
       fullDetailClickLimit={savedConfig.fullDetailClickLimit ?? 60}
       monitorDailyDetailLimit={savedConfig.monitorDailyDetailLimit ?? 150}
       configSavedSeq={configSavedSeq}
@@ -577,7 +577,7 @@ export default function Job51Page() {
                     variant="nested"
                     icon={<BiSlider className="text-sm" />}
                     title="低风控详情 JD 补抓预算"
-                    summary={`快扫 ${config.monitorDetailClickLimit ?? 15}/轮 · 深度 ${config.fullDetailClickLimit ?? 60}/轮 · 每日 ${monitorStatus?.todayDetailFetchCount ?? 0}/${config.monitorDailyDetailLimit ?? 150} · 冷却 ${config.monitorDetailCooldownHours ?? 24}h`}
+                    summary={`快扫 ${config.monitorDetailClickLimit ?? 25}/轮 · 深度 ${config.fullDetailClickLimit ?? 60}/轮 · 每日 ${monitorStatus?.todayDetailFetchCount ?? 0}/${config.monitorDailyDetailLimit ?? 150} · 冷却 ${config.monitorDetailCooldownHours ?? 24}h`}
                     expandLabel="展开预算"
                     collapseLabel="收起"
                   >
@@ -591,7 +591,7 @@ export default function Job51Page() {
                           type="number"
                           min={COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.minOther}
                           max={COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.max}
-                          value={config.monitorDetailClickLimit ?? 15}
+                          value={config.monitorDetailClickLimit ?? 25}
                           onChange={(e) => {
                             const v = Number(e.target.value)
                             if (Number.isFinite(v)) setConfig((c) => ({ ...c, monitorDetailClickLimit: Math.max(0, Math.trunc(v)) }))

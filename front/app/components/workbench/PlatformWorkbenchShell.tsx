@@ -99,7 +99,7 @@ export default function PlatformWorkbenchShell({
   monitorIntervalMinutes = 30,
   monitorMaxScan = 40,
   fullMaxScan = 120,
-  monitorDetailClickLimit = 15,
+  monitorDetailClickLimit = 25,
   fullDetailClickLimit = 60,
   monitorDailyDetailLimit = 150,
   configSavedSeq = 0,
