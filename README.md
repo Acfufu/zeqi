@@ -2,14 +2,21 @@
 
 <img src="doc/assets/hero-banner.png" alt="择栖 ZeQi · 良禽择善木而栖" width="100%" />
 
+<h3>让每一个普通人，都能用 AI 选好下一份工作</h3>
+
+<p>
+  零代码、零提示词门槛，聚合 Boss 直聘、智联招聘、猎聘与 51job；<br/>
+  打破市场信息不对称、替你看清市场行情、长期蹲守好岗，并一站搞定公司背调、简历优化、面试备战与谈薪选 Offer。
+</p>
+
 <p align="center">
-  <a href="#quick-start"><img src="https://img.shields.io/badge/Windows_%E6%A1%8C%E9%9D%A2%E7%89%88-%E5%BC%80%E7%AE%B1%E5%8D%B3%E7%94%A8-196B67?style=flat&labelColor=2C3E3B" alt="Windows 桌面版 · 开箱即用" /></a>
-  <a href="#features"><img src="https://img.shields.io/badge/%E6%94%AF%E6%8C%81%E5%B9%B3%E5%8F%B0-Boss%20%7C%20%E6%99%BA%E8%81%94%20%7C%20%E7%8C%8E%E8%81%98%20%7C%2051job-0F766E?style=flat&labelColor=2C3E3B" alt="支持平台" /></a>
-  <a href="#features"><img src="https://img.shields.io/badge/%E6%95%B0%E6%8D%AE%E9%9A%90%E7%A7%81-100%25_%E6%9C%AC%E5%9C%B0%E8%BF%90%E8%A1%8C-C84B37?style=flat&labelColor=2C3E3B" alt="数据隐私" /></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Windows_%E6%A1%8C%E9%9D%A2%E7%89%88-%E5%8F%8C%E5%87%BB%E5%BC%80%E7%AE%B1%E5%8D%B3%E7%94%A8-196B67?style=flat&labelColor=2C3E3B" alt="Windows 桌面版 · 双击开箱即用" /></a>
+  <a href="#value-4"><img src="https://img.shields.io/badge/AI_%E5%85%A8%E6%B5%81%E7%A8%8B%E5%8F%82%E8%B0%8B-%E9%9B%B6%E6%8F%90%E7%A4%BA%E8%AF%8D%E9%97%A8%E6%A7%9B-C84B37?style=flat&labelColor=2C3E3B" alt="AI 全流程参谋 · 零提示词门槛" /></a>
+  <a href="#platforms"><img src="https://img.shields.io/badge/%E6%94%AF%E6%8C%81%E5%B9%B3%E5%8F%B0-Boss%20%7C%20%E6%99%BA%E8%81%94%20%7C%20%E7%8C%8E%E8%81%98%20%7C%2051job-0F766E?style=flat&labelColor=2C3E3B" alt="支持平台" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm_Noncommercial_1.0.0-2A6F68?style=flat&labelColor=2C3E3B" alt="License: PolyForm Noncommercial 1.0.0" /></a>
 </p>
 
-<!-- 仓库转为 Public 且发布首个 Release 后，可按需取消注释以下动态 GitHub 徽章：
+<!-- 仓库转为 Public 且发布 Release 后，取消下方注释即可显示实时 Release / Stars / CI 状态：
 <p align="center">
   <a href="https://github.com/banbanzhige/zeqi/releases"><img src="https://img.shields.io/github/v/release/banbanzhige/zeqi?style=flat&label=Release&color=196B67&labelColor=2C3E3B" alt="Release" /></a>
   <a href="https://github.com/banbanzhige/zeqi/stargazers"><img src="https://img.shields.io/github/stars/banbanzhige/zeqi?style=flat&label=Stars&color=C84B37&labelColor=2C3E3B" alt="Stars" /></a>
@@ -18,107 +25,199 @@
 -->
 
 <p align="center">
-  <a href="#intro">简介</a> &nbsp;·&nbsp;
-  <a href="#features">核心功能</a> &nbsp;·&nbsp;
-  <a href="#screenshots">界面预览</a> &nbsp;·&nbsp;
-  <a href="#quick-start">快速上手</a> &nbsp;·&nbsp;
+  <a href="#who">适用人群</a> &nbsp;·&nbsp;
+  <a href="#values">五大核心价值</a> &nbsp;·&nbsp;
+  <a href="#compare">模式对比</a> &nbsp;·&nbsp;
+  <a href="#quick-start">90 秒上手</a> &nbsp;·&nbsp;
   <a href="#faq">常见问题</a> &nbsp;·&nbsp;
   <a href="#dev-guide">开发者指南</a> &nbsp;·&nbsp;
   <a href="doc/%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97.md">更新日志</a>
 </p>
 
+<img src="doc/screenshots/01-overview.png" alt="择栖总览工作台" width="100%" /><br/>
+<sub>总览工作台 · 四平台在招岗位、优先推荐、投后进度与市场风向一屏掌控</sub>
+
 </div>
 
+<a id="who"></a>
+
+## <img src="doc/assets/icons/leaf.svg" width="22" height="22" alt="" />&nbsp;&nbsp;择栖适合谁
+
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <h4>刚毕业的大学生 / 实习生</h4>
+      <ul>
+        <li>看清同城真实薪资与技能门槛</li>
+        <li>一键启用校招防坑预设，避开培训贷与外包</li>
+        <li>基于真实经历零编造改简历、备面试反问</li>
+      </ul>
+    </td>
+    <td width="33%" valign="top">
+      <h4>待业全职求职者</h4>
+      <ul>
+        <li>告别四个 App 来回切换与机械刷岗内耗</li>
+        <li>10 维打分聚焦高匹配岗位，不再大海捞针</li>
+        <li>AI 背调拆穿画饼岗，投后进度一处追踪</li>
+      </ul>
+    </td>
+    <td width="33%" valign="top">
+      <h4>在岗看机会人员</h4>
+      <ul>
+        <li>托盘静默用时间换空间，长期「蹲」好岗</li>
+        <li>单账号分轨追踪多方向，支持现东家屏蔽</li>
+        <li>面后回填情报重评，折算时薪理性选 Offer</li>
+      </ul>
+    </td>
+  </tr>
+</table>
+
 <p align="center">
   <img src="doc/assets/divider-celadon.png" alt="" width="640" />
 </p>
 
-<a id="intro"></a>
+<a id="values"></a>
 
-## <img src="doc/assets/icons/leaf.svg" width="22" height="22" alt="" />&nbsp;&nbsp;择栖是什么
+## <img src="doc/assets/icons/compass.svg" width="22" height="22" alt="" />&nbsp;&nbsp;五大核心价值
 
-**择栖（ZeQi）** 是一款运行在你自己电脑上的免费求职情报与决策工作台，围绕 **「查 · 择 · 研」** 三段闭环，帮你把 **Boss 直聘、智联招聘、猎聘、前程无忧 (51job)** 四个平台的岗位收拢到一处——打破市场信息差、拿回刷岗注意力、把每一份机会研判透彻。
+<a id="value-1"></a>
 
-它**不是自动群发海投工具**——全平台默认只收集、打分与提醒，绝不私自替你投简历；投递只是顺手能力，每一次打招呼或申请都等你确认后再发出。
+### 01 · 打破信息差：先看清真实市场底牌
 
-- **刚毕业的大学生 / 实习生**：上传 PDF / Word 简历自动提炼画像冷启动，一键开启「应届生 / 校招实习」防坑预设避开培训贷、外包与僵尸岗，看清同城真实薪资与要求，基于真实校园与实习经历零编造改简历、准备面试反问。
-- **待业求职人员**：告别全天机械刷岗焦虑，用高分即时提醒与每日定时简报把精力留给高价值机会，从沟通、约面到拿 Offer 全程记录追踪。
-- **在岗看机会人员**：最小化到系统托盘静默盯盘，同一账号同时追踪多个求职方向互不串分；支持现东家防撞屏蔽、跨平台防重投、`Alt + P` 一键隐私打码，以及一手情报回填重评与多 Offer 横向决策。
-
-> 不管你找运营、产品、设计、市场、财务、金融、人力、行政、管培生还是技术岗位，都**不需要懂编程**——Windows 便携版下载解压，双击图标即可直接打开，后续新版本支持在软件内一键安全热更新。
+- **跨 4 平台行情聚合**：去重汇总 Boss、智联、猎聘、51job 样本，按平台与方向呈现 **挂牌月薪分位（P25 / 中位数 / P75）** 与职级薪资阶梯——帮你摸清市场真实定价，心里有数自己值多少钱、谈薪不被压价。
+- **商圈地理分布与通勤圈**：地图直观呈现热门写字楼聚落、点位热力与评分/薪资着色，结合新鲜度识别僵尸岗——让你一眼看清岗位聚集的热力区域，提前选好租房与通勤落脚点，少跑冤枉路。
+- **全行业 JD 技能透视 & AI 解读**：内置跨行业词库对照高频技能要求，支持按「客观搜索 / 平台推荐」分流并一键调用 **「AI 解读行情」**——帮你快速认清自身短板，及时补齐关键技能、调整主攻策略。
 
 <p align="center">
-  <img src="doc/assets/divider-celadon.png" alt="" width="640" />
+  <img src="doc/screenshots/02-market-insights.png" alt="跨4平台市场行情大盘" width="100%" /><br/>
+  <sub>市场行情大盘 · 跨 4 平台去重薪资分位、职级阶梯、JD 技能需求 TOP20 与商圈密度</sub>
 </p>
 
-<a id="features"></a>
+<p align="center">
+  <img src="doc/screenshots/03-market-map.png" alt="岗位商圈地理分布图与新鲜度生命周期" width="100%" /><br/>
+  <sub>岗位商圈地理分布图 · 热门写字楼聚落、点位聚合 / 热力密度、S/A 着色与岗位新鲜度生命周期</sub>
+</p>
 
-## <img src="doc/assets/icons/compass.svg" width="22" height="22" alt="" />&nbsp;&nbsp;核心功能：查 · 择 · 研
+<a id="value-2"></a>
 
-### 一 · 查：跨 4 平台全行业市场行情（0 费用本地计算）
+### 02 · 多平台聚拢 + 量化打分：快速聚焦好岗，随时调优策略
 
-- **跨平台聚合行情大盘（「市场行情」）**：自动去重汇总 Boss、智联、猎聘、51job 岗位样本，按职级呈现真实薪资分位（P25 / 中位数 / P75）、高活跃招聘公司排行与商圈聚类地图，低样本量时温和提示置信度，帮你定方向、提谈薪底气。
-- **跨行业技能与能力透视**：内置跨行业与通用能力词库（覆盖技术、产品运营、设计传媒、市场销售、财务金融、人力行政等），对比市场高频要求与自身优势差距。
-- **按求职意向分轨看行情**：同时看多个方向（如「电商运营」与「AI 产品」）时，可一键切换方向胶囊隔离统计，不让不同岗位的薪资与技能均值互相失真。
+- **零迁移只读接管**：单向只读同步你在四平台原本配好的 **求职方向、收藏职位与在线简历**，同名方向自动归并、跨平台重复岗主动预警——不用从零重配，也绝不改动原账号，避免同一家公司重复尴尬打招呼。
+- **傻瓜式选策略，透明公式毫秒重排**：懒得细调可直接点选 **5 套策略预设**（长期蹲好岗 / 应届校招 / 冲刺高薪 / 稳健避雷 / 成长镀金），也可像评电影一样打 **0~10 星**权重——点几下就能把最合心意的好岗顶到前面，随时随市场变化切换打法。
+- **多方向分轨不串台**：单账号可同时追踪 2~4 个方向，各自绑定母版简历、期望薪资与平台开关，同平台严格串行轮转——哪怕同时试探转行或兼看多个方向，各条线的行情和打分清清楚楚互不打架。
 
-### 二 · 择：多方向精准盯盘、简历中枢与个人推送
+<p align="center">
+  <img src="doc/screenshots/04-preferences-weights.png" alt="求职意向与10维打星权重配置" width="100%" /><br/>
+  <sub>求职意向与 10 维打星 · 多方向跨平台胶囊、5 套策略预设，以及 A 轴主观匹配 / B 轴客观基本面星级权重</sub>
+</p>
 
-| 招聘平台 | 10 维量化打分 | 市场行情大盘 | AI 背调 & 优化建议 | 投后漏斗 & 情报 | 默认模式 |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| **Boss 直聘** | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" />（含商圈地图） | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | 纯采集；支持招呼语预览、二次确认与图片简历 |
-| **智联招聘** | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | 纯采集；支持增量快扫与单岗确认投递 |
-| **猎聘** | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | 纯采集；支持详情补抓与一键沟通回执核验 |
-| **前程无忧 (51job)** | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | 纯采集；支持每日额度保护与单岗申请确认 |
+**评分怎么算（完全透明，不搞黑盒）：**
 
-- **本地「简历中心」**：支持上传 PDF / DOCX / Markdown / TXT 简历自动提取与本地隐私脱敏、逐项勾选 Diff 回填画像；支持无限份原版母版自由管理，并可将 PDF / Markdown 一键渲染为高清 Boss 图片简历。
-- **「求职意向」多方向调度 & 10 维打星评分**：同一平台账号可同时配置 2~4 个求职方向，各自独立绑定简历母版、期望薪资、10 维星级权重与平台开关；同平台严格单账号串行公平轮转防风控，调星重排毫秒级完成且 0 AI 费用：
+```text
+综合总分 = A 轴主观加权分 × A 轴占比 + B 轴客观加权分 × B 轴占比 − 风险扣分（最高 20 分）
+```
 
-| 维度分组 | 评估维度 | 解决什么问题 |
+- **不瞎猜、不强凑**：打 **0 星**的维度不参与算分；尚未查明证据的「未知」维度不计入分母，先在各自轴内重归一化再按你的 A / B 轴配比合成，绝不因缺证据乱扣分。
+- **红线一票否决 + 清晰分档**：踩中你设定的硬红线（如外包、培训贷、单休、低于底薪）直接判 **D 级**；其余按总分自动分档：**S（≥ 82） · A（72~81.9） · B（60~71.9） · C（45~59.9） · D（< 45）**（AI 精读阶段若客观证据不足一半，最高仅给 A 级，防止蒙出高分）。
+
+<p align="center">
+  <img src="doc/screenshots/05-recommendations.png" alt="四平台量化推荐清单" width="100%" /><br/>
+  <sub>四平台推荐清单 · S/A 微篆印章评级、10 维覆盖度、岗位新鲜度与平台收藏一键联动</sub>
+</p>
+
+<a id="platforms"></a>
+
+<details>
+<summary><b>展开查看：10 维主客观评分指标 & 四平台能力支持矩阵</b></summary>
+
+#### 10 维主客观评分体系
+
+| 维度分组 | 评估维度 | 帮你直接回答什么 |
 | :--- | :--- | :--- |
-| **主观匹配（5 维）** | 岗位技能 · 履历成长 · 薪资区间 · 办公地点 · WLB 作息福利 | 方向对不对口、薪资是不是虚高宽幅、通勤远不远、是不是双休 |
-| **客观质量（5 维）** | 岗位核心度 · 公司稳定性 · 岗位新鲜度 · 团队资源资金 · 行业前景 | 是不是核心直招、公司稳不稳、是不是长期挂牌的僵尸岗 |
+| **主观匹配（5 维）** | 岗位技能 · 履历成长 · 薪资区间 · 办公地点 · WLB 作息福利 | 方向对不对口、薪资是不是宽幅画饼、通勤远不远、是不是双休 |
+| **客观质量（5 维）** | 岗位核心度 · 公司稳定性 · 岗位新鲜度 · 团队资源资金 · 行业前景 | 是不是核心直招、公司稳不稳、是不是常年挂牌的僵尸岗 |
 
-- **红线排雷 & 跨平台防重投**：支持「应届生 / 校招实习」等策略预设与分行业避坑词库，自动标记外包、驻场、劳务派遣、培训贷、单休及低于底薪红线的岗位；跨平台重复岗位自动关联提醒。
-- **个人级多通道「消息推送」**：支持 **个人邮箱（SMTP）、Bark、PushPlus、Server酱、企业微信、飞书、钉钉、通用 JSON Webhook** 共 8 种通道，提供「高分好岗即时推送 + 每日定时简报」双节奏与静默隐私脱敏模式。
+#### 四平台统一能力矩阵
 
-### 三 · 研：深度背调、一手情报重评与多 Offer 决策（按需选配 AI）
+| 招聘平台 | 10 维打分与行情 | 自选方向 / 收藏 / 在线简历只读同步 | AI 背调、简历优化与投后闭环 | 默认运行模式 |
+| :--- | :---: | :---: | :---: | :--- |
+| **Boss 直聘** | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | 纯采集；支持招呼语预览、二次确认与图片简历 |
+| **智联招聘** | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | 纯采集；支持增量快扫与单岗确认投递 |
+| **猎聘** | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | 纯采集；支持详情补抓与一键沟通回执核验 |
+| **前程无忧 (51job)** | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | <img src="doc/assets/icons/check.svg" width="16" height="16" alt="支持" /> | 纯采集；支持每日额度保护与单岗申请确认 |
 
-挑出真正心仪的岗位后，再按需加入 AI 深度分析队列（未配置 AI Key 时，「查」与「择」全部本地能力依然 100% 可用）：
+</details>
 
-- **诚实未知的联网背调**：联网核查公司稳定性、融资/裁员舆情与业务动态，附带来源链接；查不到可靠证据的维度诚实标为「未知」（不计入加权分母），并显式展示证据覆盖率。
-- **零编造 AI 岗位优化建议看板**：严格基于你的真实经历，生成可执行的定位策略、JD 关键词三列对齐矩阵、原文与建议改写对照勾选清单及专属开场白，结果自动落库便于复查。
-- **一手情报回填 → 增量重评（「面试与 Offer」）**：把从 HR 聊天或各轮面试中问到的真实薪资结构、作息、团队情况回填到岗位档案，让 AI 结合新证据增量重评——点亮原先未知维度、直观呈现分数变化对比（Score Diff），并动态生成下一轮追问清单。
-- **谈薪议价参考卡 & 多 Offer 横向对比台**：自动联动本地同城薪资分位与真实有效时薪测算，提供报价区间与谈薪替代条款建议；支持勾选 2~5 个意向 / Offer 岗位同屏叠加 10 维雷达与总包结构，辅助理性拍板。
+<a id="value-3"></a>
 
-### 四 · 底座体验：本地隐私、东方美学与一键安全更新
+### 03 · 用时间换空间：自动长期「蹲」好岗位，不错过窗口期
 
-- **100% 本地运行与 `Alt + P` 一键打码**：全部个人数据留在软件目录的 `data/` 文件夹，无云端账号；发往外部大模型前先经本地脱敏；任意界面按 `Alt + P` 即可一键模糊简历、薪资底线、谈薪记录、笔记与密钥。
-- **三套视觉皮肤**：默认「宋瓷天青」，可一键切换「经典冷灰」与「深邃冷炭」夜间模式。
-- **桌面端内置安全自更新**：Windows 便携版内置 Ed25519 数字签名校验与按组件差量热更新，升级前自动热备本地数据库，若启动自检异常自动回滚旧版，个人数据始终独立保全。
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <h4>托盘低打扰增量盯盘</h4>
+      <p>最小化到系统托盘持续发现新岗，老岗不重复点开详情——不用急着委屈自己降门槛，安心工作或备考，把耐心留给值得的机会。</p>
+    </td>
+    <td width="33%" valign="top">
+      <h4>3 档安全护栏 + 自动熔断</h4>
+      <p>提供保守 / 均衡 / 积极 3 档强度与每日详情预算，连遇验证立刻停手——长期后台稳稳蹲岗，不用提心吊胆怕账号被风控。</p>
+    </td>
+    <td width="33%" valign="top">
+      <h4>8 通道第一时间送达</h4>
+      <p>支持<b>邮箱、Bark、PushPlus、Server酱、企微、飞书、钉钉、Webhook</b>，高分即时推 + 每日简报——好岗刚冒头就能推到手机，抢占先机。</p>
+    </td>
+  </tr>
+</table>
+
+<a id="value-4"></a>
+
+### 04 · 零提示词门槛的「AI 全流程求职参谋」：让普通人平等用上 AI 红利
+
+不用学写 Prompt、不用来回复制粘贴 JD。接上 **DeepSeek、通义千问、智谱 GLM、Kimi / Moonshot、OpenAI 或本地 Ollama**，全套专业顾问流程点一下就能跑通：
+
+#### AI 联网深度背调 & 面试备战
+- **敢对陷阱岗说「不」**：精读 JD 并联网查证公司稳定性、融资与裁员舆情（附原始来源），发现名实不符哪怕初筛高分也会直接劝退——帮你提前躲开画饼岗与雷区公司，省下白跑一趟的时间和精力。
+- **诚实标「未知（?）」+ 面试备战**：查不到可靠证据的维度绝不装懂胡猜，同时按你的真实经历生成初筛反问清单与 STAR 面试腹稿——进面试间前心里有底，该怎么答、该反问什么一清二楚。
 
 <p align="center">
-  <img src="doc/assets/divider-celadon.png" alt="" width="640" />
+  <img src="doc/screenshots/06-ai-advisor.png" alt="AI深度参谋与10维雷达" width="100%" /><br/>
+  <sub>AI 深度参谋 · 实拍将 86.7 分高薪陷阱岗下调至 40.5 分劝退 · 10 维青绿雷达诚实标出「?」未知维度</sub>
 </p>
 
-<a id="screenshots"></a>
-
-## <img src="doc/assets/icons/frame.svg" width="22" height="22" alt="" />&nbsp;&nbsp;界面预览
-
-> 实机脱敏截图（`Alt + P` 隐私模式）正在补充中，存放规范见 [`doc/screenshots/README.md`](doc/screenshots/README.md)。
-
-<!-- 放好实机截图后，取消下方注释即可展示：
-| 总览行动指挥中心 | 推荐清单与 10 维评分 |
-| :---: | :---: |
-| ![总览行动指挥中心](doc/screenshots/01-overview.png) | ![推荐清单与十维评分](doc/screenshots/02-recommendations.png) |
-
-| 市场行情大盘 & 商圈地图 | AI 深度参谋 10 维雷达 |
-| :---: | :---: |
-| ![市场行情大盘](doc/screenshots/03-market-insights.png) | ![AI 深度参谋](doc/screenshots/04-ai-advisor.png) |
+#### AI 简历全链路实战（严守零编造）
+- **冷启动建档 + 在线简历体检**：导入本地简历或同步四平台在线简历，本地脱敏后自动提炼画像，并查出在线简历漏掉的技能与成果——不用对照 JD 抓耳挠腮，几分钟就能把各平台简历短板补齐。
+- **HR 首屏「个人优势」改写 + 逐岗精修看板**：基于真实经历生成可直接贴回平台的 150 字个人优势双版本，以及 JD 关键词三列对齐与逐条改写清单（支持渲染高清 Boss 图片简历）——照着清单一条条勾改就能提升回复率，严守零编造、面试怎么深挖都不露怯。
 
 <p align="center">
-  <img src="doc/screenshots/05-resume-tailor.png" alt="零编造逐岗简历精修与面试反问清单" width="88%" />
+  <img src="doc/screenshots/07-resume-tailor.png" alt="AI逐岗零编造简历优化看板" width="100%" /><br/>
+  <sub>AI 逐岗简历优化看板 · 投递定位改写、JD 核心关键词三列对齐（已命中 / 建议强化 / 真实缺口严禁编造）与逐条改写对照清单</sub>
 </p>
--->
+
+<a id="value-5"></a>
+
+### 05 · 投后一管到底：把「聊、面、谈薪、选 Offer」变成清醒决策
+
+- **四平台沟通聚合 + 广告降噪**：只读汇总四平台沟通与投递动态，分级提醒未读回复并过滤群发推广——不用每天在四个 App 里大海捞针，不错过真正有诚意的 HR 消息。
+- **投后漏斗与公司记忆库**：沟通 → 约面 → 复试 → Offer 一处追踪，同一家公司的背调与面试笔记跨岗共享——同时面五六家也能条理清晰，告别备忘录和聊天记录来回翻找。
+- **一手情报回填 → AI 增量重评**：把聊 HR 或面试问出的真实薪资、加班与团队实情补进档案，AI 立刻点亮原「未知」维度并展示分数变化（Score Diff）——用真实打听来的情报刷新判断，一眼看穿是“真香”还是“画大饼”。
+- **谈薪参考 + 有效时薪 + 多 Offer 对比**：联动同城分位锚定报价，折算「大小周 / 996 / 通勤」真实时薪，并支持 2~5 岗叠加 10 维雷达对比与一键 **「AI 深度权衡报告」**——算清每一份机会的隐性成本，不靠感觉赌前程，稳稳选出最适合自己的 Offer。
+
+<p align="center">
+  <img src="doc/screenshots/08-offers-decision.png" alt="面试与Offer横向决策对比台" width="100%" /><br/>
+  <sub>面试与 Offer · 10 维雷达叠加对比、现金总包与有效时薪测算、决策前盲区自动提醒</sub>
+</p>
+
+<a id="compare"></a>
+
+## <img src="doc/assets/icons/seal.svg" width="22" height="22" alt="" />&nbsp;&nbsp;模式对比
+
+| 对比维度 | 手动刷招聘 App | 自动海投脚本 | 复制粘贴问 AI | **择栖（ZeQi）** |
+| :--- | :--- | :--- | :--- | :--- |
+| **市场行情** | 碎片化翻看，靠感觉猜 | 无 | 无本地样本，泛化易过时 | 跨 4 平台去重分位、技能与商圈地图，支持 AI 解读 |
+| **筛选与蹲岗** | 每天耗时重复手刷 | 无脑群发，封号风险高 | 仍需手动翻找 | 10 维打分排雷 + 托盘长期蹲岗 + 8 通道推送 |
+| **AI 门槛与可信度** | 无 | 模板套话千篇一律 | 自写提示词繁琐，易编造 | **零提示词开箱用**，严守零编造、诚实标未知 |
+| **投后与选 Offer** | 4 个 App 零散记录 | 止步于「点完投递」 | 对话散落难以跨岗沉淀 | 沟通聚合降噪 + 情报回填重评 + 多 Offer 对比 |
+| **隐私与安全** | 局限于单平台 | 高频自动操作易风控 | 原简历全文易直接外泄 | 100% 本地存储，外发前脱敏，`Alt + P` 一键打码 |
 
 <p align="center">
   <img src="doc/assets/divider-celadon.png" alt="" width="640" />
@@ -126,71 +225,59 @@
 
 <a id="quick-start"></a>
 
-## <img src="doc/assets/icons/bird.svg" width="22" height="22" alt="" />&nbsp;&nbsp;3 分钟快速上手
+## <img src="doc/assets/icons/bird.svg" width="22" height="22" alt="" />&nbsp;&nbsp;90 秒快速上手
 
-### 第一步：下载并打开（Windows 便携版）
-1. 前往 [Releases 发布页](https://github.com/banbanzhige/zeqi/releases) 下载 Windows 压缩包：
-   - **轻量版 `ZeQi-Portable-Lite-*.zip`（推荐）**：自动复用本机 Chrome 或系统自带 Edge；
-   - **全内置版 `ZeQi-Portable-Full-*.zip`**：内置便携 Chrome，目标电脑零依赖运行。
-2. 解压到不含中文与空格的路径（如 `D:\ZeQi`），双击 **`ZeQi.exe`**，等待 3~8 秒自动初始化后即可进入主界面。
+1. 前往 [Releases 发布页](https://github.com/banbanzhige/zeqi/releases) 下载 Windows 便携包——推荐 **轻量版 `ZeQi-Portable-Lite-*.zip`**（自动复用本机 Chrome / Edge），或选内置浏览器的 **全内置版 `ZeQi-Portable-Full-*.zip`**。
+2. 解压到不含中文与空格的路径（如 `D:\ZeQi`），双击 **`ZeQi.exe`**，跟着内置「5 步新手上手向导」点选即可：
 
-### 第二步：上传简历并设定「求职意向」
-1. 进入左侧 **「简历中心」** 上传你的 PDF / Word / Markdown 简历（支持自动本地脱敏与识别回填），也可以一键将 PDF 转为高清 Boss 图片简历；
-2. 进入左侧 **「求职意向」** 设定 1 个或多个求职方向（支持应届/实习预设与分行业词库），绑定对应简历母版、期望薪资、10 维权重和启用平台，并可按需在 **「消息推送」** 配好邮箱或手机推送。
-
-### 第三步：扫码登录、查行情并筛选好岗
-点击想用的招聘平台「去登录」，在弹出的独立窗口中扫码登录；随后点击「采集 / 增量快扫」，即可在 **「总览主页」** 与 **「市场行情」** 查看去重薪资分位与量化推荐清单。看到心仪岗位后，确认满意再手动打招呼或申请。
-
-### 第四步：按需接入 AI 深度研判与多 Offer 决策（完全可选）
-- **不配 AI 也能完整使用**四平台采集、10 维打分、跨平台市场行情、聚类地图、消息推送、简历母版库与跟进漏斗（0 费用）。
-- 如需 AI 联网背调、岗位优化建议、一手情报回填重评与谈薪分析，前往 **「设置 → AI 与背调」** 填入任意 OpenAI 兼容接口（如 DeepSeek、通义千问、OpenAI 或本地 Ollama）并测试连通即可。
-
-<p align="center">
-  <img src="doc/assets/divider-celadon.png" alt="" width="640" />
-</p>
+| 步骤 | 做什么 | 说明 |
+| :---: | :--- | :--- |
+| **1** | **接入常用大模型** | 填入 DeepSeek / 通义千问 / 智谱 / Kimi / OpenAI / Ollama 的 API Key 一键测通（暂没有也可先跳过） |
+| **2** | **扫码登录 & 同步原积累** | 独立窗口扫码登录平台，顺手单向只读同步自选方向、收藏职位与在线简历 |
+| **3** | **上传简历建档** | 导入 PDF / Word / Markdown 或复用在线简历，本地脱敏后由 AI 自动提炼画像 |
+| **4** | **15 秒偏好与排雷** | 设定城市、薪资底线、权重与红线（支持应届/校招预设），按需配好推送通道 |
+| **5** | **一键开扫开启闭环** | 生成行情与推荐清单；心仪岗位交给 AI 背调、改简历与备面试，确认后再手动投递 |
 
 <a id="faq"></a>
 
 ## <img src="doc/assets/icons/faq.svg" width="22" height="22" alt="" />&nbsp;&nbsp;常见问题
 
 <details>
-<summary><b>Q1 · 不懂代码或刚毕业，能直接用吗？</b></summary>
+<summary><b>Q1 · 不懂代码、也不会写 AI 提示词，能直接用吗？</b></summary>
 
-可以。Windows 便携版已内置所有运行环境，解压双击 `ZeQi.exe` 即可打开，所有配置都在中文图形界面完成。
-
-</details>
-
-<details>
-<summary><b>Q2 · 会不会偷偷乱投简历，或者上传我的隐私？</b></summary>
-
-不会。全部 4 个平台默认处于「纯采集」模式，只在你手动确认后才投递；数据全部保存在本机 `data/` 目录，无云端服务器。开启 AI 分析时，简历在发送给外部大模型前会先本地脱敏；共享屏幕时按 `Alt + P` 可一键模糊敏感信息。
+可以。Windows 便携版已内置运行环境，解压双击 `ZeQi.exe` 即可打开，全程中文图形界面；背调、简历体检、个人优势改写、面试腹稿与 Offer 权衡全部内置成熟工作流，点按钮即可使用。
 
 </details>
 
 <details>
-<summary><b>Q3 · Windows 首次运行提示“已保护你的电脑 (SmartScreen)”怎么办？</b></summary>
+<summary><b>Q2 · 接入 AI 大模型费用高吗？暂时没有 API Key 能不能先试用？</b></summary>
 
-个人独立开发的免费软件未购买商业代码签名证书，首次打开新下载的 `.exe` 属于正常系统提示。点击「更多信息」→「仍要运行」即可，也可核对 Release 页面附带的 `SHA256SUMS` 校验值或自行源码构建。
-
-</details>
-
-<details>
-<summary><b>Q4 · 开着代理软件（梯子），招聘网站打不开或频繁出滑块怎么办？</b></summary>
-
-国内招聘平台对海外代理 IP 风控较严，建议将招聘站点设为直连。如使用 Clash Verge / Mihomo，可直接参考 [`mihomo-direct-rules.yaml`](mihomo-direct-rules.yaml)；大模型如需代理，可在「设置 → AI 与背调」单独配置 `AI_PROXY`，两者互不干扰。
+日常打分、去重、行情统计与红线排雷全部本地计算、**不消耗任何 AI Token**；仅在你对心仪岗位点击 AI 深度研判或简历优化时按需调用，用 DeepSeek / 通义千问等主流模型分析一岗通常只需几分钱。暂没有 Key 也可在向导里先跳过，完整体验行情、采集、打分与推送，后续随时补配。
 
 </details>
 
 <details>
-<summary><b>Q5 · 升级新版本会丢数据吗？</b></summary>
+<summary><b>Q3 · 会不会偷偷乱投、封号，或者改坏原平台账号的资料？</b></summary>
 
-不会。个人数据库、简历档案、登录态、图片简历和日志统一存在程序同级的 `data/` 文件夹内。Windows 便携版支持在左下角版本弹窗内**一键在线安全热更新**（Ed25519 验签、升级前自动热备数据库、异常自动回滚）；如需手动升级，只需保留 `data/` 目录并覆盖其余程序文件即可无损迁移。
+不会。全部 4 个平台默认「纯采集模式」，每一次打招呼或申请都等你确认后再发出；自选方向、收藏、在线简历与沟通同步均为**单向只读**，绝不反向修改原账号。软件同时内置 3 档采集护栏、单账号串行轮转、老岗零重复点击与连续遇验证自动熔断保护。
 
 </details>
 
-<p align="center">
-  <img src="doc/assets/divider-celadon.png" alt="" width="640" />
-</p>
+<details>
+<summary><b>Q4 · 我的简历、薪资底线和面试笔记会不会泄露？</b></summary>
+
+全部个人数据（数据库、简历、登录凭证、笔记与密钥）100% 留在你电脑软件目录的 `data/` 文件夹，无云端服务器。外发大模型前会先本地抹去姓名、手机、邮箱等敏感信息；在工位或共享屏幕时按 **`Alt + P`** 可一键对全站隐私打码。
+
+</details>
+
+<details>
+<summary><b>Q5 · SmartScreen 提示、开代理出滑块，以及以后升级会丢数据吗？</b></summary>
+
+- **SmartScreen 提示**：个人免费软件未购买商业签名证书，首次打开点击「更多信息」→「仍要运行」即可，也可核对 Release 页附带的 `SHA256SUMS`。
+- **开代理出滑块**：国内招聘网站建议走直连（Clash Verge / Mihomo 可参考 [`mihomo-direct-rules.yaml`](mihomo-direct-rules.yaml)）；大模型如需代理，可在「设置 → AI 与背调」单独填 `AI_PROXY`。
+- **版本升级**：Windows 便携版内置 Ed25519 验签差量热更新（升级前自动热备数据库、异常自动回滚）；手动升级只需保留 `data/` 目录即可无损迁移。
+
+</details>
 
 <a id="dev-guide"></a>
 
@@ -202,20 +289,20 @@
 ### 技术栈
 - **后端**：JDK 21 · Spring Boot 3.5 · Gradle 9.7 · MyBatis-Plus · SQLite 3 (WAL)
 - **前端**：Next.js 16 · React 19 · Tailwind CSS · Chart.js · Leaflet（静态导出嵌入后端）
-- **浏览器自动化**：Patchright 1.62（按需懒启动，优先链：自定义路径 → 内置便携 Chrome → 本机 Chrome → 系统 Edge/Chromium）
+- **浏览器自动化**：Patchright 1.62（按需懒启动，优先链：自定义路径 → 内置便携 Chrome → 本机 Chrome → 系统 Edge / Chromium）
 - **桌面壳（Windows）**：Tauri 2 (Rust) · 系统托盘守护 · JobObject 子进程清理 · 优雅停机 · Ed25519 验签差量热更新与事务回滚
 
 ### 目录结构
 ```text
 zeqi/
 ├── src/main/java/com/zeqi/
-│   ├── application/         # Spring Boot API、10 维评分、多轨意向、简历中心、市场行情、AI 背调、多通道推送、一手情报与 Offer 决策、安全自更新
-│   └── worker/              # 四平台采集与回执核验、Patchright 管理、单账号多轨串行轮转与跨平台互斥调度
-├── src/main/resources/      # 应用配置、Banner、默认初始配置
+│   ├── application/         # Spring Boot API、10 维评分、多轨意向、简历中心、市场行情、AI 参谋、多通道推送、一手情报与 Offer 决策、安全自更新
+│   └── worker/              # 四平台采集与只读同步（方向/收藏/在线简历/沟通）、Patchright 管理、单账号多轨串行轮转与风控熔断
+├── src/main/resources/      # 应用配置、Banner、内置前端静态产物与默认配置
 ├── front/                   # Next.js 16 + React 19 前端工作台
 ├── desktop/                 # Tauri 2 (Rust) Windows 桌面壳与原子更新事务引擎
 ├── scripts/                 # Windows 便携包打包脚本、脱敏模板库工具与 Ed25519 签发校验工具
-├── doc/                     # 品牌视觉素材、界面截图与更新日志
+├── doc/                     # 品牌视觉素材、界面实景截图与更新日志
 ├── start-local.ps1          # Windows 本地启动脚本（自动端口防冲突与防多开）
 ├── start-zeqi.bat           # Windows 双击开发启动入口
 └── mihomo-direct-rules.yaml # 招聘站点强制直连规则示例
@@ -263,3 +350,13 @@ zeqi/
 - **品牌与第三方声明**：「择栖」「ZeQi」名称及原创品牌视觉素材保留权利，非官方分发请更换标识（见 [`NOTICE`](NOTICE)）；第三方开源依赖与便携包内嵌运行时许可见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)；参与贡献请阅读 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
 
 > `Required Notice: Copyright (c) 2026 banbanzhige (https://github.com/banbanzhige/zeqi)`
+
+## Star History
+
+<a href="https://star-history.com/#banbanzhige/zeqi&Date">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=banbanzhige/zeqi&type=Date&theme=dark" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=banbanzhige/zeqi&type=Date" />
+   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=banbanzhige/zeqi&type=Date" />
+ </picture>
+</a>
