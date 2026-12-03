@@ -25,6 +25,7 @@ param(
     [string]$FullPackageUrl = '',
     [string[]]$Highlights = @(),
     [string[]]$MirrorBaseUrls = @(),
+    [switch]$KeepExistingChecksums,
     [string]$OutDir = '',
     [string]$Version = ''
 )
@@ -121,9 +122,9 @@ function Resolve-PackageOutputPath([string]$Path, [string]$ProjectDist) {
     return $absolute
 }
 
-function Merge-PackageChecksums([string]$Existing, [string]$Destination, [System.Collections.IDictionary]$Updates) {
+function Write-PackageChecksums([string]$Existing, [string]$Destination, [System.Collections.IDictionary]$Updates, [bool]$KeepExisting) {
     $entries = [ordered]@{}
-    if (Test-Path -LiteralPath $Existing) {
+    if ($KeepExisting -and (Test-Path -LiteralPath $Existing)) {
         foreach ($line in Get-Content -LiteralPath $Existing -Encoding UTF8) {
             if ($line -match '^(?<hash>[a-f0-9]{64})\s+\*?(?<name>[^\\/:]+)$') {
                 $entries[$Matches.name] = $Matches.hash.ToLowerInvariant()
@@ -797,7 +798,7 @@ try {
         }
     }
     [IO.Directory]::CreateDirectory($DistParent) | Out-Null
-    Merge-PackageChecksums $ChecksumPath $StagedChecksums $Hashes
+    Write-PackageChecksums $ChecksumPath $StagedChecksums $Hashes ([bool]$KeepExistingChecksums)
     Publish-PackageOutputs $Outputs (Join-Path $StageRoot 'previous')
 } finally {
     $PublishLock.Dispose()
