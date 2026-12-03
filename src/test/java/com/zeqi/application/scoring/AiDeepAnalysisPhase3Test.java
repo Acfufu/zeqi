@@ -2253,6 +2253,142 @@ class AiDeepAnalysisPhase3Test {
         assertEquals(1, afterRace.getStaleFlag(), "并发修改人工备注后旧报告必须保持 stale_flag=1");
     }
 
+    @Test
+    void domesticModelCompatibilityHandlesVersionPaths422FallbackAndThinkStripping() throws Exception {
+        // 1. 非 /v1 版本号路径（智谱 v4 / 火山方舟 v3 / 百度千帆 v2 / 阿里百炼 / Gemini v1beta）绝不重复拼 /v1
+        assertEquals("https://open.bigmodel.cn/api/paas/v4/chat/completions",
+                AiService.buildChatCompletionsEndpoint("https://open.bigmodel.cn/api/paas/v4"));
+        assertEquals("https://open.bigmodel.cn/api/paas/v4/models",
+                AiService.buildModelsEndpoint("https://open.bigmodel.cn/api/paas/v4/"));
+        assertEquals("https://ark.cn-beijing.volces.com/api/v3/chat/completions",
+                AiService.buildChatCompletionsEndpoint("https://ark.cn-beijing.volces.com/api/v3"));
+        assertEquals("https://ark.cn-beijing.volces.com/api/v3/responses",
+                AiService.buildResponsesEndpoint("https://ark.cn-beijing.volces.com/api/v3"));
+        assertEquals("https://ark.cn-beijing.volces.com/api/v3/models",
+                AiService.buildModelsEndpoint("https://ark.cn-beijing.volces.com/api/v3"));
+        assertEquals("https://qianfan.baidubce.com/v2/chat/completions",
+                AiService.buildChatCompletionsEndpoint("https://qianfan.baidubce.com/v2"));
+        assertEquals("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+                AiService.buildChatCompletionsEndpoint("https://dashscope.aliyuncs.com/compatible-mode/v1"));
+        assertEquals("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+                AiService.buildChatCompletionsEndpoint("https://generativelanguage.googleapis.com/v1beta/openai"));
+        // 仅域名含 v2 而路径无版本号时，仍按 OpenAI 标准补 /v1
+        assertEquals("https://v2.relay.example/v1/chat/completions",
+                AiService.buildChatCompletionsEndpoint("https://v2.relay.example"));
+        assertEquals("https://api.deepseek.com/v1/chat/completions",
+                AiService.buildChatCompletionsEndpoint("https://api.deepseek.com"));
+
+        // 2. 国产推理模型识别
+        assertTrue(AiService.isRestrictedParameterModel("deepseek-r1"));
+        assertTrue(AiService.isRestrictedParameterModel("Pro/deepseek-ai/DeepSeek-R1"));
+        assertTrue(AiService.isRestrictedParameterModel("qwq-32b"));
+        assertTrue(AiService.isRestrictedParameterModel("glm-z1-flash"));
+        assertTrue(AiService.isRestrictedParameterModel("kimi-k2-thinking"));
+        assertTrue(AiService.isRestrictedParameterModel("hunyuan-t1-latest"));
+        assertFalse(AiService.isRestrictedParameterModel("deepseek-chat"));
+        assertFalse(AiService.isRestrictedParameterModel("qwen-plus"));
+        assertFalse(AiService.isRestrictedParameterModel("glm-4-plus"));
+
+        // 3. 中文与 422 参数报错识别（不误伤余额/模型不存在）
+        assertTrue(AiService.isParameterCompatibilityError("参数错误：不支持该参数 response_format"));
+        assertTrue(AiService.isParameterCompatibilityError("无效参数 temperature"));
+        assertTrue(AiService.isParameterCompatibilityError("Extra inputs are not permitted"));
+        assertFalse(AiService.isParameterCompatibilityError("当前账号余额不足，请充值"));
+
+        // 4. 纯文本 <think> 清洗（含标准闭合块、无开头标签的仅闭合前缀、以及纯思考兜底）
+        assertEquals("您好，看到贵司招聘产品运营岗位，期待进一步交流！",
+                AiService.stripThinkingBlocks("<think>先分析岗位需求与匹配点...</think>\n您好，看到贵司招聘产品运营岗位，期待进一步交流！"));
+        assertEquals("正式招呼语正文",
+                AiService.stripThinkingBlocks("内部思考过程...</think>\n正式招呼语正文"));
+        assertEquals("<think>仅含思考内容</think>",
+                AiService.stripThinkingBlocks("<think>仅含思考内容</think>"));
+
+        JSONObject chatWithThink = new JSONObject("""
+                {"choices":[{"message":{"content":"<think>推理过程</think>\\n您好，期待沟通"}}]}
+                """);
+        assertEquals("您好，期待沟通", AiService.extractResponseText(chatWithThink, false));
+
+        // 5. 端到端回环验证：/api/paas/v4 精准路由 + HTTP 422 中文报错自动剥离参数重试 + 纯文本清洗 <think>
+        AtomicInteger attempts = new AtomicInteger(0);
+        List<String> capturedPaths = Collections.synchronizedList(new ArrayList<>());
+        List<String> capturedBodies = Collections.synchronizedList(new ArrayList<>());
+        com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            capturedPaths.add(exchange.getRequestURI().getPath());
+            String reqBody = new String(exchange.getRequestBody().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            capturedBodies.add(reqBody);
+            int n = attempts.incrementAndGet();
+            byte[] respBytes;
+            int code;
+            if (n == 1) {
+                code = 422;
+                respBytes = "{\"error\":{\"message\":\"参数错误：不支持该参数 response_format\"}}"
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            } else {
+                code = 200;
+                respBytes = "{\"id\":\"cmpl_v4\",\"model\":\"glm-4-plus\",\"choices\":[{\"message\":{\"content\":\"<think>思考细节</think>\\n您好，我对贵司岗位很感兴趣\"}}]}"
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            }
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(code, respBytes.length);
+            try (java.io.OutputStream os = exchange.getResponseBody()) {
+                os.write(respBytes);
+            }
+        });
+        server.start();
+        try {
+            int port = server.getAddress().getPort();
+            ConfigService cfgMock = mock(ConfigService.class);
+            AiService ai = new AiService(cfgMock, null);
+            AiService.AiChatResult res = ai.sendChatCompletionWithConfig(
+                    "http://127.0.0.1:" + port + "/api/paas/v4",
+                    "test-key",
+                    "glm-4-plus",
+                    null,
+                    "medium",
+                    "你是求职助手",
+                    "生成一句打招呼",
+                    true,
+                    15
+            );
+            assertEquals(2, attempts.get());
+            assertEquals(List.of("/api/paas/v4/chat/completions", "/api/paas/v4/chat/completions"), capturedPaths);
+            JSONObject firstReq = new JSONObject(capturedBodies.get(0));
+            assertTrue(firstReq.has("response_format"));
+            assertTrue(firstReq.has("temperature"));
+            assertTrue(firstReq.has("reasoning_effort"));
+            JSONObject secondReq = new JSONObject(capturedBodies.get(1));
+            assertFalse(secondReq.has("response_format"));
+            assertFalse(secondReq.has("temperature"));
+            assertFalse(secondReq.has("reasoning_effort"));
+            assertEquals("您好，我对贵司岗位很感兴趣", res.content());
+        } finally {
+            server.stop(0);
+        }
+
+        // 6. 方案 A：WebSearchService 提示语不再出现前端无入口的过时博查 / Tavily 引导
+        ConfigService wsConfig = mock(ConfigService.class);
+        AiService mockAi = mock(AiService.class);
+        when(mockAi.sendWebSearchCompletion(anyString(), anyString(), anyInt())).thenReturn(
+                new AiService.AiChatResult("", "deepseek-chat", "https://api.deepseek.com/v1/responses",
+                        -1, -1, -1, 10, null, false, List.of()));
+        WebSearchService ws = new WebSearchService(wsConfig);
+        ReflectionTestUtils.setField(ws, "aiService", mockAi);
+
+        Map<String, Object> noneRes = ws.testSearch("NONE", null, null);
+        assertEquals(false, noneRes.get("success"));
+        assertFalse(String.valueOf(noneRes.get("message")).contains("博查"));
+        assertFalse(String.valueOf(noneRes.get("message")).contains("Tavily"));
+
+        Map<String, Object> nativeRes = ws.testSearch("LLM_NATIVE", null, null);
+        assertEquals(false, nativeRes.get("success"));
+        String nativeMsg = String.valueOf(nativeRes.get("message"));
+        assertFalse(nativeMsg.contains("博查"));
+        assertFalse(nativeMsg.contains("Tavily"));
+        assertTrue(nativeMsg.contains("Responses"));
+    }
+
     private static AiService.AiChatResult stageOneResponse(String greeting) {
         JSONObject result = new JSONObject().put("dimensions", new JSONObject().put("role_skill_fit",
                 new JSONObject().put("status", "SCORED").put("score", 80).put("reason", "岗位要求与技能匹配")));

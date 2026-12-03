@@ -151,7 +151,7 @@ public class WebSearchService {
 
         if (PROVIDER_NONE.equals(provider)) {
             resp.put("success", false);
-            resp.put("message", "当前选择的是「不启用联网搜索」，请先选择模型原生联网、博查（Bocha）或 Tavily 再测试");
+            resp.put("message", "当前未启用联网背调，请先开启「模型原生联网」后再测试");
             return resp;
         }
         if (PROVIDER_LLM_NATIVE.equals(provider)) {
@@ -182,7 +182,7 @@ public class WebSearchService {
                     resp.put("success", false);
                     resp.put("provider", provider);
                     resp.put("elapsedMs", elapsedMs);
-                    resp.put("message", "当前大模型端点未启用或不支持 Responses web_search 工具（分析时会自动安全降级为 0-Key 纯本地模式；如需外部背调可改用博查 Bocha 或 Tavily）");
+                    resp.put("message", "当前大模型网关暂不支持 Responses 原生联网协议（深度研判时会自动退回纯本地分析，不影响评分；报告内仍支持一键检索知乎/小红书/脉脉/企查查并补充人工背调备注）");
                     return resp;
                 }
                 List<AiService.WebCitation> usable = res.citations().stream()

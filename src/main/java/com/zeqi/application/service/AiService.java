@@ -44,6 +44,7 @@ public class AiService {
     private static final int DEFAULT_TIMEOUT_SECONDS = 60;
     private static final int DEFAULT_DEEP_TIMEOUT_SECONDS = 120;
     private static final Pattern THINK_BLOCK_PATTERN = Pattern.compile("(?is)<think>.*?</think>");
+    private static final Pattern API_VERSION_SEGMENT_PATTERN = Pattern.compile("(?i)(?:^|/)v\\d+(?:[a-z0-9._-]*)?(?:/|$)");
     private static final Pattern CODE_FENCE_START = Pattern.compile("(?is)^\\s*```(?:json)?\\s*");
     private static final Pattern CODE_FENCE_END = Pattern.compile("(?is)\\s*```\\s*$");
 
@@ -137,7 +138,7 @@ public class AiService {
         try {
             JSONObject payload = buildWebSearchResponsesPayload(model.trim(), systemPrompt, userPrompt, reasoningEffort);
             HttpResponse<String> resp = sendRawJson(responsesEndpoint, apiKey.trim(), overrideProxy, payload, effectiveTimeout);
-            if (resp.statusCode() == 400 && reasoningEffort != null && isParameterCompatibilityError(resp.body())) {
+            if ((resp.statusCode() == 400 || resp.statusCode() == 422) && reasoningEffort != null && isParameterCompatibilityError(resp.body())) {
                 JSONObject plainPayload = buildWebSearchResponsesPayload(model.trim(), systemPrompt, userPrompt, null);
                 resp = sendRawJson(responsesEndpoint, apiKey.trim(), overrideProxy, plainPayload, effectiveTimeout);
             }
@@ -570,8 +571,8 @@ public class AiService {
         String errBody = response.body();
         log.warn("AI 主端点返回非 200: status={}, endpoint={}, body={}", status, primaryEndpoint, truncate(errBody, 600));
 
-        // 1) 参数不兼容（如 temperature / response_format / reasoning_effort / reasoning 限制）先在同端点剥离可选参数重试
-        if (status == 400 && (allowTemperature || allowResponseFormat || reasoningEffort != null) && isParameterCompatibilityError(errBody)) {
+        // 1) 参数不兼容（如 temperature / response_format / reasoning_effort / reasoning 限制，兼容 400 与 422）先在同端点剥离可选参数重试
+        if ((status == 400 || status == 422) && (allowTemperature || allowResponseFormat || reasoningEffort != null) && isParameterCompatibilityError(errBody)) {
             log.warn("检测到参数兼容性错误，剥离 temperature/response_format/reasoning 重试同一端点: {}", primaryEndpoint);
             HttpResponse<String> strippedResp = invokeHttp(
                     primaryEndpoint, apiKey, model, overrideProxy, null, systemPrompt, userPrompt,
@@ -595,7 +596,7 @@ public class AiService {
             if (fbResp.statusCode() == 200) {
                 return parseSuccessResponse(fbResp.body(), fallbackEndpoint, isFallbackResponses, model, startMs, reasoningEffort);
             }
-            if (fbResp.statusCode() == 400 && reasoningEffort != null && isParameterCompatibilityError(fbResp.body())) {
+            if ((fbResp.statusCode() == 400 || fbResp.statusCode() == 422) && reasoningEffort != null && isParameterCompatibilityError(fbResp.body())) {
                 HttpResponse<String> fbPlain = invokeHttp(
                         fallbackEndpoint, apiKey, model, overrideProxy, null, systemPrompt, userPrompt,
                         isFallbackResponses, false, false, timeoutSeconds
@@ -874,22 +875,43 @@ public class AiService {
     }
 
     /**
-     * 统一解析 Chat Completions 与 OpenAI Responses API（含 output[].content[].text 与数组内容块）响应正文。
+     * 统一解析 Chat Completions 与 OpenAI Responses API（含 output[].content[].text 与数组内容块）响应正文，
+     * 并自动清洗国产推理模型可能混入的 &lt;think&gt;...&lt;/think&gt; 思考过程标签。
      */
     public static String extractResponseText(JSONObject root, boolean preferResponses) {
         if (root == null) return "";
         if (preferResponses) {
             String fromResp = extractFromResponsesPayload(root);
-            if (!fromResp.isBlank()) return fromResp;
+            if (!fromResp.isBlank()) return stripThinkingBlocks(fromResp);
             String fromChat = extractFromChatChoices(root);
-            if (!fromChat.isBlank()) return fromChat;
+            if (!fromChat.isBlank()) return stripThinkingBlocks(fromChat);
         } else {
             String fromChat = extractFromChatChoices(root);
-            if (!fromChat.isBlank()) return fromChat;
+            if (!fromChat.isBlank()) return stripThinkingBlocks(fromChat);
             String fromResp = extractFromResponsesPayload(root);
-            if (!fromResp.isBlank()) return fromResp;
+            if (!fromResp.isBlank()) return stripThinkingBlocks(fromResp);
         }
         return "";
+    }
+
+    /**
+     * 剥离推理模型正文中的 &lt;think&gt;...&lt;/think&gt; 思考过程（含仅带闭合 &lt;/think&gt; 的流式/模板前缀场景）。
+     * 若剥离后正文为空，则回退原文本避免误判为空回复。
+     */
+    public static String stripThinkingBlocks(String rawText) {
+        if (rawText == null || rawText.isBlank()) return "";
+        String trimmed = rawText.trim();
+        String cleaned = THINK_BLOCK_PATTERN.matcher(trimmed).replaceAll("").trim();
+        // 兼容部分推理模板将 <think> 放在提示词侧、响应仅以 "...思考...</think>\n正式回复" 出现的情况
+        String lower = cleaned.toLowerCase(Locale.ROOT);
+        if (!lower.contains("<think") && lower.contains("</think>")) {
+            int closeIdx = lower.lastIndexOf("</think>");
+            String after = cleaned.substring(closeIdx + "</think>".length()).trim();
+            if (!after.isBlank()) {
+                cleaned = after;
+            }
+        }
+        return cleaned.isBlank() ? trimmed : cleaned;
     }
 
     private static String extractFromResponsesPayload(JSONObject root) {
@@ -964,7 +986,7 @@ public class AiService {
         if (rawText == null || rawText.isBlank()) {
             throw new IllegalArgumentException("AI 返回为空，无法解析 JSON");
         }
-        String cleaned = THINK_BLOCK_PATTERN.matcher(rawText).replaceAll("").trim();
+        String cleaned = stripThinkingBlocks(rawText);
         cleaned = CODE_FENCE_START.matcher(cleaned).replaceFirst("");
         cleaned = CODE_FENCE_END.matcher(cleaned).replaceFirst("").trim();
 
@@ -1131,6 +1153,20 @@ public class AiService {
         return trimmed;
     }
 
+    private static boolean hasApiVersionPath(String normalizedBaseUrl) {
+        if (normalizedBaseUrl == null || normalizedBaseUrl.isBlank()) return false;
+        String path = "";
+        try {
+            String p = URI.create(normalizedBaseUrl).getPath();
+            path = p != null ? p : "";
+        } catch (IllegalArgumentException ignore) {
+            int schemeIdx = normalizedBaseUrl.indexOf("://");
+            int pathStart = schemeIdx >= 0 ? normalizedBaseUrl.indexOf('/', schemeIdx + 3) : normalizedBaseUrl.indexOf('/');
+            path = pathStart >= 0 ? normalizedBaseUrl.substring(pathStart) : "";
+        }
+        return !path.isBlank() && API_VERSION_SEGMENT_PATTERN.matcher(path).find();
+    }
+
     public static String buildModelsEndpoint(String baseUrl) {
         String normalized = normalizeBaseUrl(baseUrl);
         if (normalized.endsWith("/models")) {
@@ -1142,7 +1178,7 @@ public class AiService {
         if (normalized.endsWith("/responses")) {
             return normalized.substring(0, normalized.length() - "/responses".length()) + "/models";
         }
-        if (normalized.endsWith("/v1") || normalized.contains("/v1/")) {
+        if (hasApiVersionPath(normalized)) {
             return normalized + "/models";
         }
         return normalized + "/v1/models";
@@ -1205,7 +1241,7 @@ public class AiService {
         }
     }
 
-    static String buildChatCompletionsEndpoint(String baseUrl) {
+    public static String buildChatCompletionsEndpoint(String baseUrl) {
         String normalized = normalizeBaseUrl(baseUrl);
         if (normalized.endsWith("/chat/completions")) {
             return normalized;
@@ -1213,13 +1249,13 @@ public class AiService {
         if (normalized.endsWith("/responses")) {
             return normalized.substring(0, normalized.length() - "/responses".length()) + "/chat/completions";
         }
-        if (normalized.endsWith("/v1") || normalized.contains("/v1/")) {
+        if (hasApiVersionPath(normalized)) {
             return normalized + "/chat/completions";
         }
         return normalized + "/v1/chat/completions";
     }
 
-    static String buildResponsesEndpoint(String baseUrl) {
+    public static String buildResponsesEndpoint(String baseUrl) {
         String normalized = normalizeBaseUrl(baseUrl);
         if (normalized.endsWith("/responses")) {
             return normalized;
@@ -1227,7 +1263,7 @@ public class AiService {
         if (normalized.endsWith("/chat/completions")) {
             return normalized.substring(0, normalized.length() - "/chat/completions".length()) + "/responses";
         }
-        if (normalized.endsWith("/v1") || normalized.contains("/v1/")) {
+        if (hasApiVersionPath(normalized)) {
             return normalized + "/responses";
         }
         return normalized + "/v1/responses";
@@ -1246,25 +1282,42 @@ public class AiService {
         return m.contains("codex");
     }
 
-    private static boolean isRestrictedParameterModel(String model) {
+    public static boolean isRestrictedParameterModel(String model) {
         if (model == null) return false;
         String m = model.toLowerCase(Locale.ROOT);
         return m.startsWith("o1") || m.startsWith("o3") || m.startsWith("o4")
                 || m.contains("/o1") || m.contains("/o3") || m.contains("/o4")
-                || m.contains("gpt-5") || m.contains("codex") || m.contains("reasoner");
+                || m.contains("gpt-5") || m.contains("codex") || m.contains("reasoner")
+                || m.contains("deepseek-r1")
+                || m.startsWith("qwq") || m.contains("/qwq") || m.contains("-qwq")
+                || m.startsWith("qvq") || m.contains("/qvq") || m.contains("-qvq")
+                || m.contains("glm-z1")
+                || m.contains("hunyuan-t1")
+                || m.contains("thinking");
     }
 
-    private static boolean isParameterCompatibilityError(String body) {
+    public static boolean isParameterCompatibilityError(String body) {
         if (body == null) return false;
         String s = body.toLowerCase(Locale.ROOT);
         return s.contains("temperature")
                 || s.contains("response_format")
+                || s.contains("json_object")
                 || s.contains("reasoning_effort")
                 || s.contains("reasoning")
                 || s.contains("effort")
                 || s.contains("unsupported")
                 || s.contains("unknown parameter")
-                || s.contains("not supported");
+                || s.contains("invalid parameter")
+                || s.contains("unrecognized request argument")
+                || s.contains("extra inputs are not permitted")
+                || s.contains("not supported")
+                || s.contains("不支持")
+                || s.contains("无效参数")
+                || s.contains("参数无效")
+                || s.contains("参数错误")
+                || s.contains("非法参数")
+                || s.contains("未知参数")
+                || s.contains("不允许的参数");
     }
 
     private static boolean shouldTryFallbackEndpoint(int status, String body) {

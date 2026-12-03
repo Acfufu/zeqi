@@ -962,41 +962,46 @@ export default function EnvConfig() {
               </div>
 
               {/* 模型原生联网背调开关（合并进大模型卡片，0 额外 Key） */}
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-500/20 bg-sky-500/[0.04] px-4 py-2.5">
-                <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-foreground min-w-0">
-                  <BiSearchAlt className="text-sky-600 dark:text-sky-400 text-sm shrink-0" />
-                  <span>联网背调</span>
-                  <InfoTip
-                    maxWidth={340}
-                    content="此处的切换立即保存。模型原生联网无需额外搜索 Key，网关不支持时使用本地资料研判。关闭网页搜索后，仍可用本地资料调用模型。"
-                  />
-                </div>
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <span
-                    role="status"
-                    className={`text-xs font-medium ${
-                      searchConfigured ? 'text-primary' : 'text-muted-foreground'
-                    }`}
-                  >
-                    {searchStatus}
-                  </span>
-                  {legacyWebSearchName ? (
-                    <>
-                      <Button type="button" variant="outline" size="sm" onClick={() => void setWebSearchProvider('LLM_NATIVE')}>
-                        切换到模型原生联网
-                      </Button>
-                      <Button type="button" variant="outline" size="sm" onClick={() => void setWebSearchProvider('NONE')}>
-                        关闭联网
-                      </Button>
-                    </>
-                  ) : (
-                    <Switch
-                      checked={nativeWebSearchEnabled}
-                      onCheckedChange={(checked) => void setWebSearchProvider(checked ? 'LLM_NATIVE' : 'NONE')}
-                      aria-label="模型原生联网背调开关"
+              <div className="rounded-xl border border-sky-500/20 bg-sky-500/[0.04] px-4 py-2.5 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-foreground min-w-0">
+                    <BiSearchAlt className="text-sky-600 dark:text-sky-400 text-sm shrink-0" />
+                    <span>联网背调（模型原生）</span>
+                    <InfoTip
+                      maxWidth={360}
+                      content="此处的切换立即保存，无需额外搜索 Key。原生联网依赖当前网关支持 Responses web_search 协议（如支持联网的 GPT / Gemini、火山方舟豆包或兼容中转站）；使用 DeepSeek / 通义 / 智谱等纯对话接口时会自动安全退回纯本地深度研判，不影响评分，报告内仍可一键核查社区口碑并补充人工备注。"
                     />
-                  )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span
+                      role="status"
+                      className={`text-xs font-medium ${
+                        searchConfigured ? 'text-primary' : 'text-muted-foreground'
+                      }`}
+                    >
+                      {searchStatus}
+                    </span>
+                    {legacyWebSearchName ? (
+                      <>
+                        <Button type="button" variant="outline" size="sm" onClick={() => void setWebSearchProvider('LLM_NATIVE')}>
+                          切换到模型原生联网
+                        </Button>
+                        <Button type="button" variant="outline" size="sm" onClick={() => void setWebSearchProvider('NONE')}>
+                          关闭联网
+                        </Button>
+                      </>
+                    ) : (
+                      <Switch
+                        checked={nativeWebSearchEnabled}
+                        onCheckedChange={(checked) => void setWebSearchProvider(checked ? 'LLM_NATIVE' : 'NONE')}
+                        aria-label="模型原生联网背调开关"
+                      />
+                    )}
+                  </div>
                 </div>
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  依赖接口支持 Responses 联网协议（如带联网的 GPT / Gemini、火山方舟豆包或兼容中转站）；纯对话接口（DeepSeek / 通义 / 智谱等）会自动退回纯本地深度分析，不影响评分，报告里仍可一键跳转知乎 / 小红书 / 脉脉 / 企查查核查并补充人工背调备注。
+                </p>
               </div>
 
               {modelFetchNotice && (
