@@ -167,7 +167,12 @@ export default function OnboardingWizardCard({
 
   // Step 2: 平台登录 + 自动拉取自选岗位 & 平台在线简历
   const [syncingPlatform, setSyncingPlatform] = useState<string | null>(null)
-  const [supportedResumeSyncPlatforms, setSupportedResumeSyncPlatforms] = useState<string[]>(['boss'])
+  const [supportedResumeSyncPlatforms, setSupportedResumeSyncPlatforms] = useState<string[]>([
+    'boss',
+    'zhilian',
+    'liepin',
+    'job51',
+  ])
   const [step2Notice, setStep2Notice] = useState<{ ok: boolean; text: string } | null>(null)
 
   // Step 3: 选方向 + 简历分析智能填充
@@ -227,6 +232,9 @@ export default function OnboardingWizardCard({
 
   // 实时在线 OR 本地已存凭证（按需唤醒）均视为可同步/可开扫态
   const readyPlatforms = useMemo(() => platforms.filter(isPlatformReady), [platforms])
+  const readyResumePlatforms = readyPlatforms
+    .map((platform) => normalizePlatformCode(platform.code))
+    .filter((code) => supportedResumeSyncPlatforms.includes(code))
 
   useEffect(() => {
     setTargetPlatformForBinding((prev) =>
@@ -873,7 +881,7 @@ export default function OnboardingWizardCard({
               <span>登录招聘平台与同步</span>
               <InfoTip
                 maxWidth={340}
-                content="严格单向只读（平台 → 择栖），绝不反向修改平台账号；已调权重与本地母版简历不会被覆盖。目前 Boss直聘 率先接入自选岗位与在线简历同步，智联 / 猎聘 / 51job 走关键词采集（同步能力在后续计划中）。"
+                content="严格单向只读（平台 → 择栖），绝不反向修改平台账号；已调权重与本地母版简历不会被覆盖。Boss直聘、智联招聘、猎聘、51job 均支持一键同步平台自选方向与在线简历。"
               />
             </h3>
             <p className="text-xs text-muted-foreground">
@@ -1154,7 +1162,7 @@ export default function OnboardingWizardCard({
                 </div>
               ) : (
                 <div className="rounded-lg border border-dashed border-slate-300 dark:border-white/15 px-3 py-3 text-xs text-muted-foreground text-center">
-                  暂无本地简历，可从 Boss 同步在线简历或上传本地 PDF / Word
+                  暂无本地简历，可同步已登录平台的在线简历或上传本地 PDF / Word
                 </div>
               )}
 
@@ -1170,20 +1178,26 @@ export default function OnboardingWizardCard({
                   {uploadingResume ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Upload className="mr-1 h-3.5 w-3.5" />}
                   上传本地 PDF/Word
                 </Button>
-                {readyPlatforms.some((p) => supportedResumeSyncPlatforms.includes(normalizePlatformCode(p.code))) && (
+                {readyResumePlatforms.map((platform) => (
                   <Button
+                    key={platform}
                     type="button"
                     size="sm"
                     variant="outline"
                     disabled={Boolean(syncingPlatform)}
-                    onClick={() => void handleSyncPlatformAssets('boss')}
+                    onClick={() => void handleSyncPlatformAssets(platform)}
                     className="h-8 rounded-lg px-2.5 text-xs gap-1"
                   >
-                    <PlatformBrandLogo platform="boss" className="h-3.5 w-3.5 rounded-[3px]" />
-                    <span>{syncingPlatform ? '同步中…' : '同步在线简历'}</span>
+                    <PlatformBrandLogo platform={platform} className="h-3.5 w-3.5 rounded-[3px]" />
+                    <span>{syncingPlatform === platform ? '同步中…' : `同步 ${formatPlatformShort(platform)} 在线简历`}</span>
                   </Button>
-                )}
+                ))}
               </div>
+              {step2Notice && (
+                <p role="status" className={step2Notice.ok ? 'text-xs text-muted-foreground' : 'text-xs text-destructive'}>
+                  <span className="privacy-mask-strong">{step2Notice.text}</span>
+                </p>
+              )}
 
               <Button
                 type="button"

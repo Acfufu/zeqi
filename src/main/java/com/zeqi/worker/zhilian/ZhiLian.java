@@ -3,6 +3,8 @@ package com.zeqi.worker.zhilian;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zeqi.application.entity.ZhilianJobDataEntity;
+import com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity;
+import com.zeqi.application.scoring.platform.CanonicalJob;
 import com.zeqi.application.service.ZhilianService;
 import com.zeqi.worker.utils.JobUtils;
 import com.zeqi.worker.utils.PlaywrightUtil;
@@ -132,6 +134,12 @@ public class ZhiLian {
     @Setter
     private String activeTrackName;
 
+    @Setter
+    private List<PlatformExpectationBindingEntity> activeExpectations = Collections.emptyList();
+
+    private String activeSourceExpectId = null;
+    private String activeSourceExpectLabel = null;
+
     private final ZhilianService zhilianService;
 
     private boolean isLimit = false;
@@ -182,6 +190,8 @@ public class ZhiLian {
         keywordApiBatch.clear();
         keywordApiEndPage = false;
         keywordApiTotalCount = -1;
+        activeSourceExpectId = null;
+        activeSourceExpectLabel = null;
         try {
             initialBaselineRun = zhilianService.countAllJobs() == 0;
             log.info("智联今日已投={}，投递尝试={}，详情尝试={}", zhilianService.countTodayDeliveredJobs(),
@@ -221,9 +231,18 @@ public class ZhiLian {
         List<String> keywords = (config != null && config.getKeywords() != null)
                 ? config.getKeywords().stream().filter(k -> k != null && !k.isBlank()).toList()
                 : Collections.emptyList();
+        List<PlatformExpectationBindingEntity> validExpectations = activeExpectations != null
+                ? activeExpectations.stream()
+                        .filter(e -> e != null && ((e.getPositionName() != null && !e.getPositionName().isBlank())
+                                || (e.getExpectLabel() != null && !e.getExpectLabel().isBlank())))
+                        .toList()
+                : Collections.emptyList();
+        boolean runExpectFeed = config != null && Boolean.TRUE.equals(config.getEnableExpectFeed()) && !validExpectations.isEmpty();
+        boolean runKeywordSearch = config == null || !Boolean.FALSE.equals(config.getEnableKeywordSearch());
+        boolean hasKeywordWork = runKeywordSearch && !keywords.isEmpty();
 
-        if (keywords.isEmpty()) {
-            sendProgress("未配置搜索关键词，请先在智联「平台配置」填写或套用全局偏好", null, null);
+        if (!runExpectFeed && !hasKeywordWork) {
+            sendProgress("未配置可用的平台自选期望或搜索关键词，请先在智联「平台配置」同步自选方向或填写关键词", null, null);
             return buildSummary();
         }
 
@@ -233,27 +252,68 @@ public class ZhiLian {
         }
 
         try {
-            int kwIdx = 0;
-            for (String keyword : keywords) {
-                kwIdx++;
-                if (shouldStop()) {
-                    stoppedByUser = true;
-                    sendProgress("任务已手动停止", null, null);
-                    break;
+            // 通道 1（优先）：平台自选求职意向推荐流（共享预算与风控熔断）
+            if (runExpectFeed) {
+                int expIdx = 0;
+                for (PlatformExpectationBindingEntity expect : validExpectations) {
+                    expIdx++;
+                    if (shouldStop()) {
+                        stoppedByUser = true;
+                        sendProgress("任务已手动停止", null, null);
+                        break;
+                    }
+                    if (hitSecurityVerify) {
+                        sendProgress("检测到智联安全验证或登录态失效，已暂停任务保护账号", null, null);
+                        break;
+                    }
+                    if (effectiveAutoDeliver && isLimit) {
+                        sendProgress("今日自动投递已达上限，剩余自选方向转为安全停止", null, null);
+                        break;
+                    }
+                    String queryTerm = expect.getPositionName() != null && !expect.getPositionName().isBlank()
+                            ? expect.getPositionName().trim()
+                            : expect.getExpectLabel().trim();
+                    String expectLabel = expect.getExpectLabel() != null && !expect.getExpectLabel().isBlank()
+                            ? expect.getExpectLabel().trim() : queryTerm;
+                    sendProgress(String.format("正在%s平台自选方向 [%d/%d]：%s", modeLabel, expIdx, validExpectations.size(), expectLabel),
+                            expIdx, validExpectations.size());
+                    activeSourceExpectId = expect.getExpectId();
+                    activeSourceExpectLabel = expectLabel;
+                    try {
+                        String cityCode = resolveExpectCityCode(expect);
+                        String searchUrl = buildSearchUrl(cityCode, config.getSalary(), queryTerm);
+                        collectByKeyword(queryTerm, searchUrl, effectiveMode, effectiveAutoDeliver);
+                    } finally {
+                        activeSourceExpectId = null;
+                        activeSourceExpectLabel = null;
+                    }
                 }
-                if (hitSecurityVerify) {
-                    sendProgress("检测到智联安全验证或登录态失效，已暂停任务保护账号", null, null);
-                    break;
-                }
-                if (effectiveAutoDeliver && isLimit) {
-                    sendProgress("今日自动投递已达上限，剩余关键词转为安全停止", null, null);
-                    break;
-                }
+            }
 
-                sendProgress(String.format("正在%s关键词 [%d/%d]：%s", modeLabel, kwIdx, keywords.size(), keyword),
-                        kwIdx, keywords.size());
-                String searchUrl = buildSearchUrl(keyword);
-                collectByKeyword(keyword, searchUrl, effectiveMode, effectiveAutoDeliver);
+            // 通道 2（辅助）：关键词搜索
+            if (hasKeywordWork && !stoppedByUser && !hitSecurityVerify && !(effectiveAutoDeliver && isLimit)) {
+                int kwIdx = 0;
+                for (String keyword : keywords) {
+                    kwIdx++;
+                    if (shouldStop()) {
+                        stoppedByUser = true;
+                        sendProgress("任务已手动停止", null, null);
+                        break;
+                    }
+                    if (hitSecurityVerify) {
+                        sendProgress("检测到智联安全验证或登录态失效，已暂停任务保护账号", null, null);
+                        break;
+                    }
+                    if (effectiveAutoDeliver && isLimit) {
+                        sendProgress("今日自动投递已达上限，剩余关键词转为安全停止", null, null);
+                        break;
+                    }
+
+                    sendProgress(String.format("正在%s关键词 [%d/%d]：%s", modeLabel, kwIdx, keywords.size(), keyword),
+                            kwIdx, keywords.size());
+                    String searchUrl = buildSearchUrl(keyword);
+                    collectByKeyword(keyword, searchUrl, effectiveMode, effectiveAutoDeliver);
+                }
             }
 
             long duration = System.currentTimeMillis() - startTime;
@@ -276,6 +336,35 @@ public class ZhiLian {
 
         return buildSummary();
     }
+
+    private String resolveExpectCityCode(PlatformExpectationBindingEntity expect) {
+        if (expect != null) {
+            if (expect.getCityCode() != null && expect.getCityCode().matches("\\d+")) {
+                return expect.getCityCode();
+            }
+            if (zhilianService != null && expect.getCityName() != null && !expect.getCityName().isBlank()) {
+                String raw = expect.getCityName().trim();
+                String code = zhilianService.getCodeByTypeAndName("city", raw);
+                if ((code == null || code.isBlank()) && raw.endsWith("市") && raw.length() > 1) {
+                    code = zhilianService.getCodeByTypeAndName("city", raw.substring(0, raw.length() - 1));
+                }
+                if (code != null && !code.isBlank()) return code.trim();
+            }
+        }
+        return config.getCityCode() != null ? config.getCityCode() : "489";
+    }
+
+    private void applyActiveSourceFields(ZhilianJobDataEntity entity) {
+        if (entity == null) return;
+        entity.setSourceType(CanonicalJob.SOURCE_KEYWORD_SEARCH);
+        if (activeSourceExpectId != null && !activeSourceExpectId.isBlank()) {
+            entity.setSourceExpectId(activeSourceExpectId);
+        }
+        if (activeSourceExpectLabel != null && !activeSourceExpectLabel.isBlank()) {
+            entity.setSourceExpectLabel(activeSourceExpectLabel);
+        }
+    }
+
 
     /** 双保险：只有已保存配置允许且调用方未显式要求纯采集时，才允许自动投递 */
     public static boolean resolveEffectiveAutoDeliver(ZhilianConfig cfg, Boolean requestedAutoDeliver) {
@@ -828,6 +917,7 @@ public class ZhiLian {
                     entity.setTrackIdsJson(com.zeqi.application.scoring.service.JobTrackService.mergeTrackIdsJson(
                             entity.getTrackIdsJson(), activeTrackId));
                 }
+                applyActiveSourceFields(entity);
 
                 ZhilianService.UpsertObservationResult res =
                         zhilianService.upsertObservedJob(entity, keyword, initialBaselineRun);
@@ -1337,6 +1427,7 @@ public class ZhiLian {
                     entity.setTrackIdsJson(com.zeqi.application.scoring.service.JobTrackService.mergeTrackIdsJson(
                             entity.getTrackIdsJson(), activeTrackId));
                 }
+                applyActiveSourceFields(entity);
                 ZhilianService.UpsertObservationResult res =
                         zhilianService.upsertObservedJob(entity, keyword, initialBaselineRun);
                 if (res == null || res.entity() == null) continue;

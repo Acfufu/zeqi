@@ -39,6 +39,8 @@ interface ZhilianConfig {
   monitorDetailCooldownHours?: number
   monitorRescanGrades?: string
   dailyDeliverLimit?: number
+  enableExpectFeed?: number
+  enableKeywordSearch?: number
 }
 
 const DEFAULT_ZHILIAN_CONFIG: ZhilianConfig = {
@@ -58,6 +60,8 @@ const DEFAULT_ZHILIAN_CONFIG: ZhilianConfig = {
   monitorDetailCooldownHours: 24,
   monitorRescanGrades: 'S,A',
   dailyDeliverLimit: 30,
+  enableExpectFeed: 0,
+  enableKeywordSearch: 1,
 }
 
 function parseKeywordsFromDb(raw?: string): string {
@@ -114,6 +118,8 @@ function normalizeLoadedConfig(raw: Partial<ZhilianConfig>): ZhilianConfig {
       COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.min,
       COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max
     ),
+    enableExpectFeed: raw.enableExpectFeed ?? 0,
+    enableKeywordSearch: raw.enableKeywordSearch ?? 1,
   }
 }
 
@@ -238,6 +244,14 @@ export default function ZhilianPage() {
       fullDetailClickLimit={savedConfig.fullDetailClickLimit ?? 60}
       monitorDailyDetailLimit={savedConfig.monitorDailyDetailLimit ?? 150}
       configSavedSeq={configSavedSeq}
+      enableExpectFeed={config.enableExpectFeed === 1}
+      enableKeywordSearch={config.enableKeywordSearch !== 0}
+      onChangeEnableExpectFeed={(enabled) => setConfig((prev) => ({ ...prev, enableExpectFeed: enabled ? 1 : 0 }))}
+      onChangeEnableKeywordSearch={(enabled) => setConfig((prev) => ({ ...prev, enableKeywordSearch: enabled ? 1 : 0 }))}
+      onExpectationsAutoEnabled={() => {
+        setConfig((prev) => ({ ...prev, enableExpectFeed: 1 }))
+        setSavedConfig((prev) => ({ ...prev, enableExpectFeed: 1 }))
+      }}
       renderConfigSaveAction={({ triggerMonitorRefresh }) => (
         <Button
           type="button"

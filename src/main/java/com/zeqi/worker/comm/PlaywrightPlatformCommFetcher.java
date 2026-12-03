@@ -1,5 +1,6 @@
 package com.zeqi.worker.comm;
 
+import com.zeqi.application.scoring.platform.LiepinJobKey;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.microsoft.playwright.Page;
@@ -112,11 +113,13 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         if (targetKey == null) {
             return FetchedJobDetail.error("该条动态缺少可用的原岗详情链接");
         }
+        String expectedKey = isMatchingPlatformDetailKey(platform, externalJobKey, targetKey)
+                ? externalJobKey.trim() : targetKey;
         try {
             return playwrightManager.callWithReadOnlyTab(toManagerPlatformKey(platform), page -> switch (platform) {
                     case ScoringModels.PLATFORM_BOSS -> fetchBossSingleDetail(page, targetUrl, targetKey);
                     case ScoringModels.PLATFORM_ZHILIAN -> fetchZhilianSingleDetail(page, targetUrl, targetKey);
-                    case ScoringModels.PLATFORM_LIEPIN -> fetchLiepinSingleDetail(page, targetUrl, targetKey);
+                    case ScoringModels.PLATFORM_LIEPIN -> fetchLiepinSingleDetail(page, targetUrl, expectedKey);
                     case ScoringModels.PLATFORM_JOB51 -> fetchJob51SingleDetail(page, targetUrl, targetKey);
                     default -> FetchedJobDetail.error("不支持的平台：" + platform);
             });
@@ -142,7 +145,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         }
         String url = supplied != null ? supplied.toString() : null;
         String suppliedKey = detailJobKey(platform, url);
-        if (suppliedKey != null && (key.isEmpty() || key.equals(suppliedKey))) return url;
+        if (suppliedKey != null && (key.isEmpty() || isMatchingPlatformDetailKey(platform, key, suppliedKey))) return url;
         String keyPattern = ScoringModels.PLATFORM_JOB51.equals(platform) || ScoringModels.PLATFORM_LIEPIN.equals(platform)
                 ? "[0-9]{1,18}" : "[A-Za-z0-9_-]+";
         if (!key.matches(keyPattern)) return null;
@@ -153,6 +156,14 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             case ScoringModels.PLATFORM_JOB51 -> "https://jobs.51job.com/all/" + key + ".html";
             default -> null;
         };
+    }
+
+    public static boolean isMatchingPlatformDetailKey(String rawPlatform, String expectedKey, String actualKey) {
+        if (expectedKey == null || actualKey == null) return false;
+        if (ScoringModels.PLATFORM_LIEPIN.equals(ScoringModels.normalizePlatform(rawPlatform))) {
+            return LiepinJobKey.matches(expectedKey, actualKey);
+        }
+        return !expectedKey.isBlank() && expectedKey.trim().equals(actualKey.trim());
     }
 
     public static boolean isAllowedDetailUrl(String rawPlatform, String rawUrl) {
@@ -197,7 +208,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
     }
 
     private static FetchedJobDetail wrongJobPage() {
-        return FetchedJobDetail.closed("原岗已失效或跳转到了其他岗位，无法补抓 JD");
+        return FetchedJobDetail.error("详情链接没有打开对应岗位，无法确认岗位状态");
     }
 
     private FetchedJobDetail fetchBossSingleDetail(Page page, String targetUrl, String externalJobKey) {
@@ -323,7 +334,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         if (isLiepinLoginOrVerify(page)) {
             return FetchedJobDetail.notLoggedIn("猎聘登录态已失效或触发安全验证，请先确认登录状态后再试");
         }
-        if (!externalJobKey.equals(detailJobKey(ScoringModels.PLATFORM_LIEPIN, safeUrl(page)))) return wrongJobPage();
+        if (!isMatchingPlatformDetailKey(ScoringModels.PLATFORM_LIEPIN, externalJobKey, detailJobKey(ScoringModels.PLATFORM_LIEPIN, safeUrl(page)))) return wrongJobPage();
         Map<String, Object> dom = evaluateDetailMap(page, """
             () => {
               const txt = (sel) => {
@@ -476,7 +487,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             String externalJobKey
     ) {
         String actualJobKey = detailJobKey(ScoringModels.normalizePlatform(rawPlatform), targetUrl);
-        if (actualJobKey == null || (!isBlank(externalJobKey) && !externalJobKey.trim().equals(actualJobKey))) {
+        if (actualJobKey == null || (!isBlank(externalJobKey)
+                && !isMatchingPlatformDetailKey(rawPlatform, externalJobKey, actualJobKey))) {
             return wrongJobPage();
         }
         if (dom == null || dom.isEmpty()) {
@@ -507,7 +519,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         return new FetchedJobDetail(
                 STATUS_SUCCESS,
                 "已拉取" + ScoringModels.platformLabel(rawPlatform) + "原岗 JD",
-                actualJobKey,
+                firstNonBlank(externalJobKey, actualJobKey),
                 null,
                 jobName,
                 strVal(dom.get("companyName")),

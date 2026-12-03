@@ -1,6 +1,7 @@
 package com.zeqi.application.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.zeqi.application.entity.LiepinEntity;
 import com.zeqi.application.entity.LiepinConfigEntity;
 import com.zeqi.application.entity.LiepinOptionEntity;
@@ -8,8 +9,12 @@ import com.zeqi.application.mapper.LiepinConfigMapper;
 import com.zeqi.application.mapper.LiepinOptionMapper;
 import com.zeqi.application.mapper.LiepinMapper;
 import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.platform.CanonicalJob;
+import com.zeqi.application.scoring.platform.LiepinJobKey;
+import com.zeqi.application.scoring.service.ScoringWriteLock;
 import com.zeqi.application.scoring.platform.LiepinPlatformJobAdapter;
 import com.zeqi.application.scoring.service.JobChangeLogService;
+import com.zeqi.application.scoring.service.PlatformCommFetcher;
 import com.zeqi.application.util.JobLabels;
 import com.zeqi.worker.liepin.LiepinConfig;
 import lombok.RequiredArgsConstructor;
@@ -286,9 +291,29 @@ public class LiepinService {
      * 观测生命周期 Upsert（以 job_id 主键精确匹配，绝不串岗；不以列表摘要占用详情日预算）。
      */
     public UpsertObservationResult upsertObservedJob(LiepinEntity incoming, String sourceKeyword, boolean markBaseline) {
+        // 收藏列表对账也持有此锁，按岗位键的查询和插入必须在同一临界区。
+        ScoringWriteLock.LOCK.lock();
+        try {
+            return upsertObservedJobLocked(incoming, sourceKeyword, markBaseline);
+        } finally {
+            ScoringWriteLock.LOCK.unlock();
+        }
+    }
+
+    private LiepinEntity findObservedJobByKey(Long jobId) {
+        LiepinEntity exact = liepinMapper.selectById(jobId);
+        if (exact != null || jobId <= 0) return exact;
+        List<Long> aliases = LiepinJobKey.aliasesOf(jobId);
+        if (aliases.isEmpty()) return null;
+        List<LiepinEntity> matches = liepinMapper.selectList(new QueryWrapper<LiepinEntity>()
+                .in("job_id", aliases).last("LIMIT 2"));
+        return matches.size() == 1 ? matches.getFirst() : null;
+    }
+
+    private UpsertObservationResult upsertObservedJobLocked(LiepinEntity incoming, String sourceKeyword, boolean markBaseline) {
         if (incoming == null || incoming.getJobId() == null) return null;
         LocalDateTime now = LocalDateTime.now();
-        LiepinEntity existing = liepinMapper.selectById(incoming.getJobId());
+        LiepinEntity existing = findObservedJobByKey(incoming.getJobId());
 
         if (existing == null) {
             Long originalJobId = incoming.getJobId();
@@ -299,6 +324,10 @@ public class LiepinService {
             incoming.setUserIgnored(0);
             incoming.setUserArchived(0);
             incoming.setIsBaseline(markBaseline ? 1 : 0);
+            incoming.setSourceType(CanonicalJob.normalizeSourceType(incoming.getSourceType()));
+            if (incoming.getIsPlatformFavorite() == null) {
+                incoming.setIsPlatformFavorite(0);
+            }
             if (nonBlank(incoming.getHrActiveStatus()) && incoming.getHrStatusObservedAt() == null) {
                 incoming.setHrStatusObservedAt(now);
             }
@@ -331,10 +360,19 @@ public class LiepinService {
         }
         if (sourceKeyword != null && !sourceKeyword.isBlank()) {
             update.setSearchKeywords(mergeSearchKeywords(existing.getSearchKeywords(), sourceKeyword));
+            if (CanonicalJob.SOURCE_PLATFORM_EXPECT_FEED.equals(existing.getSourceType())) {
+                update.setSourceType(CanonicalJob.SOURCE_KEYWORD_SEARCH);
+            }
         }
         if (nonBlank(incoming.getTrackIdsJson())) {
             update.setTrackIdsJson(com.zeqi.application.scoring.service.JobTrackService.mergeTrackIdsJsonList(
                     existing.getTrackIdsJson(), incoming.getTrackIdsJson()));
+        }
+        if (nonBlank(incoming.getSourceExpectId()) && !nonBlank(existing.getSourceExpectId())) {
+            update.setSourceExpectId(incoming.getSourceExpectId().trim());
+        }
+        if (nonBlank(incoming.getSourceExpectLabel()) && !nonBlank(existing.getSourceExpectLabel())) {
+            update.setSourceExpectLabel(incoming.getSourceExpectLabel().trim());
         }
         String curObs = existing.getObservationStatus() != null ? existing.getObservationStatus().trim() : "";
         if (!Integer.valueOf(1).equals(existing.getUserIgnored())
@@ -428,6 +466,150 @@ public class LiepinService {
         upd.setJobId(jobId);
         upd.setLastDetailFetchedAt(now);
         liepinMapper.updateById(upd);
+    }
+
+    public List<LiepinEntity> listAllLiepinJobs() {
+        if (liepinMapper == null) return Collections.emptyList();
+        List<LiepinEntity> rows = liepinMapper.selectList(null);
+        return rows != null ? rows : Collections.emptyList();
+    }
+
+    public void insertLiepinJob(LiepinEntity entity) {
+        if (liepinMapper == null || entity == null || entity.getJobId() == null) return;
+        Long originalJobId = entity.getJobId();
+        LocalDateTime now = LocalDateTime.now();
+        if (entity.getFirstSeenAt() == null) entity.setFirstSeenAt(now);
+        if (entity.getLastSeenAt() == null) entity.setLastSeenAt(now);
+        if (entity.getSeenCount() == null) entity.setSeenCount(1);
+        if (entity.getUserIgnored() == null) entity.setUserIgnored(0);
+        if (entity.getUserArchived() == null) entity.setUserArchived(0);
+        if (entity.getIsBaseline() == null) entity.setIsBaseline(0);
+        if (entity.getDelivered() == null) entity.setDelivered(0);
+        if (entity.getDeliveryStatus() == null || entity.getDeliveryStatus().isBlank()) {
+            entity.setDeliveryStatus("未投递");
+        }
+        if (entity.getSourceType() == null || entity.getSourceType().isBlank()) {
+            entity.setSourceType(CanonicalJob.SOURCE_KEYWORD_SEARCH);
+        }
+        if (entity.getIsPlatformFavorite() == null) entity.setIsPlatformFavorite(0);
+        if (entity.getCreateTime() == null) entity.setCreateTime(now);
+        if (entity.getUpdateTime() == null) entity.setUpdateTime(now);
+        liepinMapper.insert(entity);
+        entity.setJobId(originalJobId);
+    }
+
+    /** 标记或取消猎聘平台收藏状态（绝不修改 update_time 与投递状态）。 */
+    public void markLiepinJobFavorite(Long jobId, boolean favorite) {
+        if (liepinMapper == null || jobId == null) return;
+        liepinMapper.update(null, new UpdateWrapper<LiepinEntity>()
+                .eq("job_id", jobId)
+                .set("is_platform_favorite", favorite ? 1 : 0));
+    }
+
+    /** 标记猎聘收藏/同步岗位已在平台关闭停招（绝不修改 update_time 与投递状态）。 */
+    public void markLiepinJobClosedWithoutTouchingUpdatedAt(Long jobId) {
+        if (liepinMapper == null || jobId == null) return;
+        liepinMapper.update(null, new UpdateWrapper<LiepinEntity>()
+                .eq("job_id", jobId)
+                .set("observation_status", BossService.OBS_CLOSED_CONFIRMED)
+                .set("recruitment_status", "已关闭")
+                .setSql("closed_at = COALESCE(closed_at, {0})", LocalDateTime.now().toString()));
+    }
+
+    public void reopenLiepinJobWithoutTouchingUpdatedAt(Long jobId) {
+        if (liepinMapper == null || jobId == null) return;
+        liepinMapper.update(null, new UpdateWrapper<LiepinEntity>()
+                .eq("job_id", jobId)
+                .eq("observation_status", BossService.OBS_CLOSED_CONFIRMED)
+                .set("observation_status", BossService.OBS_ACTIVE)
+                .set("recruitment_status", "在招")
+                .set("closed_at", null));
+    }
+
+    public void replaceExpectationSourceId(String derivedId, String platformId) {
+        if (liepinMapper == null) return;
+        liepinMapper.update(null, new UpdateWrapper<LiepinEntity>()
+                .eq("source_expect_id", derivedId).set("source_expect_id", platformId));
+    }
+
+    /** 迁移某条猎聘自选期望已采岗位的轨道归属（绝不修改 update_time）。 */
+    public int reassignExpectationJobsTrack(String expectId, Long oldTrackId, Long newTrackId) {
+        if (liepinMapper == null || expectId == null || expectId.isBlank() || newTrackId == null) return 0;
+        String newJson = "[" + newTrackId + "]";
+        UpdateWrapper<LiepinEntity> uw = new UpdateWrapper<LiepinEntity>()
+                .eq("source_expect_id", expectId.trim())
+                .set("track_ids_json", newJson);
+        if (oldTrackId == null) {
+            uw.and(w -> w.isNull("track_ids_json").or().eq("track_ids_json", "").or().eq("track_ids_json", "[]"));
+        } else {
+            String oldJson = "[" + oldTrackId + "]";
+            uw.and(w -> w.isNull("track_ids_json").or().eq("track_ids_json", "")
+                    .or().eq("track_ids_json", "[]").or().eq("track_ids_json", oldJson));
+        }
+        return liepinMapper.update(null, uw);
+    }
+
+    /** 仅当猎聘老岗缺失来源期望标签时补充记录（绝不覆盖 source_type，绝不修改 update_time）。 */
+    public void backfillLiepinJobSourceExpectIfMissing(Long jobId, String expectId, String expectLabel) {
+        if (liepinMapper == null || jobId == null) return;
+        LiepinEntity existing = liepinMapper.selectById(jobId);
+        if (existing == null) return;
+        LiepinEntity upd = new LiepinEntity();
+        upd.setJobId(jobId);
+        boolean changed = false;
+        if (nonBlank(expectId) && !nonBlank(existing.getSourceExpectId())) {
+            upd.setSourceExpectId(expectId.trim());
+            changed = true;
+        }
+        if (nonBlank(expectLabel) && !nonBlank(existing.getSourceExpectLabel())) {
+            upd.setSourceExpectLabel(expectLabel.trim());
+            changed = true;
+        }
+        if (changed) liepinMapper.updateById(upd);
+    }
+
+    /** 猎聘收藏补抓缺失详情：只补齐空缺字段，绝不覆盖已有正文、绝不修改 update_time 与投递状态。 */
+    public void fillMissingFavoriteJobDetail(Long jobId, PlatformCommFetcher.FetchedJobDetail detail) {
+        if (liepinMapper == null || jobId == null || detail == null) return;
+        LiepinEntity existing = liepinMapper.selectById(jobId);
+        if (existing == null) return;
+        LocalDateTime now = LocalDateTime.now();
+        LiepinEntity upd = new LiepinEntity();
+        upd.setJobId(jobId);
+        boolean changed = false;
+        if (nonBlank(detail.jobDescription()) && !nonBlank(existing.getJobDescription())) {
+            upd.setJobDescription(detail.jobDescription().trim());
+            upd.setLastDetailFetchedAt(now);
+            changed = true;
+        }
+        if (nonBlank(detail.jobName()) && (!nonBlank(existing.getJobTitle()) || "猎聘收藏岗位".equals(existing.getJobTitle()))) {
+            upd.setJobTitle(detail.jobName().trim());
+            changed = true;
+        }
+        if (nonBlank(detail.companyName()) && (!nonBlank(existing.getCompName()) || "未知公司".equals(existing.getCompName()))) {
+            upd.setCompName(detail.companyName().trim());
+            changed = true;
+        }
+        if (nonBlank(detail.salary()) && !nonBlank(existing.getJobSalaryText())) { upd.setJobSalaryText(detail.salary().trim()); changed = true; }
+        if (nonBlank(detail.location()) && !nonBlank(existing.getJobArea())) { upd.setJobArea(detail.location().trim()); changed = true; }
+        if (nonBlank(detail.experience()) && !nonBlank(existing.getJobExpReq())) { upd.setJobExpReq(detail.experience().trim()); changed = true; }
+        if (nonBlank(detail.degree()) && !nonBlank(existing.getJobEduReq())) { upd.setJobEduReq(detail.degree().trim()); changed = true; }
+        if (nonBlank(detail.industry()) && !nonBlank(existing.getCompIndustry())) { upd.setCompIndustry(detail.industry().trim()); changed = true; }
+        if (nonBlank(detail.companyScale()) && !nonBlank(existing.getCompScale())) { upd.setCompScale(detail.companyScale().trim()); changed = true; }
+        if (nonBlank(detail.financingStage()) && !nonBlank(existing.getFinancingStage())) { upd.setFinancingStage(detail.financingStage().trim()); changed = true; }
+        if (nonBlank(detail.companyAddress()) && !nonBlank(existing.getCompanyAddress())) { upd.setCompanyAddress(detail.companyAddress().trim()); changed = true; }
+        if (nonBlank(detail.hrName()) && !nonBlank(existing.getHrName())) { upd.setHrName(detail.hrName().trim()); changed = true; }
+        if (nonBlank(detail.hrPosition()) && !nonBlank(existing.getHrTitle())) { upd.setHrTitle(detail.hrPosition().trim()); changed = true; }
+        if (nonBlank(detail.hrActiveStatus()) && !nonBlank(existing.getHrActiveStatus())) {
+            upd.setHrActiveStatus(detail.hrActiveStatus().trim());
+            if (existing.getHrStatusObservedAt() == null) upd.setHrStatusObservedAt(now);
+            changed = true;
+        }
+        if (nonBlank(detail.jobLabels()) && !nonBlank(existing.getJobLabels())) {
+            upd.setJobLabels(JobLabels.mergeJson(existing.getJobLabels(), detail.jobLabels()));
+            changed = true;
+        }
+        if (changed) liepinMapper.updateById(upd);
     }
 
     /**

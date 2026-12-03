@@ -64,6 +64,9 @@ public class ZhilianJobService implements JobPlatformService {
     @Autowired(required = false)
     private ObjectProvider<com.zeqi.application.notification.service.NotificationRhythmService> notificationRhythmServiceProvider;
 
+    @Autowired(required = false)
+    private ObjectProvider<com.zeqi.application.scoring.service.PlatformExpectationService> expectationServiceProvider;
+
     private final PlatformTaskState taskState = new PlatformTaskState();
     private volatile long runningSince = 0L;
     private volatile LocalDateTime currentStartedAt = null;
@@ -263,9 +266,13 @@ public class ZhilianJobService implements JobPlatformService {
                 } else {
                     baseConfig.setFullDetailClickLimit(baseDetail);
                 }
+                var expectSvc = expectationServiceProvider != null ? expectationServiceProvider.getIfAvailable() : null;
                 ZhiLian zhilian = zhilianProvider.getObject();
                 zhilian.setPage(page);
                 zhilian.setConfig(baseConfig);
+                if (expectSvc != null && Boolean.TRUE.equals(baseConfig.getEnableExpectFeed())) {
+                    zhilian.setActiveExpectations(expectSvc.listActiveBindingsForExecution(PLATFORM, null));
+                }
                 zhilian.setProgressCallback(zhilianCallback);
                 zhilian.setShouldStopCallback(this::shouldStop);
                 zhilian.prepare();
@@ -301,11 +308,15 @@ public class ZhilianJobService implements JobPlatformService {
                         if (current != null && total != null) cb.accept(JobProgressMessage.progress(PLATFORM, msg, current, total));
                         else cb.accept(JobProgressMessage.info(PLATFORM, msg));
                     };
+                    var expectSvc = expectationServiceProvider != null ? expectationServiceProvider.getIfAvailable() : null;
                     ZhiLian zhilian = zhilianProvider.getObject();
                     zhilian.setPage(page);
                     zhilian.setConfig(runtimeConfig);
                     zhilian.setActiveTrackId(track.getId());
                     zhilian.setActiveTrackName(track.getName());
+                    if (expectSvc != null && Boolean.TRUE.equals(runtimeConfig.getEnableExpectFeed())) {
+                        zhilian.setActiveExpectations(expectSvc.listActiveBindingsForExecution(PLATFORM, track.getId()));
+                    }
                     zhilian.setProgressCallback(zhilianCallback);
                     zhilian.setShouldStopCallback(this::shouldStop);
                     zhilian.prepare();

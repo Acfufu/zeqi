@@ -39,6 +39,8 @@ interface Job51Config {
   monitorDetailCooldownHours?: number
   monitorRescanGrades?: string
   dailyDeliverLimit?: number
+  enableExpectFeed?: number
+  enableKeywordSearch?: number
 }
 
 interface Job51Option {
@@ -65,6 +67,8 @@ const DEFAULT_JOB51_CONFIG: Job51Config = {
   monitorDetailCooldownHours: 24,
   monitorRescanGrades: 'S,A',
   dailyDeliverLimit: 30,
+  enableExpectFeed: 0,
+  enableKeywordSearch: 1,
 }
 
 function parseKeywordsFromDb(raw?: string): string {
@@ -174,6 +178,8 @@ function normalizeLoadedConfig(
       COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.min,
       COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max
     ),
+    enableExpectFeed: raw.enableExpectFeed ?? 0,
+    enableKeywordSearch: raw.enableKeywordSearch ?? 1,
   }
   return { normalized, selectedSalaryCodes: salaryCodes }
 }
@@ -322,6 +328,14 @@ export default function Job51Page() {
       fullDetailClickLimit={savedConfig.fullDetailClickLimit ?? 60}
       monitorDailyDetailLimit={savedConfig.monitorDailyDetailLimit ?? 150}
       configSavedSeq={configSavedSeq}
+      enableExpectFeed={config.enableExpectFeed === 1}
+      enableKeywordSearch={config.enableKeywordSearch !== 0}
+      onChangeEnableExpectFeed={(enabled) => setConfig((prev) => ({ ...prev, enableExpectFeed: enabled ? 1 : 0 }))}
+      onChangeEnableKeywordSearch={(enabled) => setConfig((prev) => ({ ...prev, enableKeywordSearch: enabled ? 1 : 0 }))}
+      onExpectationsAutoEnabled={() => {
+        setConfig((prev) => ({ ...prev, enableExpectFeed: 1 }))
+        setSavedConfig((prev) => ({ ...prev, enableExpectFeed: 1 }))
+      }}
       renderConfigSaveAction={({ triggerMonitorRefresh }) => (
         <Button
           type="button"

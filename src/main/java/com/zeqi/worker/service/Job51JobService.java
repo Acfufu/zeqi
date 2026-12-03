@@ -65,6 +65,9 @@ public class Job51JobService implements JobPlatformService {
     @Autowired(required = false)
     private ObjectProvider<com.zeqi.application.notification.service.NotificationRhythmService> notificationRhythmServiceProvider;
 
+    @Autowired(required = false)
+    private ObjectProvider<com.zeqi.application.scoring.service.PlatformExpectationService> expectationServiceProvider;
+
     private final PlatformTaskState taskState = new PlatformTaskState();
     private volatile long runningSince = 0L;
     private volatile LocalDateTime currentStartedAt = null;
@@ -262,9 +265,13 @@ public class Job51JobService implements JobPlatformService {
                 } else {
                     baseConfig.setFullDetailClickLimit(baseDetail);
                 }
+                var expectSvc = expectationServiceProvider != null ? expectationServiceProvider.getIfAvailable() : null;
                 Job51 job51 = job51Provider.getObject();
                 job51.setPage(page);
                 job51.setConfig(baseConfig);
+                if (expectSvc != null && Boolean.TRUE.equals(baseConfig.getEnableExpectFeed())) {
+                    job51.setActiveExpectations(expectSvc.listActiveBindingsForExecution(SCORING_PLATFORM, null));
+                }
                 job51.setProgressCallback(job51Callback);
                 job51.setShouldStopCallback(this::shouldStop);
                 job51.prepare();
@@ -301,11 +308,15 @@ public class Job51JobService implements JobPlatformService {
                         if (current != null && total != null) cb.accept(JobProgressMessage.progress(PLAYWRIGHT_PLATFORM, msg, current, total));
                         else cb.accept(JobProgressMessage.info(PLAYWRIGHT_PLATFORM, msg));
                     };
+                    var expectSvc = expectationServiceProvider != null ? expectationServiceProvider.getIfAvailable() : null;
                     Job51 job51 = job51Provider.getObject();
                     job51.setPage(page);
                     job51.setConfig(runtimeConfig);
                     job51.setActiveTrackId(track.getId());
                     job51.setActiveTrackName(track.getName());
+                    if (expectSvc != null && Boolean.TRUE.equals(runtimeConfig.getEnableExpectFeed())) {
+                        job51.setActiveExpectations(expectSvc.listActiveBindingsForExecution(SCORING_PLATFORM, track.getId()));
+                    }
                     job51.setProgressCallback(job51Callback);
                     job51.setShouldStopCallback(this::shouldStop);
                     job51.prepare();

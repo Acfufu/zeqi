@@ -3,6 +3,8 @@ package com.zeqi.worker.liepin;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zeqi.application.entity.LiepinEntity;
+import com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity;
+import com.zeqi.application.scoring.platform.CanonicalJob;
 import com.zeqi.application.service.LiepinService;
 import com.zeqi.worker.utils.PlaywrightUtil;
 import com.microsoft.playwright.ElementHandle;
@@ -143,6 +145,12 @@ public class Liepin {
     private String activeTrackName;
 
     @Setter
+    private List<PlatformExpectationBindingEntity> activeExpectations = Collections.emptyList();
+
+    private String activeSourceExpectId = null;
+    private String activeSourceExpectLabel = null;
+
+    @Setter
     private Supplier<Boolean> shouldStopCallback;
 
     private int maxPage = 50;
@@ -176,6 +184,8 @@ public class Liepin {
         this.newJobIds.clear();
         this.lastPageApiEntities.clear();
         this.interceptedJobsById.clear();
+        this.activeSourceExpectId = null;
+        this.activeSourceExpectLabel = null;
         if (liepinService != null) {
             try {
                 initialBaselineRun = liepinService.countAllJobs() == 0;
@@ -224,35 +234,88 @@ public class Liepin {
         List<String> keywords = config.getKeywords() != null
                 ? config.getKeywords().stream().filter(k -> k != null && !k.isBlank()).toList()
                 : Collections.emptyList();
+        List<PlatformExpectationBindingEntity> validExpectations = activeExpectations != null
+                ? activeExpectations.stream()
+                        .filter(e -> e != null && ((e.getPositionName() != null && !e.getPositionName().isBlank())
+                                || (e.getExpectLabel() != null && !e.getExpectLabel().isBlank())))
+                        .toList()
+                : Collections.emptyList();
+        boolean runExpectFeed = Boolean.TRUE.equals(config.getEnableExpectFeed()) && !validExpectations.isEmpty();
+        boolean runKeywordSearch = !Boolean.FALSE.equals(config.getEnableKeywordSearch());
+        boolean hasKeywordWork = runKeywordSearch && !keywords.isEmpty();
 
-        if (keywords.isEmpty()) {
-            info("未配置搜索关键词，请先在猎聘「平台配置」填写或套用全局偏好");
+        if (!runExpectFeed && !hasKeywordWork) {
+            info("未配置可用的平台自选期望或搜索关键词，请先在猎聘「平台配置」同步自选方向或填写关键词");
             return buildSummary();
         }
 
         Consumer<Response> responseListener = this::handleSearchApiResponse;
         page.onResponse(responseListener);
         try {
-            int kwIdx = 0;
-            for (String keyword : keywords) {
-                kwIdx++;
-                if (shouldStop()) {
-                    stoppedByUser = true;
-                    info("任务已手动停止");
-                    break;
+            // 通道 1（优先）：平台自选求职意向推荐流（共享预算与风控熔断）
+            if (runExpectFeed) {
+                int expIdx = 0;
+                for (PlatformExpectationBindingEntity expect : validExpectations) {
+                    expIdx++;
+                    if (shouldStop()) {
+                        stoppedByUser = true;
+                        info("任务已手动停止");
+                        break;
+                    }
+                    if (hitSecurityVerify) {
+                        info("检测到猎聘安全验证或登录态失效，已暂停任务保护账号");
+                        break;
+                    }
+                    if (effectiveAutoDeliver && isLimit) {
+                        info("今日自动沟通已达上限，剩余自选方向转为安全停止");
+                        break;
+                    }
+                    String queryTerm = expect.getPositionName() != null && !expect.getPositionName().isBlank()
+                            ? expect.getPositionName().trim() : expect.getExpectLabel().trim();
+                    String expectLabel = expect.getExpectLabel() != null && !expect.getExpectLabel().isBlank()
+                            ? expect.getExpectLabel().trim() : queryTerm;
+                    sendProgress(String.format("正在%s平台自选方向 [%d/%d]：%s", modeLabel, expIdx, validExpectations.size(), expectLabel),
+                            expIdx, validExpectations.size());
+                    activeSourceExpectId = expect.getExpectId();
+                    activeSourceExpectLabel = expectLabel;
+                    String origCityCode = config.getCityCode();
+                    try {
+                        String resolvedCity = resolveExpectCityCode(expect);
+                        if (resolvedCity != null && !resolvedCity.isBlank()) {
+                            config.setCityCode(resolvedCity);
+                        }
+                        collectByKeyword(queryTerm, effectiveMode, effectiveAutoDeliver);
+                    } finally {
+                        config.setCityCode(origCityCode);
+                        activeSourceExpectId = null;
+                        activeSourceExpectLabel = null;
+                    }
                 }
-                if (hitSecurityVerify) {
-                    info("检测到猎聘安全验证或登录态失效，已暂停任务保护账号");
-                    break;
-                }
-                if (effectiveAutoDeliver && isLimit) {
-                    info("今日自动沟通已达上限，剩余关键词转为安全停止");
-                    break;
-                }
+            }
 
-                sendProgress(String.format("正在%s关键词 [%d/%d]：%s", modeLabel, kwIdx, keywords.size(), keyword),
-                        kwIdx, keywords.size());
-                collectByKeyword(keyword, effectiveMode, effectiveAutoDeliver);
+            // 通道 2（辅助）：关键词搜索
+            if (hasKeywordWork && !stoppedByUser && !hitSecurityVerify && !(effectiveAutoDeliver && isLimit)) {
+                int kwIdx = 0;
+                for (String keyword : keywords) {
+                    kwIdx++;
+                    if (shouldStop()) {
+                        stoppedByUser = true;
+                        info("任务已手动停止");
+                        break;
+                    }
+                    if (hitSecurityVerify) {
+                        info("检测到猎聘安全验证或登录态失效，已暂停任务保护账号");
+                        break;
+                    }
+                    if (effectiveAutoDeliver && isLimit) {
+                        info("今日自动沟通已达上限，剩余关键词转为安全停止");
+                        break;
+                    }
+
+                    sendProgress(String.format("正在%s关键词 [%d/%d]：%s", modeLabel, kwIdx, keywords.size(), keyword),
+                            kwIdx, keywords.size());
+                    collectByKeyword(keyword, effectiveMode, effectiveAutoDeliver);
+                }
             }
 
             long duration = System.currentTimeMillis() - startTime;
@@ -273,6 +336,34 @@ public class Liepin {
 
         return buildSummary();
     }
+
+    private String resolveExpectCityCode(PlatformExpectationBindingEntity expect) {
+        if (expect == null) return null;
+        if (expect.getCityCode() != null && expect.getCityCode().matches("\\d+")) {
+            return expect.getCityCode();
+        }
+        if (liepinService != null && expect.getCityName() != null && !expect.getCityName().isBlank()) {
+            String raw = expect.getCityName().trim();
+            String code = liepinService.getCodeByTypeAndName("city", raw);
+            if ((code == null || code.isBlank()) && raw.endsWith("市") && raw.length() > 1) {
+                code = liepinService.getCodeByTypeAndName("city", raw.substring(0, raw.length() - 1));
+            }
+            if (code != null && !code.isBlank()) return code.trim();
+        }
+        return null;
+    }
+
+    private void applyActiveSourceFields(LiepinEntity entity) {
+        if (entity == null) return;
+        entity.setSourceType(CanonicalJob.SOURCE_KEYWORD_SEARCH);
+        if (activeSourceExpectId != null && !activeSourceExpectId.isBlank()) {
+            entity.setSourceExpectId(activeSourceExpectId);
+        }
+        if (activeSourceExpectLabel != null && !activeSourceExpectLabel.isBlank()) {
+            entity.setSourceExpectLabel(activeSourceExpectLabel);
+        }
+    }
+
 
     /** 双保险：只有已保存配置允许且调用方未显式要求纯采集时，才允许自动聊一聊 */
     public static boolean resolveEffectiveAutoDeliver(LiepinConfig cfg, Boolean requestedAutoDeliver) {
@@ -946,6 +1037,7 @@ public class Liepin {
                         incoming.setTrackIdsJson(com.zeqi.application.scoring.service.JobTrackService.mergeTrackIdsJson(
                                 incoming.getTrackIdsJson(), activeTrackId));
                     }
+                    applyActiveSourceFields(incoming);
                     LiepinService.UpsertObservationResult res =
                             liepinService.upsertObservedJob(incoming, keyword, initialBaselineRun);
                     if (res == null || res.entity() == null) continue;
@@ -1002,6 +1094,7 @@ public class Liepin {
                         incoming.setTrackIdsJson(com.zeqi.application.scoring.service.JobTrackService.mergeTrackIdsJson(
                                 incoming.getTrackIdsJson(), activeTrackId));
                     }
+                    applyActiveSourceFields(incoming);
                     LiepinService.UpsertObservationResult res =
                             liepinService.upsertObservedJob(incoming, keyword, initialBaselineRun);
                     if (res == null || res.entity() == null) continue;

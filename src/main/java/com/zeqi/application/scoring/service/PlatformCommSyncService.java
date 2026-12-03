@@ -1,5 +1,6 @@
 package com.zeqi.application.scoring.service;
 
+import com.zeqi.worker.comm.PlaywrightPlatformCommFetcher;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.zeqi.application.entity.BossJobDataEntity;
@@ -92,8 +93,11 @@ public class PlatformCommSyncService {
     public static final String CFG_AUTO_SYNC_INTERVAL_MIN = "OFFERS_AUTO_SYNC_INTERVAL_MIN";
     public static final String CFG_AUTO_SYNC_ACTIVE_HOURS = "OFFERS_AUTO_SYNC_ACTIVE_HOURS";
 
-    private static final Pattern SPAM_OUTREACH_PATTERN = Pattern.compile(
-            "不露脸|语音主播|男主播|女主播|聊天员|陪玩|兼职日结|日结兼职|刷单|零基础可培训|包吃住.{0,6}培训|招生老师|保险代理|电销|电话销售|贷款专员|催收|网约车司机|带车加盟"
+    private static final Pattern STRONG_SPAM_OUTREACH_PATTERN = Pattern.compile(
+            "不露脸.{0,12}主播|兼职日结|日结兼职|刷单.{0,8}(?:返利|佣金|日结)|零基础.{0,10}包吃住.{0,6}培训"
+    );
+    private static final Pattern WEAK_OUTREACH_PATTERN = Pattern.compile(
+            "语音主播|男主播|女主播|聊天员|陪玩|招生老师|保险代理|电销|电话销售|贷款专员|催收|网约车司机|带车加盟"
     );
     private static final Pattern GENERIC_COLD_GREETING_PATTERN = Pattern.compile(
             "在考虑新的?工作机会吗|近期在看新的?工作机会|最近在看机会吗|考虑换工作吗|考虑看机会吗|了解一下吗|方便发份?简历吗|有兴趣聊聊吗"
@@ -734,7 +738,9 @@ public class PlatformCommSyncService {
             }
             if (isBlank(detail.jobDescription())) throw new IllegalStateException("原岗页面暂未提供 JD 正文");
             String detailKey = trimNullable(detail.externalJobKey());
-            if (detailKey == null || (!isBlank(snap.getExternalJobKey()) && !detailKey.equals(snap.getExternalJobKey().trim()))) {
+            String snapshotKey = trimNullable(snap.getExternalJobKey());
+            if (detailKey == null || (snapshotKey != null
+                    && !PlaywrightPlatformCommFetcher.isMatchingPlatformDetailKey(platform, snapshotKey, detailKey))) {
                 throw new IllegalArgumentException("原岗详情与这条平台动态不一致，已停止补抓");
             }
 
@@ -743,7 +749,7 @@ public class PlatformCommSyncService {
                 throw new IllegalStateException("原岗详情已读取，但写入本地库失败");
             }
 
-            bindSnapshotToJob(snap, persisted, detailKey, detail.jobName(), detail.companyName(),
+            bindSnapshotToJob(snap, persisted, firstNonBlank(snapshotKey, detailKey), detail.jobName(), detail.companyName(),
                     detail.salary(), detail.jobUrl());
 
             int rescoredCount = 0;
@@ -883,7 +889,7 @@ public class PlatformCommSyncService {
 
         if (ScoringModels.PLATFORM_LIEPIN.equals(platform)) {
             if (liepinService == null) return null;
-            Long numericId = parseLongId(extKey);
+            Long numericId = parseLongId(firstNonBlank(snap.getExternalJobKey(), extKey));
             if (numericId == null) return null;
             LiepinEntity entity = new LiepinEntity();
             entity.setJobId(numericId);
@@ -1318,7 +1324,7 @@ public class PlatformCommSyncService {
         }
 
         // 2. 保护：本地已采岗、面试邀请、已关联跟进绝不误标噪音
-        boolean explicitSpam = !preview.isEmpty() && SPAM_OUTREACH_PATTERN.matcher(preview).find();
+        boolean explicitSpam = STRONG_SPAM_OUTREACH_PATTERN.matcher(preview).find();
         boolean recentProgress = row != null && row.getLastActivityAt() != null
                 && !row.getLastActivityAt().isBefore(now.minusDays(7))
                 && isStrongProgress(dto.getCommStatus()) && !explicitSpam;
@@ -1341,8 +1347,8 @@ public class PlatformCommSyncService {
         // 4. 若已命中用户求职方向，不再按通用群发规则折叠
         if (dto.isMatchesTrackKeyword()) return;
 
-        // 5. 明显群发推广话术（如不露脸语音主播/零基础可培训/电销等）
-        if (explicitSpam) {
+        // 5. 职业词只用于低优先级消息归类，未读回复继续受保护
+        if (explicitSpam || WEAK_OUTREACH_PATTERN.matcher(preview).find()) {
             dto.setSuspectedNoise(true);
             dto.setNoiseReason("疑似群发推广");
             return;

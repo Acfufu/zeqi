@@ -34,12 +34,23 @@ public final class PlatformExpectationModels {
             String platform,
             String status,
             String message,
-            List<DetectedExpectation> expectations
+            List<DetectedExpectation> expectations,
+            boolean authoritativeComplete
     ) {
+        public ExpectationDetectionResult(String platform, String status, String message,
+                                          List<DetectedExpectation> expectations) {
+            this(platform, status, message, expectations, false);
+        }
+
         public static ExpectationDetectionResult success(String platform, String message, List<DetectedExpectation> items) {
+            return success(platform, message, items, false);
+        }
+
+        public static ExpectationDetectionResult success(String platform, String message,
+                                                         List<DetectedExpectation> items, boolean authoritativeComplete) {
             List<DetectedExpectation> safe = items != null ? items : List.of();
             String st = safe.isEmpty() ? STATUS_EMPTY : STATUS_SUCCESS;
-            return new ExpectationDetectionResult(platform, st, message, safe);
+            return new ExpectationDetectionResult(platform, st, message, safe, authoritativeComplete && items != null);
         }
 
         public static ExpectationDetectionResult ofError(String platform, String status, String message) {
@@ -117,8 +128,20 @@ public final class PlatformExpectationModels {
             String hrActiveStatus,
             String jobUrl,
             String jobLabels,
-            boolean platformClosed
+            boolean platformClosed,
+            boolean platformActiveConfirmed
     ) {
+        public PlatformFavoriteItem(
+                String externalJobKey, String encryptUserId, String jobName, String companyName,
+                String salary, String location, String experience, String degree, String industry,
+                String companyScale, String financingStage, String hrName, String hrPosition,
+                String hrActiveStatus, String jobUrl, String jobLabels, boolean platformClosed
+        ) {
+            this(externalJobKey, encryptUserId, jobName, companyName, salary, location, experience, degree,
+                    industry, companyScale, financingStage, hrName, hrPosition, hrActiveStatus,
+                    jobUrl, jobLabels, platformClosed, false);
+        }
+
         public PlatformFavoriteItem(
                 String externalJobKey,
                 String encryptUserId,

@@ -142,6 +142,7 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
             return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_NOT_LOGGED_IN,
                     "Boss 直聘登录态已失效，请重新登录");
         }
+        boolean authoritativeComplete = parsed != null;
         if (parsed == null) {
             List<DetectedExpectation> fromDom = extractExpectationsFromDom(page);
             if (!fromDom.isEmpty()) parsed = fromDom;
@@ -152,13 +153,13 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
         }
         if (parsed.isEmpty()) {
             return ExpectationDetectionResult.success(ScoringModels.PLATFORM_BOSS,
-                    "当前账号暂未配置 Boss 自选求职期望", List.of());
+                    "当前账号暂未配置 Boss 自选求职期望", List.of(), true);
         }
         log.info("Boss 自选求职期望探测完成（落地页={}）：共探测到 {} 条", safePageUrl(page), parsed.size());
         return ExpectationDetectionResult.success(
                 ScoringModels.PLATFORM_BOSS,
                 "已从 Boss 直聘同步 " + parsed.size() + " 条自选求职期望",
-                parsed
+                parsed, authoritativeComplete
         );
     }
 
@@ -319,7 +320,7 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
                 for (JsonNode item : array) {
                     DetectedExpectation parsed = parseSingleExpectationNode(item);
                     if (parsed == null) return null;
-                    expectations.putIfAbsent(parsed.expectId(), parsed);
+                    if (expectations.putIfAbsent(parsed.expectId(), parsed) != null) return null;
                 }
                 return new ArrayList<>(expectations.values());
             }

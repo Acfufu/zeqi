@@ -2611,6 +2611,12 @@ export default function PreferencesPage() {
         existingCount={tracks.length}
         onClose={() => setCreateModalOpen(false)}
         onSubmit={handleCreateTrack}
+        onTracksImported={async () => {
+          const res = await fetch(`${API_BASE}/api/tracks`, { cache: 'no-store' })
+          if (!res.ok) throw new Error(`HTTP ${res.status}`)
+          const data = await res.json()
+          if (Array.isArray(data.tracks)) setTracks(data.tracks)
+        }}
       />
 
       <ConfirmDialog

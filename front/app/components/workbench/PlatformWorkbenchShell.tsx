@@ -31,6 +31,7 @@ import AiAdvisorPanel from '@/app/boss/analysis/AiAdvisorPanel'
 import BossMissionControlBar, { type MonitorStatus } from '@/app/boss/components/BossMissionControlBar'
 import TrackFilterBar from '@/app/components/TrackFilterBar'
 import PlatformBoundTracksCard from '@/app/components/PlatformBoundTracksCard'
+import PlatformExpectationsCard from '@/app/components/PlatformExpectationsCard'
 import {
   FloatingTabBar,
   FloatingTopBar,
@@ -65,6 +66,16 @@ export interface PlatformWorkbenchShellProps {
   monitorDailyDetailLimit?: number
   /** 配置保存成功递增序号（用于即时优先使用刚保存的模式并刷新监控快照，避免旧快照竞态） */
   configSavedSeq?: number
+  /** 是否开启平台自选期望推荐流 */
+  enableExpectFeed?: boolean
+  /** 是否开启辅助关键词补搜 */
+  enableKeywordSearch?: boolean
+  /** 切换平台自选期望推荐流 */
+  onChangeEnableExpectFeed?: (enabled: boolean) => void
+  /** 切换辅助关键词补搜 */
+  onChangeEnableKeywordSearch?: (enabled: boolean) => void
+  /** 首次同步期望自动启用推荐流后的刷新回调 */
+  onExpectationsAutoEnabled?: () => void
   /** 点击定时监控状态或「去配置」时回调（供平台页切回监控子页签） */
   onOpenMonitorConfig?: () => void
   /** 嵌入「参与采集」吸顶条右侧的保存配置操作按钮（替代冗余的独立配置顶栏） */
@@ -92,6 +103,11 @@ export default function PlatformWorkbenchShell({
   fullDetailClickLimit = 60,
   monitorDailyDetailLimit = 150,
   configSavedSeq = 0,
+  enableExpectFeed = false,
+  enableKeywordSearch = true,
+  onChangeEnableExpectFeed,
+  onChangeEnableKeywordSearch,
+  onExpectationsAutoEnabled,
   onOpenMonitorConfig,
   renderConfigSaveAction,
   renderConfigPanel,
@@ -1256,20 +1272,49 @@ export default function PlatformWorkbenchShell({
 
       {activeView === 'config' && (
         <div className="space-y-4">
-          <PlatformBoundTracksCard
-            platform={platform}
-            platformLabel={desc.displayName}
-            allTracks={platformTracks}
-            boundTracks={boundTracks}
-            isRunning={isDelivering}
-            sticky={Boolean(renderConfigSaveAction)}
-            rightSlot={renderConfigSaveAction?.({ triggerMonitorRefresh })}
-            onBindingsUpdated={(nextAll, nextBound) => {
-              setPlatformTracks(nextAll)
-              setBoundTracks(nextBound)
-            }}
-            onScanSingleTrack={desc.supportsMonitor ? (tid) => void handleScanNow(tid) : undefined}
-          />
+          {onChangeEnableExpectFeed && onChangeEnableKeywordSearch ? (
+            <PlatformExpectationsCard
+              platform={platform}
+              platformLabel={desc.displayName}
+              tracks={platformTracks}
+              boundTracks={boundTracks}
+              isRunning={isDelivering}
+              enableExpectFeed={enableExpectFeed}
+              enableKeywordSearch={enableKeywordSearch}
+              onChangeEnableExpectFeed={onChangeEnableExpectFeed}
+              onChangeEnableKeywordSearch={onChangeEnableKeywordSearch}
+              onAutoEnabled={() => {
+                onExpectationsAutoEnabled?.()
+                triggerMonitorRefresh()
+              }}
+              onTracksMutated={() => {
+                triggerMonitorRefresh()
+                triggerDataRefresh()
+              }}
+              onBindingsUpdated={(nextAll, nextBound) => {
+                setPlatformTracks(nextAll)
+                setBoundTracks(nextBound)
+              }}
+              onScanSingleTrack={desc.supportsMonitor ? (tid) => void handleScanNow(tid) : undefined}
+              saveButtonSlot={renderConfigSaveAction?.({ triggerMonitorRefresh })}
+              refreshTrigger={monitorRefreshSeq}
+            />
+          ) : (
+            <PlatformBoundTracksCard
+              platform={platform}
+              platformLabel={desc.displayName}
+              allTracks={platformTracks}
+              boundTracks={boundTracks}
+              isRunning={isDelivering}
+              sticky={Boolean(renderConfigSaveAction)}
+              rightSlot={renderConfigSaveAction?.({ triggerMonitorRefresh })}
+              onBindingsUpdated={(nextAll, nextBound) => {
+                setPlatformTracks(nextAll)
+                setBoundTracks(nextBound)
+              }}
+              onScanSingleTrack={desc.supportsMonitor ? (tid) => void handleScanNow(tid) : undefined}
+            />
+          )}
           {renderConfigPanel({
             monitorStatus,
             openMonitorSectionSignal,

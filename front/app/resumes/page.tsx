@@ -1,12 +1,13 @@
 'use client'
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import Link from 'next/link'
 import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
   Columns2,
   Copy,
   ExternalLink,
@@ -117,7 +118,60 @@ export default function ResumesCenterPage() {
 
   const [aiConfigured, setAiConfigured] = useState(false)
   const [useAi, setUseAi] = useState(true)
-  const [resumeSyncSupportedPlatforms, setResumeSyncSupportedPlatforms] = useState<string[]>(['boss'])
+  const [resumeSyncSupportedPlatforms, setResumeSyncSupportedPlatforms] = useState<string[]>([
+    'boss',
+    'zhilian',
+    'liepin',
+    'job51',
+  ])
+  const [syncMenuOpen, setSyncMenuOpen] = useState(false)
+  const syncMenuRef = useRef<HTMLDivElement | null>(null)
+  const syncMenuTriggerRef = useRef<HTMLButtonElement | null>(null)
+
+  useEffect(() => {
+    if (!syncMenuOpen) return
+    syncMenuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus()
+    const handleOutside = (event: MouseEvent) => {
+      if (syncMenuRef.current && !syncMenuRef.current.contains(event.target as Node)) {
+        setSyncMenuOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', handleOutside)
+    return () => {
+      document.removeEventListener('mousedown', handleOutside)
+    }
+  }, [syncMenuOpen])
+
+  const handleSyncMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!syncMenuOpen) {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault()
+        setSyncMenuOpen(true)
+      }
+      return
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      setSyncMenuOpen(false)
+      syncMenuTriggerRef.current?.focus()
+      return
+    }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+    const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'))
+    if (items.length === 0) return
+    event.preventDefault()
+    const current = items.indexOf(document.activeElement as HTMLButtonElement)
+    const next = (() => {
+      switch (event.key) {
+        case 'Home': return 0
+        case 'End': return items.length - 1
+        case 'ArrowDown': return (current + 1) % items.length
+        default: return current <= 0 ? items.length - 1 : current - 1
+      }
+    })()
+    items[next]?.focus()
+  }
 
   const [loadedDetail, setDetail] = useState<ResumeDetailState | null>(null)
   const detailRequest = useRef(0)
@@ -1695,24 +1749,85 @@ export default function ResumesCenterPage() {
                 </label>
               </Tooltip>
 
-              {resumeSyncSupportedPlatforms.map((plat) => (
+              {resumeSyncSupportedPlatforms.length === 1 ? (
                 <Tooltip
-                  key={plat}
-                  content={`登录后只读同步你在 ${formatPlatformShort(plat)} 维护的在线简历（经本地脱敏后存入简历中心）`}
+                  content={`登录后只读同步你在 ${formatPlatformShort(resumeSyncSupportedPlatforms[0])} 维护的在线简历（经本地脱敏后存入简历中心）`}
                 >
                   <Button
                     type="button"
                     size="sm"
                     variant="outline"
                     disabled={Boolean(busyStage)}
-                    onClick={() => void handleSyncPlatformResume(plat)}
+                    onClick={() => void handleSyncPlatformResume(resumeSyncSupportedPlatforms[0])}
                     className={`h-9 px-3 text-xs gap-1.5 ${FLOATING_SECONDARY_BTN_CLASS}`}
                   >
-                    <PlatformBrandLogo platform={plat} className="h-3.5 w-3.5 rounded-[3px] shrink-0" />
+                    <PlatformBrandLogo
+                      platform={resumeSyncSupportedPlatforms[0]}
+                      className="h-3.5 w-3.5 rounded-[3px] shrink-0"
+                    />
                     <span>同步在线简历</span>
                   </Button>
                 </Tooltip>
-              ))}
+              ) : resumeSyncSupportedPlatforms.length > 1 ? (
+                <div
+                  className="relative"
+                  ref={syncMenuRef}
+                  onKeyDown={handleSyncMenuKeyDown}
+                  onBlur={(event) => {
+                    if (!event.currentTarget.contains(event.relatedTarget)) setSyncMenuOpen(false)
+                  }}
+                >
+                  <Tooltip
+                    content="只读同步你在各招聘平台维护的在线简历（本地脱敏入库，不覆盖本地母版）"
+                    disabled={syncMenuOpen}
+                  >
+                    <Button
+                      ref={syncMenuTriggerRef}
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={Boolean(busyStage)}
+                      aria-expanded={syncMenuOpen}
+                      aria-haspopup="menu"
+                      onClick={() => setSyncMenuOpen((v) => !v)}
+                      className={`h-9 px-3 text-xs gap-1.5 ${FLOATING_SECONDARY_BTN_CLASS}`}
+                    >
+                      <RefreshCw className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
+                      <span>同步在线简历</span>
+                      <ChevronDown className={`h-3.5 w-3.5 transition-transform ${syncMenuOpen ? 'rotate-180' : ''}`} />
+                    </Button>
+                  </Tooltip>
+                  {syncMenuOpen && (
+                    <div
+                      role="menu"
+                      aria-label="选择要同步简历的平台"
+                      className="absolute right-0 mt-1.5 z-40 w-48 rounded-xl border border-[#d7e0ec] dark:border-white/[0.12] bg-white/98 dark:bg-[#171d29]/98 shadow-xl backdrop-blur p-1.5 space-y-0.5"
+                    >
+                      <div className="px-2.5 py-1 text-[10.5px] text-muted-foreground">
+                        单向只读同步（平台 → 择栖）
+                      </div>
+                      {resumeSyncSupportedPlatforms.map((plat) => (
+                        <button
+                          key={plat}
+                          type="button"
+                          role="menuitem"
+                          tabIndex={-1}
+                          disabled={Boolean(busyStage)}
+                          onClick={() => {
+                            setSyncMenuOpen(false)
+                            syncMenuTriggerRef.current?.focus()
+                            void handleSyncPlatformResume(plat)
+                          }}
+                          className="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-foreground hover:bg-teal-500/10 hover:text-teal-700 dark:hover:text-teal-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500/50 transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          <PlatformBrandLogo platform={plat} className="h-4 w-4 rounded-[3px] shrink-0" />
+                          <span>{formatPlatformShort(plat)} 在线简历</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : null}
 
               <Button
                 type="button"

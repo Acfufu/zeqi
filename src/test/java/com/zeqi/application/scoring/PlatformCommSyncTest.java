@@ -831,7 +831,7 @@ class PlatformCommSyncTest {
         var redirected = PlaywrightPlatformCommFetcher.parseSingleJobDetailDom("zhilian",
                 Map.of("jobName", "另一个岗位", "jobDescription", "与原岗无关的正文"),
                 "https://www.zhaopin.com/jobdetail/CC999.htm", "CC123");
-        assertEquals(PlatformCommFetcher.STATUS_CLOSED, redirected.status());
+        assertEquals(PlatformCommFetcher.STATUS_ERROR, redirected.status());
         var headerOnly = PlaywrightPlatformCommFetcher.parseSingleJobDetailDom("zhilian",
                 Map.of("jobName", "测试岗位", "jobDescription", "职位描述"),
                 "https://www.zhaopin.com/jobdetail/CC123.htm", "CC123");
@@ -975,7 +975,7 @@ class PlatformCommSyncTest {
                 "哈喽，我司正在招聘不露脸语音男主播，零基础可培训，包住日结", true, now.minusMinutes(10), "刚刚", null, "BOSS_CHAT"), now);
         ingest(h, new FetchedCommItem("boss", "t-unread-real", null, "青禾互动", null, "15-20K",
                 "周先生", "HRBP", PlatformCommSyncService.COMM_REPLIED, "HR已回复", 1,
-                "方便发份简历吗", true, now.minusMinutes(5), "刚刚", null, "BOSS_CHAT"), now);
+                "我们公司的电话销售岗位需要补一份简历，方便发给我吗", true, now.minusMinutes(5), "刚刚", null, "BOSS_CHAT"), now);
 
         var feed = h.syncService.loadSnapshotFeed("boss", "PENDING");
         assertEquals(2, feed.items().size());

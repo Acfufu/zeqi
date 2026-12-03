@@ -65,6 +65,9 @@ public class LiepinJobService implements JobPlatformService {
     @Autowired(required = false)
     private ObjectProvider<com.zeqi.application.notification.service.NotificationRhythmService> notificationRhythmServiceProvider;
 
+    @Autowired(required = false)
+    private ObjectProvider<com.zeqi.application.scoring.service.PlatformExpectationService> expectationServiceProvider;
+
     private final PlatformTaskState taskState = new PlatformTaskState();
     private volatile long runningSince = 0L;
     private volatile LocalDateTime currentStartedAt = null;
@@ -263,9 +266,13 @@ public class LiepinJobService implements JobPlatformService {
                 } else {
                     baseConfig.setFullDetailClickLimit(baseDetail);
                 }
+                var expectSvc = expectationServiceProvider != null ? expectationServiceProvider.getIfAvailable() : null;
                 Liepin liepin = liepinProvider.getObject();
                 liepin.setPage(page);
                 liepin.setConfig(baseConfig);
+                if (expectSvc != null && Boolean.TRUE.equals(baseConfig.getEnableExpectFeed())) {
+                    liepin.setActiveExpectations(expectSvc.listActiveBindingsForExecution(PLATFORM, null));
+                }
                 liepin.setProgressCallback(liepinCallback);
                 liepin.setShouldStopCallback(this::shouldStop);
                 liepin.prepare();
@@ -301,11 +308,15 @@ public class LiepinJobService implements JobPlatformService {
                         if (current != null && total != null) cb.accept(JobProgressMessage.progress(PLATFORM, msg, current, total));
                         else cb.accept(JobProgressMessage.info(PLATFORM, msg));
                     };
+                    var expectSvc = expectationServiceProvider != null ? expectationServiceProvider.getIfAvailable() : null;
                     Liepin liepin = liepinProvider.getObject();
                     liepin.setPage(page);
                     liepin.setConfig(runtimeConfig);
                     liepin.setActiveTrackId(track.getId());
                     liepin.setActiveTrackName(track.getName());
+                    if (expectSvc != null && Boolean.TRUE.equals(runtimeConfig.getEnableExpectFeed())) {
+                        liepin.setActiveExpectations(expectSvc.listActiveBindingsForExecution(PLATFORM, track.getId()));
+                    }
                     liepin.setProgressCallback(liepinCallback);
                     liepin.setShouldStopCallback(this::shouldStop);
                     liepin.prepare();

@@ -108,6 +108,8 @@ export default function PlatformExpectationsCard({
   saveButtonSlot,
   refreshTrigger = 0,
 }: PlatformExpectationsCardProps) {
+  const nativeRecommendations = platform === 'boss'
+  const directionChannelLabel = nativeRecommendations ? '平台自选期望推荐流' : '按平台自选方向自动定向检索'
   const [overview, setOverview] = useState<ExpectationOverviewResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [detecting, setDetecting] = useState(false)
@@ -319,7 +321,9 @@ export default function PlatformExpectationsCard({
               )}
             </CardTitle>
             <CardDescription className="text-xs">
-              优先按你在{platformLabel}选定的方向抓取推荐流，关键词搜索作为扩展补搜；点击单个方向的 ▶ 可立即定向快扫。
+              {nativeRecommendations
+                ? `优先采集你在${platformLabel}所选方向的推荐岗位，可另外开启关键词补搜。`
+                : `优先按你在${platformLabel}所选方向的职位和城市搜索，可另外开启手动关键词补搜。`}
             </CardDescription>
           </div>
 
@@ -643,13 +647,13 @@ export default function PlatformExpectationsCard({
           <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.03] px-3.5 py-2">
             <div className="space-y-0.5 min-w-0">
               <Label htmlFor={`expect-feed-${platform}`} className="text-xs font-semibold cursor-pointer flex items-center gap-1.5">
-                <span>平台自选期望推荐流</span>
+                <span>{directionChannelLabel}</span>
                 <span className="rounded bg-[#00BEBD]/15 text-[#008483] dark:text-[#2dd4bf] px-1.5 py-0.2 text-[10px] font-medium">
                   优先
                 </span>
               </Label>
               <p className="text-[11px] text-muted-foreground">
-                按上述已启用的平台自选方向直接抓推荐岗位（低风控）
+                {nativeRecommendations ? '采集已启用方向的站内推荐岗位' : '按已启用方向的职位名称和城市搜索岗位'}
               </p>
             </div>
             <Switch
@@ -668,7 +672,7 @@ export default function PlatformExpectationsCard({
                 </span>
               </Label>
               <p className="text-[11px] text-muted-foreground">
-                按各方向关键词补搜与摸底行情；关闭后仅跑平台自选流
+                {nativeRecommendations ? '关闭后只采集所选方向的站内推荐岗位' : '关闭后仍会按平台自选方向搜索'}
               </p>
             </div>
             <Switch
@@ -681,7 +685,7 @@ export default function PlatformExpectationsCard({
 
         {!enableExpectFeed && !enableKeywordSearch && (
           <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
-            两个采集通道当前均已关闭，请至少开启「平台自选期望推荐流」或「扩展关键词补搜」之一，并点击「保存配置」。
+            两个采集通道当前均已关闭，请至少开启「{directionChannelLabel}」或「扩展关键词补搜」之一，并点击「保存配置」。
           </div>
         )}
       </CardContent>

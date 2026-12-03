@@ -23,6 +23,7 @@ interface TooltipProps {
   className?: string
   asBlock?: boolean
   openOnClick?: boolean
+  disabled?: boolean
 }
 
 /**
@@ -40,6 +41,7 @@ export function Tooltip({
   className = "",
   asBlock = false,
   openOnClick = false,
+  disabled = false,
 }: TooltipProps) {
   const triggerRef = useRef<HTMLElement | null>(null)
   const tipRef = useRef<HTMLDivElement | null>(null)
@@ -60,7 +62,7 @@ export function Tooltip({
   }, [])
 
   const show = useCallback(() => {
-    if (!content) return
+    if (!content || disabled) return
     clearTimer()
     if (delayMs <= 0) {
       setOpen(true)
@@ -69,7 +71,7 @@ export function Tooltip({
         setOpen(true)
       }, delayMs)
     }
-  }, [content, delayMs, clearTimer])
+  }, [content, delayMs, disabled, clearTimer])
 
   const hide = useCallback(() => {
     clearTimer()
@@ -153,6 +155,9 @@ export function Tooltip({
   }, [open, hide, openOnClick])
 
   useEffect(() => () => clearTimer(), [clearTimer])
+  useEffect(() => {
+    if (disabled) hide()
+  }, [disabled, hide])
 
   if (!content) {
     return <>{children}</>
@@ -170,7 +175,7 @@ export function Tooltip({
         onMouseLeave={hide}
         onFocus={show}
         onBlur={hide}
-        onClick={openOnClick ? (event) => {
+        onClick={openOnClick && !disabled ? (event) => {
           event.stopPropagation()
           showImmediately()
         } : undefined}
@@ -178,7 +183,7 @@ export function Tooltip({
       >
         {children}
       </Tag>
-      {open &&
+      {open && !disabled &&
         typeof document !== "undefined" &&
         createPortal(
           <div

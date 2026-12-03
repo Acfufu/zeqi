@@ -3,6 +3,8 @@ package com.zeqi.worker.job51;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zeqi.application.entity.Job51Entity;
+import com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity;
+import com.zeqi.application.scoring.platform.CanonicalJob;
 import com.zeqi.application.service.Job51Service;
 import com.zeqi.worker.utils.JobUtils;
 import com.zeqi.worker.utils.PlaywrightUtil;
@@ -178,6 +180,12 @@ public class Job51 {
     @Setter
     private String activeTrackName;
 
+    @Setter
+    private List<PlatformExpectationBindingEntity> activeExpectations = Collections.emptyList();
+
+    private String activeSourceExpectId = null;
+    private String activeSourceExpectLabel = null;
+
     private final Job51Service job51Service;
 
     @Getter
@@ -218,6 +226,8 @@ public class Job51 {
         processedRequestIds.clear();
         lastPageApiEntities.clear();
         interceptedJobsById.clear();
+        activeSourceExpectId = null;
+        activeSourceExpectLabel = null;
         long todayDelivered = 0L;
         long todayAttempts = 0L;
         long todayDetails = 0L;
@@ -272,34 +282,88 @@ public class Job51 {
         List<String> keywords = config.getKeywords() != null
                 ? config.getKeywords().stream().filter(k -> k != null && !k.isBlank()).toList()
                 : Collections.emptyList();
-        if (keywords.isEmpty()) {
-            sendProgress("未配置搜索关键词，请先在 51job「平台配置」填写或套用全局偏好", null, null);
+        List<PlatformExpectationBindingEntity> validExpectations = activeExpectations != null
+                ? activeExpectations.stream()
+                        .filter(e -> e != null && ((e.getPositionName() != null && !e.getPositionName().isBlank())
+                                || (e.getExpectLabel() != null && !e.getExpectLabel().isBlank())))
+                        .toList()
+                : Collections.emptyList();
+        boolean runExpectFeed = Boolean.TRUE.equals(config.getEnableExpectFeed()) && !validExpectations.isEmpty();
+        boolean runKeywordSearch = !Boolean.FALSE.equals(config.getEnableKeywordSearch());
+        boolean hasKeywordWork = runKeywordSearch && !keywords.isEmpty();
+
+        if (!runExpectFeed && !hasKeywordWork) {
+            sendProgress("未配置可用的平台自选期望或搜索关键词，请先在 51job「平台配置」同步自选方向或填写关键词", null, null);
             return buildSummary();
         }
 
         Consumer<Response> responseListener = this::handleSearchApiResponse;
         page.onResponse(responseListener);
         try {
-            int kwIdx = 0;
-            for (String keyword : keywords) {
-                kwIdx++;
-                if (shouldStop()) {
-                    stoppedByUser = true;
-                    sendProgress("任务已手动停止", null, null);
-                    break;
+            // 通道 1（优先）：平台自选求职意向推荐流（共享预算与风控熔断）
+            if (runExpectFeed) {
+                int expIdx = 0;
+                for (PlatformExpectationBindingEntity expect : validExpectations) {
+                    expIdx++;
+                    if (shouldStop()) {
+                        stoppedByUser = true;
+                        sendProgress("任务已手动停止", null, null);
+                        break;
+                    }
+                    if (hitSecurityVerify) {
+                        sendProgress("检测到 51job 访问验证或登录态失效，已暂停任务保护账号", null, null);
+                        break;
+                    }
+                    if (effectiveAutoDeliver && isLimit) {
+                        sendProgress("今日自动投递已达上限，剩余自选方向转为安全停止", null, null);
+                        break;
+                    }
+                    String queryTerm = expect.getPositionName() != null && !expect.getPositionName().isBlank()
+                            ? expect.getPositionName().trim() : expect.getExpectLabel().trim();
+                    String expectLabel = expect.getExpectLabel() != null && !expect.getExpectLabel().isBlank()
+                            ? expect.getExpectLabel().trim() : queryTerm;
+                    sendProgress(String.format("正在%s平台自选方向 [%d/%d]：%s", modeLabel, expIdx, validExpectations.size(), expectLabel),
+                            expIdx, validExpectations.size());
+                    activeSourceExpectId = expect.getExpectId();
+                    activeSourceExpectLabel = expectLabel;
+                    List<String> origJobArea = config.getJobArea();
+                    try {
+                        String resolvedArea = resolveExpectJobAreaCode(expect);
+                        if (resolvedArea != null && !resolvedArea.isBlank()) {
+                            config.setJobArea(List.of(resolvedArea));
+                        }
+                        collectByKeyword(queryTerm, effectiveMode, effectiveAutoDeliver);
+                    } finally {
+                        config.setJobArea(origJobArea);
+                        activeSourceExpectId = null;
+                        activeSourceExpectLabel = null;
+                    }
                 }
-                if (hitSecurityVerify) {
-                    sendProgress("检测到 51job 访问验证或登录态失效，已暂停任务保护账号", null, null);
-                    break;
-                }
-                if (effectiveAutoDeliver && isLimit) {
-                    sendProgress("今日自动投递已达上限，剩余关键词转为安全停止", null, null);
-                    break;
-                }
+            }
 
-                sendProgress(String.format("正在%s关键词 [%d/%d]：%s", modeLabel, kwIdx, keywords.size(), keyword),
-                        kwIdx, keywords.size());
-                collectByKeyword(keyword, effectiveMode, effectiveAutoDeliver);
+            // 通道 2（辅助）：关键词搜索
+            if (hasKeywordWork && !stoppedByUser && !hitSecurityVerify && !(effectiveAutoDeliver && isLimit)) {
+                int kwIdx = 0;
+                for (String keyword : keywords) {
+                    kwIdx++;
+                    if (shouldStop()) {
+                        stoppedByUser = true;
+                        sendProgress("任务已手动停止", null, null);
+                        break;
+                    }
+                    if (hitSecurityVerify) {
+                        sendProgress("检测到 51job 访问验证或登录态失效，已暂停任务保护账号", null, null);
+                        break;
+                    }
+                    if (effectiveAutoDeliver && isLimit) {
+                        sendProgress("今日自动投递已达上限，剩余关键词转为安全停止", null, null);
+                        break;
+                    }
+
+                    sendProgress(String.format("正在%s关键词 [%d/%d]：%s", modeLabel, kwIdx, keywords.size(), keyword),
+                            kwIdx, keywords.size());
+                    collectByKeyword(keyword, effectiveMode, effectiveAutoDeliver);
+                }
             }
 
             long duration = System.currentTimeMillis() - startTime;
@@ -320,6 +384,39 @@ public class Job51 {
 
         return buildSummary();
     }
+
+    private String resolveExpectJobAreaCode(PlatformExpectationBindingEntity expect) {
+        if (expect == null) return null;
+        if (expect.getCityCode() != null && expect.getCityCode().matches("\\d+")) {
+            return expect.getCityCode();
+        }
+        if (job51Service != null && expect.getCityName() != null && !expect.getCityName().isBlank()) {
+            String raw = expect.getCityName().trim();
+            String trimmed = raw.endsWith("市") && raw.length() > 1 ? raw.substring(0, raw.length() - 1) : raw;
+            List<com.zeqi.application.entity.Job51OptionEntity> options = job51Service.getOptionsByType("jobArea");
+            if (options != null) {
+                for (com.zeqi.application.entity.Job51OptionEntity opt : options) {
+                    if (opt != null && opt.getCode() != null && !opt.getCode().isBlank()
+                            && (raw.equals(opt.getName()) || trimmed.equals(opt.getName()))) {
+                        return opt.getCode().trim();
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private void applyActiveSourceFields(Job51Entity entity) {
+        if (entity == null) return;
+        entity.setSourceType(CanonicalJob.SOURCE_KEYWORD_SEARCH);
+        if (activeSourceExpectId != null && !activeSourceExpectId.isBlank()) {
+            entity.setSourceExpectId(activeSourceExpectId);
+        }
+        if (activeSourceExpectLabel != null && !activeSourceExpectLabel.isBlank()) {
+            entity.setSourceExpectLabel(activeSourceExpectLabel);
+        }
+    }
+
 
     /** 双保险：只有已保存配置允许且调用方未显式要求纯采集时，才允许自动投递 */
     public static boolean resolveEffectiveAutoDeliver(Job51Config cfg, Boolean requestedAutoDeliver) {
@@ -1051,6 +1148,7 @@ public class Job51 {
                         incoming.setTrackIdsJson(com.zeqi.application.scoring.service.JobTrackService.mergeTrackIdsJson(
                                 incoming.getTrackIdsJson(), activeTrackId));
                     }
+                    applyActiveSourceFields(incoming);
                     Job51Service.UpsertObservationResult res =
                             job51Service.upsertObservedJob(incoming, keyword, initialBaselineRun);
                     if (res == null || res.entity() == null) continue;
@@ -1095,6 +1193,7 @@ public class Job51 {
                         incoming.setTrackIdsJson(com.zeqi.application.scoring.service.JobTrackService.mergeTrackIdsJson(
                                 incoming.getTrackIdsJson(), activeTrackId));
                     }
+                    applyActiveSourceFields(incoming);
                     Job51Service.UpsertObservationResult res =
                             job51Service.upsertObservedJob(incoming, keyword, initialBaselineRun);
                     if (res == null || res.entity() == null) continue;

@@ -2,15 +2,18 @@
 
 import { useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Briefcase, Check, FileText, Loader2, Sparkles, X } from 'lucide-react'
+import { Briefcase, Check, Compass, FileText, Loader2, RefreshCw, Sparkles, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
+import { API_BASE } from '@/lib/api'
 import { ResumeSummary, formatParseModeLabel } from './resume-types'
 import {
   IndustryTrackPreset,
   TRACK_COLOR_LIST,
   TrackColorKey,
+  formatPlatformShort,
 } from './job-track-types'
 
 export type CreateJobTrackPayload = {
@@ -33,6 +36,14 @@ type Props = {
   existingCount: number
   onClose: () => void
   onSubmit: (payload: CreateJobTrackPayload) => Promise<void>
+  onTracksImported?: () => Promise<void> | void
+}
+
+type ReadyPlatformItem = {
+  code: string
+  name: string
+  isLoggedIn: boolean
+  savedSession: boolean
 }
 
 export default function CreateJobTrackModal({ open, ...props }: Props) {
@@ -46,6 +57,7 @@ function CreateJobTrackForm({
   existingCount,
   onClose,
   onSubmit,
+  onTracksImported,
 }: Omit<Props, 'open'>) {
   const masterResumes = resumes.filter((r) => (r.resumeKind || 'MASTER').toUpperCase() !== 'TAILORED')
 
@@ -62,6 +74,67 @@ function CreateJobTrackForm({
   const [inheritBaseline, setInheritBaseline] = useState(true)
   const [applyResumeDraft, setApplyResumeDraft] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [readyPlatforms, setReadyPlatforms] = useState<ReadyPlatformItem[]>([])
+  const [importingPlatform, setImportingPlatform] = useState<string | null>(null)
+  const [importNotice, setImportNotice] = useState<{ ok: boolean; text: string } | null>(null)
+
+  useEffect(() => {
+    let active = true
+    const loadReadyPlatforms = async () => {
+      try {
+        const res = await fetch(`${API_BASE}/api/overview/summary`, { cache: 'no-store' })
+        const data = await res.json().catch(() => null)
+        if (!active || !res.ok || !Array.isArray(data?.platforms)) return
+        const ready: ReadyPlatformItem[] = data.platforms
+          .filter((p: { isLoggedIn?: boolean; savedSession?: boolean }) => Boolean(p?.isLoggedIn || p?.savedSession))
+          .map((p: { code?: string; name?: string; isLoggedIn?: boolean; savedSession?: boolean }) => ({
+            code: p.code === '51job' ? 'job51' : String(p.code || '').toLowerCase(),
+            name: p.name || formatPlatformShort(String(p.code || '')),
+            isLoggedIn: Boolean(p.isLoggedIn),
+            savedSession: Boolean(p.savedSession),
+          }))
+          .filter((p: ReadyPlatformItem) => Boolean(p.code))
+        setReadyPlatforms(ready)
+      } catch {
+        // 忽略探测异常
+      }
+    }
+    void loadReadyPlatforms()
+    return () => {
+      active = false
+    }
+  }, [])
+
+  const handleImportFromPlatform = async (platformCode: string) => {
+    if (importingPlatform || submitting) return
+    setImportingPlatform(platformCode)
+    setImportNotice(null)
+    try {
+      const res = await fetch(`${API_BASE}/api/platforms/${platformCode}/expectations/detect`, { method: 'POST' })
+      const data = await res.json().catch(() => ({}))
+      const status = data?.syncState?.lastStatus
+      const detectedCount = Number(data?.syncState?.detectedCount ?? 0)
+      if (res.ok && (status === 'SUCCESS' || status === 'EMPTY')) {
+        if (detectedCount > 0) await onTracksImported?.()
+        setImportNotice({
+          ok: true,
+          text:
+            detectedCount > 0
+              ? data.message || `已从 ${formatPlatformShort(platformCode)} 导入 ${detectedCount} 个自选方向，可直接关闭本弹窗查看`
+              : `${formatPlatformShort(platformCode)} 暂未读取到自选方向，可在下方手动新建`,
+        })
+      } else {
+        setImportNotice({
+          ok: false,
+          text: data.message || `从 ${formatPlatformShort(platformCode)} 同步自选方向失败，请确认登录态后重试`,
+        })
+      }
+    } catch {
+      setImportNotice({ ok: false, text: '同步平台自选方向失败，请检查后端连接' })
+    } finally {
+      setImportingPlatform(null)
+    }
+  }
 
   const handleSelectPreset = (preset: IndustryTrackPreset) => {
     setIndustryPreset(preset.code)
@@ -74,6 +147,7 @@ function CreateJobTrackForm({
   }
 
   const handleCreate = async () => {
+    if (submitting || importingPlatform) return
     const trimmedName = name.trim()
     if (!trimmedName) {
       setError('请填写求职岗位名称（例如：AI产品经理、电商运营、校招管培生）')
@@ -100,14 +174,14 @@ function CreateJobTrackForm({
 
   useEffect(() => {
     const handleEsc = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !submitting) {
+      if (event.key === 'Escape' && !submitting && !importingPlatform) {
         event.preventDefault()
         onClose()
       }
     }
     window.addEventListener('keydown', handleEsc)
     return () => window.removeEventListener('keydown', handleEsc)
-  }, [submitting, onClose])
+  }, [submitting, importingPlatform, onClose])
 
   if (typeof document === 'undefined') return null
 
@@ -118,7 +192,7 @@ function CreateJobTrackForm({
       aria-modal="true"
       aria-label="新建求职岗位"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !submitting) onClose()
+        if (e.target === e.currentTarget && !submitting && !importingPlatform) onClose()
       }}
     >
       <div
@@ -140,8 +214,8 @@ function CreateJobTrackForm({
           <button
             type="button"
             onClick={onClose}
-            disabled={submitting}
-            className="rounded-full p-1.5 text-muted-foreground hover:bg-slate-100 dark:hover:bg-neutral-800"
+            disabled={submitting || Boolean(importingPlatform)}
+            className="rounded-full p-1.5 text-muted-foreground hover:bg-slate-100 dark:hover:bg-neutral-800 disabled:opacity-40"
             aria-label="关闭弹窗"
           >
             <X className="h-4 w-4" />
@@ -149,6 +223,53 @@ function CreateJobTrackForm({
         </div>
 
         <div className="p-5 space-y-5">
+          {readyPlatforms.length > 0 && (
+            <div className="rounded-xl border border-[#00BEBD]/30 bg-[#00BEBD]/[0.05] px-3.5 py-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                  <Compass className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                  <span>从已登录平台一键导入自选方向（10 秒冷启动）</span>
+                </div>
+                <span className="text-[10.5px] text-muted-foreground">单向只读 · 同名自动合并</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {readyPlatforms.map((p) => {
+                  const busy = importingPlatform === p.code
+                  return (
+                    <Button
+                      key={p.code}
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={Boolean(importingPlatform) || submitting}
+                      onClick={() => void handleImportFromPlatform(p.code)}
+                      className="h-7 rounded-lg px-2.5 text-xs gap-1.5 bg-white/90 dark:bg-[#111827]/90"
+                    >
+                      {busy ? (
+                        <Loader2 className="h-3 w-3 animate-spin text-teal-600" />
+                      ) : (
+                        <PlatformBrandLogo platform={p.code} className="h-3.5 w-3.5 rounded-[3px] shrink-0" />
+                      )}
+                      <span>{busy ? `同步 ${p.name} 中…` : `导入 ${p.name}`}</span>
+                      {!busy && <RefreshCw className="h-3 w-3 text-muted-foreground" />}
+                    </Button>
+                  )
+                })}
+              </div>
+              {importNotice && (
+                <div
+                  className={`rounded-lg border px-2.5 py-1.5 text-[11.5px] ${
+                    importNotice.ok
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                      : 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                  }`}
+                >
+                  {importNotice.text}
+                </div>
+              )}
+            </div>
+          )}
+
           {error && (
             <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-700 dark:text-rose-300">
               {error}
@@ -287,14 +408,14 @@ function CreateJobTrackForm({
         </div>
 
         <div className="sticky bottom-0 flex items-center justify-end gap-2 border-t border-slate-200/80 dark:border-neutral-800 bg-white/95 dark:bg-neutral-950/95 px-5 py-3.5">
-          <Button type="button" variant="outline" size="sm" onClick={onClose} disabled={submitting} className="rounded-full px-4">
+          <Button type="button" variant="outline" size="sm" onClick={onClose} disabled={submitting || Boolean(importingPlatform)} className="rounded-full px-4">
             取消
           </Button>
           <Button
             type="button"
             size="sm"
             onClick={() => void handleCreate()}
-            disabled={submitting}
+            disabled={submitting || Boolean(importingPlatform)}
             className="rounded-full bg-teal-600 hover:bg-teal-700 text-white px-5"
           >
             {submitting ? (

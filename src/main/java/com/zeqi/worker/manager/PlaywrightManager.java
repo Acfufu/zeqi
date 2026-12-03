@@ -877,8 +877,20 @@ public class PlaywrightManager {
             log.debug("等待猎聘页面网络空闲失败: {}", e.getMessage());
         }
 
+        // 若头部用户区仍在异步渲染，短暂轮询等待登录态落定，避免冷唤醒后瞬间误报未登录
+        LiepinLoginState initialState = observeLiepinLogin(liepinPage);
+        long settleDeadline = System.currentTimeMillis() + 3000L;
+        while (initialState == LiepinLoginState.UNKNOWN && System.currentTimeMillis() < settleDeadline) {
+            try {
+                liepinPage.waitForTimeout(300);
+            } catch (Exception ignored) {
+                break;
+            }
+            initialState = observeLiepinLogin(liepinPage);
+        }
+
         // 初始化登录状态并通知（如果有SSE连接会立即推送）
-        setLoginStatus("liepin", checkIfLiepinLoggedIn());
+        setLoginStatus("liepin", initialState == LiepinLoginState.SIGNED_IN);
         // 设置登录状态监控
         setupLiepinLoginMonitoring(liepinPage);
     }

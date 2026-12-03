@@ -9,7 +9,10 @@ import com.zeqi.application.mapper.ZhilianConfigMapper;
 import com.zeqi.application.mapper.ZhilianJobDataMapper;
 import com.zeqi.application.mapper.ZhilianOptionMapper;
 import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.platform.CanonicalJob;
+import com.zeqi.application.scoring.service.ScoringWriteLock;
 import com.zeqi.application.scoring.service.JobChangeLogService;
+import com.zeqi.application.scoring.service.PlatformCommFetcher;
 import com.zeqi.application.util.JobLabels;
 import com.zeqi.worker.utils.CollectionLimitPolicy;
 import com.zeqi.worker.zhilian.ZhilianConfig;
@@ -536,6 +539,16 @@ public class ZhilianService {
      * 观测生命周期 Upsert：新岗入库并记录 first_seen_at/seen_count=1；老岗零重复刷新 last_seen_at/seen_count+1、补全缺失字段并记录薪资异动。
      */
     public UpsertObservationResult upsertObservedJob(ZhilianJobDataEntity incoming, String sourceKeyword, boolean markBaseline) {
+        // 收藏列表对账也持有此锁，按岗位键的查询和插入必须在同一临界区。
+        ScoringWriteLock.LOCK.lock();
+        try {
+            return upsertObservedJobLocked(incoming, sourceKeyword, markBaseline);
+        } finally {
+            ScoringWriteLock.LOCK.unlock();
+        }
+    }
+
+    private UpsertObservationResult upsertObservedJobLocked(ZhilianJobDataEntity incoming, String sourceKeyword, boolean markBaseline) {
         if (incoming == null) return null;
         String jid = safeTrim(incoming.getJobId());
         String title = safeTrim(incoming.getJobTitle());
@@ -568,6 +581,10 @@ public class ZhilianService {
             incoming.setUserIgnored(0);
             incoming.setUserArchived(0);
             incoming.setIsBaseline(markBaseline ? 1 : 0);
+            incoming.setSourceType(CanonicalJob.normalizeSourceType(incoming.getSourceType()));
+            if (incoming.getIsPlatformFavorite() == null) {
+                incoming.setIsPlatformFavorite(0);
+            }
             if (sourceKeyword != null && !sourceKeyword.isBlank()) {
                 incoming.setSearchKeywords(mergeSearchKeywords(null, sourceKeyword));
             }
@@ -604,10 +621,19 @@ public class ZhilianService {
         }
         if (sourceKeyword != null && !sourceKeyword.isBlank()) {
             update.setSearchKeywords(mergeSearchKeywords(existing.getSearchKeywords(), sourceKeyword));
+            if (CanonicalJob.SOURCE_PLATFORM_EXPECT_FEED.equals(existing.getSourceType())) {
+                update.setSourceType(CanonicalJob.SOURCE_KEYWORD_SEARCH);
+            }
         }
         if (nonBlank(incoming.getTrackIdsJson())) {
             update.setTrackIdsJson(com.zeqi.application.scoring.service.JobTrackService.mergeTrackIdsJsonList(
                     existing.getTrackIdsJson(), incoming.getTrackIdsJson()));
+        }
+        if (nonBlank(incoming.getSourceExpectId()) && !nonBlank(existing.getSourceExpectId())) {
+            update.setSourceExpectId(incoming.getSourceExpectId().trim());
+        }
+        if (nonBlank(incoming.getSourceExpectLabel()) && !nonBlank(existing.getSourceExpectLabel())) {
+            update.setSourceExpectLabel(incoming.getSourceExpectLabel().trim());
         }
 
         // 仅在未被用户忽略或人工归档且非已确认停招时自动恢复为 ACTIVE
@@ -705,6 +731,147 @@ public class ZhilianService {
         upd.setId(id);
         upd.setLastDetailFetchedAt(now);
         zhilianJobDataMapper.updateById(upd);
+    }
+
+    public List<ZhilianJobDataEntity> listAllZhilianJobs() {
+        if (zhilianJobDataMapper == null) return Collections.emptyList();
+        List<ZhilianJobDataEntity> rows = zhilianJobDataMapper.selectList(null);
+        return rows != null ? rows : Collections.emptyList();
+    }
+
+    public void insertZhilianJob(ZhilianJobDataEntity entity) {
+        if (zhilianJobDataMapper == null || entity == null) return;
+        LocalDateTime now = LocalDateTime.now();
+        if (entity.getFirstSeenAt() == null) entity.setFirstSeenAt(now);
+        if (entity.getLastSeenAt() == null) entity.setLastSeenAt(now);
+        if (entity.getSeenCount() == null) entity.setSeenCount(1);
+        if (entity.getUserIgnored() == null) entity.setUserIgnored(0);
+        if (entity.getUserArchived() == null) entity.setUserArchived(0);
+        if (entity.getIsBaseline() == null) entity.setIsBaseline(0);
+        if (entity.getSourceType() == null || entity.getSourceType().isBlank()) {
+            entity.setSourceType(CanonicalJob.SOURCE_KEYWORD_SEARCH);
+        }
+        if (entity.getIsPlatformFavorite() == null) entity.setIsPlatformFavorite(0);
+        if (entity.getDeliveryStatus() == null || entity.getDeliveryStatus().isBlank()) {
+            entity.setDeliveryStatus("未投递");
+        }
+        if (entity.getCreateTime() == null) entity.setCreateTime(now);
+        if (entity.getUpdateTime() == null) entity.setUpdateTime(now);
+        zhilianJobDataMapper.insert(entity);
+    }
+
+    /** 标记或取消智联平台收藏状态（绝不修改 update_time 与投递状态）。 */
+    public void markZhilianJobFavorite(Long rowId, boolean favorite) {
+        if (zhilianJobDataMapper == null || rowId == null) return;
+        zhilianJobDataMapper.update(null, new UpdateWrapper<ZhilianJobDataEntity>()
+                .eq("id", rowId)
+                .set("is_platform_favorite", favorite ? 1 : 0));
+    }
+
+    /** 标记智联收藏/同步岗位已在平台关闭停招（绝不修改 update_time 与投递状态）。 */
+    public void markZhilianJobClosedWithoutTouchingUpdatedAt(Long rowId) {
+        if (zhilianJobDataMapper == null || rowId == null) return;
+        zhilianJobDataMapper.update(null, new UpdateWrapper<ZhilianJobDataEntity>()
+                .eq("id", rowId)
+                .set("observation_status", BossService.OBS_CLOSED_CONFIRMED)
+                .set("recruitment_status", "已关闭")
+                .setSql("closed_at = COALESCE(closed_at, {0})", LocalDateTime.now().toString()));
+    }
+
+    public void reopenZhilianJobWithoutTouchingUpdatedAt(Long rowId) {
+        if (zhilianJobDataMapper == null || rowId == null) return;
+        zhilianJobDataMapper.update(null, new UpdateWrapper<ZhilianJobDataEntity>()
+                .eq("id", rowId)
+                .eq("observation_status", BossService.OBS_CLOSED_CONFIRMED)
+                .set("observation_status", BossService.OBS_ACTIVE)
+                .set("recruitment_status", "在招")
+                .set("closed_at", null));
+    }
+
+    public void replaceExpectationSourceId(String derivedId, String platformId) {
+        if (zhilianJobDataMapper == null) return;
+        zhilianJobDataMapper.update(null, new UpdateWrapper<ZhilianJobDataEntity>()
+                .eq("source_expect_id", derivedId).set("source_expect_id", platformId));
+    }
+
+    /** 迁移某条智联自选期望已采岗位的轨道归属（绝不修改 update_time）。 */
+    public int reassignExpectationJobsTrack(String expectId, Long oldTrackId, Long newTrackId) {
+        if (zhilianJobDataMapper == null || expectId == null || expectId.isBlank() || newTrackId == null) return 0;
+        String newJson = "[" + newTrackId + "]";
+        UpdateWrapper<ZhilianJobDataEntity> uw = new UpdateWrapper<ZhilianJobDataEntity>()
+                .eq("source_expect_id", expectId.trim())
+                .set("track_ids_json", newJson);
+        if (oldTrackId == null) {
+            uw.and(w -> w.isNull("track_ids_json").or().eq("track_ids_json", "").or().eq("track_ids_json", "[]"));
+        } else {
+            String oldJson = "[" + oldTrackId + "]";
+            uw.and(w -> w.isNull("track_ids_json").or().eq("track_ids_json", "")
+                    .or().eq("track_ids_json", "[]").or().eq("track_ids_json", oldJson));
+        }
+        return zhilianJobDataMapper.update(null, uw);
+    }
+
+    /** 仅当智联老岗缺失来源期望标签时补充记录（绝不覆盖 source_type，绝不修改 update_time）。 */
+    public void backfillZhilianJobSourceExpectIfMissing(Long rowId, String expectId, String expectLabel) {
+        if (zhilianJobDataMapper == null || rowId == null) return;
+        ZhilianJobDataEntity existing = zhilianJobDataMapper.selectById(rowId);
+        if (existing == null) return;
+        ZhilianJobDataEntity upd = new ZhilianJobDataEntity();
+        upd.setId(rowId);
+        boolean changed = false;
+        if (nonBlank(expectId) && !nonBlank(existing.getSourceExpectId())) {
+            upd.setSourceExpectId(expectId.trim());
+            changed = true;
+        }
+        if (nonBlank(expectLabel) && !nonBlank(existing.getSourceExpectLabel())) {
+            upd.setSourceExpectLabel(expectLabel.trim());
+            changed = true;
+        }
+        if (changed) zhilianJobDataMapper.updateById(upd);
+    }
+
+    /** 智联收藏补抓缺失详情：只补齐空缺字段，绝不覆盖已有正文、绝不修改 update_time 与投递状态。 */
+    public void fillMissingFavoriteJobDetail(Long rowId, PlatformCommFetcher.FetchedJobDetail detail) {
+        if (zhilianJobDataMapper == null || rowId == null || detail == null) return;
+        ZhilianJobDataEntity existing = zhilianJobDataMapper.selectById(rowId);
+        if (existing == null) return;
+        LocalDateTime now = LocalDateTime.now();
+        ZhilianJobDataEntity upd = new ZhilianJobDataEntity();
+        upd.setId(rowId);
+        boolean changed = false;
+        if (nonBlank(detail.jobDescription()) && !nonBlank(existing.getJobDescription())) {
+            upd.setJobDescription(detail.jobDescription().trim());
+            upd.setLastDetailFetchedAt(now);
+            changed = true;
+        }
+        if (nonBlank(detail.jobName()) && (!nonBlank(existing.getJobTitle()) || "智联收藏岗位".equals(existing.getJobTitle()))) {
+            upd.setJobTitle(detail.jobName().trim());
+            changed = true;
+        }
+        if (nonBlank(detail.companyName()) && (!nonBlank(existing.getCompanyName()) || "未知公司".equals(existing.getCompanyName()))) {
+            upd.setCompanyName(detail.companyName().trim());
+            changed = true;
+        }
+        if (nonBlank(detail.salary()) && !nonBlank(existing.getSalary())) { upd.setSalary(detail.salary().trim()); changed = true; }
+        if (nonBlank(detail.location()) && !nonBlank(existing.getLocation())) { upd.setLocation(detail.location().trim()); changed = true; }
+        if (nonBlank(detail.experience()) && !nonBlank(existing.getExperience())) { upd.setExperience(detail.experience().trim()); changed = true; }
+        if (nonBlank(detail.degree()) && !nonBlank(existing.getDegree())) { upd.setDegree(detail.degree().trim()); changed = true; }
+        if (nonBlank(detail.industry()) && !nonBlank(existing.getIndustry())) { upd.setIndustry(detail.industry().trim()); changed = true; }
+        if (nonBlank(detail.companyScale()) && !nonBlank(existing.getCompanyScale())) { upd.setCompanyScale(detail.companyScale().trim()); changed = true; }
+        if (nonBlank(detail.financingStage()) && !nonBlank(existing.getFinancingStage())) { upd.setFinancingStage(detail.financingStage().trim()); changed = true; }
+        if (nonBlank(detail.companyAddress()) && !nonBlank(existing.getCompanyAddress())) { upd.setCompanyAddress(detail.companyAddress().trim()); changed = true; }
+        if (nonBlank(detail.hrName()) && !nonBlank(existing.getHrName())) { upd.setHrName(detail.hrName().trim()); changed = true; }
+        if (nonBlank(detail.hrPosition()) && !nonBlank(existing.getHrTitle())) { upd.setHrTitle(detail.hrPosition().trim()); changed = true; }
+        if (nonBlank(detail.hrActiveStatus()) && !nonBlank(existing.getHrActiveStatus())) {
+            upd.setHrActiveStatus(detail.hrActiveStatus().trim());
+            if (existing.getHrStatusObservedAt() == null) upd.setHrStatusObservedAt(now);
+            changed = true;
+        }
+        if (nonBlank(detail.jobLabels()) && !nonBlank(existing.getJobLabels())) {
+            upd.setJobLabels(JobLabels.mergeJson(existing.getJobLabels(), detail.jobLabels()));
+            changed = true;
+        }
+        if (changed) zhilianJobDataMapper.updateById(upd);
     }
 
     public void markDeliveredById(Long id) {

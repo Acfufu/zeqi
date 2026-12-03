@@ -1989,25 +1989,23 @@ const AnalysisContent = memo(function AnalysisContent({
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
-                {platform === "boss" && (
-                  <Tooltip content="只读同步你在 Boss 手机 App / 网页收藏（感兴趣）的岗位并入库打分；老岗 0 点击打标，单次最多补抓 15 条缺 JD 收藏岗保护账号">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={syncingFavorites}
-                      onClick={() => void handleSyncFavorites()}
-                      className="h-8 text-xs px-2.5 gap-1"
-                    >
-                      {syncingFavorites ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-500" />
-                      ) : (
-                        <Star className="h-3.5 w-3.5 text-amber-500" />
-                      )}
-                      <span>{syncingFavorites ? "同步收藏中…" : "同步平台收藏"}</span>
-                    </Button>
-                  </Tooltip>
-                )}
+                <Tooltip content={`只读同步你在 ${platformDesc.displayName} 手机 App / 网页收藏（感兴趣）的岗位并入库打分；老岗 0 点击打标，单次最多补抓 15 条缺 JD 收藏岗保护账号`}>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={syncingFavorites}
+                    onClick={() => void handleSyncFavorites()}
+                    className="h-8 text-xs px-2.5 gap-1"
+                  >
+                    {syncingFavorites ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-500" />
+                    ) : (
+                      <Star className="h-3.5 w-3.5 text-amber-500" />
+                    )}
+                    <span>{syncingFavorites ? "同步收藏中…" : "同步平台收藏"}</span>
+                  </Button>
+                </Tooltip>
                 {(() => {
                   const pActive = platformAiTasks.filter(
                     (t) => t.status === "QUEUED" || t.status === "COLLECTING" || t.status === "ANALYZING"
@@ -2798,7 +2796,7 @@ const AnalysisContent = memo(function AnalysisContent({
                                   </span>
                                 </Tooltip>
                               )}
-                              {(it.platformFavorite || it.sourceType === "PLATFORM_FAVORITE") && (
+                              {(it.platformFavorite ?? (it.sourceType === "PLATFORM_FAVORITE")) && (
                                 <Tooltip content="位于平台「收藏 / 感兴趣」列表中">
                                   <span className="inline-flex items-center gap-0.5 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-800 dark:text-amber-300 whitespace-nowrap">
                                     <Star className="h-2.5 w-2.5 fill-current shrink-0" />

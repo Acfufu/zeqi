@@ -1,12 +1,16 @@
 package com.zeqi.application.scoring.controller;
 
+import com.zeqi.application.controller.SystemLifecycleController;
 import com.zeqi.application.scoring.dto.PlatformExpectationModels.*;
 import com.zeqi.application.scoring.service.PlatformExpectationService;
 import com.zeqi.application.scoring.service.PlatformExpectationService.CreateTrackFromExpectationResult;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -20,6 +24,16 @@ import java.util.Map;
 public class PlatformExpectationController {
 
     private final PlatformExpectationService expectationService;
+
+    @ModelAttribute
+    void requireLocalPlatformRequest(HttpServletRequest request) {
+        String host = request.getServerName();
+        boolean localHost = "localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host)
+                || "::1".equals(host) || "[::1]".equals(host);
+        if (!localHost || !SystemLifecycleController.isLoopbackAddress(request.getRemoteAddr())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "平台意向与收藏同步仅支持本机访问");
+        }
+    }
 
     @GetMapping("/api/platforms/{platform}/expectations")
     public ResponseEntity<ExpectationOverviewResponse> getExpectations(@PathVariable String platform) {
@@ -38,7 +52,7 @@ public class PlatformExpectationController {
             @RequestBody(required = false) UpdateExpectationBindingRequest req
     ) {
         try {
-            ExpectationBindingDto updated = expectationService.updateBinding(id, req);
+            ExpectationBindingDto updated = expectationService.updateBinding(platform, id, req);
             Map<String, Object> body = new LinkedHashMap<>();
             body.put("success", true);
             body.put("binding", updated);
@@ -54,7 +68,7 @@ public class PlatformExpectationController {
             @PathVariable Long id
     ) {
         try {
-            CreateTrackFromExpectationResult res = expectationService.createTrackFromExpectation(id);
+            CreateTrackFromExpectationResult res = expectationService.createTrackFromExpectation(platform, id);
             Map<String, Object> body = new LinkedHashMap<>();
             body.put("success", true);
             body.put("track", res.track());

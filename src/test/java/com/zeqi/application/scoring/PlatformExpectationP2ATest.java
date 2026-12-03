@@ -220,7 +220,7 @@ class PlatformExpectationP2ATest {
         service.reconcileDetectedExpectations("boss", ExpectationDetectionResult.success(
                 "boss", "ok", List.of(
                         new DetectedExpectation("e1", "AI产品经理 · 北京", "AI产品经理", null, "北京", "101010100", "30-50K", 30, 50)
-                )));
+                ), true));
         PlatformExpectationBindingEntity removedE2 = store.findByExpectId("e2");
         assertNotNull(removedE2);
         assertEquals(1, removedE2.getRemovedOnPlatform());
@@ -453,6 +453,8 @@ class PlatformExpectationP2ATest {
         service.reconcileDetectedExpectations("boss", new ExpectationDetectionResult("boss", "SUCCESS", "missing", null));
         assertEquals(0, active.getRemovedOnPlatform());
         service.reconcileDetectedExpectations("boss", ExpectationDetectionResult.success("boss", "empty", List.of()));
+        assertEquals(0, active.getRemovedOnPlatform());
+        service.reconcileDetectedExpectations("boss", ExpectationDetectionResult.success("boss", "empty", List.of(), true));
         assertEquals(1, active.getRemovedOnPlatform());
         assertEquals(1, active.getEnabled());
         service.reconcileDetectedExpectations("boss", engineerExpectation());

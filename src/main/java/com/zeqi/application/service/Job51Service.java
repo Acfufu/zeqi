@@ -1,6 +1,7 @@
 package com.zeqi.application.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.zeqi.application.entity.Job51ConfigEntity;
 import com.zeqi.application.entity.Job51Entity;
 import com.zeqi.application.entity.Job51OptionEntity;
@@ -8,8 +9,11 @@ import com.zeqi.application.mapper.Job51ConfigMapper;
 import com.zeqi.application.mapper.Job51Mapper;
 import com.zeqi.application.mapper.Job51OptionMapper;
 import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.platform.CanonicalJob;
+import com.zeqi.application.scoring.service.ScoringWriteLock;
 import com.zeqi.application.scoring.platform.Job51PlatformJobAdapter;
 import com.zeqi.application.scoring.service.JobChangeLogService;
+import com.zeqi.application.scoring.service.PlatformCommFetcher;
 import com.zeqi.application.util.JobLabels;
 import com.zeqi.worker.job51.Job51;
 import com.zeqi.worker.job51.Job51Config;
@@ -507,6 +511,16 @@ public class Job51Service {
      * 观测生命周期 Upsert（以 job_id 主键精确匹配，绝不串岗；列表入库绝不占用详情日预算）。
      */
     public UpsertObservationResult upsertObservedJob(Job51Entity incoming, String sourceKeyword, boolean markBaseline) {
+        // 收藏列表对账也持有此锁，按岗位键的查询和插入必须在同一临界区。
+        ScoringWriteLock.LOCK.lock();
+        try {
+            return upsertObservedJobLocked(incoming, sourceKeyword, markBaseline);
+        } finally {
+            ScoringWriteLock.LOCK.unlock();
+        }
+    }
+
+    private UpsertObservationResult upsertObservedJobLocked(Job51Entity incoming, String sourceKeyword, boolean markBaseline) {
         if (incoming == null || incoming.getJobId() == null || job51Mapper == null) return null;
         LocalDateTime now = LocalDateTime.now();
         String nowIso = now.toString();
@@ -521,6 +535,10 @@ public class Job51Service {
             incoming.setUserIgnored(0);
             incoming.setUserArchived(0);
             incoming.setIsBaseline(markBaseline ? 1 : 0);
+            incoming.setSourceType(CanonicalJob.normalizeSourceType(incoming.getSourceType()));
+            if (incoming.getIsPlatformFavorite() == null) {
+                incoming.setIsPlatformFavorite(0);
+            }
             if (nonBlank(incoming.getHrActiveStatus()) && incoming.getHrStatusObservedAt() == null) {
                 incoming.setHrStatusObservedAt(now);
             }
@@ -557,10 +575,19 @@ public class Job51Service {
         }
         if (sourceKeyword != null && !sourceKeyword.isBlank()) {
             update.setSearchKeywords(mergeSearchKeywords(existing.getSearchKeywords(), sourceKeyword));
+            if (CanonicalJob.SOURCE_PLATFORM_EXPECT_FEED.equals(existing.getSourceType())) {
+                update.setSourceType(CanonicalJob.SOURCE_KEYWORD_SEARCH);
+            }
         }
         if (nonBlank(incoming.getTrackIdsJson())) {
             update.setTrackIdsJson(com.zeqi.application.scoring.service.JobTrackService.mergeTrackIdsJsonList(
                     existing.getTrackIdsJson(), incoming.getTrackIdsJson()));
+        }
+        if (nonBlank(incoming.getSourceExpectId()) && !nonBlank(existing.getSourceExpectId())) {
+            update.setSourceExpectId(incoming.getSourceExpectId().trim());
+        }
+        if (nonBlank(incoming.getSourceExpectLabel()) && !nonBlank(existing.getSourceExpectLabel())) {
+            update.setSourceExpectLabel(incoming.getSourceExpectLabel().trim());
         }
         String curObs = existing.getObservationStatus() != null ? existing.getObservationStatus().trim() : "";
         if (!Integer.valueOf(1).equals(existing.getUserIgnored())
@@ -665,6 +692,152 @@ public class Job51Service {
         upd.setJobId(jobId);
         upd.setLastDetailFetchedAt(now);
         job51Mapper.updateById(upd);
+    }
+
+    public List<Job51Entity> listAllJob51Jobs() {
+        if (job51Mapper == null) return Collections.emptyList();
+        List<Job51Entity> rows = job51Mapper.selectList(null);
+        return rows != null ? rows : Collections.emptyList();
+    }
+
+    public void insertJob51Job(Job51Entity entity) {
+        if (job51Mapper == null || entity == null || entity.getJobId() == null) return;
+        Long originalJobId = entity.getJobId();
+        LocalDateTime now = LocalDateTime.now();
+        String nowIso = now.toString();
+        if (entity.getFirstSeenAt() == null) entity.setFirstSeenAt(now);
+        if (entity.getLastSeenAt() == null) entity.setLastSeenAt(now);
+        if (entity.getSeenCount() == null) entity.setSeenCount(1);
+        if (entity.getUserIgnored() == null) entity.setUserIgnored(0);
+        if (entity.getUserArchived() == null) entity.setUserArchived(0);
+        if (entity.getIsBaseline() == null) entity.setIsBaseline(0);
+        if (entity.getDelivered() == null) entity.setDelivered(0);
+        if (entity.getDeliveredAtUnknown() == null) entity.setDeliveredAtUnknown(0);
+        if (entity.getDeliveryStatus() == null || entity.getDeliveryStatus().isBlank()) {
+            entity.setDeliveryStatus("未投递");
+        }
+        if (entity.getSourceType() == null || entity.getSourceType().isBlank()) {
+            entity.setSourceType(CanonicalJob.SOURCE_KEYWORD_SEARCH);
+        }
+        if (entity.getIsPlatformFavorite() == null) entity.setIsPlatformFavorite(0);
+        if (entity.getCreateTime() == null || entity.getCreateTime().isBlank()) entity.setCreateTime(nowIso);
+        if (entity.getUpdateTime() == null || entity.getUpdateTime().isBlank()) entity.setUpdateTime(nowIso);
+        job51Mapper.insert(entity);
+        entity.setJobId(originalJobId);
+    }
+
+    /** 标记或取消 51job 平台收藏状态（绝不修改 update_time 与投递状态）。 */
+    public void markJob51JobFavorite(Long jobId, boolean favorite) {
+        if (job51Mapper == null || jobId == null) return;
+        job51Mapper.update(null, new UpdateWrapper<Job51Entity>()
+                .eq("job_id", jobId)
+                .set("is_platform_favorite", favorite ? 1 : 0));
+    }
+
+    /** 标记 51job 收藏/同步岗位已在平台关闭停招（绝不修改 update_time 与投递状态）。 */
+    public void markJob51JobClosedWithoutTouchingUpdatedAt(Long jobId) {
+        if (job51Mapper == null || jobId == null) return;
+        job51Mapper.update(null, new UpdateWrapper<Job51Entity>()
+                .eq("job_id", jobId)
+                .set("observation_status", BossService.OBS_CLOSED_CONFIRMED)
+                .set("recruitment_status", "已关闭")
+                .setSql("closed_at = COALESCE(closed_at, {0})", LocalDateTime.now().toString()));
+    }
+
+    public void reopenJob51JobWithoutTouchingUpdatedAt(Long jobId) {
+        if (job51Mapper == null || jobId == null) return;
+        job51Mapper.update(null, new UpdateWrapper<Job51Entity>()
+                .eq("job_id", jobId)
+                .eq("observation_status", BossService.OBS_CLOSED_CONFIRMED)
+                .set("observation_status", BossService.OBS_ACTIVE)
+                .set("recruitment_status", "在招")
+                .set("closed_at", null));
+    }
+
+    public void replaceExpectationSourceId(String derivedId, String platformId) {
+        if (job51Mapper == null) return;
+        job51Mapper.update(null, new UpdateWrapper<Job51Entity>()
+                .eq("source_expect_id", derivedId).set("source_expect_id", platformId));
+    }
+
+    /** 迁移某条 51job 自选期望已采岗位的轨道归属（绝不修改 update_time）。 */
+    public int reassignExpectationJobsTrack(String expectId, Long oldTrackId, Long newTrackId) {
+        if (job51Mapper == null || expectId == null || expectId.isBlank() || newTrackId == null) return 0;
+        String newJson = "[" + newTrackId + "]";
+        UpdateWrapper<Job51Entity> uw = new UpdateWrapper<Job51Entity>()
+                .eq("source_expect_id", expectId.trim())
+                .set("track_ids_json", newJson);
+        if (oldTrackId == null) {
+            uw.and(w -> w.isNull("track_ids_json").or().eq("track_ids_json", "").or().eq("track_ids_json", "[]"));
+        } else {
+            String oldJson = "[" + oldTrackId + "]";
+            uw.and(w -> w.isNull("track_ids_json").or().eq("track_ids_json", "")
+                    .or().eq("track_ids_json", "[]").or().eq("track_ids_json", oldJson));
+        }
+        return job51Mapper.update(null, uw);
+    }
+
+    /** 仅当 51job 老岗缺失来源期望标签时补充记录（绝不覆盖 source_type，绝不修改 update_time）。 */
+    public void backfillJob51JobSourceExpectIfMissing(Long jobId, String expectId, String expectLabel) {
+        if (job51Mapper == null || jobId == null) return;
+        Job51Entity existing = job51Mapper.selectById(jobId);
+        if (existing == null) return;
+        Job51Entity upd = new Job51Entity();
+        upd.setJobId(jobId);
+        boolean changed = false;
+        if (nonBlank(expectId) && !nonBlank(existing.getSourceExpectId())) {
+            upd.setSourceExpectId(expectId.trim());
+            changed = true;
+        }
+        if (nonBlank(expectLabel) && !nonBlank(existing.getSourceExpectLabel())) {
+            upd.setSourceExpectLabel(expectLabel.trim());
+            changed = true;
+        }
+        if (changed) job51Mapper.updateById(upd);
+    }
+
+    /** 51job 收藏补抓缺失详情：只补齐空缺字段，绝不覆盖已有正文、绝不修改 update_time 与投递状态。 */
+    public void fillMissingFavoriteJobDetail(Long jobId, PlatformCommFetcher.FetchedJobDetail detail) {
+        if (job51Mapper == null || jobId == null || detail == null) return;
+        Job51Entity existing = job51Mapper.selectById(jobId);
+        if (existing == null) return;
+        LocalDateTime now = LocalDateTime.now();
+        Job51Entity upd = new Job51Entity();
+        upd.setJobId(jobId);
+        boolean changed = false;
+        if (nonBlank(detail.jobDescription()) && !nonBlank(existing.getJobDescription())) {
+            upd.setJobDescription(detail.jobDescription().trim());
+            upd.setLastDetailFetchedAt(now);
+            changed = true;
+        }
+        if (nonBlank(detail.jobName()) && (!nonBlank(existing.getJobTitle()) || "51job收藏岗位".equals(existing.getJobTitle()))) {
+            upd.setJobTitle(detail.jobName().trim());
+            changed = true;
+        }
+        if (nonBlank(detail.companyName()) && (!nonBlank(existing.getCompName()) || "未知公司".equals(existing.getCompName()))) {
+            upd.setCompName(detail.companyName().trim());
+            changed = true;
+        }
+        if (nonBlank(detail.salary()) && !nonBlank(existing.getJobSalaryText())) { upd.setJobSalaryText(detail.salary().trim()); changed = true; }
+        if (nonBlank(detail.location()) && !nonBlank(existing.getJobArea())) { upd.setJobArea(detail.location().trim()); changed = true; }
+        if (nonBlank(detail.experience()) && !nonBlank(existing.getJobExpReq())) { upd.setJobExpReq(detail.experience().trim()); changed = true; }
+        if (nonBlank(detail.degree()) && !nonBlank(existing.getJobEduReq())) { upd.setJobEduReq(detail.degree().trim()); changed = true; }
+        if (nonBlank(detail.industry()) && !nonBlank(existing.getCompIndustry())) { upd.setCompIndustry(detail.industry().trim()); changed = true; }
+        if (nonBlank(detail.companyScale()) && !nonBlank(existing.getCompScale())) { upd.setCompScale(detail.companyScale().trim()); changed = true; }
+        if (nonBlank(detail.financingStage()) && !nonBlank(existing.getFinancingStage())) { upd.setFinancingStage(detail.financingStage().trim()); changed = true; }
+        if (nonBlank(detail.companyAddress()) && !nonBlank(existing.getCompanyAddress())) { upd.setCompanyAddress(detail.companyAddress().trim()); changed = true; }
+        if (nonBlank(detail.hrName()) && !nonBlank(existing.getHrName())) { upd.setHrName(detail.hrName().trim()); changed = true; }
+        if (nonBlank(detail.hrPosition()) && !nonBlank(existing.getHrTitle())) { upd.setHrTitle(detail.hrPosition().trim()); changed = true; }
+        if (nonBlank(detail.hrActiveStatus()) && !nonBlank(existing.getHrActiveStatus())) {
+            upd.setHrActiveStatus(detail.hrActiveStatus().trim());
+            if (existing.getHrStatusObservedAt() == null) upd.setHrStatusObservedAt(now);
+            changed = true;
+        }
+        if (nonBlank(detail.jobLabels()) && !nonBlank(existing.getJobLabels())) {
+            upd.setJobLabels(JobLabels.mergeJson(existing.getJobLabels(), detail.jobLabels()));
+            changed = true;
+        }
+        if (changed) job51Mapper.updateById(upd);
     }
 
     private static String mergeSearchKeywords(String existing, String keyword) {
