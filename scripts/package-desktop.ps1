@@ -657,6 +657,25 @@ if ($EmitUpdateArtifacts) {
         if ($h -and $h.Trim()) { $HighlightList.Add($h.Trim()) }
     }
     if ($HighlightList.Count -eq 0) {
+        $changelogFile = Join-Path $RepoRoot 'doc\更新日志.md'
+        if (Test-Path -LiteralPath $changelogFile -PathType Leaf) {
+            $inSection = $false
+            $escapedVer = [regex]::Escape($AppVersion)
+            foreach ($line in Get-Content -LiteralPath $changelogFile -Encoding UTF8) {
+                if ($line -match "^##\s+v$escapedVer(?:\s|$|·)") {
+                    $inSection = $true
+                    continue
+                }
+                if ($inSection -and $line -match '^##\s+') { break }
+                if ($inSection -and $line -match '^\s*(?:\d+\.|-|\*)\s+(.+)$') {
+                    $clean = ($Matches[1] -replace '\*\*', '' -replace '`', '').Trim()
+                    if ($clean) { $HighlightList.Add($clean) }
+                    if ($HighlightList.Count -ge 6) { break }
+                }
+            }
+        }
+    }
+    if ($HighlightList.Count -eq 0) {
         $HighlightList.Add("择栖 ZeQi v$AppVersion 常规功能升级与稳定性优化")
     }
 

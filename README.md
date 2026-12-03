@@ -330,7 +330,7 @@ zeqi/
 .\scripts\package-desktop.ps1 -IncludeChrome -ChromeDir '<Chromium 解压目录>'
 ```
 
-构建会基于字典表白名单生成模板库，产物默认位于 `E:\dist\ZeQi`。发布时在干净的候选提交上重新构建前端并执行 `node scripts/copy-dist.mjs`，再在打包命令加 `-SkipFrontend -EmitUpdateArtifacts`，最后运行 `.\scripts\publish-release.ps1 -DryRun` 完成本地预检。
+构建会基于字典表白名单生成模板库，产物输出目录可通过环境变量 `ZEQI_DIST_ROOT` 指定。发布时在干净的候选提交上重新构建前端并执行 `node scripts/copy-dist.mjs`，再在打包命令加 `-SkipFrontend -EmitUpdateArtifacts`，最后运行 `.\scripts\publish-release.ps1 -DryRun` 完成本地预检。
 
 ### 更新日志
 - [doc/更新日志.md](doc/%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97.md)

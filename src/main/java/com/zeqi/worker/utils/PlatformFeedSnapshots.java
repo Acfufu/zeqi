@@ -153,9 +153,16 @@ public final class PlatformFeedSnapshots {
     }
 
     private static String query(String url) {
-        if (url == null) return "";
-        String query = URI.create(url).getQuery();
-        return query == null ? "" : query;
+        if (url == null || url.isBlank()) return "";
+        try {
+            String query = URI.create(url).getQuery();
+            return query == null ? "" : query;
+        } catch (IllegalArgumentException ignored) {
+            int q = url.indexOf('?');
+            if (q < 0 || q + 1 >= url.length()) return "";
+            int hash = url.indexOf('#', q + 1);
+            return hash >= 0 ? url.substring(q + 1, hash) : url.substring(q + 1);
+        }
     }
 
     public record Pagination(Integer total, Integer totalPages, Integer pageNumber, Integer pageSize, boolean offset,

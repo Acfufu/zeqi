@@ -97,6 +97,27 @@ class PlatformSyncSnapshotEvidenceTest {
     }
 
     @Test
+    void malformedUrlWithUnescapedQueryCharactersDoesNotThrowAndStillDetectsPagination() throws Exception {
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var root = mapper.readTree("{\"data\":{\"expectList\":[{\"expectId\":\"exp1\"}],\"totalCount\":1,\"pageSize\":5}}");
+        var data = root.get("data");
+        var arr = data.get("expectList");
+        Function<com.fasterxml.jackson.databind.JsonNode, com.zeqi.application.scoring.dto.PlatformExpectationModels.DetectedExpectation> parseRow =
+                n -> new com.zeqi.application.scoring.dto.PlatformExpectationModels.DetectedExpectation(
+                        n.get("expectId").asText(), "设计师", "设计师", null, "上海", null, null, null, null);
+
+        var laterPage = PlatformFeedSnapshots.parseExpectationLists(root, data,
+                "https://c.liepin.com/api/expect/list?filter=a|b&tag=[1]&page=2#frag", List.of(arr), true, parseRow);
+        assertEquals(1, laterPage.items().size());
+        assertFalse(laterPage.authoritativeComplete());
+
+        var firstPage = PlatformFeedSnapshots.parseExpectationLists(root, data,
+                "https://c.liepin.com/api/expect/list?filter=a|b&page=1", List.of(arr), true, parseRow);
+        assertEquals(1, firstPage.items().size());
+        assertTrue(firstPage.authoritativeComplete());
+    }
+
+    @Test
     void favoriteRemovalRequiresRecognizedApiAndACompleteFirstPage() {
         String body = """
                 {"status":"1","resultbody":{"jobList":[{"jobId":"99887766","jobName":"电商运营主管"}],"totalCount":1}}
