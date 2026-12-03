@@ -44,7 +44,7 @@ export default function JobTrackSwitcherBar({
   onChangeName,
   onChangeColor,
 }: Props) {
-  const selectedTrack = tracks.find((t) => t.id === selectedTrackId) ?? tracks[0] ?? null
+  const selectedTrack = tracks.find((t) => t.id === selectedTrackId)
   const popoverRef = useRef<HTMLDivElement>(null)
   const nameInputRef = useRef<HTMLInputElement>(null)
 

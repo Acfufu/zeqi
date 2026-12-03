@@ -30,6 +30,7 @@ import com.zeqi.worker.comm.PlaywrightPlatformCommFetcher;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 
@@ -98,6 +99,9 @@ public class PlatformExpectationService {
 
     @Autowired(required = false)
     private PlatformTransactionManager transactionManager;
+
+    @Autowired
+    private ApplicationEventPublisher eventPublisher;
 
     private final ConcurrentHashMap<String, AtomicBoolean> detectingByPlatform = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, AtomicBoolean> favSyncingByPlatform = new ConcurrentHashMap<>();
@@ -207,20 +211,32 @@ public class PlatformExpectationService {
         if (!guard.compareAndSet(false, true)) {
             return buildOverview(platform, false, "正在同步该平台自选求职期望，请稍候");
         }
+        ExpectationOverviewResponse overview;
+        String syncStatus = STATUS_ERROR;
+        int detectedCount = 0;
         try {
             ExpectationDetectionResult detected = provider.detectExpectations(platform);
             if (detected == null) {
                 detected = ExpectationDetectionResult.ofError(platform, STATUS_ERROR, "未能读取到平台自选求职期望");
             }
             ReconcileOutcome outcome = reconcileDetectedExpectations(platform, detected);
-            return buildOverview(platform, outcome.autoEnabledNow(), outcome.message());
+            overview = buildOverview(platform, outcome.autoEnabledNow(), outcome.message());
+            ExpectationSyncStateDto state = overview.syncState();
+            if (state != null && state.lastStatus() != null) {
+                syncStatus = state.lastStatus();
+            }
+            detectedCount = outcome.detectedCount();
         } catch (Exception e) {
             log.warn("探测平台 {} 自选求职期望异常: {}", platform, e.getMessage());
             recordSyncFailure(platform, STATUS_ERROR, "同步失败：" + (e.getMessage() != null ? e.getMessage() : "网络或页面异常"));
-            return buildOverview(platform, false, "同步平台自选期望失败，请确认登录状态后重试");
+            overview = buildOverview(platform, false, "同步平台自选期望失败，请确认登录状态后重试");
         } finally {
             guard.set(false);
         }
+        if (eventPublisher != null) {
+            eventPublisher.publishEvent(new ExpectationSyncCompleted(platform, syncStatus, detectedCount));
+        }
+        return overview;
     }
 
     public record ReconcileOutcome(boolean autoEnabledNow, int detectedCount, String message) {}
@@ -586,11 +602,12 @@ public class PlatformExpectationService {
             ScoringModels.PreferenceProfileDto profile = preferenceProfileService.getProfileById(createdTrack.getProfileId());
             if (profile != null) {
                 boolean changed = false;
-                String effectiveCity = cityName != null && !cityName.isBlank()
-                        ? cityName.trim()
-                        : inferConsensusCityFromExistingTracks(existingTracks);
-                if (effectiveCity != null && !effectiveCity.isBlank()
-                        && !effectiveCity.equals(trimNullable(profile.getHomeCity()))) {
+                String inheritedCity = trimNullable(profile.getHomeCity());
+                String effectiveCity = trimNullable(cityName);
+                if (effectiveCity == null && inheritedCity == null) {
+                    effectiveCity = inferConsensusCityFromExistingTracks(existingTracks);
+                }
+                if (effectiveCity != null && !effectiveCity.equals(inheritedCity)) {
                     profile.setHomeCity(effectiveCity);
                     profile.setPreferredDistricts(new ArrayList<>());
                     changed = true;
@@ -617,8 +634,7 @@ public class PlatformExpectationService {
     }
 
     /**
-     * 当某平台自选意向未带城市（如猎聘搜索页意向标签）时，若已有非默认求职轨道一致指向同一城市，
-     * 优先继承该共识城市，避免盲目沿用出厂默认占位城市。
+     * 平台意向和默认档案均未提供城市时，可从已启用的非默认方向补齐一致的城市。
      */
     private String inferConsensusCityFromExistingTracks(List<JobTrackEntity> existingTracks) {
         if (preferenceProfileService == null || existingTracks == null || existingTracks.isEmpty()) {
@@ -626,7 +642,8 @@ public class PlatformExpectationService {
         }
         Set<String> cities = new LinkedHashSet<>();
         for (JobTrackEntity track : existingTracks) {
-            if (track == null || Integer.valueOf(1).equals(track.getIsDefault()) || track.getProfileId() == null) {
+            if (track == null || Integer.valueOf(1).equals(track.getIsDefault())
+                    || Integer.valueOf(0).equals(track.getEnabled()) || track.getProfileId() == null) {
                 continue;
             }
             ScoringModels.PreferenceProfileDto prof = preferenceProfileService.getProfileById(track.getProfileId());
@@ -1768,20 +1785,24 @@ public class PlatformExpectationService {
 
     private Map<String, String> loadExpectationCities(String platform, List<PlatformExpectationBindingEntity> rows,
                                                      List<DetectedExpectation> detected) {
-        if (!ScoringModels.PLATFORM_JOB51.equals(platform) || job51Service == null) return Map.of();
         boolean needsLookup = detected.stream().anyMatch(item -> hasCityCodeInsteadOfName(item.cityName(), item.cityCode()))
                 || (rows != null && rows.stream().anyMatch(row -> hasCityCodeInsteadOfName(row.getCityName(), row.getCityCode())));
         if (!needsLookup) return Map.of();
         Map<String, String> cities = new HashMap<>();
-        var options = job51Service.getOptionsByType("jobArea");
-        if (options != null) {
-            for (var option : options) {
-                String code = trimNullable(option.getCode());
-                String name = trimNullable(option.getName());
-                if (code != null && name != null) cities.putIfAbsent(code, name);
-            }
+        if (ScoringModels.PLATFORM_JOB51.equals(platform) && job51Service != null) {
+            var options = job51Service.getOptionsByType("jobArea");
+            if (options != null) options.forEach(option -> putExpectationCity(cities, option.getCode(), option.getName()));
+        } else if (ScoringModels.PLATFORM_LIEPIN.equals(platform) && liepinService != null) {
+            var options = liepinService.getOptionsByType("city");
+            if (options != null) options.forEach(option -> putExpectationCity(cities, option.getCode(), option.getName()));
         }
         return cities;
+    }
+
+    private static void putExpectationCity(Map<String, String> cities, String rawCode, String rawName) {
+        String code = trimNullable(rawCode);
+        String name = trimNullable(rawName);
+        if (code != null && name != null) cities.putIfAbsent(code, name);
     }
 
     private static boolean hasCityCodeInsteadOfName(String cityName, String cityCode) {

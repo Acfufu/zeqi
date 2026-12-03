@@ -1544,7 +1544,7 @@ export default function PreferencesPage() {
   const objectiveDims = dimensions.filter((d) => d.axis === 'OBJECTIVE')
 
   const activeDraft = selectedTrack ? (trackDraft ?? buildTrackDraft(selectedTrack)) : null
-  const displayTrackName = activeDraft?.name.trim() || selectedTrack?.name || ''
+  const displayTrackName = selectedTrack?.baselineOnly ? '' : activeDraft?.name.trim() || selectedTrack?.name || ''
   const currentSayHi = activeDraft?.sayHiOverride ?? ''
   const hasSayHi = Boolean(selectedTrack && currentSayHi.trim())
   const hasGreetingIntro = Boolean((profile.greetingIntroduce || '').trim())
@@ -1689,7 +1689,7 @@ export default function PreferencesPage() {
         <div className="relative rounded-2xl bg-white dark:bg-[#171d29] border border-[#d7e0ec] dark:border-white/[0.11] shadow-[0_1px_2px_rgba(15,23,42,0.06),0_4px_12px_rgba(15,23,42,0.03)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)]">
           <div className="px-3.5 py-2 bg-slate-50/45 dark:bg-white/[0.015] rounded-t-2xl">
             <JobTrackSwitcherBar
-              tracks={tracks}
+              tracks={tracks.filter((track) => !track.baselineOnly)}
               selectedTrackId={selectedTrack?.id ?? null}
               activeNameDraft={activeDraft?.name}
               activeColorDraft={activeDraft?.colorTag}
@@ -1707,7 +1707,7 @@ export default function PreferencesPage() {
             />
           </div>
 
-          {selectedTrack && activeDraft && (
+          {selectedTrack && !selectedTrack.baselineOnly && activeDraft && (
             <TrackBindingBar
               track={selectedTrack}
               trackCount={tracks.length}

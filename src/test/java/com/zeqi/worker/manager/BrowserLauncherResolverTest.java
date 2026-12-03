@@ -1,6 +1,8 @@
 package com.zeqi.worker.manager;
 
 import com.zeqi.application.config.ZeQiRuntimeProperties;
+import com.zeqi.application.entity.CookieEntity;
+import com.zeqi.application.service.CookieService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -10,6 +12,8 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class BrowserLauncherResolverTest {
 
@@ -134,6 +138,10 @@ class BrowserLauncherResolverTest {
         var runtimeField = PlaywrightManager.class.getDeclaredField("runtimeProperties");
         runtimeField.setAccessible(true);
         runtimeField.set(pm, isolated);
+        var cookies = mock(CookieService.class);
+        var cookieField = PlaywrightManager.class.getDeclaredField("cookieService");
+        cookieField.setAccessible(true);
+        cookieField.set(pm, cookies);
 
         try {
             assertFalse(pm.isInitialized());
@@ -143,8 +151,14 @@ class BrowserLauncherResolverTest {
             assertTrue(pm.isLoginChecked("boss"), "懒启动待命状态下不应让前端永久卡在“检测中”转圈");
             assertTrue(pm.getActivePlatforms().isEmpty());
 
-            // 模拟持久化 profile 已有 Cookies 文件时识别为待唤醒状态，主动 clearBossCookies 后立即失效
+            // 其他平台打开后也会创建共享的 Cookies 文件，只有 BOSS 自己的有效凭证才可唤醒。
             createFakeFile(isolated.resolveBrowserDataDir().resolve("Default/Network/Cookies"));
+            assertFalse(pm.hasSavedSession("boss"));
+            CookieEntity bossSession = new CookieEntity();
+            bossSession.setCookieValue("""
+                    [{"name":"bst","value":"test-session","domain":".zhipin.com","path":"/"}]
+                    """);
+            when(cookies.getCookieByPlatform("boss")).thenReturn(bossSession);
             assertTrue(pm.hasSavedSession("boss"));
 
             assertDoesNotThrow(pm::clearBossCookies);

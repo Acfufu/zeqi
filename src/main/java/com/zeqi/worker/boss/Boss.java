@@ -100,6 +100,27 @@ public class Boss {
             String note
     ) {}
 
+    public enum DetailBudgetCap {
+        NONE, RUN, DAILY;
+
+        public DetailBudgetCap merge(DetailBudgetCap other) {
+            return this == NONE || other == DAILY ? other : this;
+        }
+
+        static DetailBudgetCap forDeferredAttempt(int clicksNeeded, int todayUsed, int dailyLimit) {
+            return todayUsed + clicksNeeded > dailyLimit ? DAILY : RUN;
+        }
+
+        public String label() {
+            return this == DAILY ? "今日详情保护上限" : "本轮详情保护上限";
+        }
+
+        public String resumeHint(ExecutionMode mode) {
+            String action = mode == ExecutionMode.MONITOR_SCAN ? "用「增量快扫」续采" : "按原深度采集方式续采";
+            return (this == DAILY ? "明日可" : "可再次") + action;
+        }
+    }
+
     public record RunSummary(
             ExecutionMode mode,
             int scannedCount,
@@ -115,7 +136,7 @@ public class Boss {
             List<Long> newJobIds,
             Map<Long, List<Long>> newJobIdsByTrack,
             boolean stoppedByUser,
-            boolean hitDetailBudgetCap
+            DetailBudgetCap detailBudgetCap
     ) {
         public RunSummary(ExecutionMode mode, int scannedCount, int newJobCount, int qualifiedNewJobCount,
                           int deliveredCount, boolean hitSecurityVerify, boolean hitDailyLimit,
@@ -124,7 +145,7 @@ public class Boss {
                           boolean stoppedByUser) {
             this(mode, scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount, hitSecurityVerify,
                     hitDailyLimit, qualifiedNewJobs, listRefreshedCount, detailClickedCount, changeDetectedCount,
-                    newJobIds, newJobIdsByTrack, stoppedByUser, false);
+                    newJobIds, newJobIdsByTrack, stoppedByUser, DetailBudgetCap.NONE);
         }
 
         public RunSummary(ExecutionMode mode, int scannedCount, int newJobCount, int qualifiedNewJobCount,
@@ -133,16 +154,16 @@ public class Boss {
                           int changeDetectedCount, List<Long> newJobIds, Map<Long, List<Long>> newJobIdsByTrack) {
             this(mode, scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount, hitSecurityVerify,
                     hitDailyLimit, qualifiedNewJobs, listRefreshedCount, detailClickedCount, changeDetectedCount,
-                    newJobIds, newJobIdsByTrack, false, false);
+                    newJobIds, newJobIdsByTrack, false, DetailBudgetCap.NONE);
         }
 
         public RunSummary asStoppedByUser() {
             return new RunSummary(mode, scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount,
                     hitSecurityVerify, hitDailyLimit, qualifiedNewJobs, listRefreshedCount, detailClickedCount,
-                    changeDetectedCount, newJobIds, newJobIdsByTrack, true, hitDetailBudgetCap);
+                    changeDetectedCount, newJobIds, newJobIdsByTrack, true, detailBudgetCap);
         }
 
-        public RunSummary withHitDetailBudgetCap(boolean cap) {
+        public RunSummary withDetailBudgetCap(DetailBudgetCap cap) {
             return new RunSummary(mode, scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount,
                     hitSecurityVerify, hitDailyLimit, qualifiedNewJobs, listRefreshedCount, detailClickedCount,
                     changeDetectedCount, newJobIds, newJobIdsByTrack, stoppedByUser, cap);
@@ -257,7 +278,7 @@ public class Boss {
     private int activeCardCursorIndex = 0;
     private boolean hitSecurityVerify = false;
     private boolean hitDailyLimit = false;
-    private boolean hitDetailBudgetCap = false;
+    private DetailBudgetCap detailBudgetCap = DetailBudgetCap.NONE;
     private final List<NewJobDigest> qualifiedNewJobs = new ArrayList<>();
     private final Set<Long> newJobIds = new LinkedHashSet<>();
 
@@ -327,7 +348,7 @@ public class Boss {
         activeCardCursorIndex = 0;
         hitSecurityVerify = false;
         hitDailyLimit = false;
-        hitDetailBudgetCap = false;
+        detailBudgetCap = DetailBudgetCap.NONE;
         qualifiedNewJobs.clear();
         newJobIds.clear();
         resultList.clear();
@@ -408,7 +429,7 @@ public class Boss {
                 detailClickedCount,
                 changeDetectedCount,
                 List.copyOf(newJobIds)
-        ).withHitDetailBudgetCap(hitDetailBudgetCap);
+        ).withDetailBudgetCap(detailBudgetCap);
     }
 
     /**
@@ -1056,6 +1077,7 @@ public class Boss {
                 boolean alreadyDelivered = isDelivered(existingJob) || isDelivered(legacyJob);
                 boolean effectiveFullRefresh = isFullRefreshExistingEnabled()
                         || (!monitor && isAutoGreetEnabled() && !alreadyDelivered);
+                int todayUsed = bossService.countTodayDetailFetches();
                 CardScanAction cardAction = decideCardScanAction(
                         executionMode,
                         existingJob,
@@ -1063,7 +1085,7 @@ public class Boss {
                         highGradeJobKeys,
                         detailClickedCount,
                         perRunDetailClickLimit,
-                        bossService.countTodayDetailFetches(),
+                        todayUsed,
                         dailyDetailClickLimit,
                         detailCooldownHours,
                         scanNow,
@@ -1100,17 +1122,14 @@ public class Boss {
                 }
 
                 if (cardAction == CardScanAction.DEFER_DETAIL) {
-                    hitDetailBudgetCap = true;
+                    DetailBudgetCap cap = DetailBudgetCap.forDeferredAttempt(clicksNeeded, todayUsed, dailyDetailClickLimit);
+                    detailBudgetCap = detailBudgetCap.merge(cap);
                     if (!deferred) {
                         bossService.setDetailCursor(cursorScope, i);
                         deferred = true;
-                        int todayUsed = bossService.countTodayDetailFetches();
-                        boolean reachedDaily = todayUsed >= dailyDetailClickLimit;
-                        String capNotice = reachedDaily
-                                ? String.format("已达今日详情抓取保护上限（%d/%d），已记录断点 #%d，明日可续采（可在「平台配置」调高）",
-                                        todayUsed, dailyDetailClickLimit, i + 1)
-                                : String.format("已达本轮详情保护上限（本轮 %d/%d · 今日 %d/%d），已记录断点 #%d，再次点快扫自动续采（可在「平台配置」调高）",
-                                        detailClickedCount, perRunDetailClickLimit, todayUsed, dailyDetailClickLimit, i + 1);
+                        String capNotice = String.format("已达%s（本轮 %d/%d · 今日 %d/%d），已记录断点 #%d，%s",
+                                cap.label(), detailClickedCount, perRunDetailClickLimit, todayUsed, dailyDetailClickLimit,
+                                i + 1, cap.resumeHint(executionMode));
                         log.info("【{}】{}", keyword, capNotice);
                         if (progressCallback != null) {
                             progressCallback.accept(capNotice, i + 1, scanLimit);

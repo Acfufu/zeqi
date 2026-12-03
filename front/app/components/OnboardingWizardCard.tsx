@@ -176,7 +176,7 @@ export default function OnboardingWizardCard({
   const [step2Notice, setStep2Notice] = useState<{ ok: boolean; text: string } | null>(null)
 
   // Step 3: 选方向 + 简历分析智能填充
-  const [localTracks, setLocalTracks] = useState<JobTrack[]>(tracks)
+  const [localTracks, setLocalTracks] = useState<JobTrack[]>(() => tracks.filter((track) => !track.baselineOnly))
   const [selectedTrackIds, setSelectedTrackIds] = useState<number[]>([])
   const [targetPlatformForBinding, setTargetPlatformForBinding] = useState('')
   const trackSelectionEdited = useRef(false)
@@ -231,7 +231,7 @@ export default function OnboardingWizardCard({
   }, [mode, onClose])
 
   useEffect(() => {
-    if (tracks.length > 0) setLocalTracks(tracks)
+    if (tracks.length > 0) setLocalTracks(tracks.filter((track) => !track.baselineOnly))
   }, [tracks])
 
   // 实时在线 OR 本地已存凭证（按需唤醒）均视为可同步/可开扫态
@@ -291,17 +291,16 @@ export default function OnboardingWizardCard({
       }
 
       if (trackRes.status === 'fulfilled' && trackRes.value?.success) {
-        const list: JobTrack[] = Array.isArray(trackRes.value.tracks) ? trackRes.value.tracks : []
-        if (list.length > 0) {
-          setLocalTracks(list)
-          setSelectedTrackIds((prev) => {
-            if (trackSelectionEdited.current || prev.length > 0) {
-              return prev.filter((id) => list.some((t) => t.id === id))
-            }
-            const enabledBound = list.filter((t) => t.enabled && (t.platforms?.length ?? 0) > 0).map((t) => t.id)
-            return enabledBound.length > 0 ? enabledBound : list.filter((t) => t.enabled).map((t) => t.id)
-          })
-        }
+        const list = (Array.isArray(trackRes.value.tracks) ? trackRes.value.tracks as JobTrack[] : [])
+          .filter((track) => !track.baselineOnly)
+        setLocalTracks(list)
+        setSelectedTrackIds((prev) => {
+          if (trackSelectionEdited.current || prev.length > 0) {
+            return prev.filter((id) => list.some((t) => t.id === id))
+          }
+          const enabledBound = list.filter((t) => t.enabled && (t.platforms?.length ?? 0) > 0).map((t) => t.id)
+          return enabledBound.length > 0 ? enabledBound : list.filter((t) => t.enabled).map((t) => t.id)
+        })
         if (Array.isArray(trackRes.value.scoringPresets) && trackRes.value.scoringPresets.length > 0) {
           setPresets(trackRes.value.scoringPresets)
         }
@@ -526,7 +525,7 @@ export default function OnboardingWizardCard({
       const data = await res.json().catch(() => ({}))
       if (res.ok && data.success && data.track) {
         setQuickTrackName('')
-        if (Array.isArray(data.tracks)) setLocalTracks(data.tracks)
+        if (Array.isArray(data.tracks)) setLocalTracks(data.tracks.filter((track: JobTrack) => !track.baselineOnly))
         setSelectedTrackIds((prev) => (prev.includes(data.track.id) ? prev : [...prev, data.track.id]))
         setStep3Notice({ ok: true, text: `已新建自定义关键词方向「${data.track.name}」并勾选` })
         await onRefreshOverview()
@@ -605,7 +604,7 @@ export default function OnboardingWizardCard({
           }
         })
         setConfirmedWeakTrackIds([])
-        if (Array.isArray(data.tracks)) setLocalTracks(data.tracks)
+        if (Array.isArray(data.tracks)) setLocalTracks(data.tracks.filter((track: JobTrack) => !track.baselineOnly))
         setStep3Notice({ ok: true, text: data.message || '已完成简历智能分析与填充' })
         await refreshWizardData()
         await onRefreshOverview()
@@ -653,7 +652,7 @@ export default function OnboardingWizardCard({
       const data = await res.json().catch(() => ({}))
       if (res.ok && data.success) {
         setPrefsApplied(true)
-        if (Array.isArray(data.tracks)) setLocalTracks(data.tracks)
+        if (Array.isArray(data.tracks)) setLocalTracks(data.tracks.filter((track: JobTrack) => !track.baselineOnly))
         setStep4Notice({ ok: true, text: data.message || '已应用你的求职偏好与评分策略' })
         await onRefreshOverview()
         setStep(5)

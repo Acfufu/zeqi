@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zeqi.application.entity.CookieEntity;
 import com.zeqi.application.entity.Job51ConfigEntity;
 import com.zeqi.application.entity.Job51OptionEntity;
+import com.zeqi.application.scoring.dto.PlatformExpectationModels.ExpectationSyncCompleted;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.service.PreferenceProfileService;
 import com.zeqi.application.service.BossService;
@@ -25,6 +26,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.transaction.event.TransactionalEventListener;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.context.request.async.AsyncRequestNotUsableException;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
@@ -193,51 +195,40 @@ public class JobController {
     }
 
     private void sendLoginStatusChange(PlaywrightManager.LoginStatusChange change) {
-        List<SseEmitter> deadEmitters = new CopyOnWriteArrayList<>();
-        for (SseEmitter emitter : loginStatusEmitters) {
-            try {
-                boolean savedSession = !change.isLoggedIn() && playwrightManager.hasSavedSession(change.platform());
-                emitter.send(SseEmitter.event()
-                        .name("login-status")
-                        .data(objectMapper.writeValueAsString(Map.of(
-                                "platform", change.platform(),
-                                "isLoggedIn", change.isLoggedIn(),
-                                "savedSession", savedSession,
-                                "timestamp", change.timestamp()
-                        ))));
-            } catch (Exception e) {
-                if (e instanceof AsyncRequestNotUsableException ||
-                        e instanceof ClientAbortException ||
-                        (e.getCause() instanceof ClientAbortException) ||
-                        (e instanceof IOException && String.valueOf(e.getMessage()).contains("中止了一个已建立的连接"))) {
-                    log.debug("登录状态 SSE 客户端已断开，移除连接: {}", e.getMessage());
-                    try { emitter.complete(); } catch (Exception ignored) {}
-                } else {
-                    log.error("发送登录状态消息失败", e);
-                }
-                deadEmitters.add(emitter);
-            }
-        }
-        loginStatusEmitters.removeAll(deadEmitters);
+        if (loginStatusEmitters.isEmpty()) return;
+        boolean savedSession = !change.isLoggedIn() && playwrightManager.hasSavedSession(change.platform());
+        sendWorkbenchEvent("login-status", Map.of(
+                "platform", change.platform(),
+                "isLoggedIn", change.isLoggedIn(),
+                "savedSession", savedSession,
+                "timestamp", change.timestamp()));
+    }
+
+    @TransactionalEventListener(fallbackExecution = true)
+    public void onExpectationSyncCompleted(ExpectationSyncCompleted event) {
+        sendWorkbenchEvent("expectations-synced", event);
     }
 
     /** 心跳 - 登录状态 SSE */
     @Scheduled(fixedRate = 30000)
     public void heartbeatLoginStatus() {
-        if (loginStatusEmitters.isEmpty()) return;
-        List<SseEmitter> deadEmitters = new CopyOnWriteArrayList<>();
+        sendWorkbenchEvent("ping", "keep-alive");
+    }
+
+    private void sendWorkbenchEvent(String name, Object data) {
+        List<SseEmitter> deadEmitters = new ArrayList<>();
         for (SseEmitter emitter : loginStatusEmitters) {
             try {
-                emitter.send(SseEmitter.event().name("ping").data("keep-alive"));
+                emitter.send(SseEmitter.event().name(name).data(data));
             } catch (Exception e) {
                 if (e instanceof AsyncRequestNotUsableException ||
                         e instanceof ClientAbortException ||
                         (e.getCause() instanceof ClientAbortException) ||
                         (e instanceof IOException && String.valueOf(e.getMessage()).contains("中止了一个已建立的连接"))) {
-                    log.debug("登录状态 SSE 客户端已断开（心跳），移除连接: {}", e.getMessage());
+                    log.debug("工作台 SSE 客户端已断开，移除连接: {}", e.getMessage());
                     try { emitter.complete(); } catch (Exception ignored) {}
                 } else {
-                    log.error("发送登录状态心跳失败", e);
+                    log.error("发送工作台 SSE 消息失败: {}", name, e);
                 }
                 deadEmitters.add(emitter);
             }

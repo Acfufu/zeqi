@@ -2,6 +2,7 @@ package com.zeqi.application.init;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.zeqi.application.scoring.service.JobTrackService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -14,11 +15,13 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
 class DefaultPageConfigInitializerTest {
     @TempDir Path directory;
     private JdbcTemplate jdbc;
     private DefaultPageConfigInitializer initializer;
+    private JobTrackService tracks;
 
     @BeforeEach
     void setup() throws Exception {
@@ -32,18 +35,24 @@ class DefaultPageConfigInitializerTest {
         }
         for (var table : defaults.entrySet()) {
             String columns = String.join(",", table.getValue().getFirst().keySet());
-            jdbc.execute("CREATE TABLE " + table.getKey() + " (id INTEGER PRIMARY KEY," + columns + ")");
+            jdbc.execute("CREATE TABLE " + table.getKey()
+                    + " (id INTEGER PRIMARY KEY, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,"
+                    + columns + ")");
         }
         jdbc.execute("CREATE TABLE cookie (value TEXT)");
         jdbc.update("INSERT INTO cookie VALUES ('existing-session')");
-        initializer = new DefaultPageConfigInitializer(jdbc, mapper);
+        tracks = mock(JobTrackService.class);
+        initializer = new DefaultPageConfigInitializer(jdbc, mapper, tracks);
     }
 
     @Test
     void seedsFreshDatabaseWithoutSessionsAndDoesNotRepeatOnRestart() throws Exception {
         initializer.run();
-        assertEquals("上海", jdbc.queryForObject("SELECT city_code FROM boss_config", String.class));
-        assertTrue(jdbc.queryForObject("SELECT keywords FROM boss_config", String.class).contains("大模型"));
+        assertEquals("", jdbc.queryForObject("SELECT city_code FROM boss_config", String.class));
+        assertEquals("", jdbc.queryForObject("SELECT city FROM liepin_config", String.class));
+        for (String table : List.of("boss_config", "liepin_config", "job51_config", "zhilian_config")) {
+            assertEquals("[]", jdbc.queryForObject("SELECT keywords FROM " + table, String.class));
+        }
         assertEquals(7, jdbc.queryForObject("SELECT COUNT(*) FROM boss_blacklist", Integer.class));
         assertEquals(5, jdbc.queryForObject("SELECT prompt FROM ai", String.class).split("%s", -1).length - 1);
         assertEquals("existing-session", jdbc.queryForObject("SELECT value FROM cookie", String.class));
@@ -61,5 +70,21 @@ class DefaultPageConfigInitializerTest {
         assertEquals("自己的提示词", jdbc.queryForObject("SELECT prompt FROM ai", String.class));
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM boss_config", Integer.class));
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM boss_blacklist", Integer.class));
+    }
+
+    @Test
+    void retiresPreviousDemoOnceAndPreservesEditedPlatformConfig() throws Exception {
+        String demo = "[\"大模型\",\"Python\",\"Golang\",\"Java\"]";
+        jdbc.execute("CREATE TABLE default_page_config_seed (id INTEGER PRIMARY KEY)");
+        jdbc.update("INSERT INTO default_page_config_seed VALUES (1)");
+        jdbc.update("INSERT INTO boss_config (keywords) VALUES (?)", demo);
+        jdbc.update("INSERT INTO liepin_config (keywords, updated_at) VALUES (?, 'later edit')", demo);
+        when(tracks.retireUnusedDefaultDemo(List.of("大模型", "Python", "Golang", "Java"))).thenReturn(true);
+
+        initializer.run();
+        initializer.run();
+        assertEquals("[]", jdbc.queryForObject("SELECT keywords FROM boss_config", String.class));
+        assertEquals(demo, jdbc.queryForObject("SELECT keywords FROM liepin_config", String.class));
+        verify(tracks, times(1)).retireUnusedDefaultDemo(anyList());
     }
 }

@@ -777,7 +777,9 @@ const BossMissionControlBar = memo(function BossMissionControlBar({
                                 title={run.summaryMessage}
                                 className="rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30 px-2 py-0.5 text-[10px] font-medium"
                               >
-                                已达详情保护上限 · 断点待续采
+                                {run.summaryMessage.includes("今日详情保护上限")
+                                  ? "今日详情额度不足 · 明日可续采"
+                                  : "已达详情保护上限 · 断点待续采"}
                               </span>
                             )}
                           </div>

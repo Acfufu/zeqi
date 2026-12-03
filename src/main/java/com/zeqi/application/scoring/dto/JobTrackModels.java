@@ -40,6 +40,7 @@ public final class JobTrackModels {
         @Getter(onMethod_ = @JsonProperty("isDefault"))
         @Setter(onMethod_ = @JsonProperty("isDefault"))
         private boolean isDefault;
+        private boolean baselineOnly;
         private int priority;
         private int quotaWeight;
         private Long resumeId;

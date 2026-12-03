@@ -312,19 +312,7 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
         if (positionName == null || positionName.isBlank()) return null;
 
         String expectId = PlatformWebReadUtils.firstText(node, "expectId", "id");
-        String cityName = PlatformWebReadUtils.firstText(node,
-                "dqName", "expectDqName", "cityName", "expectCityName", "expectCity", "dq", "workCity", "city");
-        if (cityName == null || cityName.isBlank()) {
-            JsonNode dqArr = PlatformWebReadUtils.firstArray(node, "dqNames", "expectDqNames", "expectDqList", "dqList", "cityList", "cities");
-            List<String> cityNames = PlatformWebReadUtils.extractStringList(dqArr, "name", "dqName", "cityName", "label");
-            if (!cityNames.isEmpty()) cityName = cityNames.getFirst();
-        }
-        String cityCode = PlatformWebReadUtils.firstText(node, "dqCode", "expectDqCode", "cityCode", "expectCityCode", "dqId");
-        if (cityCode == null || cityCode.isBlank()) {
-            JsonNode codeArr = PlatformWebReadUtils.firstArray(node, "dqCodes", "expectDqCodes", "expectDqList", "dqList", "cityList");
-            List<String> codes = PlatformWebReadUtils.extractStringList(codeArr, "code", "dqCode", "cityCode", "value");
-            if (!codes.isEmpty()) cityCode = codes.getFirst();
-        }
+        ExpectationCity city = parseExpectationCity(node);
         String salaryDesc = PlatformWebReadUtils.firstText(node, "salaryDesc", "expectSalary", "salaryShow", "salary");
         Integer minK = PlatformWebReadUtils.parseOptionalPositiveInt(node, "expectSalaryLower", "minSalary", "lowSalary", "salaryLower");
         Integer maxK = PlatformWebReadUtils.parseOptionalPositiveInt(node, "expectSalaryUpper", "maxSalary", "highSalary", "salaryUpper");
@@ -341,20 +329,84 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
             salaryDesc = minK + "-" + maxK + "K";
         }
         if (expectId == null || expectId.isBlank()) {
-            expectId = "liepin:" + positionName.trim() + "@" + (cityName != null ? cityName.trim() : "all");
+            String cityKey = city.name() != null ? city.name() : Objects.requireNonNullElse(city.code(), "all");
+            expectId = "liepin:" + positionName.trim() + "@" + cityKey;
         }
-        String label = PlatformWebReadUtils.buildExpectLabel(positionName, cityName, salaryDesc);
+        String label = PlatformWebReadUtils.buildExpectLabel(positionName, city.name(), salaryDesc);
         return new DetectedExpectation(
                 expectId.trim(),
                 label,
                 positionName.trim(),
                 PlatformWebReadUtils.firstText(node, "jobTitleCode", "positionCode"),
-                cityName != null && !cityName.matches("\\d+") ? cityName.trim() : null,
-                cityCode != null && cityCode.matches("\\d+") ? cityCode : null,
+                city.name(),
+                city.code(),
                 salaryDesc,
                 minK,
                 maxK
         );
+    }
+
+    private record ExpectationCity(String name, String code) {
+        private static final ExpectationCity EMPTY = new ExpectationCity(null, null);
+
+        private ExpectationCity {
+            if (code != null && !code.matches("\\d+")) code = null;
+            if (name != null && name.matches("\\d+")) {
+                if (code == null) code = name;
+                name = null;
+            }
+        }
+
+        private boolean hasValue() {
+            return name != null || code != null;
+        }
+    }
+
+    private static ExpectationCity parseExpectationCity(JsonNode node) {
+        ExpectationCity direct = new ExpectationCity(
+                PlatformWebReadUtils.firstText(node, "dqName", "expectDqName", "cityName", "expectCityName",
+                        "expectCity", "dq", "workCity", "city"),
+                PlatformWebReadUtils.firstText(node, "dqCode", "expectDqCode", "cityCode", "expectCityCode", "dqId"));
+        if (direct.hasValue()) return direct;
+
+        for (String key : List.of("expectDqList", "dqList", "cityList", "cities")) {
+            JsonNode entries = PlatformWebReadUtils.firstArray(node, key);
+            if (entries == null) continue;
+            for (JsonNode entry : entries) {
+                ExpectationCity city = parseCityEntry(entry);
+                if (city.hasValue()) return city;
+            }
+        }
+
+        // 并行数组按同一索引取值，避免独立跳过空字段后拼接到不同城市。
+        for (String prefix : List.of("dq", "expectDq")) {
+            JsonNode names = PlatformWebReadUtils.firstArray(node, prefix + "Names");
+            JsonNode codes = PlatformWebReadUtils.firstArray(node, prefix + "Codes");
+            int count = Math.max(names != null ? names.size() : 0, codes != null ? codes.size() : 0);
+            for (int i = 0; i < count; i++) {
+                ExpectationCity fromNames = parseCityEntry(names != null ? names.get(i) : null);
+                ExpectationCity fromCodes = parseCityEntry(codes != null ? codes.get(i) : null);
+                String name = fromNames.name() != null ? fromNames.name() : fromCodes.name();
+                String code = fromNames.code() != null ? fromNames.code() : fromCodes.code();
+                ExpectationCity city = new ExpectationCity(name, code);
+                if (city.hasValue()) return city;
+            }
+        }
+        return ExpectationCity.EMPTY;
+    }
+
+    private static ExpectationCity parseCityEntry(JsonNode entry) {
+        if (entry == null) return ExpectationCity.EMPTY;
+        if (entry.isObject()) {
+            return new ExpectationCity(
+                    PlatformWebReadUtils.firstText(entry, "name", "dqName", "cityName", "label"),
+                    PlatformWebReadUtils.firstText(entry, "code", "dqCode", "cityCode", "value"));
+        }
+        if (entry.isTextual() || entry.isIntegralNumber()) {
+            String text = entry.asText().trim();
+            if (!text.isEmpty()) return new ExpectationCity(text, null);
+        }
+        return ExpectationCity.EMPTY;
     }
 
     public static FavoriteApiPage parseFavoriteResponse(CapturedJson payload) {

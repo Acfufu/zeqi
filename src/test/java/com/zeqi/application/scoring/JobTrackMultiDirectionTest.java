@@ -885,6 +885,12 @@ class JobTrackMultiDirectionTest {
         TestEnv env = createTestEnv("track_platform_bindings.db");
 
         JobTrackEntity t1 = env.trackService.ensureDefaultTrackExists();
+        assertTrue(env.trackService.getTrackDto(t1.getId()).isBaselineOnly());
+        assertTrue(env.trackService.resolveExecutionTracks("boss", null).isEmpty());
+        env.trackService.updatePlatformBindings("boss", List.of(t1.getId()));
+        assertTrue(env.trackService.getTrackDto(t1.getId()).getPlatforms().isEmpty());
+        env.trackService.updateTrack(t1.getId(), UpdateJobTrackRequest.builder()
+                .name("自定义方向").searchKeywords(List.of("美术")).platforms(JobTrackModels.ALL_PLATFORMS).build());
         JobTrackDto t2 = env.trackService.createTrack(CreateJobTrackRequest.builder()
                 .name("AI产品")
                 .searchKeywords(List.of("AI产品经理"))
@@ -907,12 +913,15 @@ class JobTrackMultiDirectionTest {
         env.trackService.updatePlatformBindings("boss", List.of());
         assertTrue(env.trackService.resolveExecutionTracks("boss", null).isEmpty(), "全取消后自动扫描列表必须为空");
         assertFalse(env.trackService.hasExecutableTrack("boss", null));
-        // 但显式指定单岗试扫仍允许执行
-        assertTrue(env.trackService.hasExecutableTrack("boss", t1.getId()));
+        assertFalse(env.trackService.hasExecutableTrack("boss", t1.getId()), "手动定向也须绑定当前平台");
+        assertTrue(env.trackService.hasExecutableTrack("liepin", t1.getId()));
 
         // 4. 一键全选恢复全部岗位
         env.trackService.updatePlatformBindings("boss", List.of(t1.getId(), t2.getId()));
         assertEquals(2, env.trackService.resolveExecutionTracks("boss", null).size());
+        assertTrue(env.trackService.hasExecutableTrack("boss", t2.getId()));
+        env.trackService.updateTrack(t2.getId(), UpdateJobTrackRequest.builder().enabled(false).build());
+        assertFalse(env.trackService.hasExecutableTrack("boss", t2.getId()), "暂停方向不可手动采集");
 
         // 5. 回归：仅绑定单平台（如 ["boss"]）的岗位取消勾选后 platforms_json 变为 "[]"，
         //    toDto()/listTracks() 绝不能回填全部平台导致界面无法取消勾选
@@ -944,6 +953,36 @@ class JobTrackMultiDirectionTest {
                 .findFirst()
                 .orElseThrow();
         assertEquals(List.of("boss"), reboundDto.getPlatforms());
+    }
+
+    @Test
+    void retiresDemoWithoutDeletingDefaultProfileAndKeepsEditedDemo() {
+        List<String> demo = List.of("大模型", "Python", "Golang", "Java");
+        TestEnv env = createTestEnv("unused_demo.db");
+        env.profileService.createProfile(PreferenceProfileDto.builder().targetRoles(demo).coreSkills(demo)
+                .resumeText("请在「求职偏好」或此处填写你的真实技术栈、项目经验与核心优势，AI 将基于该背景生成定制打招呼语与岗位深度研判。")
+                .build(), true);
+        var original = env.trackService.ensureDefaultTrackExists();
+
+        assertTrue(env.trackService.retireUnusedDefaultDemo(demo));
+        var defaultDto = env.trackService.getTrackDto(original.getId());
+        assertTrue(defaultDto.isBaselineOnly());
+        assertEquals(original.getProfileId(), defaultDto.getProfileId());
+        assertEquals(original.getId(), env.trackService.resolveTrackIdOrDefault(null));
+        assertTrue(defaultDto.getSearchKeywords().isEmpty());
+        assertTrue(env.trackService.getProfileForTrack(original.getId()).getCoreSkills().isEmpty());
+        assertTrue(env.trackService.getProfileForTrack(original.getId()).getResumeText().isBlank());
+
+        TestEnv edited = createTestEnv("edited_demo.db");
+        edited.profileService.createProfile(PreferenceProfileDto.builder().targetRoles(demo).build(), true);
+        var configured = edited.trackService.ensureDefaultTrackExists();
+        var profile = edited.trackService.getProfileForTrack(configured.getId());
+        profile.setHomeCity("南宁");
+        edited.profileService.saveProfileById(configured.getProfileId(), profile, false);
+
+        assertFalse(edited.trackService.retireUnusedDefaultDemo(demo));
+        assertEquals("大模型", edited.trackService.getTrackDto(configured.getId()).getName());
+        assertEquals("南宁", edited.trackService.getProfileForTrack(configured.getId()).getHomeCity());
     }
 
     @Test

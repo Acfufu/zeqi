@@ -17,6 +17,7 @@ export type JobTrack = {
   colorTag: string
   enabled: boolean
   isDefault: boolean
+  baselineOnly?: boolean
   priority: number
   quotaWeight: number
   resumeId?: number | null

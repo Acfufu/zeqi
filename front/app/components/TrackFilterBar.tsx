@@ -64,11 +64,12 @@ export default function TrackFilterBar({
 }: Props) {
   const showFavoriteShortcut = Boolean(onToggleFavorite) && ((favoriteCount ?? 0) > 0 || favoriteActive)
   const hasPlatformSynced = Boolean(platformSyncedMetaByTrackId && Object.keys(platformSyncedMetaByTrackId).length > 0)
-  if (!tracks || (tracks.length <= 1 && !alwaysShow && !showFavoriteShortcut && !hasPlatformSynced)) {
+  const visibleTracks = tracks.filter((track) => !track.baselineOnly)
+  if (visibleTracks.length <= 1 && !alwaysShow && !showFavoriteShortcut && !hasPlatformSynced) {
     return null
   }
 
-  const totalCount = tracks.reduce((sum, t) => sum + (t.matchedJobCount || 0), 0)
+  const totalCount = visibleTracks.reduce((sum, t) => sum + (t.matchedJobCount || 0), 0)
   const boundIdSet = boundTrackIds ? new Set(boundTrackIds) : null
 
   return (
@@ -97,28 +98,33 @@ export default function TrackFilterBar({
         </span>
       )}
 
-      <button
-        type="button"
-        onClick={() => onSelect(null)}
-        className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium border transition-all cursor-pointer ${
-          selectedTrackId === null && !favoriteActive
-            ? 'border-slate-800 dark:border-white bg-slate-800 dark:bg-white text-white dark:text-slate-900 shadow-xs'
-            : 'border-slate-200 dark:border-white/15 bg-white dark:bg-white/5 text-foreground/80 hover:border-teal-400'
-        }`}
-      >
-        <span>全部方向</span>
-        <span
-          className={`rounded-full px-1.5 py-0 text-[10px] tabular-nums ${
+      {visibleTracks.length > 0 ? (
+        <button
+          type="button"
+          aria-pressed={selectedTrackId === null && !favoriteActive}
+          onClick={() => onSelect(null)}
+          className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium border transition-all cursor-pointer ${
             selectedTrackId === null && !favoriteActive
-              ? 'bg-white/20 text-white dark:bg-slate-900/15 dark:text-slate-900'
-              : 'bg-slate-100 dark:bg-white/10 text-muted-foreground'
+              ? 'border-slate-800 dark:border-white bg-slate-800 dark:bg-white text-white dark:text-slate-900 shadow-xs'
+              : 'border-slate-200 dark:border-white/15 bg-white dark:bg-white/5 text-foreground/80 hover:border-teal-400'
           }`}
         >
-          {tracks.length}
-        </span>
-      </button>
+          <span>全部方向</span>
+          <span
+            className={`rounded-full px-1.5 py-0 text-[10px] tabular-nums ${
+              selectedTrackId === null && !favoriteActive
+                ? 'bg-white/20 text-white dark:bg-slate-900/15 dark:text-slate-900'
+                : 'bg-slate-100 dark:bg-white/10 text-muted-foreground'
+            }`}
+          >
+            {visibleTracks.length}
+          </span>
+        </button>
+      ) : onOpenCollectionConfig && (
+        <span className="text-xs text-muted-foreground">暂无关联方向</span>
+      )}
 
-      {tracks.map((track) => {
+      {visibleTracks.map((track) => {
         const active = selectedTrackId === track.id
         const color = getTrackColorStyle(track.colorTag)
         const scanning = activeScanningTrackId != null && activeScanningTrackId === track.id
@@ -138,6 +144,7 @@ export default function TrackFilterBar({
           <button
             key={track.id}
             type="button"
+            aria-pressed={active && !favoriteActive}
             onClick={() => onSelect(track.id)}
             title={titleHint}
             className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium border transition-all cursor-pointer ${
@@ -225,7 +232,7 @@ export default function TrackFilterBar({
           className="ml-auto inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-500/10 transition-colors shrink-0 cursor-pointer"
           title={
             boundTrackIds
-              ? `前往「平台配置」管理本平台采集方向与平台自选同步（当前已启 ${boundTrackIds.length}/${tracks.length} 个方向）`
+              ? '前往「平台配置」管理本平台参与采集的方向'
               : '前往「平台配置」管理本平台采集方向'
           }
         >

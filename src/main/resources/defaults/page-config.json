@@ -3,8 +3,8 @@
     {
       "debugger": 0,
       "wait_time": 10,
-      "keywords": "[\"大模型\",\"Python\",\"Golang\",\"Java\"]",
-      "city_code": "上海",
+      "keywords": "[]",
+      "city_code": "",
       "industry": "[互联网,互联网/AI,电子商务,计算机软件]",
       "job_type": "不限",
       "experience": "[3-5年,5-10年]",
@@ -25,21 +25,21 @@
   ],
   "liepin_config": [
     {
-      "keywords": "[\"大模型\",\"Python\",\"Golang\",\"Java\"]",
-      "city": "上海",
+      "keywords": "[]",
+      "city": "",
       "salary_code": "15$30"
     }
   ],
   "job51_config": [
     {
-      "keywords": "[\"java\", \"python\", \"go\", \"golang\", \"大模型\", \"软件工程师\"]",
+      "keywords": "[]",
       "job_area": "[\"上海\"]",
       "salary": "[\"不限\"]"
     }
   ],
   "zhilian_config": [
     {
-      "keywords": "[\"大模型\",\"Java\",\"Python\",\"Golang\"]",
+      "keywords": "[]",
       "city_code": "538",
       "salary": "20000,40000"
     }

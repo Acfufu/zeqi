@@ -69,7 +69,9 @@ public class JobTrackController {
     @GetMapping("/platform/{platform}")
     public ResponseEntity<Map<String, Object>> listPlatformTracks(@PathVariable String platform) {
         String norm = ScoringModels.normalizePlatform(platform);
-        List<JobTrackDto> all = jobTrackService.listTracks(norm);
+        List<JobTrackDto> all = jobTrackService.listTracks(norm).stream()
+                .filter(t -> !t.isBaselineOnly())
+                .toList();
         List<JobTrackDto> bound = all.stream()
                 .filter(t -> t.getPlatforms() != null && t.getPlatforms().contains(norm))
                 .toList();
@@ -107,7 +109,9 @@ public class JobTrackController {
                     }
                 }
             }
-            List<JobTrackDto> all = jobTrackService.updatePlatformBindings(norm, trackIds);
+            List<JobTrackDto> all = jobTrackService.updatePlatformBindings(norm, trackIds).stream()
+                    .filter(t -> !t.isBaselineOnly())
+                    .toList();
             List<JobTrackDto> bound = all.stream()
                     .filter(t -> t.getPlatforms() != null && t.getPlatforms().contains(norm))
                     .toList();

@@ -96,6 +96,21 @@ class BossCollectionRegressionTest {
         }
     }
 
+    @Test
+    void detailBudgetReportsTheDailyShortfallAndResumesInTheOriginalMode() {
+        var run = Boss.DetailBudgetCap.forDeferredAttempt(2, 148, 150);
+        var daily = Boss.DetailBudgetCap.forDeferredAttempt(2, 149, 150);
+
+        assertEquals(Boss.DetailBudgetCap.RUN, run);
+        assertEquals(Boss.DetailBudgetCap.DAILY, daily);
+        assertEquals(daily, run.merge(daily));
+        assertEquals(daily, daily.merge(run));
+        assertEquals("可再次用「增量快扫」续采", run.resumeHint(Boss.ExecutionMode.MONITOR_SCAN));
+        assertEquals("可再次按原深度采集方式续采", run.resumeHint(Boss.ExecutionMode.FULL_DELIVERY));
+        assertEquals("明日可用「增量快扫」续采", daily.resumeHint(Boss.ExecutionMode.MONITOR_SCAN));
+        assertEquals("明日可按原深度采集方式续采", daily.resumeHint(Boss.ExecutionMode.FULL_DELIVERY));
+    }
+
     private static Boss.CardScanAction action(Boss.ExecutionMode mode, BossJobDataEntity job,
                                               Boss.ListCardSnapshot snapshot, int budget, int clicks) {
         return Boss.decideCardScanAction(mode, job, snapshot, Set.of(), 0, budget, 0, budget,

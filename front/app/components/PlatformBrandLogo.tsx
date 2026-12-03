@@ -15,15 +15,18 @@ const PLATFORM_LOGO_META: Record<PlatformId, { src: string; alt: string }> = {
 export default function PlatformBrandLogo({
   platform,
   className = "h-8 w-8",
+  description,
 }: {
   platform: string
   className?: string
+  description?: string
 }) {
   const meta = PLATFORM_LOGO_META[normalizePlatformId(platform)]
   return (
     <img
       src={meta.src}
-      alt={meta.alt}
+      alt={description ?? meta.alt}
+      title={description}
       width={48}
       height={48}
       className={`object-contain select-none ${className}`}

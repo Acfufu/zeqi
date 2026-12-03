@@ -1408,11 +1408,17 @@ public class PreferenceProfileService {
         return entity;
     }
 
+    static boolean isBootstrapResumePlaceholder(String text) {
+        return text == null || text.isBlank() || text.trim().equals(
+                "请在「求职偏好」或此处填写你的真实技术栈、项目经验与核心优势，AI 将基于该背景生成定制打招呼语与岗位深度研判。");
+    }
+
     private UserPreferenceProfileEntity createBootstrapProfile() {
         String introduce = "";
         try {
             AiEntity ai = aiService != null ? aiService.getAiConfig() : null;
-            if (ai != null && ai.getIntroduce() != null && !ai.getIntroduce().contains("请在此填写")) {
+            if (ai != null && !isBootstrapResumePlaceholder(ai.getIntroduce())
+                    && !ai.getIntroduce().contains("请在此填写")) {
                 introduce = ai.getIntroduce().trim();
             }
         } catch (Exception ignore) {}

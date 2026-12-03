@@ -399,6 +399,28 @@ class MultiPlatformP2BAndResumeSyncTest {
     }
 
     @Test
+    void liepinExpectationKeepsCityNameAndCodeFromTheSameEntryAndAcceptsNumericCodes() {
+        var items = LiepinPlatformFeedProvider.parseExpectationsFromJson("""
+                {"flag":1,"data":{"expectList":[
+                  {"jobTitle":"运营","expectDqList":[{"code":"020"},{"name":"南宁","code":"0771"}]},
+                  {"jobTitle":"分析师","expectDqCodes":[771]},
+                  {"jobTitle":"产品经理","dqNames":[null,"南宁"],"dqCodes":[null,771]},
+                  {"jobTitle":"行政","cityList":[{"name":"广州"},{"name":"南宁","code":"0771"}]}
+                ]}}
+                """);
+
+        assertEquals(4, items.size());
+        assertNull(items.get(0).cityName());
+        assertEquals("020", items.get(0).cityCode());
+        assertEquals("771", items.get(1).cityCode());
+        assertEquals("liepin:分析师@771", items.get(1).expectId());
+        assertEquals("南宁", items.get(2).cityName());
+        assertEquals("771", items.get(2).cityCode());
+        assertEquals("广州", items.get(3).cityName());
+        assertNull(items.get(3).cityCode());
+    }
+
+    @Test
     void multiPlatformFavoritesReconcileTwoStagesWithoutTouchingUpdatedAt() throws Exception {
         Env env = createEnv("multi_platform_favorites.db");
         env.trackService.ensureDefaultTrackExists();

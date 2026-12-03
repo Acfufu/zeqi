@@ -5,6 +5,7 @@ import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.zeqi.application.config.CorsConfig;
 import com.zeqi.application.config.ZeQiRuntimeProperties;
+import com.zeqi.application.scoring.controller.JobTrackController;
 import com.zeqi.application.scoring.controller.ResumeController;
 import com.zeqi.application.scoring.dto.JobTrackModels.*;
 import com.zeqi.application.scoring.dto.PlatformResumeModels;
@@ -293,7 +294,7 @@ class OnboardingWizardAndPlatformResumeTest {
     }
 
     @Test
-    void onboardingCityChangeUpdatesUnselectedTrackStuckOnOldDefaultCityWithoutTouchingExplicitOtherCity() throws Exception {
+    void onboardingCityChangePreservesUnselectedCityAndRescoresUnselectedTrackThatWasBlank() {
         Env env = createEnv("onboarding_city_propagation.db");
         var defaultTrack = env.trackService.ensureDefaultTrackExists();
         var defaultProf = env.trackService.getProfileForTrack(defaultTrack.getId());
@@ -302,28 +303,62 @@ class OnboardingWizardAndPlatformResumeTest {
 
         var selectedTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
                 .name("国内电商运营").platforms(List.of("boss")).searchKeywords(List.of("国内电商运营")).build());
-        var liepinDefaultCloneTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
-                .name("电商运营").platforms(List.of("liepin")).searchKeywords(List.of("电商运营")).build());
-        var explicitBeijingTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
-                .name("北京产品").platforms(List.of("boss")).searchKeywords(List.of("产品经理")).build());
-        var bjProf = env.trackService.getProfileForTrack(explicitBeijingTrack.getId());
-        bjProf.setHomeCity("北京");
-        env.profileService.saveProfileById(explicitBeijingTrack.getProfileId(), bjProf, false);
+        var blankCityTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("电商运营").platforms(List.of("liepin")).inheritBaseline(false).build());
+        var shanghaiTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("上海产品").platforms(List.of("boss")).build());
+        var shanghaiProfile = env.trackService.getProfileForTrack(shanghaiTrack.getId());
+        shanghaiProfile.setHomeCity("上海");
+        shanghaiProfile.setPreferredDistricts(List.of("浦东新区"));
+        env.profileService.saveProfileById(shanghaiTrack.getProfileId(), shanghaiProfile, false);
 
         // 用户在向导第 4 步将城市从旧默认「上海」改为「南宁」，且仅勾选了「国内电商运营」
-        env.trackService.applyOnboardingPreferences(ApplyOnboardingPreferencesRequest.builder()
+        var scorer = mock(PreScreenScoringService.class);
+        var controller = new JobTrackController(env.trackService, env.profileService, scorer);
+        var response = controller.applyOnboardingPreferences(ApplyOnboardingPreferencesRequest.builder()
                 .presetMode("BALANCED")
                 .trackIds(List.of(selectedTrack.getId()))
                 .homeCity("南宁")
+                .preferredDistricts(List.of("青秀区"))
                 .overwriteTrackCity(true)
                 .build());
 
+        assertTrue(response.getStatusCode().is2xxSuccessful());
+        var result = (ApplyOnboardingPreferencesResponse) response.getBody().get("result");
         assertEquals("南宁", env.trackService.getProfileForTrack(defaultTrack.getId()).getHomeCity());
         assertEquals("南宁", env.trackService.getProfileForTrack(selectedTrack.getId()).getHomeCity());
-        assertEquals("南宁", env.trackService.getProfileForTrack(liepinDefaultCloneTrack.getId()).getHomeCity(),
-                "未勾选但仍停留在旧默认占位城市「上海」的猎聘轨道应同步刷新为「南宁」");
-        assertEquals("北京", env.trackService.getProfileForTrack(explicitBeijingTrack.getId()).getHomeCity(),
-                "用户已明确设置的异地轨道「北京」不得被覆盖");
+        var filledProfile = env.trackService.getProfileForTrack(blankCityTrack.getId());
+        assertEquals("南宁", filledProfile.getHomeCity());
+        assertEquals(List.of("青秀区"), filledProfile.getPreferredDistricts());
+        assertEquals(List.of(defaultTrack.getId(), selectedTrack.getId(), blankCityTrack.getId()), result.getUpdatedTrackIds());
+        assertFalse(result.getWeightsOnlyTrackIds().contains(blankCityTrack.getId()));
+        verify(scorer).markAiDeepReportsStale(argThat(profile -> "南宁".equals(profile.getHomeCity())), eq(blankCityTrack.getId()));
+        verify(scorer).rescoreAllPlatforms(argThat(profile -> "南宁".equals(profile.getHomeCity())), eq(blankCityTrack.getId()));
+        verify(scorer, never()).rescoreAllPlatforms(any(), eq(shanghaiTrack.getId()));
+        var preservedProfile = env.trackService.getProfileForTrack(shanghaiTrack.getId());
+        assertEquals("上海", preservedProfile.getHomeCity());
+        assertEquals(List.of("浦东新区"), preservedProfile.getPreferredDistricts());
+    }
+
+    @Test
+    void onboardingDoesNotFillUnselectedCitiesWithoutAnExplicitCityChange() {
+        Env env = createEnv("onboarding_city_unedited.db");
+        var defaultTrack = env.trackService.ensureDefaultTrackExists();
+        var defaultProfile = env.trackService.getProfileForTrack(defaultTrack.getId());
+        defaultProfile.setHomeCity("上海");
+        env.profileService.saveProfileById(defaultTrack.getProfileId(), defaultProfile, true);
+        var unselectedTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("电商运营").platforms(List.of("liepin")).inheritBaseline(false).build());
+
+        var result = env.trackService.applyOnboardingPreferences(ApplyOnboardingPreferencesRequest.builder()
+                .trackIds(List.of(defaultTrack.getId()))
+                .homeCity("南宁")
+                .overwriteTrackCity(false)
+                .build());
+
+        assertEquals("上海", env.trackService.getProfileForTrack(defaultTrack.getId()).getHomeCity());
+        assertTrue(env.trackService.getProfileForTrack(unselectedTrack.getId()).getHomeCity().isBlank());
+        assertEquals(List.of(defaultTrack.getId()), result.getUpdatedTrackIds());
     }
 
     @Test

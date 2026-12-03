@@ -1,6 +1,6 @@
 'use client'
 
-import { type ReactNode, useCallback, useEffect, useMemo, useState } from 'react'
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Link from 'next/link'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -8,9 +8,13 @@ import { Switch } from '@/components/ui/switch'
 import { Label } from '@/components/ui/label'
 import { InfoTip, Tooltip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
+import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import {
   type JobTrack,
+  formatPlatformLabel,
   getTrackColorStyle,
+  normalizePlatformCode,
+  summarizeTrackSource,
 } from '@/app/preferences/components/job-track-types'
 import {
   AlertTriangle,
@@ -108,6 +112,7 @@ export default function PlatformExpectationsCard({
   saveButtonSlot,
   refreshTrigger = 0,
 }: PlatformExpectationsCardProps) {
+  const platformCode = normalizePlatformCode(platform)
   const nativeRecommendations = platform === 'boss'
   const directionChannelLabel = nativeRecommendations ? '平台自选期望推荐流' : '按平台自选方向自动定向检索'
   const [overview, setOverview] = useState<ExpectationOverviewResponse | null>(null)
@@ -115,18 +120,20 @@ export default function PlatformExpectationsCard({
   const [detecting, setDetecting] = useState(false)
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const [notice, setNotice] = useState<{ success: boolean; text: string } | null>(null)
+  const latestOverviewRequest = useRef(0)
 
   const loadOverview = useCallback(async () => {
+    const requestId = ++latestOverviewRequest.current
     try {
       const res = await fetch(`${API_BASE}/api/platforms/${platform}/expectations`, { cache: 'no-store' })
       if (res.ok) {
         const data: ExpectationOverviewResponse = await res.json()
-        setOverview(data)
+        if (requestId === latestOverviewRequest.current) setOverview(data)
       }
     } catch {
       // 忽略首次加载抖动
     } finally {
-      setLoading(false)
+      if (requestId === latestOverviewRequest.current) setLoading(false)
     }
   }, [platform])
 
@@ -217,7 +224,9 @@ export default function PlatformExpectationsCard({
         method: 'POST',
       })
       const data: ExpectationOverviewResponse = await res.json()
+      latestOverviewRequest.current++
       setOverview(data)
+      setLoading(false)
       const ok = !data.syncState?.lastStatus
         || data.syncState.lastStatus === 'SUCCESS'
         || data.syncState.lastStatus === 'EMPTY'
@@ -459,7 +468,7 @@ export default function PlatformExpectationsCard({
                             <Settings2 className="h-3 w-3" />
                             <span>偏好/简历</span>
                           </Link>
-                          {onScanSingleTrack && (
+                          {onScanSingleTrack && isEnabled && (
                             <Tooltip content={`立即定向快扫「${displayName}」`}>
                               <button
                                 type="button"
@@ -545,16 +554,13 @@ export default function PlatformExpectationsCard({
           )}
         </div>
 
-        {/* 分区 2：择栖自定义方向（独立于平台自选的扩展/关键词方向，如 ai） */}
+        {/* 关键词补搜包括手动方向和由其他平台同步的方向。 */}
         {customTracks.length > 0 && (
           <div className="space-y-2 pt-1 border-t border-slate-100 dark:border-white/[0.07]">
             <div className="flex items-center justify-between gap-2 text-[11.5px] text-muted-foreground">
               <span className="font-semibold text-foreground/85 flex items-center gap-1.5">
                 <Briefcase className="h-3.5 w-3.5 text-slate-500" />
-                <span>择栖自定义方向</span>
-                <span className="rounded bg-slate-100 dark:bg-white/10 text-muted-foreground px-1.5 py-0.2 text-[10px] font-medium">
-                  关键词扩展
-                </span>
+                <span>关键词补搜方向</span>
               </span>
               <Link
                 href="/preferences"
@@ -567,6 +573,8 @@ export default function PlatformExpectationsCard({
             <div className="space-y-2">
               {customTracks.map((track) => {
                 const color = getTrackColorStyle(track.colorTag)
+                const source = summarizeTrackSource(track)
+                const sourcePlatforms = source.sourcePlatforms.filter((code) => code !== platformCode)
                 const isEnabled = boundIdSet.has(track.id) && track.enabled
                 const rowBusy = busyKey === `track-${track.id}`
                 const kwPreview = (track.searchKeywords || []).slice(0, 4).join('、')
@@ -585,6 +593,14 @@ export default function PlatformExpectationsCard({
                         <span className="text-sm font-semibold text-foreground truncate">
                           {track.name}
                         </span>
+                        {sourcePlatforms.map((code) => (
+                          <PlatformBrandLogo
+                            key={code}
+                            platform={code}
+                            className="h-4 w-4 shrink-0 rounded-[3px]"
+                            description={`${source.kind === 'platform_removed' ? '原同步自' : '同步自'} ${formatPlatformLabel(code)} 自选意向`}
+                          />
+                        ))}
                         {track.homeCity && (
                           <span className="rounded-md bg-slate-100 dark:bg-white/10 px-1.5 py-0.2 text-[11px] text-muted-foreground">
                             {track.homeCity}
@@ -615,7 +631,7 @@ export default function PlatformExpectationsCard({
                         <Settings2 className="h-3 w-3" />
                         <span>偏好/关键词</span>
                       </Link>
-                      {onScanSingleTrack && (
+                      {onScanSingleTrack && isEnabled && (
                         <Tooltip content={`立即定向快扫「${track.name}」`}>
                           <button
                             type="button"

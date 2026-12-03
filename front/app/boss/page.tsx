@@ -219,7 +219,8 @@ export default function BossPage() {
   const [sharedFilters, setSharedFilters] = useState<BossFilterState>(DEFAULT_BOSS_FILTER)
   const [platformTracks, setPlatformTracks] = useState<JobTrack[]>([])
   const [boundTracks, setBoundTracks] = useState<JobTrack[]>([])
-  const [selectedTrackId, setSelectedTrackId] = useState<number | null>(null)
+  const [requestedTrackId, setSelectedTrackId] = useState<number | null>(null)
+  const selectedTrackId = boundTracks.find((track) => track.id === requestedTrackId)?.id ?? null
   const [syncedMetaByTrackId, setSyncedMetaByTrackId] = useState<Record<number, SyncedDirectionMeta>>({})
   const [favoriteCount, setFavoriteCount] = useState<number>(0)
 
@@ -288,8 +289,7 @@ export default function BossPage() {
     setMonitorRefreshSeq((n) => n + 1)
   }, [])
 
-  const handleTaskCompleted = useCallback(() => {
-    // 扫描/采集彻底完成后仅触发一次无感数据刷新（运行中绝不干扰图表）
+  const triggerDataRefresh = useCallback(() => {
     setDataRefreshSeq((n) => n + 1)
   }, [])
 
@@ -536,6 +536,8 @@ export default function BossPage() {
         {
           name: 'connected',
           handler: (event) => {
+            triggerDataRefresh()
+            triggerMonitorRefresh()
             try {
               const data = JSON.parse(event.data)
               const logged = Boolean(data.bossLoggedIn)
@@ -563,6 +565,16 @@ export default function BossPage() {
             }
           },
         },
+        {
+          name: 'expectations-synced',
+          handler: (event) => {
+            try {
+              const sync = JSON.parse(event.data)
+              if (sync.status === 'SUCCESS' || sync.status === 'EMPTY') triggerDataRefresh()
+              if (sync.platform === 'boss') triggerMonitorRefresh()
+            } catch {}
+          },
+        },
         { name: 'ping', handler: () => {} },
       ],
     })
@@ -576,7 +588,7 @@ export default function BossPage() {
       window.clearTimeout(checkFallbackTimer)
       client.close()
     }
-  }, [applyLoginStatus])
+  }, [applyLoginStatus, triggerDataRefresh, triggerMonitorRefresh])
 
   // 与后端 /api/boss/monitor/status 交叉对齐登录态与停止过渡态（避免仅依赖 SSE 导致状态滞后）
   const syncMonitorStatus = useCallback((status: MonitorStatus, requestStartedAt: number, snapshotChanged: boolean) => {
@@ -931,11 +943,11 @@ export default function BossPage() {
   const handleStartDelivery = async (explicitTrackId?: number | null) => {
     setShowRunMenu(false)
     const hasTrack = typeof explicitTrackId === 'number' && explicitTrackId > 0
-    if (!hasTrack && platformTracks.length > 0 && boundTracks.filter((t) => t.enabled).length === 0) {
+    if (!boundTracks.some((track) => track.enabled && (!hasTrack || track.id === explicitTrackId))) {
       setSaveResult({
         success: false,
-        title: '尚未选择采集岗位',
-        message: 'Boss直聘当前未选择参与采集的求职岗位，请先在「平台配置 → 参与采集」中勾选至少 1 个岗位（或点击某个岗位右侧的 ▷ 仅扫此岗）。',
+        title: '尚未选择采集方向',
+        message: '请先在「采集方向设置」为 Boss直聘启用要采集的方向。',
       })
       setShowSaveDialog(true)
       return
@@ -1013,11 +1025,11 @@ export default function BossPage() {
   const handleScanNow = async (explicitTrackId?: number | null) => {
     setShowRunMenu(false)
     const hasTrack = typeof explicitTrackId === 'number' && explicitTrackId > 0
-    if (!hasTrack && platformTracks.length > 0 && boundTracks.filter((t) => t.enabled).length === 0) {
+    if (!boundTracks.some((track) => track.enabled && (!hasTrack || track.id === explicitTrackId))) {
       setSaveResult({
         success: false,
-        title: '尚未选择采集岗位',
-        message: 'Boss直聘当前未选择参与采集的求职岗位，请先在「平台配置 → 参与采集」中勾选至少 1 个岗位（或点击某个岗位右侧的 ▷ 仅扫此岗）。',
+        title: '尚未选择采集方向',
+        message: '请先在「采集方向设置」为 Boss直聘启用要采集的方向。',
       })
       setShowSaveDialog(true)
       return
@@ -1412,8 +1424,7 @@ export default function BossPage() {
           ) : (() => {
             const activeBoundTracks = boundTracks.filter((t) => t.enabled)
             const activeTrackNames = activeBoundTracks.map((t) => t.name)
-            const activeSelectedTrack =
-              selectedTrackId != null ? platformTracks.find((t) => t.id === selectedTrackId) ?? null : null
+            const activeSelectedTrack = activeBoundTracks.find((t) => t.id === selectedTrackId)
             const effectiveRunMode = runMode === 'single' && !activeSelectedTrack ? 'monitor' : runMode
             const fullActionShort = effectiveAutoGreet ? '深度投递' : '深度建库'
             const inRiskCooldown = Boolean(monitorStatus?.inRiskCooldown)
@@ -1431,23 +1442,17 @@ export default function BossPage() {
               : '跳过完整且未变动的老岗'
             const primaryLabel = scanningNow
               ? '启动中…'
+              : activeTrackNames.length === 0
+              ? '设置采集方向'
               : effectiveRunMode === 'single' && activeSelectedTrack
               ? `单扫 · ${activeSelectedTrack.name}`
               : effectiveRunMode === 'full'
               ? activeTrackNames.length === 1
                 ? `${effectiveAutoGreet ? '深投' : '深度'} · ${activeTrackNames[0]}`
-                : activeTrackNames.length > 1
-                ? `${fullActionShort} (${activeTrackNames.length}方向)`
-                : platformTracks.length > 0
-                ? '未选采集方向'
-                : fullActionShort
+                : `${fullActionShort} (${activeTrackNames.length}方向)`
               : activeTrackNames.length === 1
               ? `快扫 · ${activeTrackNames[0]}`
-              : activeTrackNames.length > 1
-              ? `快扫 · ${activeTrackNames.length} 个方向`
-              : platformTracks.length > 0
-              ? '未选采集方向'
-              : '增量快扫'
+              : `快扫 · ${activeTrackNames.length} 个方向`
             const targetHint =
               effectiveRunMode === 'single' && activeSelectedTrack
                 ? `定向快扫「${activeSelectedTrack.name}」 · `
@@ -1455,11 +1460,11 @@ export default function BossPage() {
                 ? `目标方向：${activeTrackNames[0]} · `
                 : activeTrackNames.length > 1
                 ? `轮转扫描 ${activeTrackNames.length} 个方向：${activeTrackNames.join('、')} · `
-                : platformTracks.length > 0
-                ? '当前未开启参与采集的方向，请前往「平台配置」开启 · '
                 : ''
             const primaryTooltip =
-              effectiveRunMode === 'full'
+              activeTrackNames.length === 0
+                ? '前往平台配置启用采集方向'
+                : effectiveRunMode === 'full'
                 ? `${targetHint}点击开始${effectiveAutoGreet ? '深度采集并投递' : '深度建库采集'} · ${fullScanHint} · 详情上限 ${effectiveFullDetail}/轮 · 今日剩余 ${todayDetailRemaining}/${dailyDetailCap}`
                 : `${targetHint}点击开始增量快扫 · ${monitorScanHint}${preferLatestSort ? ' · 优先最新排序' : ''} · 低风控`
             const primaryBgClass =
@@ -1467,7 +1472,9 @@ export default function BossPage() {
                 ? 'bg-emerald-700 dark:bg-emerald-600 text-white'
                 : 'bg-primary text-primary-foreground'
             const handlePrimaryClick = () => {
-              if (effectiveRunMode === 'full') {
+              if (activeTrackNames.length === 0) {
+                setActiveView('config')
+              } else if (effectiveRunMode === 'full') {
                 void handleStartDelivery()
               } else if (effectiveRunMode === 'single' && activeSelectedTrack) {
                 void handleScanNow(activeSelectedTrack.id)
@@ -1661,14 +1668,14 @@ export default function BossPage() {
         onMetaSync={setMissionMeta}
         runningHint={isDelivering}
         onStatusSync={syncMonitorStatus}
-        onTaskCompleted={handleTaskCompleted}
+        onTaskCompleted={triggerDataRefresh}
         onResumeScan={() => void handleScanNow()}
         onOpenScheduleConfig={handleOpenScheduleConfig}
       />
 
       {(() => {
         const directionBarProps = {
-          tracks: platformTracks,
+          tracks: boundTracks,
           selectedTrackId,
           onSelect: (tid: number | null) => {
             setSelectedTrackId(tid)

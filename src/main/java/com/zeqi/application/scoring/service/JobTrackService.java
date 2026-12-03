@@ -58,6 +58,7 @@ import java.util.regex.Pattern;
 public class JobTrackService {
 
     private static final Pattern CONTROL_CHARS = Pattern.compile("[\\p{Cntrl}&&[^\\r\\n\\t]]");
+    private static final String DEFAULT_TRACK_NAME = "默认求职岗位";
 
     private final JobTrackMapper jobTrackMapper;
     private final PreferenceProfileService preferenceProfileService;
@@ -140,12 +141,11 @@ public class JobTrackService {
                         return pickDefaultEntity(again);
                     }
                     PreferenceProfileDto activeProfile = preferenceProfileService.getOrCreateActiveProfile();
-                    String name = (activeProfile.getTargetRoles() != null && !activeProfile.getTargetRoles().isEmpty())
-                            ? trimLen(activeProfile.getTargetRoles().get(0), 24)
-                            : "默认求职岗位";
+                    List<String> keywords = cleanKeywords(activeProfile.getTargetRoles());
+                    String name = keywords.isEmpty() ? DEFAULT_TRACK_NAME : trimLen(keywords.getFirst(), 24);
                     LocalDateTime now = LocalDateTime.now();
                     JobTrackEntity track = new JobTrackEntity();
-                    track.setName(name.isBlank() ? "默认求职岗位" : name);
+                    track.setName(name);
                     track.setColorTag("celadon");
                     track.setEnabled(1);
                     track.setIsDefault(1);
@@ -153,8 +153,8 @@ public class JobTrackService {
                     track.setQuotaWeight(1);
                     track.setResumeId(activeProfile.getActiveResumeId());
                     track.setProfileId(activeProfile.getId());
-                    track.setPlatformsJson(toJsonArray(JobTrackModels.ALL_PLATFORMS));
-                    track.setSearchKeywordsJson(toJsonArray(activeProfile.getTargetRoles()));
+                    track.setPlatformsJson(toJsonArray(keywords.isEmpty() ? List.of() : JobTrackModels.ALL_PLATFORMS));
+                    track.setSearchKeywordsJson(toJsonArray(keywords));
                     track.setSayHiOverride(null);
                     track.setAutoGreet(0);
                     track.setCreatedAt(now);
@@ -169,6 +169,46 @@ public class JobTrackService {
     public List<JobTrackEntity> listTrackEntities() {
         ensureDefaultTrackExists();
         return listTrackEntitiesRaw();
+    }
+
+    /**
+     * 默认档案仍供全局偏好与历史评分使用。只有未经编辑、绑定或采集的旧示例才转换为空白默认档。
+     */
+    public boolean retireUnusedDefaultDemo(List<String> demoKeywords) {
+        return ScoringWriteLock.executeInWriteTransaction(transactionManager, this::primeTrackWriteLock, () -> {
+            List<JobTrackEntity> tracks = listTrackEntitiesRaw();
+            if (tracks.isEmpty()) return true;
+            JobTrackEntity track = pickDefaultEntity(tracks);
+            if (!Integer.valueOf(1).equals(track.getIsDefault()) || !demoKeywords.getFirst().equals(track.getName())
+                    || !demoKeywords.equals(parseStringList(track.getSearchKeywordsJson()))
+                    || !JobTrackModels.ALL_PLATFORMS.equals(resolveStoredPlatforms(track.getPlatformsJson()))
+                    || track.getCreatedAt() == null || !track.getCreatedAt().equals(track.getUpdatedAt())
+                    || track.getResumeId() != null || track.getLastRunAt() != null) {
+                return false;
+            }
+            PreferenceProfileDto profile = preferenceProfileService.getProfileById(track.getProfileId());
+            if (profile == null || !Long.valueOf(1L).equals(profile.getScoringRevision())
+                    || !demoKeywords.equals(profile.getTargetRoles()) || profile.getActiveResumeId() != null
+                    || !PreferenceProfileService.isBootstrapResumePlaceholder(profile.getResumeText())
+                    || (profile.getGreetingIntroduce() != null && !profile.getGreetingIntroduce().isBlank())
+                    || (evaluationMapper != null
+                        && evaluationMapper.selectCount(new QueryWrapper<JobEvaluationEntity>().eq("track_id", track.getId())) > 0)
+                    || (expectationBindingMapper != null && expectationBindingMapper.selectCount(
+                        new QueryWrapper<com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity>()
+                                .eq("track_id", track.getId())) > 0)) {
+                return false;
+            }
+            profile.setTargetRoles(List.of());
+            profile.setCoreSkills(List.of());
+            profile.setResumeText("");
+            preferenceProfileService.saveProfileById(track.getProfileId(), profile, false);
+            track.setName(DEFAULT_TRACK_NAME);
+            track.setSearchKeywordsJson("[]");
+            track.setPlatformsJson("[]");
+            track.setUpdatedAt(LocalDateTime.now());
+            jobTrackMapper.updateById(track);
+            return true;
+        });
     }
 
     private List<JobTrackEntity> listTrackEntitiesRaw() {
@@ -737,9 +777,7 @@ public class JobTrackService {
         List<JobTrackEntity> all = listTrackEntities();
         List<JobTrackEntity> matched = new ArrayList<>();
         for (JobTrackEntity t : all) {
-            if (!Integer.valueOf(1).equals(t.getEnabled())) continue;
-            List<String> plats = resolveStoredPlatforms(t.getPlatformsJson());
-            if (plats.contains(norm)) {
+            if (isEnabledOnPlatform(t, norm)) {
                 matched.add(t);
             }
         }
@@ -748,6 +786,11 @@ public class JobTrackService {
                 .thenComparingInt(t -> t.getPriority() != null ? t.getPriority() : 100)
                 .thenComparingLong(t -> t.getId() != null ? t.getId() : Long.MAX_VALUE));
         return matched;
+    }
+
+    private static boolean isEnabledOnPlatform(JobTrackEntity track, String platform) {
+        return track != null && Integer.valueOf(1).equals(track.getEnabled())
+                && resolveStoredPlatforms(track.getPlatformsJson()).contains(platform);
     }
 
     /**
@@ -775,6 +818,10 @@ public class JobTrackService {
                         List<String> curPlats = resolveStoredPlatforms(t.getPlatformsJson());
                         boolean shouldBind = targetIds.contains(t.getId());
                         boolean currentlyBound = curPlats.contains(norm);
+                        if (shouldBind && !currentlyBound && isBaselineOnly(t, curPlats,
+                                resolveTrackKeywords(t, preferenceProfileService.getProfileById(t.getProfileId())))) {
+                            continue;
+                        }
                         if (shouldBind == currentlyBound) continue;
                         LinkedHashSet<String> next = new LinkedHashSet<>(curPlats);
                         if (shouldBind) {
@@ -829,12 +876,13 @@ public class JobTrackService {
 
     /**
      * 解析本次平台采集要串行执行的轨道列表：
-     * - 指定 explicitTrackId：仅执行该轨道（即使未勾选平台也允许用户手动定向试采）；
+     * - 指定 explicitTrackId：仅在该方向已绑定当前平台且启用时执行；
      * - 未指定：返回绑定本平台的全部启用轨道（按 Weighted Round-Robin 排序）；若用户全部取消勾选则返回空列表。
      */
     public List<JobTrackEntity> resolveExecutionTracks(String platform, Long explicitTrackId) {
         if (explicitTrackId != null && explicitTrackId > 0) {
-            return List.of(requireTrackEntity(explicitTrackId));
+            JobTrackEntity track = getTrackEntityById(explicitTrackId);
+            return isEnabledOnPlatform(track, ScoringModels.normalizePlatform(platform)) ? List.of(track) : List.of();
         }
         return listEnabledTracksForPlatform(platform);
     }
@@ -1434,19 +1482,21 @@ public class JobTrackService {
         if (kws.isEmpty() && prof != null && prof.getTargetRoles() != null) {
             kws = new ArrayList<>(prof.getTargetRoles());
         }
+        List<String> platforms = resolveStoredPlatforms(e.getPlatformsJson());
         return JobTrackDto.builder()
                 .id(e.getId())
                 .name(e.getName())
                 .colorTag(e.getColorTag() != null ? e.getColorTag() : "celadon")
                 .enabled(Integer.valueOf(1).equals(e.getEnabled()))
                 .isDefault(Integer.valueOf(1).equals(e.getIsDefault()))
+                .baselineOnly(isBaselineOnly(e, platforms, kws))
                 .priority(e.getPriority() != null ? e.getPriority() : 100)
                 .quotaWeight(e.getQuotaWeight() != null ? e.getQuotaWeight() : 1)
                 .resumeId(e.getResumeId())
                 .resumeTitle(resume != null ? resume.getTitle() : null)
                 .resumeHasImage(hasImg)
                 .profileId(e.getProfileId())
-                .platforms(resolveStoredPlatforms(e.getPlatformsJson()))
+                .platforms(platforms)
                 .searchKeywords(kws)
                 .sayHiOverride(e.getSayHiOverride())
                 .autoGreet(Integer.valueOf(1).equals(e.getAutoGreet()))
@@ -1462,6 +1512,10 @@ public class JobTrackService {
                 .presetMode(prof != null ? prof.getPresetMode() : "BALANCED")
                 .syncedExpectations(syncedExpectations != null ? new ArrayList<>(syncedExpectations) : new ArrayList<>())
                 .build();
+    }
+
+    private static boolean isBaselineOnly(JobTrackEntity track, List<String> platforms, List<String> keywords) {
+        return DEFAULT_TRACK_NAME.equals(track.getName()) && platforms.isEmpty() && keywords.isEmpty();
     }
 
     private List<BossJobDataEntity> loadPlatformJobsQuietly(String platform) {
@@ -1930,6 +1984,12 @@ public class JobTrackService {
                 .findFirst()
                 .orElseThrow(() -> new IllegalArgumentException("不支持的求职倾向预设：" + requestedCode));
 
+        return ScoringWriteLock.executeInWriteTransaction(transactionManager, this::primeTrackWriteLock,
+                () -> applyOnboardingPreferences(req, preset));
+    }
+
+    private ApplyOnboardingPreferencesResponse applyOnboardingPreferences(
+            ApplyOnboardingPreferencesRequest req, ScoringModels.PresetDefinition preset) {
         List<JobTrackEntity> allTracks = listTrackEntities();
         List<JobTrackEntity> targetTracks = selectTargetTracks(allTracks, req.getTrackIds());
         if (req.getTrackIds() != null && targetTracks.isEmpty()) {
@@ -1952,16 +2012,10 @@ public class JobTrackService {
         List<String> cleanDistricts = req.getPreferredDistricts() != null ? cleanKeywords(req.getPreferredDistricts()) : null;
         String cleanDegree = req.getUserDegree() != null ? req.getUserDegree().trim() : "";
         List<String> cleanExcludes = req.getExcludeKeywords() != null ? cleanKeywords(req.getExcludeKeywords()) : null;
-        String priorDefaultCity = "";
-        if (defaultTrack != null && defaultTrack.getId() != null) {
-            PreferenceProfileDto defaultProf = getProfileForTrack(defaultTrack.getId());
-            if (defaultProf != null && defaultProf.getHomeCity() != null) {
-                priorDefaultCity = defaultProf.getHomeCity().trim();
-            }
-        }
 
         List<Long> updatedIds = new ArrayList<>();
         List<Long> weightsOnlyTrackIds = new ArrayList<>();
+        boolean defaultCityChanged = false;
         for (JobTrackEntity track : toUpdate.values()) {
             PreferenceProfileDto prof = getProfileForTrack(track.getId());
             if (prof == null) continue;
@@ -1978,6 +2032,7 @@ public class JobTrackService {
                     && !cleanCity.equals(priorCity)) {
                 prof.setHomeCity(cleanCity);
                 prof.setPreferredDistricts(new ArrayList<>());
+                defaultCityChanged |= defaultTrack != null && track.getId().equals(defaultTrack.getId());
             }
             if (cleanDistricts != null && !cleanCity.isBlank() && cleanCity.equals(prof.getHomeCity())) {
                 prof.setPreferredDistricts(new ArrayList<>(cleanDistricts));
@@ -2040,32 +2095,39 @@ public class JobTrackService {
             updatedIds.add(track.getId());
         }
 
-        // 若用户在向导中把期望城市从旧默认占位城市（如上海）改为了真实目标城市，顺手刷新其他仍停留在旧默认城市/空白城市的未勾选轨道，
-        // 绝不覆盖用户已明确设置过的其他异地轨道。
-        if (!cleanCity.isBlank() && !cleanCity.equals(priorDefaultCity)) {
+        int questionnaireTrackCount = updatedIds.size();
+        // 已存城市可能是继承的，也可能是用户单独设置的。未勾选方向只补齐空白的地点偏好。
+        if (req.isOverwriteTrackCity() && defaultCityChanged) {
             for (JobTrackEntity other : allTracks) {
-                if (other == null || other.getId() == null || toUpdate.containsKey(other.getId())) {
+                if (other == null || other.getId() == null || other.getProfileId() == null
+                        || toUpdate.containsKey(other.getId())) {
                     continue;
                 }
-                PreferenceProfileDto otherProf = getProfileForTrack(other.getId());
+                PreferenceProfileDto otherProf = preferenceProfileService.getProfileById(other.getProfileId());
                 if (otherProf == null) continue;
-                String otherCity = otherProf.getHomeCity() != null ? otherProf.getHomeCity().trim() : "";
-                if (otherCity.isBlank() || otherCity.equals(priorDefaultCity)) {
+                if ((otherProf.getHomeCity() == null || otherProf.getHomeCity().isBlank())
+                        && (otherProf.getPreferredDistricts() == null || otherProf.getPreferredDistricts().isEmpty())) {
                     otherProf.setHomeCity(cleanCity);
                     otherProf.setPreferredDistricts(cleanDistricts != null ? new ArrayList<>(cleanDistricts) : new ArrayList<>());
                     preferenceProfileService.saveProfileById(other.getProfileId(), otherProf, false);
+                    updatedIds.add(other.getId());
                 }
             }
         }
 
+        String message = String.format("已应用「%s」求职倾向与避坑设置至 %d 个方向（后续新方向将自动继承）",
+                preset.getName(), questionnaireTrackCount);
+        int filledCityCount = updatedIds.size() - questionnaireTrackCount;
+        if (filledCityCount > 0) {
+            message += String.format("，另为 %d 个未设置地点偏好的方向补齐城市", filledCityCount);
+        }
         return ApplyOnboardingPreferencesResponse.builder()
                 .presetMode(preset.getCode())
                 .presetName(preset.getName())
                 .updatedTrackCount(updatedIds.size())
                 .updatedTrackIds(updatedIds)
                 .weightsOnlyTrackIds(weightsOnlyTrackIds)
-                .message(String.format("已应用「%s」求职倾向与避坑设置至 %d 个方向（后续新方向将自动继承）",
-                        preset.getName(), updatedIds.size()))
+                .message(message)
                 .build();
     }
 

@@ -146,7 +146,8 @@ export default function PlatformWorkbenchShell({
   const [sharedFilters, setSharedFilters] = useState<BossFilterState>(DEFAULT_BOSS_FILTER)
   const [platformTracks, setPlatformTracks] = useState<JobTrack[]>([])
   const [boundTracks, setBoundTracks] = useState<JobTrack[]>([])
-  const [selectedTrackId, setSelectedTrackId] = useState<number | null>(null)
+  const [requestedTrackId, setSelectedTrackId] = useState<number | null>(null)
+  const selectedTrackId = boundTracks.find((track) => track.id === requestedTrackId)?.id ?? null
 
   const [notice, setNotice] = useState<{ success: boolean; tone?: 'success' | 'info' | 'error'; text: string } | null>(null)
   const [showLogoutDialog, setShowLogoutDialog] = useState(false)
@@ -294,6 +295,9 @@ export default function PlatformWorkbenchShell({
         {
           name: 'connected',
           handler: (event) => {
+            // 标签页在后台会关闭连接，重连后补读可能错过的方向变更。
+            triggerDataRefresh()
+            triggerMonitorRefresh()
             try {
               const data = JSON.parse(event.data)
               const loggedIn = Boolean(data[`${desc.sseKey}LoggedIn`])
@@ -328,11 +332,21 @@ export default function PlatformWorkbenchShell({
             } catch {}
           },
         },
+        {
+          name: 'expectations-synced',
+          handler: (event) => {
+            try {
+              const sync = JSON.parse(event.data)
+              if (sync.status === 'SUCCESS' || sync.status === 'EMPTY') triggerDataRefresh()
+              if (sync.platform === platform) triggerMonitorRefresh()
+            } catch {}
+          },
+        },
         { name: 'ping', handler: () => {} },
       ],
     })
     return () => client.close()
-  }, [desc.apiPrefix, desc.sseKey, platform, triggerMonitorRefresh])
+  }, [desc.apiPrefix, desc.sseKey, platform, triggerDataRefresh, triggerMonitorRefresh])
 
   const syncAccountMenuPos = useCallback(() => {
     const rect = accountMenuRef.current?.getBoundingClientRect()
@@ -506,10 +520,10 @@ export default function PlatformWorkbenchShell({
   const handleScanNow = async (explicitTrackId?: number | null) => {
     setShowRunMenu(false)
     const hasTrack = typeof explicitTrackId === 'number' && explicitTrackId > 0
-    if (!hasTrack && platformTracks.length > 0 && boundTracks.filter((t) => t.enabled).length === 0) {
+    if (!boundTracks.some((track) => track.enabled && (!hasTrack || track.id === explicitTrackId))) {
       setNotice({
         success: false,
-        text: `${desc.displayName}当前未选择参与采集的求职岗位，请先在「平台配置 → 参与采集」中勾选至少 1 个岗位（或点岗位右侧 ▷ 仅扫单岗）。`,
+        text: `请先在「采集方向设置」为${desc.displayName}启用要采集的方向。`,
       })
       return
     }
@@ -542,10 +556,10 @@ export default function PlatformWorkbenchShell({
   const handleStartFull = async (explicitTrackId?: number | null) => {
     setShowRunMenu(false)
     const hasTrack = typeof explicitTrackId === 'number' && explicitTrackId > 0
-    if (!hasTrack && platformTracks.length > 0 && boundTracks.filter((t) => t.enabled).length === 0) {
+    if (!boundTracks.some((track) => track.enabled && (!hasTrack || track.id === explicitTrackId))) {
       setNotice({
         success: false,
-        text: `${desc.displayName}当前未选择参与采集的求职岗位，请先在「平台配置 → 参与采集」中勾选至少 1 个岗位（或点岗位右侧 ▷ 仅扫单岗）。`,
+        text: `请先在「采集方向设置」为${desc.displayName}启用要采集的方向。`,
       })
       return
     }
@@ -916,8 +930,7 @@ export default function PlatformWorkbenchShell({
           ) : desc.supportsMonitor ? (() => {
             const activeBoundTracks = boundTracks.filter((t) => t.enabled)
             const activeTrackNames = activeBoundTracks.map((t) => t.name)
-            const activeSelectedTrack =
-              selectedTrackId != null ? platformTracks.find((t) => t.id === selectedTrackId) ?? null : null
+            const activeSelectedTrack = activeBoundTracks.find((t) => t.id === selectedTrackId)
             const effectiveRunMode = runMode === 'single' && !activeSelectedTrack ? 'monitor' : runMode
             const fullActionShort = effectiveAutoDeliver ? '深度投递' : '深度建库'
             const inRiskCooldown = Boolean(monitorStatus?.inRiskCooldown)
@@ -929,23 +942,17 @@ export default function PlatformWorkbenchShell({
             const fullScanHint = formatScanQuotaPhrase(fullMaxScan, activeTrackNames.length)
             const primaryLabel = scanningNow
               ? '启动中…'
+              : activeTrackNames.length === 0
+              ? '设置采集方向'
               : effectiveRunMode === 'single' && activeSelectedTrack
               ? `单扫 · ${activeSelectedTrack.name}`
               : effectiveRunMode === 'full'
               ? activeTrackNames.length === 1
                 ? `${effectiveAutoDeliver ? '深投' : '深度'} · ${activeTrackNames[0]}`
-                : activeTrackNames.length > 1
-                ? `${fullActionShort} (${activeTrackNames.length}轨)`
-                : platformTracks.length > 0
-                ? '未选采集岗'
-                : fullActionShort
+                : `${fullActionShort} (${activeTrackNames.length}轨)`
               : activeTrackNames.length === 1
               ? `快扫 · ${activeTrackNames[0]}`
-              : activeTrackNames.length > 1
-              ? `增量快扫 (${activeTrackNames.length}轨)`
-              : platformTracks.length > 0
-              ? '未选采集岗'
-              : '增量快扫'
+              : `增量快扫 (${activeTrackNames.length}轨)`
             const targetHint =
               effectiveRunMode === 'single' && activeSelectedTrack
                 ? `单轨定向快扫「${activeSelectedTrack.name}」 · `
@@ -953,15 +960,17 @@ export default function PlatformWorkbenchShell({
                 ? `目标岗位：${activeTrackNames[0]} · `
                 : activeTrackNames.length > 1
                 ? `轮转扫描 ${activeTrackNames.length} 轨：${activeTrackNames.join('、')} · `
-                : platformTracks.length > 0
-                ? '当前未勾选参与采集的岗位，请前往「平台配置」勾选 · '
                 : ''
             const primaryTooltip =
-              effectiveRunMode === 'full'
+              activeTrackNames.length === 0
+                ? '前往平台配置启用采集方向'
+                : effectiveRunMode === 'full'
                 ? `${targetHint}点击开始${effectiveAutoDeliver ? '深度采集并投递' : '深度建库采集'} · ${fullScanHint} · 详情上限 ${effectiveFullDetail}/轮`
                 : `${targetHint}点击开始增量快扫 · ${monitorScanHint} · 自动去重刷新 · 低风控`
             const handlePrimaryClick = () => {
-              if (effectiveRunMode === 'full') {
+              if (activeTrackNames.length === 0) {
+                setActiveView('config')
+              } else if (effectiveRunMode === 'full') {
                 void handleStartFull()
               } else if (effectiveRunMode === 'single' && activeSelectedTrack) {
                 void handleScanNow(activeSelectedTrack.id)
@@ -1205,11 +1214,12 @@ export default function PlatformWorkbenchShell({
 
       {(() => {
         const directionBarProps = {
-          tracks: platformTracks,
+          tracks: boundTracks,
           selectedTrackId,
           onSelect: setSelectedTrackId,
           activeScanningTrackId: monitorStatus?.activeTrackId ?? null,
           boundTrackIds: boundTracks.filter((t) => t.enabled).map((t) => t.id),
+          alwaysShow: true,
           onOpenCollectionConfig: () => {
             setActiveView('config')
             if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' })

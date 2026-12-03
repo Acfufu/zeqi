@@ -28,7 +28,7 @@ type Props = {
  * 与前序 Tab「求职岗位」胶囊条视觉完全统一的「参与采集选择条」：
  * - 复用月白玉瓷底条、岗位主题色实心激活态与「管理岗位」右侧入口，切 Tab 零跳变；
  * - 支持自由多选、单选、点击「全部岗位」一键全选/清空（0 选），与「求职岗位」页实时双向同步；
- * - 悬浮查看绑定简历与搜索关键词，右侧小 ▷ 快捷单扫该岗位。
+ * - 悬浮查看绑定简历与搜索关键词，已启用的方向可从右侧直接单扫。
  */
 export default function PlatformBoundTracksCard({
   platform,
@@ -157,6 +157,7 @@ export default function PlatformBoundTracksCard({
 
         {tracks.map((t) => {
           const selected = boundIdSet.has(t.id)
+          const canScan = Boolean(onScanSingleTrack && selected && t.enabled)
           const color = getTrackColorStyle(t.colorTag)
           const source = summarizeTrackSource(t)
           const kws = (t.searchKeywords || []).slice(0, 5)
@@ -197,7 +198,7 @@ export default function PlatformBoundTracksCard({
                   disabled={saving || isRunning}
                   onClick={() => handleToggleTrack(t.id)}
                   className={`inline-flex h-full items-center gap-1.5 pl-2.5 ${
-                    onScanSingleTrack ? 'pr-2 rounded-l-full' : 'pr-2.5 rounded-full'
+                    canScan ? 'pr-2 rounded-l-full' : 'pr-2.5 rounded-full'
                   } focus:outline-none cursor-pointer disabled:cursor-not-allowed`}
                 >
                   {selected ? (
@@ -231,10 +232,10 @@ export default function PlatformBoundTracksCard({
                 </button>
               </Tooltip>
 
-              {onScanSingleTrack && (
+              {onScanSingleTrack && canScan && (
                 <button
                   type="button"
-                  disabled={isRunning}
+                  disabled={saving || isRunning}
                   onClick={() => onScanSingleTrack(t.id)}
                   title={`立即仅扫「${t.name}」`}
                   aria-label={`立即仅扫 ${t.name}`}
@@ -280,7 +281,7 @@ export default function PlatformBoundTracksCard({
           <AlertTriangle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
           <span>
             {selectedCount === 0
-              ? `当前未选择参与 ${platformLabel} 采集的岗位，直接点「增量快扫」或开定时监控将不会执行；请点击上方岗位胶囊勾选，或点岗位右侧 ▷ 仅扫单岗。`
+              ? `请勾选要在${platformLabel}采集的方向。`
               : `当前勾选的岗位均处于暂停状态，请勾选其他启用岗位或前往「求职意向」恢复。`}
           </span>
         </div>

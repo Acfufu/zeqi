@@ -159,7 +159,7 @@ public class Job51MonitorScheduler {
         Map<String, Object> resp = new LinkedHashMap<>();
         if (jobTrackService != null && !jobTrackService.hasExecutableTrack(SCORING_PLATFORM, requestedTrackId)) {
             resp.put("success", false);
-            resp.put("message", "51job 当前未选择参与采集的求职岗位，请先在「平台配置」中勾选至少 1 个求职岗位（或点击岗位右侧的 ▷ 仅扫此岗）");
+            resp.put("message", "请先在「采集方向设置」为 51job 启用要采集的方向");
             return resp;
         }
         if (job51JobService.isRunning()) {

@@ -6,6 +6,7 @@ import com.zeqi.application.entity.BossConfigEntity;
 import com.zeqi.application.scoring.controller.ScoringController;
 import com.zeqi.application.entity.BossJobDataEntity;
 import com.zeqi.application.entity.Job51OptionEntity;
+import com.zeqi.application.entity.LiepinOptionEntity;
 import com.zeqi.application.mapper.BossJobDataMapper;
 import com.zeqi.application.scoring.dto.MarketInsightModels;
 import com.zeqi.application.scoring.dto.PlatformExpectationModels.*;
@@ -19,11 +20,15 @@ import com.zeqi.application.scoring.platform.CanonicalJob;
 import com.zeqi.application.scoring.service.*;
 import com.zeqi.application.service.BossService;
 import com.zeqi.application.service.Job51Service;
+import com.zeqi.application.service.LiepinService;
 import com.zeqi.worker.boss.BossPlatformFeedProvider;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import org.sqlite.SQLiteDataSource;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -40,6 +45,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
+import static com.zeqi.application.scoring.dto.PlatformExpectationModels.STATUS_EMPTY;
+import static com.zeqi.application.scoring.dto.PlatformExpectationModels.STATUS_ERROR;
+import static com.zeqi.application.scoring.dto.PlatformExpectationModels.STATUS_SUCCESS;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
@@ -254,6 +262,40 @@ class PlatformExpectationP2ATest {
 
         recent.setLastSyncedAt(LocalDateTime.now().minusHours(7));
         assertTrue(service.shouldAutoSyncOnLogin("boss"), "超过 6 小时后应再次允许自动同步");
+    }
+
+    @Test
+    void completedSyncSignalsAfterWritingResultsAndSkipsCooldownNotifications() {
+        InMemoryExpectationStore store = new InMemoryExpectationStore();
+        PlatformExpectationService service = new PlatformExpectationService(store.bindingMapper, store.syncStateMapper);
+        PlatformExpectationProvider provider = mock(PlatformExpectationProvider.class);
+        when(provider.supportsExpectationDetection("boss")).thenReturn(true);
+        var item = new DetectedExpectation("synced-1", "验收方向", "验收方向", null, null, null, null, null, null);
+        when(provider.detectExpectations("boss"))
+                .thenReturn(ExpectationDetectionResult.success("boss", "ok", List.of(item), true))
+                .thenReturn(ExpectationDetectionResult.success("boss", "ok", List.of(), true))
+                .thenThrow(new IllegalStateException("模拟探测失败"));
+        service.setExpectationProvidersForTesting(List.of(provider));
+
+        List<ExpectationSyncCompleted> events = new ArrayList<>();
+        ReflectionTestUtils.setField(service, "eventPublisher", (ApplicationEventPublisher) event -> {
+            var change = assertInstanceOf(ExpectationSyncCompleted.class, event);
+            assertEquals(change.status(), store.syncStates.get(change.platform()).getLastStatus());
+            assertEquals(STATUS_SUCCESS.equals(change.status()) ? 0 : 1,
+                    store.findByExpectId("synced-1").getRemovedOnPlatform());
+            events.add(change);
+        });
+
+        service.detectAndSync("boss", true);
+        service.detectAndSync("boss", true);
+        service.detectAndSync("boss", false);
+        service.detectAndSync("boss", false);
+
+        assertEquals(List.of(
+                new ExpectationSyncCompleted("boss", STATUS_SUCCESS, 1),
+                new ExpectationSyncCompleted("boss", STATUS_EMPTY, 0),
+                new ExpectationSyncCompleted("boss", STATUS_ERROR, 0)), events);
+        verify(provider, times(3)).detectExpectations("boss");
     }
 
     @Test
@@ -562,14 +604,28 @@ class PlatformExpectationP2ATest {
         verify(tracks, never()).createTrack(any());
     }
 
-    @Test
-    void liepinExpectationWithoutCityInheritsConsensusCityFromExistingPlatformTracksInsteadOfShanghai() {
+    @ParameterizedTest
+    @CsvSource({
+            ", , 南宁",
+            "北京, , 北京",
+            "上海, , 上海",
+            "全国, , 全国",
+            "北京, 0771, 南宁"
+    })
+    void liepinExpectationPrefersPlatformCityThenDefaultThenConsensus(
+            String defaultCity, String platformCityCode, String expectedCity) {
         InMemoryExpectationStore store = new InMemoryExpectationStore();
         PlatformExpectationService service = new PlatformExpectationService(store.bindingMapper, store.syncStateMapper);
         JobTrackService tracks = mock(JobTrackService.class);
         PreferenceProfileService profiles = mock(PreferenceProfileService.class);
         service.setJobTrackServiceForTesting(tracks);
         ReflectionTestUtils.setField(service, "preferenceProfileService", profiles);
+        LiepinService liepin = mock(LiepinService.class);
+        service.setLiepinServiceForTesting(liepin);
+        var nanningOption = new LiepinOptionEntity();
+        nanningOption.setCode("0771");
+        nanningOption.setName("南宁");
+        when(liepin.getOptionsByType("city")).thenReturn(List.of(nanningOption));
 
         var defaultTrack = makeTrack(1L, "大模型", 1, "[]");
         defaultTrack.setProfileId(1L);
@@ -579,11 +635,12 @@ class PlatformExpectationP2ATest {
         zhilianTrack.setProfileId(3L);
         when(tracks.listTrackEntities()).thenReturn(List.of(defaultTrack, bossTrack, zhilianTrack));
 
-        var shanghaiDefault = ScoringModels.PreferenceProfileDto.builder().id(1L).homeCity("上海").build();
         var nanningBoss = ScoringModels.PreferenceProfileDto.builder().id(2L).homeCity("南宁").build();
         var nanningZhilian = ScoringModels.PreferenceProfileDto.builder().id(3L).homeCity("南宁").build();
-        var createdProfile = ScoringModels.PreferenceProfileDto.builder().id(7L).homeCity("上海").build();
-        when(profiles.getProfileById(1L)).thenReturn(shanghaiDefault);
+        List<String> districts = List.of("北京".equals(defaultCity) ? "海淀区" : "浦东新区");
+        if (defaultCity == null || "全国".equals(defaultCity)) districts = List.of();
+        var createdProfile = ScoringModels.PreferenceProfileDto.builder().id(7L)
+                .homeCity(Objects.requireNonNullElse(defaultCity, "")).preferredDistricts(districts).build();
         when(profiles.getProfileById(2L)).thenReturn(nanningBoss);
         when(profiles.getProfileById(3L)).thenReturn(nanningZhilian);
         when(profiles.getProfileById(7L)).thenReturn(createdProfile);
@@ -593,12 +650,15 @@ class PlatformExpectationP2ATest {
         when(tracks.createTrack(any())).thenReturn(createdDto);
         when(tracks.getTrackDto(7L)).thenReturn(createdDto);
 
-        var liepinNoCity = new DetectedExpectation("liepin:电商运营@all", "电商运营", "电商运营", null, null, null, null, null, null);
+        var expectation = new DetectedExpectation("liepin:电商运营@all", "电商运营", "电商运营",
+                null, null, platformCityCode, null, null, null);
         service.reconcileDetectedExpectations("liepin",
-                ExpectationDetectionResult.success("liepin", "ok", List.of(liepinNoCity), false));
+                ExpectationDetectionResult.success("liepin", "ok", List.of(expectation), false));
 
-        assertEquals("南宁", createdProfile.getHomeCity());
-        verify(profiles).saveProfileById(eq(7L), eq(createdProfile), eq(false));
+        boolean cityChanged = !expectedCity.equals(defaultCity);
+        assertEquals(expectedCity, createdProfile.getHomeCity());
+        assertEquals(cityChanged ? List.of() : districts, createdProfile.getPreferredDistricts());
+        verify(profiles, times(cityChanged ? 1 : 0)).saveProfileById(eq(7L), eq(createdProfile), eq(false));
     }
 
     @Test

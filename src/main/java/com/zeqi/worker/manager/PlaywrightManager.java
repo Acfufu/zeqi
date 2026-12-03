@@ -1118,8 +1118,11 @@ public class PlaywrightManager {
             if (page == null) {
                 return Job51LoginState.UNKNOWN;
             }
-            String currentUrl = null;
-            try { currentUrl = page.url(); } catch (Exception ignored) {}
+            // page.url() 只读 Java 端缓存；停在登录页时必须主动向浏览器查询，才能处理扫码后的导航事件。
+            Object browserUrl = page.evaluate("() => window.location.href");
+            if (!(browserUrl instanceof String currentUrl)) {
+                return Job51LoginState.UNKNOWN;
+            }
             if (is51jobLoginUrl(currentUrl)) {
                 return Job51LoginState.SIGNED_OUT;
             }
@@ -2348,33 +2351,14 @@ public class PlaywrightManager {
             return false;
         }
 
-        boolean explicitlyLoggedOutInDb = false;
         if (cookieService != null) {
             try {
                 CookieEntity entity = cookieService.getCookieByPlatform(key);
-                if (entity != null) {
-                    String raw = entity.getCookieValue();
-                    if (raw != null && !raw.isBlank()) {
-                        if (hasValidPersistedCookies(key, raw)) {
-                            return true;
-                        }
-                    } else if (entity.getRemark() != null && entity.getRemark().toLowerCase(Locale.ROOT).contains("logout")) {
-                        explicitlyLoggedOutInDb = true;
-                    }
-                }
+                String raw = entity != null ? entity.getCookieValue() : null;
+                return raw != null && !raw.isBlank() && hasValidPersistedCookies(key, raw);
             } catch (Exception e) {
                 log.debug("读取 {} 本地缓存 Cookie 失败: {}", key, e.getMessage());
             }
-        }
-        if (explicitlyLoggedOutInDb) {
-            return false;
-        }
-
-        // Boss 兜底：若持久化 browser-data 已有 Cookies 数据库且未手动退出，视为存在待唤醒登录态
-        if ("boss".equals(key)) {
-            Path userDataDir = getUserDataDir();
-            return hasNonEmptyFile(userDataDir.resolve("Default").resolve("Network").resolve("Cookies"))
-                    || hasNonEmptyFile(userDataDir.resolve("Default").resolve("Cookies"));
         }
         return false;
     }
@@ -2439,14 +2423,6 @@ public class PlaywrightManager {
             }
             default -> false;
         };
-    }
-
-    private static boolean hasNonEmptyFile(Path path) {
-        try {
-            return Files.isRegularFile(path) && Files.size(path) > 0;
-        } catch (Exception e) {
-            return false;
-        }
     }
 
     private void clearContextCookiesSafely() {
