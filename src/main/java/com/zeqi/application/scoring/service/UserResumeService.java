@@ -1368,9 +1368,10 @@ public class UserResumeService {
                 + "\n\n### 平台在线简历（已脱敏）\n" + truncateLen(sanitizedOnline, 3800)
                 + "\n\n### 本地最新母版简历（已脱敏）\n" + truncateLen(sanitizedLocal, 3800);
 
+        String sanitizedPrompt = ResumeSanitizer.sanitizeForExternalAi(userPrompt);
         AiService.AiChatResult res = llmCallerOverrideForTesting != null
-                ? llmCallerOverrideForTesting.call(sysPrompt, userPrompt, true, 60)
-                : aiService.sendChatCompletion(sysPrompt, userPrompt, true, 60);
+                ? llmCallerOverrideForTesting.call(sysPrompt, sanitizedPrompt, true, 60)
+                : aiService.sendChatCompletion(sysPrompt, sanitizedPrompt, true, 60);
         JSONObject root = parseLenientJsonObject(res != null ? res.content() : null);
         if (root == null) return null;
         String summary = truncateLen(root.optString("executiveSummary", "").trim(), 220);

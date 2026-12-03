@@ -95,12 +95,27 @@ public class LiepinPlatformResumeProvider implements PlatformResumeProvider {
             String targetUrl = candidates.pollFirst();
             if (targetUrl == null || !tried.add(targetUrl)) continue;
 
-            page.navigate(targetUrl, new Page.NavigateOptions()
-                    .setTimeout(25_000)
-                    .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+            try {
+                page.navigate(targetUrl, new Page.NavigateOptions()
+                        .setTimeout(25_000)
+                        .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+            } catch (com.microsoft.playwright.PlaywrightException e) {
+                if (isVerify(page)) {
+                    if (platformRiskCooldown != null) platformRiskCooldown.recordPause(ScoringModels.PLATFORM_LIEPIN, Instant.now());
+                    return PlatformResumeFetchResult.ofError(ScoringModels.PLATFORM_LIEPIN,
+                            PlatformResumeModels.STATUS_RISK_PAUSED, "读取猎聘在线简历时触发安全验证，已暂停保护账号");
+                }
+                if (isLogin(page)) {
+                    return PlatformResumeFetchResult.ofError(ScoringModels.PLATFORM_LIEPIN,
+                            PlatformResumeModels.STATUS_NOT_LOGGED_IN, "猎聘登录态已失效，请重新登录");
+                }
+                capturedBodies.clear();
+                log.debug("猎聘简历页导航失败，将尝试备用入口");
+                continue;
+            }
             PlatformWebReadUtils.waitUntil(page, () -> pickBestResume(capturedBodies) != null
                     || PlatformWebReadUtils.isPageNotFound(page)
-                    || isVerify(page), 8_500);
+                    || isVerify(page) || isLogin(page), 8_500);
 
             if (isVerify(page)) {
                 if (platformRiskCooldown != null) platformRiskCooldown.recordPause(ScoringModels.PLATFORM_LIEPIN, Instant.now());

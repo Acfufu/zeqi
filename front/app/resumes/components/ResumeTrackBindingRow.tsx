@@ -168,12 +168,12 @@ export default function ResumeTrackBindingRow({
           className="inline-flex items-center gap-1 rounded-full border border-slate-200/90 dark:border-white/15 bg-slate-50/80 dark:bg-white/[0.04] px-2 py-0.5 text-[11px] text-muted-foreground"
         >
           <span className="opacity-60">#</span>
-          <span>{tag}</span>
+          <span className="privacy-mask">{tag}</span>
           <button
             type="button"
             onClick={() => void onRemoveCustomTag(tag)}
             className="opacity-65 hover:opacity-100 hover:text-foreground transition-opacity cursor-pointer"
-            aria-label={`移除备注标签 ${tag}`}
+            aria-label="移除备注标签"
           >
             <X className="h-2.5 w-2.5" />
           </button>
@@ -297,7 +297,8 @@ export default function ResumeTrackBindingRow({
                   }
                 }}
                 placeholder="如：大促操盘 / 备选方向"
-                className="h-7 flex-1 min-w-0 rounded-lg border border-slate-200 dark:border-white/15 bg-slate-50/70 dark:bg-white/5 px-2.5 text-[11.5px] outline-none focus:border-teal-500 focus:bg-white dark:focus:bg-white/10"
+                aria-label="自定义备注标签"
+                className="h-7 flex-1 min-w-0 rounded-lg border border-slate-200 dark:border-white/15 bg-slate-50/70 dark:bg-white/5 px-2.5 text-[11.5px] outline-none focus:border-teal-500 focus:bg-white dark:focus:bg-white/10 privacy-mask"
               />
               <button
                 type="button"

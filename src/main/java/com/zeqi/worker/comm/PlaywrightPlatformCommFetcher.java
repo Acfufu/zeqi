@@ -4,6 +4,7 @@ import com.zeqi.application.scoring.platform.LiepinJobKey;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.microsoft.playwright.Page;
+import com.microsoft.playwright.PlaywrightException;
 import com.microsoft.playwright.Response;
 import com.microsoft.playwright.options.WaitUntilState;
 import com.zeqi.application.scoring.dto.ScoringModels;
@@ -11,6 +12,8 @@ import com.zeqi.application.scoring.service.PlatformCommFetcher;
 import com.zeqi.application.scoring.service.PlatformCommSyncService;
 import com.zeqi.application.util.UserFriendlyErrorTranslator;
 import com.zeqi.worker.manager.PlaywrightManager;
+import com.zeqi.application.service.PlatformRiskCooldown;
+import org.springframework.beans.factory.annotation.Autowired;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -51,6 +54,9 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
     private static final DateTimeFormatter FLEX_DT_MIN = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
 
     private final PlaywrightManager playwrightManager;
+
+    @Autowired(required = false)
+    private PlatformRiskCooldown platformRiskCooldown;
 
     @Override
     public boolean isPlatformLoggedIn(String platform) {
@@ -116,12 +122,20 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         String expectedKey = isMatchingPlatformDetailKey(platform, externalJobKey, targetKey)
                 ? externalJobKey.trim() : targetKey;
         try {
-            return playwrightManager.callWithReadOnlyTab(toManagerPlatformKey(platform), page -> switch (platform) {
-                    case ScoringModels.PLATFORM_BOSS -> fetchBossSingleDetail(page, targetUrl, targetKey);
-                    case ScoringModels.PLATFORM_ZHILIAN -> fetchZhilianSingleDetail(page, targetUrl, targetKey);
-                    case ScoringModels.PLATFORM_LIEPIN -> fetchLiepinSingleDetail(page, targetUrl, expectedKey);
-                    case ScoringModels.PLATFORM_JOB51 -> fetchJob51SingleDetail(page, targetUrl, targetKey);
-                    default -> FetchedJobDetail.error("不支持的平台：" + platform);
+            return playwrightManager.callWithReadOnlyTab(toManagerPlatformKey(platform), page -> {
+                try {
+                    return switch (platform) {
+                        case ScoringModels.PLATFORM_BOSS -> fetchBossSingleDetail(page, targetUrl, targetKey);
+                        case ScoringModels.PLATFORM_ZHILIAN -> fetchZhilianSingleDetail(page, targetUrl, targetKey);
+                        case ScoringModels.PLATFORM_LIEPIN -> fetchLiepinSingleDetail(page, targetUrl, expectedKey);
+                        case ScoringModels.PLATFORM_JOB51 -> fetchJob51SingleDetail(page, targetUrl, targetKey);
+                        default -> FetchedJobDetail.error("不支持的平台：" + platform);
+                    };
+                } catch (PlaywrightException e) {
+                    FetchedJobDetail blocked = checkDetailPage(platform, page);
+                    if (blocked != null) return blocked;
+                    throw e;
+                }
             });
         } catch (Exception e) {
             log.warn("按需只读拉取 {} 单岗详情失败", platform, e);
@@ -226,9 +240,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 .setTimeout(25_000)
                 .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
         waitUntil(page, () -> !apiPayloads.isEmpty() || isBossLoginOrVerify(page) || hasBossDetailDom(page), 7_000);
-        if (isBossLoginOrVerify(page)) {
-            return FetchedJobDetail.notLoggedIn("Boss直聘登录态已失效或触发安全验证，请先确认登录状态后再试");
-        }
+        FetchedJobDetail blocked = checkDetailPage(ScoringModels.PLATFORM_BOSS, page);
+        if (blocked != null) return blocked;
         String landedUrl = safeUrl(page);
         if (!externalJobKey.equals(detailJobKey(ScoringModels.PLATFORM_BOSS, landedUrl))) return wrongJobPage();
 
@@ -291,9 +304,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 .setTimeout(25_000)
                 .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
         page.waitForTimeout(2500);
-        if (isZhilianLoginOrVerify(page)) {
-            return FetchedJobDetail.notLoggedIn("智联招聘登录态已失效或需验证，请先确认登录状态后再试");
-        }
+        FetchedJobDetail blocked = checkDetailPage(ScoringModels.PLATFORM_ZHILIAN, page);
+        if (blocked != null) return blocked;
         if (!externalJobKey.equals(detailJobKey(ScoringModels.PLATFORM_ZHILIAN, safeUrl(page)))) return wrongJobPage();
         Map<String, Object> dom = evaluateDetailMap(page, """
             () => {
@@ -331,9 +343,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 .setTimeout(25_000)
                 .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
         page.waitForTimeout(2500);
-        if (isLiepinLoginOrVerify(page)) {
-            return FetchedJobDetail.notLoggedIn("猎聘登录态已失效或触发安全验证，请先确认登录状态后再试");
-        }
+        FetchedJobDetail blocked = checkDetailPage(ScoringModels.PLATFORM_LIEPIN, page);
+        if (blocked != null) return blocked;
         if (!isMatchingPlatformDetailKey(ScoringModels.PLATFORM_LIEPIN, externalJobKey, detailJobKey(ScoringModels.PLATFORM_LIEPIN, safeUrl(page)))) return wrongJobPage();
         Map<String, Object> dom = evaluateDetailMap(page, """
             () => {
@@ -371,9 +382,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 .setTimeout(25_000)
                 .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
         page.waitForTimeout(2500);
-        if (isJob51LoginOrVerify(page)) {
-            return FetchedJobDetail.notLoggedIn("51job 登录态已失效或需验证，请先确认登录状态后再试");
-        }
+        FetchedJobDetail blocked = checkDetailPage(ScoringModels.PLATFORM_JOB51, page);
+        if (blocked != null) return blocked;
         if (!externalJobKey.equals(detailJobKey(ScoringModels.PLATFORM_JOB51, safeUrl(page)))) return wrongJobPage();
         Map<String, Object> dom = evaluateDetailMap(page, """
             () => {
@@ -1543,6 +1553,33 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         } catch (Exception ignored) {
             return false;
         }
+    }
+
+    private FetchedJobDetail checkDetailPage(String platform, Page page) {
+        String url = safeUrl(page);
+        if (!isAllowedDetailUrl(platform, url)) return null;
+        boolean verification = isVerificationUrl(platform, url)
+                || (ScoringModels.PLATFORM_JOB51.equals(platform) && hasVisibleJob51Verification(page));
+        if (!verification) {
+            try {
+                verification = page.locator(".geetest_panel:visible, .nc-container:visible, "
+                        + "[class*='captcha-modal']:visible, iframe[src*='captcha']:visible, iframe[src*='turing']:visible")
+                        .count() > 0;
+            } catch (Exception ignored) {}
+        }
+        String label = ScoringModels.platformLabel(platform);
+        if (verification) {
+            if (platformRiskCooldown != null) platformRiskCooldown.recordPause(platform, Instant.now());
+            return FetchedJobDetail.riskPaused(label + "详情页需要安全验证，已暂停保护账号");
+        }
+        boolean login = switch (platform) {
+            case ScoringModels.PLATFORM_BOSS -> isBossLoginOrVerifyUrl(url);
+            case ScoringModels.PLATFORM_ZHILIAN -> isZhilianLoginOrVerifyUrl(url);
+            case ScoringModels.PLATFORM_LIEPIN -> isLiepinLoginOrVerifyUrl(url);
+            case ScoringModels.PLATFORM_JOB51 -> isJob51LoginOrVerifyUrl(url);
+            default -> false;
+        };
+        return login ? FetchedJobDetail.notLoggedIn(label + "登录态已失效，请重新登录后再试") : null;
     }
 
     private static FetchedCommBatch checkSyncPage(String platform, Page page) {

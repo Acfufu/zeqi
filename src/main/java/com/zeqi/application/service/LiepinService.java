@@ -300,20 +300,28 @@ public class LiepinService {
         }
     }
 
-    private LiepinEntity findObservedJobByKey(Long jobId) {
+    private LiepinEntity findObservedJobByKey(LiepinEntity incoming) {
+        Long jobId = incoming.getJobId();
         LiepinEntity exact = liepinMapper.selectById(jobId);
         if (exact != null || jobId <= 0) return exact;
         List<Long> aliases = LiepinJobKey.aliasesOf(jobId);
         if (aliases.isEmpty()) return null;
         List<LiepinEntity> matches = liepinMapper.selectList(new QueryWrapper<LiepinEntity>()
                 .in("job_id", aliases).last("LIMIT 2"));
-        return matches.size() == 1 ? matches.getFirst() : null;
+        if (matches.size() != 1) return null;
+        LiepinEntity match = matches.getFirst();
+        return sameKnownText(incoming.getCompName(), match.getCompName())
+                || sameKnownText(incoming.getJobTitle(), match.getJobTitle()) ? match : null;
+    }
+
+    private static boolean sameKnownText(String incoming, String stored) {
+        return nonBlank(incoming) && nonBlank(stored) && incoming.strip().equalsIgnoreCase(stored.strip());
     }
 
     private UpsertObservationResult upsertObservedJobLocked(LiepinEntity incoming, String sourceKeyword, boolean markBaseline) {
         if (incoming == null || incoming.getJobId() == null) return null;
         LocalDateTime now = LocalDateTime.now();
-        LiepinEntity existing = findObservedJobByKey(incoming.getJobId());
+        LiepinEntity existing = findObservedJobByKey(incoming);
 
         if (existing == null) {
             Long originalJobId = incoming.getJobId();

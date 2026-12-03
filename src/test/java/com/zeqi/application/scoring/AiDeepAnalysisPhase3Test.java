@@ -2300,8 +2300,14 @@ class AiDeepAnalysisPhase3Test {
                 AiService.stripThinkingBlocks("<think>先分析岗位需求与匹配点...</think>\n您好，看到贵司招聘产品运营岗位，期待进一步交流！"));
         assertEquals("正式招呼语正文",
                 AiService.stripThinkingBlocks("内部思考过程...</think>\n正式招呼语正文"));
-        assertEquals("<think>仅含思考内容</think>",
+        assertEquals("",
                 AiService.stripThinkingBlocks("<think>仅含思考内容</think>"));
+        assertEquals("", AiService.stripThinkingBlocks("<think>尚未完成的思考"));
+        assertEquals("", AiService.stripThinkingBlocks("仅含思考内容</think>"));
+        String json = "{\"content\":\"字面的标签 </think>\"}";
+        assertEquals(json, AiService.stripThinkingBlocks(json));
+        assertEquals(json, AiService.stripThinkingBlocks("<think>一</think><THINK>二</THINK>\n" + json));
+        assertEquals("[\"<think>示例</think>\"]", AiService.stripThinkingBlocks("[\"<think>示例</think>\"]"));
 
         JSONObject chatWithThink = new JSONObject("""
                 {"choices":[{"message":{"content":"<think>推理过程</think>\\n您好，期待沟通"}}]}

@@ -10,7 +10,7 @@
       5. 自动定位本机 gh CLI 并创建 GitHub Release（默认 --draft 草稿，人工确认后再点 Publish）
 .EXAMPLE
     .\scripts\publish-release.ps1 -DryRun
-    本地全量预检并生成 release-notes 预览，不推送 Git、不操作 GitHub。
+    本地全量预检，包括 Release Notes 内容生成。
 .EXAMPLE
     .\scripts\publish-release.ps1
     推送 main 与 vX.Y.Z Tag，并在 GitHub 创建 Draft 草稿 Release 上传全部 9 个标准资产。
@@ -35,6 +35,7 @@ $ErrorActionPreference = 'Stop'
 $OutputEncoding = [System.Text.Encoding]::UTF8
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+. (Join-Path $PSScriptRoot 'ReleasePathSafety.ps1')
 
 function Resolve-AppVersion([string]$Override) {
     if ($Override -and $Override.Trim()) { return ($Override.Trim() -replace '^[vV]', '') }
@@ -140,12 +141,49 @@ function Extract-ChangelogSection([string]$ExpectedVersion) {
     return @{ Header = $headerLine; Body = $body.Trim() }
 }
 
+function Assert-OriginRepo([string]$ExpectedRepo) {
+    foreach ($argsForUrl in @(@('get-url', 'origin'), @('get-url', '--push', 'origin'))) {
+        $url = git -C $RepoRoot remote @argsForUrl
+        if ($LASTEXITCODE -ne 0 -or $url -notmatch '^(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)(?<repo>[\w.-]+/[\w.-]+?)(?:\.git)?/?$' -or
+            $Matches.repo -ine $ExpectedRepo) {
+            throw "Git origin 的拉取和推送地址必须对应 GitHub 仓库 $ExpectedRepo"
+        }
+    }
+}
+
+function Test-LocalTag([string]$TagRef, [string]$Commit) {
+    git -C $RepoRoot show-ref --verify --quiet $TagRef
+    if ($LASTEXITCODE -eq 1) { return $false }
+    if ($LASTEXITCODE -ne 0) { throw "无法检查本地标签 $TagRef" }
+    $target = git -C $RepoRoot rev-parse --verify "${TagRef}^{commit}"
+    if ($LASTEXITCODE -ne 0 -or $target -cne $Commit) { throw "本地标签 $TagRef 未指向当前提交 $Commit" }
+    return $true
+}
+
+function Test-RemoteTag([string]$TagRef, [string]$Commit) {
+    $peeledRef = "${TagRef}^{}"
+    $refs = git -C $RepoRoot ls-remote --tags origin $TagRef $peeledRef
+    if ($LASTEXITCODE -ne 0) { throw "无法读取 origin 标签 $TagRef" }
+    $tags = @{}
+    foreach ($line in $refs) {
+        if ($line -notmatch '^(?<sha>[0-9a-f]{40})\t(?<ref>.+)$') { throw '远端标签响应格式无效' }
+        $tags[$Matches.ref] = $Matches.sha
+    }
+    if (-not $tags.ContainsKey($TagRef)) { return $false }
+    $target = if ($tags.ContainsKey($peeledRef)) { $tags[$peeledRef] } else { $tags[$TagRef] }
+    if ($target -cne $Commit) { throw "远端标签 $TagRef 指向 $target，与构建提交 $Commit 冲突" }
+    return $true
+}
+
 $AppVersion = Resolve-AppVersion -Override $Version
+if ($AppVersion -cnotmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') { throw '无效的发布版本号' }
+if ($Repo -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { throw 'GitHub 仓库应采用 owner/repo 格式' }
 $TagName = "v$AppVersion"
+$TagRef = "refs/tags/$TagName"
 if (-not $DistRoot -or -not $DistRoot.Trim()) {
     $DistRoot = if ($env:ZEQI_DIST_ROOT) { $env:ZEQI_DIST_ROOT } else { 'E:\dist\ZeQi' }
 }
-$DistRoot = [IO.Path]::GetFullPath($DistRoot).TrimEnd('\')
+$DistRoot = Resolve-ZeQiDistRoot $DistRoot
 
 Write-Host '============================================================' -ForegroundColor Cyan
 Write-Host "  择栖 ZeQi $TagName GitHub Release 校验与发布流水线" -ForegroundColor Cyan
@@ -160,38 +198,34 @@ Assert-VersionSync -Expected $AppVersion
 $Changelog = Extract-ChangelogSection -ExpectedVersion $AppVersion
 Write-Host "  ✓ 8 处版本号均为 $AppVersion，已匹配更新日志：$($Changelog.Header)" -ForegroundColor Green
 
-# 2. Git 洁净度与分支核验
-Write-Host "`n[2/5] 核验 Git 分支与工作区状态..." -ForegroundColor Yellow
-Push-Location $RepoRoot
-try {
-    $branch = (git rev-parse --abbrev-ref HEAD).Trim()
-    if (-not $AllowNonMain -and $branch -cne 'main') {
-        throw "当前分支为 $branch，请在 main 分支执行发版（或加 -AllowNonMain）"
-    }
-    $dirty = git status --porcelain
-    if ($dirty -and (-not $AllowDirty -or -not $DryRun)) {
-        if (-not $AllowDirty) {
-            throw "Git 工作区存在未提交改动，请先提交清理后再发版：`n$($dirty -join "`n")"
-        }
-        Write-Warning '已启用 -AllowDirty（仅限预检），正式发版前请先提交全部改动'
-    }
-    $headSha = (git rev-parse --short HEAD).Trim()
-    Write-Host "  ✓ 分支 $branch @ $headSha" -ForegroundColor Green
-} finally {
-    Pop-Location
+# 2. Git 洁净度、目标仓库与本地标签
+Write-Host "`n[2/5] 核验 Git 分支、工作区、仓库和本地标签..." -ForegroundColor Yellow
+$branch = git -C $RepoRoot rev-parse --abbrev-ref HEAD
+if ($LASTEXITCODE -ne 0 -or -not $branch -or $branch -eq 'HEAD') { throw '请在 Git 分支上执行发布预检' }
+if (-not $AllowNonMain -and $branch -cne 'main') { throw "当前分支为 $branch，请在 main 分支执行发版" }
+$dirty = git -C $RepoRoot status --porcelain
+if ($LASTEXITCODE -ne 0 -or ($dirty -and (-not $DryRun -or -not $AllowDirty))) {
+    throw 'Git 工作区存在未提交改动或无法读取其状态，请在干净的候选提交上执行发版'
 }
+if ($dirty) { Write-Warning '当前预检包含未提交改动，签名产物只对应 HEAD' }
+$headFullSha = git -C $RepoRoot rev-parse --verify HEAD
+if ($LASTEXITCODE -ne 0 -or $headFullSha -cnotmatch '^[0-9a-f]{40}$') { throw '无法确定当前 Git 提交' }
+Assert-OriginRepo $Repo
+$localTagExists = Test-LocalTag $TagRef $headFullSha
+$localTagStatus = if ($localTagExists) { '已核验本地标签' } else { '本地标签尚未创建' }
+Write-Host "  $branch @ $headFullSha · $localTagStatus" -ForegroundColor Green
 
 # 3. 产物完整性、SHA256SUMS 与 Ed25519 验签
 Write-Host "`n[3/5] 核验全内置便携包、SHA256 与 Ed25519 签名..." -ForegroundColor Yellow
 $FullZipName = "ZeQi-Portable-Full-$TagName-win-x64.zip"
-$FullZipPath = Join-Path $DistRoot $FullZipName
+$FullZipPath = Resolve-PackageOutputPath (Join-Path $DistRoot $FullZipName) $DistRoot
 $TemplateName = 'zeqi.db.template'
-$TemplatePath = Join-Path $DistRoot $TemplateName
+$TemplatePath = Resolve-PackageOutputPath (Join-Path $DistRoot $TemplateName) $DistRoot
 $ChecksumName = "SHA256SUMS-$TagName.txt"
-$ChecksumPath = Join-Path $DistRoot $ChecksumName
-$AssetsDir = Join-Path $DistRoot "release-assets-$TagName"
-$ManifestPath = Join-Path $AssetsDir 'update-manifest.json'
-$ManifestSigPath = Join-Path $AssetsDir 'update-manifest.json.sig'
+$ChecksumPath = Resolve-PackageOutputPath (Join-Path $DistRoot $ChecksumName) $DistRoot
+$AssetsDir = Resolve-PackageOutputPath (Join-Path $DistRoot "release-assets-$TagName") $DistRoot
+$ManifestPath = Resolve-PackageOutputPath (Join-Path $AssetsDir 'update-manifest.json') $DistRoot
+$ManifestSigPath = Resolve-PackageOutputPath (Join-Path $AssetsDir 'update-manifest.json.sig') $DistRoot
 
 foreach ($must in @($FullZipPath, $TemplatePath, $ChecksumPath, $ManifestPath, $ManifestSigPath)) {
     if (-not (Test-Path -LiteralPath $must -PathType Leaf)) {
@@ -199,35 +233,57 @@ foreach ($must in @($FullZipPath, $TemplatePath, $ChecksumPath, $ManifestPath, $
     }
 }
 
+# 先验签，再依据清单读取组件路径。
+$JavaExe = Resolve-JavaExe
+$PubKey = Resolve-UpdatePublicKey
+$SignTool = Join-Path $RepoRoot 'scripts\SignUpdateManifest.java'
+& $JavaExe $SignTool verify $PubKey $ManifestPath $ManifestSigPath
+if ($LASTEXITCODE -ne 0) { throw 'Ed25519 签名校验失败，请重打签名包' }
+
 $manifest = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
 if ($manifest.schemaVersion -ne 1 -or $manifest.version -cne $AppVersion) {
     throw "update-manifest.json 版本不匹配：actual=$($manifest.version), expected=$AppVersion"
 }
-if (-not $manifest.fullPackageUrl -or -not $manifest.fullPackageUrl.EndsWith("/$FullZipName")) {
-    throw "update-manifest.json 的 fullPackageUrl 未指向全内置包 $FullZipName：$($manifest.fullPackageUrl)"
+if ($manifest.gitCommit -cne $headFullSha) {
+    throw "签名清单对应提交 $($manifest.gitCommit)，当前 HEAD 为 $headFullSha，请重新打包"
+}
+if ($manifest.releasePageUrl -ine "https://github.com/$Repo/releases/tag/$TagName") {
+    throw '签名清单中的发布仓库或标签与本次发布目标不一致'
+}
+$fullUri = $null
+if (-not [Uri]::TryCreate([string]$manifest.fullPackageUrl, [UriKind]::Absolute, [ref]$fullUri) -or
+    $fullUri.Scheme -ne 'https' -or $fullUri.UserInfo -or -not $fullUri.AbsolutePath.EndsWith("/$FullZipName")) {
+    throw "签名清单的 fullPackageUrl 未指向全内置包 $FullZipName"
 }
 
-# 逐个校验 manifest 中的 5 个差量组件
 $UploadAssets = New-Object System.Collections.Generic.List[string]
 $UploadAssets.Add($FullZipPath)
-$UploadAssets.Add($TemplatePath)
 $UploadAssets.Add($ChecksumPath)
-
-foreach ($prop in $manifest.components.PSObject.Properties) {
-    $compName = $prop.Name
-    $comp = $prop.Value
-    $assetFile = Join-Path $AssetsDir $comp.asset
-    if (-not (Test-Path -LiteralPath $assetFile -PathType Leaf)) {
-        throw "update-manifest.json 引用的组件文件缺失：$assetFile"
+$requiredComponents = @('app', 'template', 'legal', 'patchright', 'shell')
+if (@($manifest.components.PSObject.Properties).Count -ne $requiredComponents.Count) {
+    throw '签名清单缺少标准组件或包含额外组件'
+}
+$assetNames = @{}
+foreach ($compName in $requiredComponents) {
+    $comp = $manifest.components.$compName
+    if (-not $comp -or $comp.asset -cnotmatch '^[0-9A-Za-z][0-9A-Za-z._+-]*$' -or
+        $comp.sha256 -cnotmatch '^[0-9a-f]{64}$' -or $assetNames.ContainsKey($comp.asset)) {
+        throw "签名组件 $compName 的文件名或哈希无效"
     }
-    $actualSize = (Get-Item -LiteralPath $assetFile).Length
+    $assetNames[$comp.asset] = $true
+    $assetFile = Resolve-PackageOutputPath (Join-Path $AssetsDir $comp.asset) $DistRoot
+    if (-not (Test-Path -LiteralPath $assetFile -PathType Leaf)) { throw "缺少签名组件 $assetFile" }
     $actualSha = (Get-FileHash -LiteralPath $assetFile -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actualSize -ne [long]$comp.size -or $actualSha -cne $comp.sha256.ToLowerInvariant()) {
+    if ((Get-Item -LiteralPath $assetFile).Length -ne [long]$comp.size -or $actualSha -cne $comp.sha256) {
         throw "组件 $compName ($($comp.asset)) 大小或 SHA256 与清单不符"
     }
-    if ($comp.asset -cne $TemplateName) {
-        $UploadAssets.Add($assetFile)
+    if ($compName -ceq 'template') {
+        if ($comp.asset -cne $TemplateName -or $comp.target -cne 'app/template/zeqi.db' -or
+            (Get-FileHash -LiteralPath $TemplatePath -Algorithm SHA256).Hash -ine $actualSha) {
+            throw '已签名的模板库与发布目录根模板不一致'
+        }
     }
+    $UploadAssets.Add($assetFile)
 }
 $UploadAssets.Add($ManifestPath)
 $UploadAssets.Add($ManifestSigPath)
@@ -237,10 +293,14 @@ $ExpectedSums = [ordered]@{
     $TemplateName = (Get-FileHash -LiteralPath $TemplatePath -Algorithm SHA256).Hash.ToLowerInvariant()
     $FullZipName  = (Get-FileHash -LiteralPath $FullZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
 }
+if ($manifest.fullPackageSha256 -cne $ExpectedSums[$FullZipName]) {
+    throw '全内置压缩包与签名清单的 SHA256 不一致'
+}
 $ActualSums = [ordered]@{}
 foreach ($line in (Get-Content -LiteralPath $ChecksumPath -Encoding UTF8)) {
     if (-not $line.Trim()) { continue }
     if ($line -match '^(?<hash>[a-f0-9]{64})\s+\*?(?<name>[^\\/:]+)$') {
+        if ($ActualSums.Contains($Matches.name)) { throw "SHA256SUMS 重复列出 $($Matches.name)" }
         $ActualSums[$Matches.name] = $Matches.hash.ToLowerInvariant()
     } else {
         throw "SHA256SUMS 格式异常：$line"
@@ -255,15 +315,6 @@ foreach ($k in $ExpectedSums.Keys) {
     }
 }
 
-# 使用仓库内置公钥真实验证 Ed25519 签名
-$JavaExe = Resolve-JavaExe
-$PubKey = Resolve-UpdatePublicKey
-$SignTool = Join-Path $RepoRoot 'scripts\SignUpdateManifest.java'
-& $JavaExe $SignTool verify $PubKey $ManifestPath $ManifestSigPath
-if ($LASTEXITCODE -ne 0) {
-    throw 'Ed25519 签名校验失败！请重新运行带签名的打包命令'
-}
-
 Write-Host "  ✓ 全部 $($UploadAssets.Count) 个发布资产完整性、SHA256SUMS 与 Ed25519 签名校验通过：" -ForegroundColor Green
 foreach ($f in $UploadAssets) {
     $mb = [math]::Round(((Get-Item -LiteralPath $f).Length / 1MB), 2)
@@ -274,7 +325,7 @@ foreach ($f in $UploadAssets) {
 Write-Host "`n[4/5] 生成标准化 Release Notes..." -ForegroundColor Yellow
 $FullZipMB = [math]::Round(((Get-Item -LiteralPath $FullZipPath).Length / 1MB), 1)
 $ChecksumText = (Get-Content -LiteralPath $ChecksumPath -Raw -Encoding UTF8).Trim()
-$NotesPath = Join-Path $DistRoot "release-notes-$TagName.md"
+$NotesPath = Resolve-PackageOutputPath (Join-Path $DistRoot "release-notes-$TagName.md") $DistRoot
 $NotesContent = @"
 ## 更新亮点
 
@@ -284,7 +335,7 @@ $($Changelog.Body)
 
 ## 下载与快速使用（Windows 全内置便携版）
 
-1. 下载下方 **``$FullZipName``**（约 $FullZipMB MB，已内置运行环境与开源 Chromium 浏览器，零依赖直接运行）。
+1. 下载下方 **``$FullZipName``**（约 $FullZipMB MB，已内置 Java、Node.js 和开源 Chromium，桌面窗口使用 Windows WebView2）。
 2. 解压到不含中文与空格的路径（如 ``D:\ZeQi``），双击 **``ZeQi.exe``** 即可启动，按内置「5 步上手向导」点选完成配置。
 3. **老用户升级**：
    - 可直接在择栖左下角版本弹窗中一键在线安全热更新（自动 Ed25519 验签、升级前热备数据库、异常自动回滚）；
@@ -305,8 +356,8 @@ $ChecksumText
 
 > 许可说明：本项目依据 [PolyForm Noncommercial License 1.0.0](https://github.com/$Repo/blob/main/LICENSE) 公开源码，个人求职与非商业用途永久免费，禁止未经授权商用。
 "@
-[System.IO.File]::WriteAllText($NotesPath, $NotesContent + "`n", [System.Text.UTF8Encoding]::new($false))
-Write-Host "  ✓ 已生成 Release Notes：$NotesPath" -ForegroundColor Green
+if ([string]::IsNullOrWhiteSpace($NotesContent)) { throw '生成的 Release Notes 为空' }
+Write-Host '  Release Notes 内容和目标路径校验通过' -ForegroundColor Green
 
 # 5. 检查 gh CLI 与执行发布
 Write-Host "`n[5/5] 校验 GitHub CLI 与发布通道..." -ForegroundColor Yellow
@@ -335,38 +386,35 @@ if ($existingRelease) {
     throw "远端仓库 $Repo 已存在 Release $TagName，为防止误覆盖已中止；如需重发请先在 GitHub 删除旧草稿或升级版本号"
 }
 
-Push-Location $RepoRoot
-try {
-    if (-not $SkipPush) {
-        Write-Host "  推送分支 $branch 至 origin..." -ForegroundColor Yellow
-        git push origin $branch
-        if ($LASTEXITCODE -ne 0) { throw "git push origin $branch 失败" }
-    }
+$currentCommit = git -C $RepoRoot rev-parse --verify HEAD
+if ($LASTEXITCODE -ne 0 -or $currentCommit -cne $headFullSha) { throw '预检期间 HEAD 已变化，请重新预检' }
+Assert-OriginRepo $Repo
+$localTagExists = Test-LocalTag $TagRef $headFullSha
+$remoteTagExists = Test-RemoteTag $TagRef $headFullSha
+if ($SkipPush -and -not $remoteTagExists) { throw "启用 -SkipPush 时，远端必须已有对应提交的 $TagName" }
 
-    $localTagSha = (git rev-parse -q --verify "refs/tags/$TagName" 2>$null)
-    $headFullSha = (git rev-parse HEAD).Trim()
-    if (-not $localTagSha) {
-        git tag -a $TagName -m "Release $TagName"
-        if ($LASTEXITCODE -ne 0) { throw "创建本地 Tag $TagName 失败" }
-    } else {
-        $tagCommit = (git rev-list -n 1 $TagName).Trim()
-        if ($tagCommit -cne $headFullSha) {
-            throw "本地已存在 Tag $TagName，但指向 $tagCommit 而非当前 HEAD ($headFullSha)，请人工核对后再发版"
+Assert-NoReparsePoint $NotesPath
+[System.IO.File]::WriteAllText($NotesPath, $NotesContent + [Environment]::NewLine, [System.Text.UTF8Encoding]::new($false))
+Write-Host "  已生成 Release Notes：$NotesPath" -ForegroundColor Green
+
+if (-not $SkipPush) {
+    $refspecs = @("${headFullSha}:refs/heads/$branch")
+    if (-not $remoteTagExists) {
+        if (-not $localTagExists) {
+            git -C $RepoRoot tag -a $TagName $headFullSha -m "Release $TagName"
+            if ($LASTEXITCODE -ne 0) { throw "创建本地标签 $TagName 失败" }
         }
+        $refspecs += "${TagRef}:$TagRef"
     }
-
-    if (-not $SkipPush) {
-        Write-Host "  推送 Tag $TagName 至 origin..." -ForegroundColor Yellow
-        git push origin $TagName
-        if ($LASTEXITCODE -ne 0) { throw "git push origin $TagName 失败" }
-    }
-} finally {
-    Pop-Location
+    git -C $RepoRoot push --atomic origin @refspecs
+    if ($LASTEXITCODE -ne 0) { throw '原子推送分支与标签失败' }
 }
+if (-not (Test-RemoteTag $TagRef $headFullSha)) { throw "远端缺少已验证的标签 $TagName" }
 
 $ghArgs = @(
     'release', 'create', $TagName,
     '--repo', $Repo,
+    '--verify-tag',
     '--title', "择栖 ZeQi $TagName",
     '--notes-file', $NotesPath
 )

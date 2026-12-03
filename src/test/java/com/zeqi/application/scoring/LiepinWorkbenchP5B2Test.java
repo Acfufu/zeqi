@@ -44,6 +44,33 @@ import static org.mockito.Mockito.*;
  * Phase 5-B2（猎聘接入统一决策工作台 + 纯采集默认模式 + JSON 富字段解析 + 观测异动 + 预算隔离）核心单元测试。
  */
 class LiepinWorkbenchP5B2Test {
+    @Test
+    void observationUsesLongShortIdAliasOnlyWithMatchingJobEvidence() {
+        LiepinMapper mapper = mock(LiepinMapper.class);
+        LiepinService service = new LiepinService(null, null, mapper, null);
+        LiepinEntity existing = new LiepinEntity();
+        existing.setJobId(8756715L);
+        existing.setJobTitle("供应链主管");
+        existing.setCompName("云程商贸");
+        when(mapper.selectList(any())).thenReturn(List.of(existing));
+
+        LiepinEntity alias = new LiepinEntity();
+        alias.setJobId(218756715L);
+        alias.setJobTitle("供应链主管");
+        var matched = service.upsertObservedJob(alias, null, false);
+        assertFalse(matched.isNew());
+        assertEquals(existing.getJobId(), matched.entity().getJobId());
+        assertEquals(218756715L, alias.getJobId());
+        verify(mapper, never()).insert(any(LiepinEntity.class));
+
+        LiepinEntity other = new LiepinEntity();
+        other.setJobId(228756715L);
+        other.setJobTitle("平面设计师");
+        other.setCompName("维度工作室");
+        assertTrue(service.upsertObservedJob(other, null, false).isNew());
+        verify(mapper).insert(other);
+    }
+
 
     @TempDir
     Path tempDir;

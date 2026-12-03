@@ -1672,6 +1672,10 @@ public class JobTrackService {
 
     // ==================== 新手向导：一键简历定向智能填充 & 偏好问卷批量应用 ====================
 
+    private static final Set<String> GENERIC_TRACK_BIGRAMS = Set.of(
+            "工程", "经理", "主管", "运营", "专员", "总监", "助理", "实习", "管理", "技术",
+            "开发", "岗位", "职位", "初级", "高级", "资深", "经验", "支持");
+
     private record TrackMatchDraft(
             String relevance,
             List<String> coreSkills,
@@ -1719,6 +1723,8 @@ public class JobTrackService {
 
         boolean wantAi = req == null || req.isUseAi();
         boolean overwriteExisting = req != null && req.isOverwriteExisting();
+        Set<Long> confirmedWeakTrackIds = req == null || req.getConfirmedWeakTrackIds() == null
+                ? Set.of() : new HashSet<>(req.getConfirmedWeakTrackIds());
         Map<Long, TrackMatchDraft> aiMatches = null;
         String mode = "LOCAL_MATCHED";
         String modelUsed = null;
@@ -1751,6 +1757,7 @@ public class JobTrackService {
             int filledCount = 0;
             int keptExistingCount = 0;
             int skippedCrossDomainCount = 0;
+            int needsConfirmationCount = 0;
 
             for (JobTrackEntity selectedTrack : targetTracks) {
                 JobTrackEntity track = jobTrackMapper.selectById(selectedTrack.getId());
@@ -1776,15 +1783,21 @@ public class JobTrackService {
                 if (aiMatched && !"LOW".equalsIgnoreCase(match.relevance())
                         && match.coreSkills().isEmpty() && match.bonusSkills().isEmpty()) {
                     TrackMatchDraft localCheck = matchTrackLocally(track, profile, finalResumeText, draft);
-                    if ("LOW".equalsIgnoreCase(localCheck.relevance())) {
-                        match = new TrackMatchDraft(
-                                "LOW",
-                                List.of(),
-                                List.of(),
-                                List.of(),
-                                "当前简历中未找到与该方向相关的技能或经历证据，为防误填已保留空白"
-                        );
-                    }
+                    match = localCheck;
+                    aiMatched = false;
+                }
+
+                if (!aiMatched && "MEDIUM".equals(match.relevance())
+                        && !confirmedWeakTrackIds.contains(track.getId())) {
+                    needsConfirmationCount++;
+                    items.add(SmartFillTrackItemDto.builder()
+                            .trackId(track.getId())
+                            .trackName(track.getName())
+                            .status("NEEDS_CONFIRMATION")
+                            .relevance(match.relevance())
+                            .reason("简历与该方向只有部分关键词相同，请确认后再关联简历和填充技能")
+                            .build());
+                    continue;
                 }
 
                 boolean alreadyHasCoreSkills = profile.getCoreSkills() != null && !profile.getCoreSkills().isEmpty();
@@ -1883,6 +1896,7 @@ public class JobTrackService {
             if (keptExistingCount > 0) summaryMsg.append("，保留 ").append(keptExistingCount).append(" 个已有配置");
             if (skippedCrossDomainCount > 0) summaryMsg.append("，").append(skippedCrossDomainCount).append(" 个跨方向已诚实保留空白");
 
+            if (needsConfirmationCount > 0) summaryMsg.append("，").append(needsConfirmationCount).append(" 个方向待确认");
             return SmartFillTracksFromResumeResponse.builder()
                     .resumeId(targetResumeId)
                     .resumeTitle(resumeDetail.resume().getTitle())
@@ -2160,26 +2174,24 @@ public class JobTrackService {
         if (track.getName() != null && !track.getName().isBlank()) trackTerms.add(track.getName().trim());
         trackTerms.addAll(resolveTrackKeywords(track, profile));
 
-        int hits = 0;
+        boolean exactMatch = false;
+        boolean weakMatch = false;
         for (String term : trackTerms) {
             String t = term.toLowerCase(Locale.ROOT).trim();
-            if (t.length() < 2) continue;
+            if (t.length() < 2 || GENERIC_TRACK_BIGRAMS.contains(t)) continue;
             if (resumeLower.contains(t)) {
-                hits += 2;
-                continue;
+                exactMatch = true;
+                break;
             }
-            // 中文 2-gram 词根弱匹配（如「拼多多运营」命中「运营」「电商」「拼多多」）
-            int gramHits = 0;
-            for (int i = 0; i <= t.length() - 2; i++) {
-                String g = t.substring(i, i + 2);
-                if (g.chars().allMatch(c -> Character.isLetterOrDigit(c) || c >= 0x4E00) && resumeLower.contains(g)) {
-                    gramHits++;
-                }
+            for (int i = 0; i < t.length() - 1 && !weakMatch; i++) {
+                String gram = t.substring(i, i + 2);
+                weakMatch = !GENERIC_TRACK_BIGRAMS.contains(gram)
+                        && gram.chars().allMatch(c -> Character.UnicodeScript.of(c) == Character.UnicodeScript.HAN)
+                        && resumeLower.contains(gram);
             }
-            if (gramHits >= 1) hits += 1;
         }
 
-        if (hits == 0) {
+        if (!exactMatch && !weakMatch) {
             return new TrackMatchDraft(
                     "LOW",
                     List.of(),
@@ -2194,7 +2206,7 @@ public class JobTrackService {
         List<String> levels = draft.getSuggestedTargetLevels() != null
                 ? draft.getSuggestedTargetLevels().stream().filter(ResumeParserService.ALLOWED_TARGET_LEVELS::contains).distinct().toList()
                 : List.of();
-        String rel = hits >= 2 ? "HIGH" : "MEDIUM";
+        String rel = exactMatch ? "HIGH" : "MEDIUM";
         String reason = core.isEmpty()
                 ? "已关联当前简历并填充脱敏经历背景（本地规则未检出细分技能词，可按需补充）"
                 : "已从当前简历提取 " + core.size() + " 项真实核心技能并填充经历背景";

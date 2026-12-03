@@ -1756,16 +1756,9 @@ public class Boss {
             int changesRecorded = 0;
             if (encryptId != null) {
                 try {
-                    boolean exists = false;
-                    if (encryptUserId != null) {
-                        exists = bossService.existsBossJob(encryptId, encryptUserId);
-                    } else {
-                        exists = bossService.existsBossJobByEncryptId(encryptId);
-                    }
-                    if (!exists) {
-                        entity.setIsBaseline(baselineScan ? 1 : 0);
-                        bossService.insertBossJob(entity);
-                        isNewRecord = true;
+                    entity.setIsBaseline(baselineScan ? 1 : 0);
+                    isNewRecord = bossService.insertBossJob(entity);
+                    if (isNewRecord) {
                         log.debug("岗位入库：{} | 公司：{} | HR：{} | 状态：{}", entity.getJobName(), entity.getCompanyName(), entity.getHrName(), entity.getDeliveryStatus());
                     } else {
                         // 老岗位详情复扫：同步最新招聘条件与坐标 + 记录字段 Diff（涨薪/降薪/放宽门槛/JD改写/停招重启），绝不碰 updated_at
@@ -3410,7 +3403,7 @@ public class Boss {
             String prompt = aiConfig != null ? aiConfig.getPrompt() : null;
             String requestMessage = buildSanitizedAiGreetingPrompt(rawIntroduce, prompt, keyword, jobName, jd, fallbackSayHi);
             String result = aiService.sendRequest(requestMessage);
-            if (result == null) {
+            if (result == null || result.isBlank()) {
                 return new AiMessageDecision(false, fallbackSayHi);
             }
             if (isAiRejectResponse(result)) {

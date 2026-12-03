@@ -1170,6 +1170,27 @@ class PlatformCommSyncTest {
         assertFalse(saved.isSyncOnPageOpen());
     }
 
+    @Test
+    void favoriteDetailDistinguishesVerificationFromLoginAndPersistsOnlyVerification() {
+        Page page = mock(Page.class);
+        PlatformRiskCooldown cooldown = mock(PlatformRiskCooldown.class);
+        PlaywrightPlatformCommFetcher fetcher = fetcherOnPage("zhilian", page);
+        ReflectionTestUtils.setField(fetcher, "platformRiskCooldown", cooldown);
+        String jobUrl = "https://www.zhaopin.com/jobdetail/CCL123.html";
+
+        when(page.url()).thenReturn("https://passport.zhaopin.com/login");
+        var login = fetcher.fetchSingleJobDetail("zhilian", jobUrl, "CCL123");
+        assertEquals(PlatformCommFetcher.STATUS_NOT_LOGGED_IN, login.status());
+        verifyNoInteractions(cooldown);
+
+        when(page.url()).thenReturn("https://www.zhaopin.com/security-check");
+        when(page.navigate(eq(jobUrl), any(Page.NavigateOptions.class)))
+                .thenThrow(new com.microsoft.playwright.PlaywrightException("timeout after redirect"));
+        var verify = fetcher.fetchSingleJobDetail("zhilian", jobUrl, "CCL123");
+        assertEquals(PlatformCommFetcher.STATUS_RISK_PAUSED, verify.status());
+        verify(cooldown).recordPause(eq("zhilian"), any());
+    }
+
     private static Response response(String url, String body) {
         Response response = mock(Response.class);
         when(response.status()).thenReturn(200);

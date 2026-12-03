@@ -634,36 +634,58 @@ public final class PlatformWebReadUtils {
         return "# " + (heading != null && !heading.isBlank() ? heading.trim() : "平台在线简历") + "\n\n" + body;
     }
 
-    @SuppressWarnings("unchecked")
     public static String extractResumeDomText(Page page, List<String> containerSelectors, String heading) {
         if (page == null || isPageNotFound(page)) return null;
         try {
             Object raw = page.evaluate("""
                     (selectors) => {
-                      let target = null;
-                      for (const sel of selectors) {
-                        const el = document.querySelector(sel);
-                        if (el && (el.innerText || '').trim().length >= 50) {
-                          target = el;
-                          break;
-                        }
+                      const candidates = [];
+                      const seen = new Set();
+                      const junk = 'header, nav, footer, aside, script, style, noscript, iframe, [hidden], [aria-hidden="true"], [class*="footer"], [class*="copyright"], [class*="qrcode"], [class*="qr-code"], [class*="popup"], [class*="modal"], [class*="optimize"], [class*="banner"], [class*="sidebar"], [class*="nav-"]';
+                      for (const selector of selectors) {
+                        const target = document.querySelector(selector);
+                        if (!target || seen.has(target) || (target.innerText || '').trim().length < 50) continue;
+                        seen.add(target);
+
+                        const lines = [];
+                        let line = '';
+                        const endLine = () => {
+                          const cleaned = line.replace(/\\s+/g, ' ').trim();
+                          if (cleaned) lines.push(cleaned);
+                          line = '';
+                        };
+                        const visit = (node) => {
+                          if (lines.length >= 320) return;
+                          if (node.nodeType === Node.TEXT_NODE) {
+                            line += node.nodeValue.replace(/\\s+/g, ' ');
+                            return;
+                          }
+                          if (!(node instanceof HTMLElement) || node.matches(junk)) return;
+                          const style = getComputedStyle(node);
+                          if (style.display === 'none' || style.visibility === 'hidden') return;
+                          if (node.tagName === 'BR') {
+                            endLine();
+                            return;
+                          }
+                          const block = !['inline', 'inline-block', 'inline-flex', 'inline-grid', 'contents', 'table-cell'].includes(style.display);
+                          if (block) endLine();
+                          for (const child of node.childNodes) visit(child);
+                          if (block) endLine();
+                        };
+                        visit(target);
+                        endLine();
+                        candidates.push(lines.slice(0, 320));
                       }
-                      if (!target) return [];
-                      const clone = target.cloneNode(true);
-                      const junkSel = 'header, nav, footer, aside, script, style, noscript, iframe, [class*="footer"], [class*="copyright"], [class*="qrcode"], [class*="qr-code"], [class*="popup"], [class*="modal"], [class*="optimize"], [class*="banner"], [class*="sidebar"], [class*="nav-"]';
-                      clone.querySelectorAll(junkSel).forEach(n => n.remove());
-                      return (clone.innerText || '').split(/\\r?\\n/)
-                        .map(s => s.replace(/\\s+/g, ' ').trim())
-                        .filter(Boolean)
-                        .slice(0, 320);
+                      return candidates;
                     }
                     """, containerSelectors != null ? containerSelectors : List.of());
-            if (raw instanceof List<?> list) {
-                List<String> lines = new ArrayList<>();
-                for (Object o : list) {
-                    if (o instanceof String s && !s.isBlank()) lines.add(s);
+            if (raw instanceof List<?> candidates) {
+                for (Object candidate : candidates) {
+                    if (!(candidate instanceof List<?> list)) continue;
+                    List<String> lines = list.stream().filter(String.class::isInstance).map(String.class::cast).toList();
+                    String markdown = cleanResumeDomLines(lines, heading);
+                    if (markdown != null) return markdown;
                 }
-                return cleanResumeDomLines(lines, heading);
             }
         } catch (Exception ignored) {}
         return null;

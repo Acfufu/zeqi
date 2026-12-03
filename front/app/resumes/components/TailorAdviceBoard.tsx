@@ -465,7 +465,7 @@ export default function TailorAdviceBoard({
                             {k.keyword}
                           </div>
                           {k.actionHint && (
-                            <div className="text-[11px] text-muted-foreground mt-0.5 leading-4">
+                            <div className="text-[11px] text-muted-foreground mt-0.5 leading-4 privacy-mask">
                               {k.actionHint}
                             </div>
                           )}
@@ -491,7 +491,7 @@ export default function TailorAdviceBoard({
                             {k.keyword}
                           </div>
                           {k.actionHint && (
-                            <div className="text-[11px] text-muted-foreground mt-0.5 leading-4">
+                            <div className="text-[11px] text-muted-foreground mt-0.5 leading-4 privacy-mask">
                               {k.actionHint}
                             </div>
                           )}
@@ -517,7 +517,7 @@ export default function TailorAdviceBoard({
                             {k.keyword}
                           </div>
                           {k.actionHint && (
-                            <div className="text-[11px] text-muted-foreground mt-0.5 leading-4">
+                            <div className="text-[11px] text-muted-foreground mt-0.5 leading-4 privacy-mask">
                               {k.actionHint}
                             </div>
                           )}

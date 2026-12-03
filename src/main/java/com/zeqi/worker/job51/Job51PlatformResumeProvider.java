@@ -20,6 +20,10 @@ import org.springframework.stereotype.Component;
 
 import java.net.URI;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeParseException;
 import java.util.*;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -229,22 +233,22 @@ public class Job51PlatformResumeProvider implements PlatformResumeProvider {
 
     // ==================== 纯函数静态解析（支持单测） ====================
 
-    public record ParsedJob51Resume(String title, String markdown, List<String> attachments) {}
+    public record ParsedJob51Resume(String title, String markdown, List<String> attachments,
+                                    String resumeId, boolean preferred, long updatedAt) {}
 
-    private static ParsedJob51Resume pickBestResume(List<CapturedJson> bodies) {
+    private static final Comparator<ParsedJob51Resume> RESUME_PRIORITY = Comparator
+            .comparing(ParsedJob51Resume::preferred)
+            .thenComparing(resume -> resume.resumeId() != null)
+            .thenComparingLong(ParsedJob51Resume::updatedAt)
+            .thenComparingInt(resume -> PlatformWebReadUtils.countEffectiveChars(resume.markdown()))
+            .thenComparing(ParsedJob51Resume::resumeId, Comparator.nullsFirst(Comparator.naturalOrder()));
+
+    static ParsedJob51Resume pickBestResume(List<CapturedJson> bodies) {
         if (bodies == null) return null;
-        ParsedJob51Resume best = null;
-        int bestLen = 0;
-        for (CapturedJson b : bodies) {
-            ParsedJob51Resume cand = parseResumeResponse(b);
-            if (cand == null || cand.markdown() == null) continue;
-            int len = PlatformWebReadUtils.countEffectiveChars(cand.markdown());
-            if (len > bestLen) {
-                best = cand;
-                bestLen = len;
-            }
-        }
-        return bestLen >= PlatformWebReadUtils.MIN_USABLE_RESUME_CHARS ? best : null;
+        return bodies.stream().map(Job51PlatformResumeProvider::parseResumeResponse)
+                .filter(candidate -> candidate != null && PlatformWebReadUtils.countEffectiveChars(candidate.markdown())
+                        >= PlatformWebReadUtils.MIN_USABLE_RESUME_CHARS)
+                .max(RESUME_PRIORITY).orElse(null);
     }
 
     public static ParsedJob51Resume parseResumeResponse(CapturedJson snapshot) {
@@ -259,39 +263,39 @@ public class Job51PlatformResumeProvider implements PlatformResumeProvider {
             JsonNode unwrappedBody = Job51PlatformFeedProvider.unwrapJob51Body(root);
             if (unwrappedBody == null) return null;
             // 兼容 /open/resumes/all/profile 等接口返回多份简历数组结构
+            String preferredId = PlatformWebReadUtils.firstNonBlank(
+                    PlatformWebReadUtils.firstText(unwrappedBody, "defaultResumeId", "defaultProfileId"),
+                    PlatformWebReadUtils.firstText(root, "defaultResumeId", "defaultProfileId"));
             if (unwrappedBody.isArray()) {
-                return pickBestResumeNode(unwrappedBody);
+                return pickBestResumeNode(unwrappedBody, preferredId);
             }
             if (unwrappedBody.isObject()) {
                 JsonNode listArr = PlatformWebReadUtils.firstArray(unwrappedBody, "resumes", "resumeList", "profiles", "list", "items");
                 if (listArr != null) {
-                    ParsedJob51Resume fromArr = pickBestResumeNode(listArr);
+                    ParsedJob51Resume fromArr = pickBestResumeNode(listArr, preferredId);
                     if (fromArr != null) return fromArr;
                 }
             }
             JsonNode data = unwrapResumeNode(unwrappedBody, 0);
-            return parseSingleResumeObject(data);
+            return parseSingleResumeObject(data, unwrappedBody, preferredId);
         } catch (Exception e) {
             return null;
         }
     }
 
-    private static ParsedJob51Resume pickBestResumeNode(JsonNode arrayNode) {
-        if (arrayNode == null || !arrayNode.isArray()) return null;
+    private static ParsedJob51Resume pickBestResumeNode(JsonNode arrayNode, String preferredId) {
         ParsedJob51Resume best = null;
-        int bestLen = 0;
         for (JsonNode item : arrayNode) {
-            if (item == null || !item.isObject()) continue;
-            ParsedJob51Resume cand = parseSingleResumeObject(unwrapResumeNode(item, 0));
-            if (cand != null && cand.markdown() != null) {
-                int len = PlatformWebReadUtils.countEffectiveChars(cand.markdown());
-                if (len > bestLen) { best = cand; bestLen = len; }
+            if (!item.isObject()) continue;
+            ParsedJob51Resume candidate = parseSingleResumeObject(unwrapResumeNode(item, 0), item, preferredId);
+            if (candidate != null && (best == null || RESUME_PRIORITY.compare(candidate, best) > 0)) {
+                best = candidate;
             }
         }
         return best;
     }
 
-    private static ParsedJob51Resume parseSingleResumeObject(JsonNode data) {
+    private static ParsedJob51Resume parseSingleResumeObject(JsonNode data, JsonNode metadata, String preferredId) {
         if (data == null || !data.isObject()) return null;
         try {
 
@@ -415,7 +419,10 @@ public class Job51PlatformResumeProvider implements PlatformResumeProvider {
                     String.join("；", baseFacts),
                     advantage, expectLines, skills, workBlocks, projectBlocks, eduBlocks
             );
-            return new ParsedJob51Resume("51job在线简历", md, attachments);
+            String id = PlatformWebReadUtils.firstNonBlank(readResumeId(metadata), readResumeId(data));
+            boolean preferred = isDefaultResume(metadata) || isDefaultResume(data) || (id != null && id.equals(preferredId));
+            long updatedAt = Math.max(readResumeUpdatedAt(metadata), readResumeUpdatedAt(data));
+            return new ParsedJob51Resume("51job在线简历", md, attachments, id, preferred, updatedAt);
         } catch (Exception e) {
             return null;
         }
@@ -423,6 +430,39 @@ public class Job51PlatformResumeProvider implements PlatformResumeProvider {
 
     private static boolean validResumeEnvelope(JsonNode root) {
         return PlatformWebReadUtils.validBusinessEnvelope(root, Set.of("0", "1", "200"), "status", Set.of("1", "200", "ok"), false);
+    }
+
+    private static String readResumeId(JsonNode node) {
+        String id = PlatformWebReadUtils.firstText(node, "resumeId", "profileId", "resumeGuid", "resumeNo", "id");
+        return "0".equals(id) ? null : id;
+    }
+
+    private static boolean isDefaultResume(JsonNode node) {
+        for (String key : List.of("isDefault", "defaultFlag")) {
+            JsonNode value = PlatformWebReadUtils.getFieldIgnoreCase(node, key);
+            if (value != null && ("true".equalsIgnoreCase(value.asText()) || "1".equals(value.asText()))) return true;
+        }
+        return false;
+    }
+
+    private static long readResumeUpdatedAt(JsonNode node) {
+        String value = PlatformWebReadUtils.firstText(node, "updatedAt", "updateTime", "lastUpdateTime", "modifyTime", "lastModified");
+        if (value == null) return 0L;
+        if (value.matches("\\d{10}|\\d{13}")) {
+            long timestamp = Long.parseLong(value);
+            return value.length() == 10 ? timestamp * 1000 : timestamp;
+        }
+        try {
+            return Instant.parse(value).toEpochMilli();
+        } catch (DateTimeParseException ignored) {}
+        try {
+            return LocalDateTime.parse(value.replace(' ', 'T')).toInstant(ZoneOffset.UTC).toEpochMilli();
+        } catch (DateTimeParseException ignored) {}
+        try {
+            return LocalDate.parse(value).atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli();
+        } catch (DateTimeParseException ignored) {
+            return 0L;
+        }
     }
 
     private static JsonNode unwrapResumeNode(JsonNode node, int depth) {

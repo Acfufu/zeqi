@@ -43,7 +43,7 @@ public class AiService {
     private static final Set<String> SUPPORTED_REASONING_EFFORTS = Set.of("none", "minimal", "low", "medium", "high", "xhigh");
     private static final int DEFAULT_TIMEOUT_SECONDS = 60;
     private static final int DEFAULT_DEEP_TIMEOUT_SECONDS = 120;
-    private static final Pattern THINK_BLOCK_PATTERN = Pattern.compile("(?is)<think>.*?</think>");
+    private static final Pattern LEADING_THINK_BLOCK = Pattern.compile("(?is)^<think>.*?</think>\\s*");
     private static final Pattern API_VERSION_SEGMENT_PATTERN = Pattern.compile("(?i)(?:^|/)v\\d+(?:[a-z0-9._-]*)?(?:/|$)");
     private static final Pattern CODE_FENCE_START = Pattern.compile("(?is)^\\s*```(?:json)?\\s*");
     private static final Pattern CODE_FENCE_END = Pattern.compile("(?is)\\s*```\\s*$");
@@ -895,23 +895,26 @@ public class AiService {
     }
 
     /**
-     * 剥离推理模型正文中的 &lt;think&gt;...&lt;/think&gt; 思考过程（含仅带闭合 &lt;/think&gt; 的流式/模板前缀场景）。
-     * 若剥离后正文为空，则回退原文本避免误判为空回复。
+     * 丢弃前导思考段，保留结构化正文里的字面标签。
      */
     public static String stripThinkingBlocks(String rawText) {
         if (rawText == null || rawText.isBlank()) return "";
-        String trimmed = rawText.trim();
-        String cleaned = THINK_BLOCK_PATTERN.matcher(trimmed).replaceAll("").trim();
-        // 兼容部分推理模板将 <think> 放在提示词侧、响应仅以 "...思考...</think>\n正式回复" 出现的情况
-        String lower = cleaned.toLowerCase(Locale.ROOT);
-        if (!lower.contains("<think") && lower.contains("</think>")) {
-            int closeIdx = lower.lastIndexOf("</think>");
-            String after = cleaned.substring(closeIdx + "</think>".length()).trim();
-            if (!after.isBlank()) {
-                cleaned = after;
-            }
+        String cleaned = rawText.strip();
+        boolean strippedBlock = false;
+        var prefix = LEADING_THINK_BLOCK.matcher(cleaned);
+        while (prefix.find()) {
+            strippedBlock = true;
+            cleaned = cleaned.substring(prefix.end()).stripLeading();
+            prefix = LEADING_THINK_BLOCK.matcher(cleaned);
         }
-        return cleaned.isBlank() ? trimmed : cleaned;
+        if (cleaned.startsWith("{") || cleaned.startsWith("[") || cleaned.startsWith("```")) return cleaned;
+
+        String lower = cleaned.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("<think>")) return "";
+        if (strippedBlock) return cleaned;
+        int closeIdx = lower.indexOf("</think>");
+        return closeIdx >= 0 && !lower.substring(0, closeIdx).contains("<think>")
+                ? cleaned.substring(closeIdx + "</think>".length()).strip() : cleaned;
     }
 
     private static String extractFromResponsesPayload(JSONObject root) {

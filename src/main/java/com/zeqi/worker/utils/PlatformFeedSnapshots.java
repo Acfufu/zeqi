@@ -28,6 +28,11 @@ public final class PlatformFeedSnapshots {
     private static final Pattern FAVORITE_ACTION_PATH = Pattern.compile(
             "(?:/|[-_])(?:add|remove|delete|cancel|toggle|check|status|recommend|search)(?:[/_.-]|$)"
                     + "|(?:add|remove|delete|cancel|toggle|check)(?:job)?(?:collect|favorite|favor)");
+    private static final Pattern FIRST_PAGE_QUERY = Pattern.compile(
+            "(?i)(?:^|&)(?:(?:current)?page(?:index|no|num|number)?=0*1|offset=0+)(?:&|$)");
+    private static final Pattern LATER_PAGE_QUERY = Pattern.compile(
+            "(?i)(?:^|&)(?:(?:current)?page(?:index|no|num|number)?=0*(?:[2-9]|[1-9]\\d+)|offset=0*[1-9]\\d*"
+                    + "|(?:cursor|pageToken|nextCursor|nextPageToken)=[^&]+)(?:&|$)");
 
     private PlatformFeedSnapshots() {}
 
@@ -46,7 +51,8 @@ public final class PlatformFeedSnapshots {
         }
     }
 
-    public static ExpectationSnapshot parseExpectationLists(JsonNode payload, List<JsonNode> explicitArrays,
+    public static ExpectationSnapshot parseExpectationLists(JsonNode envelope, JsonNode payload,
+                                                            String url, List<JsonNode> explicitArrays,
                                                             boolean dedicatedEndpoint,
                                                             Function<JsonNode, DetectedExpectation> parseRow) {
         List<JsonNode> arrays = explicitArrays;
@@ -61,9 +67,11 @@ public final class PlatformFeedSnapshots {
                 DetectedExpectation item = parseRow.apply(row);
                 if (item != null) items.putIfAbsent(item.expectId(), item);
             }
-            Integer total = readTotal(payload);
-            boolean complete = items.size() == array.size() && !Boolean.TRUE.equals(readHasNext(payload))
-                    && (total == null || total == items.size());
+            Pagination pagination = paginationOf(envelope, payload, array);
+            boolean first = FIRST_PAGE_QUERY.matcher(query(url)).find() || pagination.firstPage();
+            boolean complete = items.size() == array.size() && !notFirstPage(url) && pagination.isSinglePage()
+                    && (pagination.pageSize() == null || array.size() <= pagination.pageSize())
+                    && pagination.confirmsEnd(items.size(), first);
             snapshots.add(new ExpectationSnapshot(List.copyOf(items.values()), complete));
         }
         return bestExpectation(snapshots, Function.identity());
@@ -88,15 +96,17 @@ public final class PlatformFeedSnapshots {
         return new ExpectationSnapshot(best.items(), sameKeys && complete);
     }
 
-    public record FavoriteApiPage(List<PlatformFavoriteItem> items, boolean allRowsParsed,
-                                  Integer total, Boolean hasNext) {
+    public record FavoriteApiPage(List<PlatformFavoriteItem> items, boolean allRowsParsed, Pagination pagination) {
+        public Integer total() {
+            return pagination.total();
+        }
+
         public boolean confirmsEnd(int rowsRead, boolean knownStart) {
-            if (!allRowsParsed || Boolean.TRUE.equals(hasNext)) return false;
-            return total != null ? total == rowsRead : knownStart && Boolean.FALSE.equals(hasNext);
+            return allRowsParsed && pagination.confirmsEnd(rowsRead, knownStart);
         }
 
         public boolean hasMoreThan(int rowsRead) {
-            return Boolean.TRUE.equals(hasNext) || (total != null && total > rowsRead);
+            return pagination.more() || (total() != null && total() > rowsRead);
         }
     }
 
@@ -104,11 +114,8 @@ public final class PlatformFeedSnapshots {
 
     public static FavoriteApiPage favoritePage(JsonNode envelope, JsonNode payload, JsonNode rows,
                                                List<PlatformFavoriteItem> items) {
-        Integer total = readTotal(payload);
-        Boolean hasNext = readHasNext(payload);
         long keys = items.stream().map(PlatformFavoriteItem::externalJobKey).distinct().count();
-        return new FavoriteApiPage(items, keys == rows.size(),
-                total != null ? total : readTotal(envelope), hasNext != null ? hasNext : readHasNext(envelope));
+        return new FavoriteApiPage(items, keys == rows.size(), paginationOf(envelope, payload, rows));
     }
 
     public static FavoriteSnapshot readCapturedFavorites(List<CapturedJson> captures,
@@ -126,10 +133,10 @@ public final class PlatformFeedSnapshots {
                 pageKeys.add(item.externalJobKey());
             }
             truncated |= page.hasMoreThan(pageKeys.size());
-            String query = URI.create(capture.url()).getQuery();
-            boolean first = query != null && Pattern.compile("(?i)(?:^|&)(?:page(?:index|no|num)?=1|offset=0)(?:&|$)").matcher(query).find();
-            boolean later = query != null && Pattern.compile("(?i)(?:^|&)(?:page(?:index|no|num)?=(?:[2-9]|\\d{2,})|offset=[1-9]\\d*|cursor=[^&]+)(?:&|$)").matcher(query).find();
-            if (later || !page.confirmsEnd(pageKeys.size(), first)) {
+            boolean singlePage = page.pagination().isSinglePage() && !notFirstPage(capture.url());
+            truncated |= !singlePage;
+            boolean first = FIRST_PAGE_QUERY.matcher(query(capture.url())).find() || page.pagination().firstPage();
+            if (!singlePage || !page.confirmsEnd(pageKeys.size(), first)) {
                 consistent = false;
             } else if (completeKeys == null) {
                 completeKeys = pageKeys;
@@ -141,23 +148,114 @@ public final class PlatformFeedSnapshots {
                 consistent && !truncated && Objects.equals(completeKeys, items.keySet()));
     }
 
-    private static Integer readTotal(JsonNode node) {
-        JsonNode value = paginationField(node, "totalCount", "total", "totalcount");
-        if (value == null || !value.asText().matches("\\d{1,9}")) return null;
-        return Integer.valueOf(value.asText());
+    private static boolean notFirstPage(String url) {
+        return LATER_PAGE_QUERY.matcher(query(url)).find();
     }
 
-    private static Boolean readHasNext(JsonNode node) {
-        return PlatformWebReadUtils.explicitBoolean(paginationField(node, "hasMore", "hasNextPage", "hasNext"));
+    private static String query(String url) {
+        if (url == null) return "";
+        String query = URI.create(url).getQuery();
+        return query == null ? "" : query;
     }
 
-    private static JsonNode paginationField(JsonNode node, String... keys) {
-        JsonNode pagination = firstObject(node, "pagination", "pageInfo", "page");
-        for (String key : keys) {
-            JsonNode hit = getFieldIgnoreCase(node, key);
-            if (hit == null) hit = getFieldIgnoreCase(pagination, key);
-            if (hit != null) return hit;
+    public record Pagination(Integer total, Integer totalPages, Integer pageNumber, Integer pageSize, boolean offset,
+                             boolean more, boolean lastPage, boolean consistent) {
+        boolean firstPage() {
+            return Integer.valueOf(1).equals(pageNumber) && !offset;
         }
-        return null;
+
+        boolean isSinglePage() {
+            return !offset && (pageNumber == null || pageNumber <= 1) && (totalPages == null || totalPages <= 1);
+        }
+
+        boolean confirmsEnd(int rowsRead, boolean knownStart) {
+            if (!consistent || more || (total != null && total != rowsRead)) return false;
+            if (total != null) return true;
+            // 只有页容量（即使未填满）不能证明服务端给出了整份清单。
+            return (knownStart && lastPage) || (totalPages != null && totalPages <= 1
+                    && (pageSize == null || rowsRead <= pageSize));
+        }
+    }
+
+    private static Pagination paginationOf(JsonNode envelope, JsonNode payload, JsonNode rows) {
+        List<JsonNode> lineage = new ArrayList<>();
+        boolean knownLineage = findLineage(envelope, rows, lineage);
+        if (!knownLineage) {
+            lineage.add(envelope);
+            if (payload != envelope) lineage.add(payload);
+        }
+        List<JsonNode> metadata = new ArrayList<>(lineage);
+        for (JsonNode node : lineage) {
+            for (String wrapper : List.of("pagination", "pageInfo", "page", "paging")) {
+                JsonNode child = getFieldIgnoreCase(node, wrapper);
+                if (child != null && child.isObject()) metadata.add(child);
+            }
+        }
+        Set<Integer> totals = new LinkedHashSet<>();
+        Set<Integer> pages = new LinkedHashSet<>();
+        Set<Integer> positions = new LinkedHashSet<>();
+        Set<Integer> pageSizes = new LinkedHashSet<>();
+        Set<Boolean> nextFlags = new LinkedHashSet<>();
+        boolean offset = false;
+        boolean cursor = false;
+        boolean valid = knownLineage;
+        for (JsonNode node : metadata) {
+            if (node == null || !node.isObject()) continue;
+            for (var field : node.properties()) {
+                JsonNode value = field.getValue();
+                String key = field.getKey().toLowerCase(java.util.Locale.ROOT);
+                switch (key) {
+                    case "total", "totalcount" -> valid &= collectNumber(value, totals);
+                    case "totalpages", "pagecount" -> valid &= collectNumber(value, pages);
+                    case "page", "pageno", "pagenum", "pagenumber", "pageindex", "currentpage" -> {
+                        if (!value.isObject()) valid &= collectNumber(value, positions);
+                    }
+                    case "pagesize" -> valid &= collectNumber(value, pageSizes);
+                    case "offset" -> {
+                        Set<Integer> values = new LinkedHashSet<>();
+                        valid &= collectNumber(value, values);
+                        offset |= values.stream().anyMatch(n -> n > 0);
+                    }
+                    case "hasmore", "hasnextpage", "hasnext" -> {
+                        Boolean next = PlatformWebReadUtils.explicitBoolean(value);
+                        valid &= next != null;
+                        if (next != null) nextFlags.add(next);
+                    }
+                    case "nextcursor", "nextpagetoken" -> cursor |= !value.isNull()
+                            && (!value.isValueNode() || !value.asText().isBlank());
+                    default -> {}
+                }
+            }
+        }
+        Integer position = first(positions);
+        Integer count = first(pages);
+        boolean more = cursor || nextFlags.contains(true)
+                || (position != null && position > 0 && count != null && position < count);
+        boolean last = nextFlags.contains(false) || (position != null && position > 0 && position.equals(count));
+        return new Pagination(first(totals), count, position, first(pageSizes), offset, more, last,
+                valid && totals.size() <= 1 && pages.size() <= 1 && positions.size() <= 1
+                        && pageSizes.size() <= 1 && nextFlags.size() <= 1);
+    }
+
+    private static boolean findLineage(JsonNode node, JsonNode target, List<JsonNode> lineage) {
+        if (node == null) return false;
+        lineage.add(node);
+        if (node == target) return true;
+        for (JsonNode child : node) {
+            if (findLineage(child, target, lineage)) return true;
+        }
+        lineage.removeLast();
+        return false;
+    }
+
+    private static boolean collectNumber(JsonNode value, Set<Integer> out) {
+        String text = value.asText();
+        if (!text.matches("\\d{1,9}")) return false;
+        out.add(Integer.valueOf(text));
+        return true;
+    }
+
+    private static Integer first(Set<Integer> values) {
+        return values.isEmpty() ? null : values.iterator().next();
     }
 }

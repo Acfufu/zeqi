@@ -68,7 +68,7 @@ type ScoringPresetOption = {
 type SmartFillItemResult = {
   trackId: number
   trackName: string
-  status: 'FILLED' | 'KEPT_EXISTING' | 'SKIPPED_CROSS_DOMAIN' | string
+  status: 'FILLED' | 'KEPT_EXISTING' | 'SKIPPED_CROSS_DOMAIN' | 'NEEDS_CONFIRMATION' | string
   relevance: string
   appliedCoreSkills: string[]
   appliedBonusSkills: string[]
@@ -187,6 +187,10 @@ export default function OnboardingWizardCard({
   const [uploadingResume, setUploadingResume] = useState(false)
   const [smartFilling, setSmartFilling] = useState(false)
   const [smartFillResult, setSmartFillResult] = useState<SmartFillResult | null>(null)
+  const [confirmedWeakTrackIds, setConfirmedWeakTrackIds] = useState<number[]>([])
+  const weakTrackIdsToApply = smartFillResult?.resumeId === selectedResumeId
+    ? confirmedWeakTrackIds.filter((id) => selectedTrackIds.includes(id))
+    : []
   const [step3Notice, setStep3Notice] = useState<{ ok: boolean; text: string } | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
@@ -563,8 +567,10 @@ export default function OnboardingWizardCard({
     }
   }
 
-  const handleSmartFillSelected = async () => {
-    if (selectedTrackIds.length === 0) {
+  const handleSmartFillSelected = async (confirmedIds: number[] = []) => {
+    const confirming = confirmedIds.length > 0
+    const trackIds = confirming ? confirmedIds : selectedTrackIds
+    if (trackIds.length === 0) {
       setStep3Notice({ ok: false, text: '请先至少勾选 1 个求职方向' })
       return
     }
@@ -580,14 +586,25 @@ export default function OnboardingWizardCard({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           resumeId: selectedResumeId,
-          trackIds: selectedTrackIds,
-          useAi: effectiveUseAi,
+          trackIds,
+          confirmedWeakTrackIds: confirmedIds,
+          useAi: !confirming && effectiveUseAi,
           overwriteExisting: false,
         }),
       })
       const data = await res.json().catch(() => ({}))
       if (res.ok && data.success && data.result) {
-        setSmartFillResult(data.result)
+        const result: SmartFillResult = data.result
+        setSmartFillResult((previous) => {
+          if (!confirming || previous?.resumeId !== result.resumeId) return result
+          const updated = new Map(result.items.map((item) => [item.trackId, item]))
+          return {
+            ...previous,
+            message: result.message,
+            items: previous.items.map((item) => updated.get(item.trackId) ?? item),
+          }
+        })
+        setConfirmedWeakTrackIds([])
         if (Array.isArray(data.tracks)) setLocalTracks(data.tracks)
         setStep3Notice({ ok: true, text: data.message || '已完成简历智能分析与填充' })
         await refreshWizardData()
@@ -1236,7 +1253,7 @@ export default function OnboardingWizardCard({
                     className={`rounded-lg border px-2.5 py-2 text-[11.5px] space-y-1 ${
                       item.status === 'FILLED'
                         ? 'border-emerald-500/30 bg-emerald-500/[0.06]'
-                        : item.status === 'SKIPPED_CROSS_DOMAIN'
+                        : item.status === 'SKIPPED_CROSS_DOMAIN' || item.status === 'NEEDS_CONFIRMATION'
                         ? 'border-amber-400/35 bg-amber-500/[0.06]'
                         : 'border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.03]'
                     }`}
@@ -1247,7 +1264,7 @@ export default function OnboardingWizardCard({
                         className={`rounded-full px-2 py-0 text-[10px] font-medium ${
                           item.status === 'FILLED'
                             ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                            : item.status === 'SKIPPED_CROSS_DOMAIN'
+                            : item.status === 'SKIPPED_CROSS_DOMAIN' || item.status === 'NEEDS_CONFIRMATION'
                             ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
                             : 'bg-slate-200/80 dark:bg-white/10 text-muted-foreground'
                         }`}
@@ -1256,10 +1273,26 @@ export default function OnboardingWizardCard({
                           ? '已智能填充'
                           : item.status === 'SKIPPED_CROSS_DOMAIN'
                           ? '跨方向已留白'
+                          : item.status === 'NEEDS_CONFIRMATION'
+                          ? '待确认'
                           : '保留原配置'}
                       </span>
                     </div>
                     <div className="text-muted-foreground">{item.reason}</div>
+                    {item.status === 'NEEDS_CONFIRMATION' && (
+                      <label className="flex items-center gap-1.5 pt-1 text-foreground">
+                        <input
+                          type="checkbox"
+                          checked={weakTrackIdsToApply.includes(item.trackId)}
+                          disabled={smartFilling || smartFillResult.resumeId !== selectedResumeId || !selectedTrackIds.includes(item.trackId)}
+                          onChange={(event) => {
+                            const checked = event.target.checked
+                            setConfirmedWeakTrackIds((ids) => checked ? [...ids, item.trackId] : ids.filter((id) => id !== item.trackId))
+                          }}
+                        />
+                        确认填充{item.trackName}
+                      </label>
+                    )}
                     {item.appliedCoreSkills.length > 0 && (
                       <div className="flex flex-wrap gap-1 pt-0.5">
                         {item.appliedCoreSkills.slice(0, 6).map((s) => (
@@ -1275,6 +1308,16 @@ export default function OnboardingWizardCard({
                   </div>
                 ))}
               </div>
+              {smartFillResult.items.some((item) => item.status === 'NEEDS_CONFIRMATION') && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={smartFilling || weakTrackIdsToApply.length === 0}
+                  onClick={() => void handleSmartFillSelected(weakTrackIdsToApply)}
+                >
+                  填充已确认方向
+                </Button>
+              )}
             </div>
           )}
 

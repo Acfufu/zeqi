@@ -53,6 +53,11 @@ public interface PlatformCommFetcher {
                     null, null, null, null, null, null, null, null, null, null);
         }
 
+        public static FetchedJobDetail riskPaused(String message) {
+            return new FetchedJobDetail(STATUS_RISK_PAUSED, message, null, null, null, null, null, null, null, null,
+                    null, null, null, null, null, null, null, null, null, null);
+        }
+
         public static FetchedJobDetail error(String message) {
             return new FetchedJobDetail(STATUS_ERROR, message, null, null, null, null, null, null, null, null,
                     null, null, null, null, null, null, null, null, null, null);

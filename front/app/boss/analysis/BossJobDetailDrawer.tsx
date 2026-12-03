@@ -627,7 +627,7 @@ export default function BossJobDetailDrawer({
                     </span>
                   </Tooltip>
                 )}
-                {(job.platformFavorite || job.sourceType === "PLATFORM_FAVORITE") && (
+                {(job.platformFavorite ?? (job.sourceType === "PLATFORM_FAVORITE")) && (
                   <Tooltip content="该岗位位于你的平台「收藏 / 感兴趣」列表中">
                     <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 px-2 py-0.5 text-[11px] font-medium shrink-0">
                       <Star className="h-3 w-3 fill-current" />

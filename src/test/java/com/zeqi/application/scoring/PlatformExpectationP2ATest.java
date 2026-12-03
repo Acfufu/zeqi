@@ -1,9 +1,12 @@
 package com.zeqi.application.scoring;
 
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.zeqi.application.entity.BossConfigEntity;
 import com.zeqi.application.scoring.controller.ScoringController;
 import com.zeqi.application.entity.BossJobDataEntity;
+import com.zeqi.application.entity.Job51OptionEntity;
+import com.zeqi.application.mapper.BossJobDataMapper;
 import com.zeqi.application.scoring.dto.MarketInsightModels;
 import com.zeqi.application.scoring.dto.PlatformExpectationModels.*;
 import com.zeqi.application.scoring.dto.ScoringModels;
@@ -15,13 +18,16 @@ import com.zeqi.application.scoring.mapper.PlatformExpectationSyncStateMapper;
 import com.zeqi.application.scoring.platform.CanonicalJob;
 import com.zeqi.application.scoring.service.*;
 import com.zeqi.application.service.BossService;
+import com.zeqi.application.service.Job51Service;
 import com.zeqi.worker.boss.BossPlatformFeedProvider;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 import org.sqlite.SQLiteDataSource;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -30,6 +36,8 @@ import java.sql.Statement;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.*;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -279,7 +287,7 @@ class PlatformExpectationP2ATest {
         doAnswer(inv -> {
             BossJobDataEntity inserted = inv.getArgument(0);
             inserted.setId(idSeq.incrementAndGet());
-            return null;
+            return true;
         }).when(bossService).insertBossJob(any(BossJobDataEntity.class));
 
         when(commFetcher.fetchSingleJobDetail(eq("boss"), anyString(), anyString())).thenAnswer(inv ->
@@ -486,31 +494,109 @@ class PlatformExpectationP2ATest {
     }
 
     @Test
-    void autoMigrationRechecksBindingInsideWriteLockAndMovesJobsOnlyWhenAccepted() {
+    void autoMigrationReadsLatestManualBindingAndAttachesWithinTheWriteTransaction() {
         InMemoryExpectationStore store = new InMemoryExpectationStore();
         PlatformExpectationService service = new PlatformExpectationService(store.bindingMapper, store.syncStateMapper);
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + tempDir.resolve("expectation-lock.db"));
+        ReflectionTestUtils.setField(service, "transactionManager", new DataSourceTransactionManager(ds));
         JobTrackService tracks = mock(JobTrackService.class);
         BossService boss = mock(BossService.class);
         service.setJobTrackServiceForTesting(tracks);
         service.setBossServiceForTesting(boss);
-        when(tracks.listTrackEntities()).thenReturn(List.of(
-                makeTrack(1L, "Default", 1, "[]"), makeTrack(2L, "Engineer", 0, "[]")));
+        var defaultTrack = makeTrack(1L, "Default", 1, "[]");
+        when(tracks.getTrackEntityById(1L)).thenReturn(defaultTrack);
+        when(tracks.listTrackEntities()).thenReturn(List.of(defaultTrack, makeTrack(2L, "Engineer", 0, "[]")));
         var active = binding(1L, "e", 1L, 0);
         store.bindings.add(active);
         doAnswer(invocation -> {
-            active.setManualBound(1);
+            assertTrue(ScoringWriteLock.LOCK.isHeldByCurrentThread());
+            assertTrue(TransactionSynchronizationManager.isActualTransactionActive());
             return null;
         }).when(tracks).ensureTrackBoundToPlatform(2L, "boss");
 
+        // 模拟平台读取期间用户已经手动保存旧方向；对账以写事务里看到的记录为准。
+        service.updateBinding(1L, new UpdateExpectationBindingRequest(1L, false, null));
         service.reconcileDetectedExpectations("boss", engineerExpectation());
         assertEquals(1L, active.getTrackId());
+        verify(tracks, never()).ensureTrackBoundToPlatform(2L, "boss");
+        verify(tracks, never()).createTrack(any());
         verify(boss, never()).reassignExpectationJobsTrack(anyString(), anyLong(), anyLong());
 
         active.setManualBound(0);
-        doNothing().when(tracks).ensureTrackBoundToPlatform(2L, "boss");
         service.reconcileDetectedExpectations("boss", engineerExpectation());
         assertEquals(2L, active.getTrackId());
+        verify(tracks).ensureTrackBoundToPlatform(2L, "boss");
         verify(boss).reassignExpectationJobsTrack("e", 1L, 2L);
+    }
+
+    @Test
+    void job51NumericCityKeepsPausedManualBindingWhenPlatformIdChanges() {
+        InMemoryExpectationStore store = new InMemoryExpectationStore();
+        PlatformExpectationService service = new PlatformExpectationService(store.bindingMapper, store.syncStateMapper);
+        Job51Service job51 = mock(Job51Service.class);
+        service.setJob51ServiceForTesting(job51);
+        var city = new Job51OptionEntity();
+        city.setCode("020000");
+        city.setName("上海");
+        when(job51.getOptionsByType("jobArea")).thenReturn(List.of(city));
+        JobTrackService tracks = mock(JobTrackService.class);
+        service.setJobTrackServiceForTesting(tracks);
+
+        var existing = binding(1L, "job51:设计师@上海", 3L, 1);
+        existing.setPlatform("job51");
+        existing.setPositionName("设计师");
+        existing.setCityName("上海市");
+        existing.setEnabled(0);
+        store.bindings.add(existing);
+        var incoming = new DetectedExpectation("stable-1", null, "设计师", null, null, "020000", null, null, null);
+        service.reconcileDetectedExpectations("job51",
+                ExpectationDetectionResult.success("job51", "ok", List.of(incoming), true));
+
+        assertEquals(1, store.bindings.size());
+        assertEquals("stable-1", existing.getExpectId());
+        assertEquals("上海", existing.getCityName());
+        assertEquals(0, existing.getEnabled());
+        assertEquals(0, existing.getRemovedOnPlatform());
+        assertEquals(3L, existing.getTrackId());
+        verify(tracks, never()).createTrack(any());
+    }
+
+    @Test
+    void sharedBossInsertSerializesRecruiterKeyCheckAndPreservesExistingDelivery() throws Exception {
+        BossJobDataMapper mapper = mock(BossJobDataMapper.class);
+        BossService service = new BossService(null, null, null, null, mapper, null);
+        List<BossJobDataEntity> inserted = new ArrayList<>();
+        when(mapper.selectCount(any())).thenAnswer(inv -> {
+            assertTrue(ScoringWriteLock.LOCK.isHeldByCurrentThread());
+            QueryWrapper<?> query = inv.getArgument(0);
+            query.getSqlSegment();
+            var values = query.getParamNameValuePairs().values();
+            return inserted.stream().filter(row -> values.contains(row.getEncryptId())
+                    && (values.size() == 1 || values.contains(row.getEncryptUserId()))).count();
+        });
+        when(mapper.insert(any(BossJobDataEntity.class))).thenAnswer(inv -> {
+            assertTrue(ScoringWriteLock.LOCK.isHeldByCurrentThread());
+            inserted.add(inv.getArgument(0));
+            return 1;
+        });
+        var job = makeJob(null, "shared", "采集岗", "10-20K", CanonicalJob.SOURCE_KEYWORD_SEARCH, 0);
+        var favorite = makeJob(null, "shared", "收藏岗", "10-20K", CanonicalJob.SOURCE_PLATFORM_FAVORITE, 1);
+        try (var threads = Executors.newFixedThreadPool(2)) {
+            var collected = threads.submit(() -> service.insertBossJob(job));
+            var synced = threads.submit(() -> service.insertBossJob(favorite));
+            assertNotEquals(collected.get(5, TimeUnit.SECONDS), synced.get(5, TimeUnit.SECONDS));
+        }
+        var original = inserted.getFirst();
+        original.setDeliveryStatus("已投递");
+        var timestamp = original.getUpdatedAt();
+        var anotherRecruiter = makeJob(null, "shared", "另一位招聘者", "10-20K", CanonicalJob.SOURCE_KEYWORD_SEARCH, 0);
+        anotherRecruiter.setEncryptUserId("other");
+        assertTrue(service.insertBossJob(anotherRecruiter));
+        assertFalse(service.insertBossJob(job));
+        assertEquals(2, inserted.size());
+        assertEquals("已投递", original.getDeliveryStatus());
+        assertEquals(timestamp, original.getUpdatedAt());
     }
 
     @Test

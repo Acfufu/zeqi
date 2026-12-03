@@ -7,6 +7,7 @@ import com.zeqi.application.config.ZeQiRuntimeProperties;
 import com.zeqi.application.scoring.controller.PlatformExpectationController;
 import com.zeqi.application.scoring.dto.PlatformResumeModels;
 import com.zeqi.application.scoring.service.PlatformExpectationService;
+import com.zeqi.application.service.PlatformRiskCooldown;
 import com.zeqi.worker.job51.Job51PlatformFeedProvider;
 import com.zeqi.worker.job51.Job51PlatformResumeProvider;
 import com.zeqi.worker.liepin.LiepinPlatformFeedProvider;
@@ -18,7 +19,10 @@ import com.zeqi.worker.utils.PlatformWebReadUtils.CapturedJson;
 import com.zeqi.worker.zhilian.ZhilianPlatformFeedProvider;
 import com.zeqi.worker.zhilian.ZhilianPlatformResumeProvider;
 import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
@@ -30,6 +34,7 @@ import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 
 class PlatformSyncSnapshotEvidenceTest {
 
@@ -47,7 +52,7 @@ class PlatformSyncSnapshotEvidenceTest {
                 "https://i.zhaopin.com/api/expect/list", "{\"data\":{\"intentionList\":[]}}")));
 
         var empty = Job51PlatformFeedProvider.parseExpectationResponse(new CapturedJson(
-                "https://we.51job.com/api/resume/detail", "{\"status\":\"1\",\"resultbody\":{\"intentionList\":[]}}"));
+                "https://we.51job.com/api/resume/detail", "{\"status\":\"1\",\"resultbody\":{\"intentionList\":[],\"total\":0}}"));
         assertNotNull(empty);
         assertTrue(empty.isEmpty());
         assertTrue(empty.authoritativeComplete());
@@ -59,6 +64,36 @@ class PlatformSyncSnapshotEvidenceTest {
         assertNotNull(partial);
         assertEquals(1, partial.items().size());
         assertFalse(partial.authoritativeComplete());
+    }
+
+    @Test
+    void allExpectationProvidersUseOuterAndInnerPaginationAndRequireTerminationEvidence() {
+        String row = "{\"expectId\":\"exp1\",\"jobTitle\":\"设计师\",\"cityName\":\"上海\"}";
+        record Provider(String url, String body, Function<CapturedJson, PlatformFeedSnapshots.ExpectationSnapshot> parser) {}
+        for (Provider provider : List.of(
+                new Provider("https://we.51job.com/api/resume/detail",
+                        "{\"status\":\"1\",\"resultbody\":{\"intentionList\":[%s]}}", Job51PlatformFeedProvider::parseExpectationResponse),
+                new Provider("https://c.liepin.com/api/expect/list",
+                        "{\"flag\":1,\"data\":{\"expectList\":[%s]}}", LiepinPlatformFeedProvider::parseExpectationResponse),
+                new Provider("https://i.zhaopin.com/api/expect/list",
+                        "{\"code\":200,\"data\":{\"intentionList\":[%s]}}", ZhilianPlatformFeedProvider::parseExpectationResponse))) {
+            String body = provider.body().formatted(row);
+            assertFalse(provider.parser().apply(new CapturedJson(provider.url(), body)).authoritativeComplete());
+            String complete = body.replace("]}}", "],\"pageSize\":5,\"totalCount\":1}}");
+            var full = provider.parser().apply(new CapturedJson(provider.url(), complete));
+            assertEquals(1, full.items().size());
+            assertTrue(full.authoritativeComplete());
+            for (String query : List.of("?page=2", "?offset=20", "?cursor=previous")) {
+                assertFalse(provider.parser().apply(new CapturedJson(provider.url() + query, complete)).authoritativeComplete());
+            }
+            for (String outer : List.of("\"total\":3", "\"hasMore\":true", "\"hasNextPage\":true",
+                    "\"totalPages\":2", "\"nextPageToken\":\"next\"", "\"pageInfo\":{\"currentPage\":2}")) {
+                var partial = provider.parser().apply(new CapturedJson(provider.url(), "{" + outer + "," + complete.substring(1)));
+                assertEquals(1, partial.items().size());
+                assertFalse(partial.authoritativeComplete(), outer);
+            }
+            assertFalse(provider.parser().apply(new CapturedJson(provider.url(), body.replace(row, ""))).authoritativeComplete());
+        }
     }
 
     @Test
@@ -140,6 +175,57 @@ class PlatformSyncSnapshotEvidenceTest {
         var result = new Job51PlatformResumeProvider(manager).fetchOnlineResume("job51");
         assertEquals(PlatformResumeModels.STATUS_NOT_LOGGED_IN, result.status());
         verify(page, times(2)).navigate(anyString(), any(Page.NavigateOptions.class));
+    }
+
+    @Test
+    void liepinTriesAnotherResumeUrlAfterTimeoutAndStopsOnChallenge() {
+        PlaywrightManager manager = mock(PlaywrightManager.class);
+        Page page = mock(Page.class);
+        AtomicReference<String> location = new AtomicReference<>("about:blank");
+        when(manager.isLoggedIn("liepin")).thenReturn(true);
+        when(page.url()).thenAnswer(inv -> location.get());
+        when(page.navigate(anyString(), any(Page.NavigateOptions.class))).thenAnswer(inv -> {
+            String url = inv.getArgument(0);
+            location.set(url.endsWith("/edit") ? url : "https://safe.liepin.com/captcha");
+            throw new PlaywrightException("navigation timeout");
+        });
+        when(manager.<PlatformResumeModels.PlatformResumeFetchResult>callWithReadOnlyTab(eq("liepin"), any()))
+                .thenAnswer(inv -> inv.<Function<Page, PlatformResumeModels.PlatformResumeFetchResult>>getArgument(1).apply(page));
+        PlatformRiskCooldown cooldown = mock(PlatformRiskCooldown.class);
+        var provider = new LiepinPlatformResumeProvider(manager);
+        ReflectionTestUtils.setField(provider, "platformRiskCooldown", cooldown);
+
+        assertEquals(PlatformResumeModels.STATUS_RISK_PAUSED, provider.fetchOnlineResume("liepin").status());
+        verify(page).navigate(eq("https://c.liepin.com/resume/edit"), any(Page.NavigateOptions.class));
+        verify(page).navigate(eq("https://c.liepin.com/resume/getresumelist"), any(Page.NavigateOptions.class));
+        verify(page, times(2)).navigate(anyString(), any(Page.NavigateOptions.class));
+        verify(cooldown).recordPause(eq("liepin"), any());
+    }
+
+    @RestController
+    static class LocalApiStub {
+        @GetMapping({"/api/config", "/api/resumes"})
+        String read() { return "test"; }
+    }
+
+    @Test
+    void corsRejectsUntrustedOriginsAndAcceptsLoopbackAndTauri() throws Exception {
+        var mvc = MockMvcBuilders.standaloneSetup(new LocalApiStub())
+                .addFilters(new CorsConfig().corsFilter(new ZeQiRuntimeProperties())).build();
+        for (String endpoint : List.of("/api/config", "/api/resumes")) {
+            for (String origin : List.of("https://evil.example", "http://localhost.evil.example:6866")) {
+                mvc.perform(get(endpoint).header("Origin", origin)).andExpect(status().isForbidden())
+                        .andExpect(header().doesNotExist("Access-Control-Allow-Origin"));
+            }
+            for (String origin : List.of("http://localhost:6866", "http://localhost",
+                    "https://127.0.0.1:9443", "http://[::1]:9527", "tauri://localhost", "https://tauri.localhost")) {
+                mvc.perform(get(endpoint).header("Origin", origin).with(request -> {
+                            request.setServerPort(9527);
+                            return request;
+                        })).andExpect(status().isOk())
+                        .andExpect(header().string("Access-Control-Allow-Origin", origin));
+            }
+        }
     }
 
     @Test

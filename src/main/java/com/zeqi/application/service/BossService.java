@@ -17,6 +17,7 @@ import com.zeqi.application.scoring.dto.ScoringModels.JobChangeItemDto;
 import com.zeqi.application.scoring.service.JobChangeLogService;
 import com.zeqi.application.scoring.service.JobTrackService;
 import com.zeqi.application.scoring.service.ScoringSchemaInitializer;
+import com.zeqi.application.scoring.service.ScoringWriteLock;
 import com.zeqi.worker.boss.BossConfig;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -773,10 +774,28 @@ public class BossService {
     }
 
     /**
-     * 插入新岗位数据（默认 delivery_status 为 未投递，或外部传入值）
+     * 在同一写事务中判重并插入。招聘者未知时仅阻止重复新增，不将详情归给任意一位招聘者。
      */
-    public void insertBossJob(BossJobDataEntity entity) {
-        if (entity == null) return;
+    public boolean insertBossJob(BossJobDataEntity entity) {
+        if (entity == null || entity.getEncryptId() == null || entity.getEncryptId().isBlank()) return false;
+        var transactionManager = dataSource == null ? null : new DataSourceTransactionManager(dataSource);
+        return ScoringWriteLock.executeInWriteTransaction(transactionManager,
+                () -> new JdbcTemplate(dataSource).update("UPDATE boss_data SET id = id WHERE 1 = 0"),
+                () -> insertNewBossJob(entity));
+    }
+
+    private boolean insertNewBossJob(BossJobDataEntity entity) {
+        String encryptId = entity.getEncryptId().trim();
+        String recruiterId = entity.getEncryptUserId();
+        if (recruiterId != null) recruiterId = recruiterId.trim();
+        if (recruiterId == null || recruiterId.isEmpty()) {
+            if (existsBossJobByEncryptId(encryptId)) return false;
+            recruiterId = null;
+        } else if (existsBossJob(encryptId, recruiterId)) {
+            return false;
+        }
+        entity.setEncryptId(encryptId);
+        entity.setEncryptUserId(recruiterId);
         LocalDateTime now = LocalDateTime.now();
         entity.setCreatedAt(now);
         entity.setUpdatedAt(now);
@@ -814,7 +833,7 @@ public class BossService {
         if (entity.getIsPlatformFavorite() == null) {
             entity.setIsPlatformFavorite(0);
         }
-        bossJobDataMapper.insert(entity);
+        return bossJobDataMapper.insert(entity) > 0;
     }
 
     /**

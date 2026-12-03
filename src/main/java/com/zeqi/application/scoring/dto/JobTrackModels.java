@@ -178,6 +178,8 @@ public final class JobTrackModels {
         private Long resumeId;
         /** 目标求职方向 ID 列表；为空时默认处理全部启用方向 */
         private List<Long> trackIds;
+        /** 用户从待确认结果中选中的方向。只在本次请求选中的方向内生效。 */
+        private List<Long> confirmedWeakTrackIds;
         /** 是否优先使用大模型按方向做零编造定向提取（0-Key 时自动降级本地规则匹配） */
         @Builder.Default
         private boolean useAi = true;
@@ -193,7 +195,7 @@ public final class JobTrackModels {
     public static class SmartFillTrackItemDto {
         private Long trackId;
         private String trackName;
-        /** FILLED | KEPT_EXISTING | SKIPPED_CROSS_DOMAIN */
+        /** FILLED | KEPT_EXISTING | SKIPPED_CROSS_DOMAIN | NEEDS_CONFIRMATION */
         private String status;
         /** HIGH | MEDIUM | LOW */
         private String relevance;

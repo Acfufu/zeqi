@@ -321,7 +321,7 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
     // ==================== 纯函数 JSON / DOM 解析器（支持单测） ====================
 
     public static List<DetectedExpectation> parseExpectationsFromJson(String json) {
-        ExpectationSnapshot snapshot = parseExpectationSnapshot(json, false);
+        ExpectationSnapshot snapshot = parseExpectationSnapshot(json, null, false);
         return snapshot != null ? snapshot.items() : List.of();
     }
 
@@ -340,18 +340,20 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
 
     public static ExpectationSnapshot parseExpectationResponse(CapturedJson payload) {
         if (!PlatformWebReadUtils.isAllowedHost(payload.url(), List.of(DOMAIN))) return null;
-        return parseExpectationSnapshot(payload.body(), PlatformFeedSnapshots.isExpectationListUrl(payload.url(), DOMAIN));
+        return parseExpectationSnapshot(payload.body(), payload.url(), PlatformFeedSnapshots.isExpectationListUrl(payload.url(), DOMAIN));
     }
 
-    private static ExpectationSnapshot parseExpectationSnapshot(String json, boolean dedicatedEndpoint) {
+    private static ExpectationSnapshot parseExpectationSnapshot(String json, String url, boolean dedicatedEndpoint) {
         if (json == null || json.isBlank()) return null;
         try {
             JsonNode root = MAPPER.readTree(json);
             if (!validJob51Response(root)) return null;
             JsonNode data = unwrapJob51Body(root);
+            if (data.isObject() && !PlatformWebReadUtils.validBusinessEnvelope(
+                    data, Set.of("0", "1", "200"), "status", Set.of("1", "200", "ok"), false)) return null;
             List<JsonNode> arrays = new ArrayList<>();
             collectExpectArrays(data, arrays, 0);
-            ExpectationSnapshot snapshot = PlatformFeedSnapshots.parseExpectationLists(data, arrays,
+            ExpectationSnapshot snapshot = PlatformFeedSnapshots.parseExpectationLists(root, data, url, arrays,
                     dedicatedEndpoint, Job51PlatformFeedProvider::parseSingleExpectNode);
             if (snapshot != null && (!snapshot.isEmpty() || snapshot.authoritativeComplete())) return snapshot;
             JsonNode single = findNestedObject(data,
@@ -462,6 +464,8 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
             JsonNode root = MAPPER.readTree(json);
             if (root == null || !validJob51Response(root)) return null;
             JsonNode data = unwrapJob51Body(root);
+            if (data.isObject() && !PlatformWebReadUtils.validBusinessEnvelope(
+                    data, Set.of("0", "1", "200"), "status", Set.of("1", "200", "ok"), false)) return null;
             JsonNode arr = null;
             if (data.isArray()) {
                 arr = data;

@@ -1,12 +1,12 @@
 ﻿<#
 .SYNOPSIS
-    一键打包择栖 ZeQi Windows 便携桌面分发包（Tauri 2 轻量壳 + 精简 JRE 21 + Patchright + 可选内置便携 Chrome）。
+    一键打包择栖 ZeQi Windows 便携桌面分发包（Tauri 2 轻量壳 + 精简 JRE 21 + Patchright + 可选内置开源 Chromium）。
 .EXAMPLE
     .\scripts\package-desktop.ps1
     产出 ~95MB 轻量版便携包（自动优先本机 Chrome，兜底 Windows 原生 Edge）。
 .EXAMPLE
     .\scripts\package-desktop.ps1 -IncludeChrome
-    产出 ~210MB 全内置便携版（自动剥离 Installer 冗余后打包正式版 Chrome 到 runtime/chrome，真正零外部依赖）。
+    产出全内置便携版。参数 -ChromeDir 指向已验证来源的开源 Chromium x64 目录。
 .PARAMETER OutDir
 指定项目发布目录下的产物子目录。相对路径以项目发布目录为基准，可通过 ZEQI_DIST_ROOT 设置项目发布目录。
 #>
@@ -34,6 +34,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $RepoRoot
+. (Join-Path $PSScriptRoot 'ReleasePathSafety.ps1')
 $DefaultMinShellVersion = '1.1.0'
 $UpdatePublicKey = '94b5b312f441ff6cb719f09f798e38d416987d7d10690f15aae14a391156d56a'
 
@@ -90,38 +91,6 @@ function Get-DirSizeMB([string]$PathToMeasure) {
     return [math]::Round($sum / 1MB, 2)
 }
 
-function Assert-NoReparsePoint([string]$AbsolutePath, [switch]$Tree) {
-    for ($path = $AbsolutePath; $path; $path = [IO.Path]::GetDirectoryName($path)) {
-        $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
-        if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw "打包路径包含重解析点：$path"
-        }
-    }
-    if ($Tree -and (Test-Path -LiteralPath $AbsolutePath -PathType Container)) {
-        $pending = [System.Collections.Generic.Stack[string]]::new()
-        $pending.Push($AbsolutePath)
-        while ($pending.Count -gt 0) {
-            foreach ($child in Get-ChildItem -LiteralPath ($pending.Pop()) -Force) {
-                if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                    throw "打包目录包含重解析点：$($child.FullName)"
-                }
-                if ($child.PSIsContainer) { $pending.Push($child.FullName) }
-            }
-        }
-    }
-}
-
-function Resolve-PackageOutputPath([string]$Path, [string]$ProjectDist) {
-    $candidate = if ([IO.Path]::IsPathRooted($Path)) { $Path } else { Join-Path $ProjectDist $Path }
-    $absolute = [IO.Path]::GetFullPath($candidate)
-    $prefix = $ProjectDist.TrimEnd('\') + '\'
-    if (-not $absolute.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
-        throw "打包输出路径必须位于 $ProjectDist 下"
-    }
-    Assert-NoReparsePoint $absolute
-    return $absolute
-}
-
 function Write-PackageChecksums([string]$Existing, [string]$Destination, [System.Collections.IDictionary]$Updates, [bool]$KeepExisting) {
     $entries = [ordered]@{}
     if ($KeepExisting -and (Test-Path -LiteralPath $Existing)) {
@@ -145,11 +114,14 @@ function Assert-SemVer([string]$Value) {
     }
 }
 
-function Get-BootJarVersion([string]$Jar) {
+function Get-BootJarVersion([string]$Jar, [string]$Commit) {
     Assert-NoReparsePoint $Jar
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [IO.Compression.ZipFile]::OpenRead($Jar)
     try {
+        if ($Commit -and -not $archive.GetEntry("BOOT-INF/classes/dist/_next/$Commit/_buildManifest.js")) {
+            throw '后端 JAR 嵌入的前端资源与发布提交不匹配'
+        }
         foreach ($name in 'BOOT-INF/classes/META-INF/build-info.properties', 'META-INF/build-info.properties') {
             $entry = $archive.GetEntry($name)
             if (-not $entry) { continue }
@@ -235,6 +207,48 @@ function Publish-PackageOutputs([System.Collections.IDictionary]$Outputs, [strin
     }
 }
 
+function Get-CleanBuildCommit {
+    $commit = git rev-parse --verify HEAD
+    if ($LASTEXITCODE -ne 0 -or $commit -cnotmatch '^[0-9a-f]{40}$') { throw '无法确定发布构建的 Git 提交' }
+    $dirty = git status --porcelain --untracked-files=normal
+    if ($LASTEXITCODE -ne 0 -or $dirty) { throw '发布构建要求 Git 工作区干净，请先提交改动' }
+    return $commit
+}
+
+function Assert-ChromiumSource([string]$Directory, [int]$RequiredMajor) {
+    Assert-NoReparsePoint $Directory -Tree
+    $exe = Join-Path $Directory 'chrome.exe'
+    $dll = Join-Path $Directory 'chrome.dll'
+    $license = Join-Path $Directory 'LICENSE'
+    foreach ($file in @($exe, $dll, $license)) {
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Chromium 分发目录缺少 $file" }
+    }
+    foreach ($file in @($exe, $dll)) {
+        $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($file)
+        if ($version.ProductName -ine 'Chromium' -or $version.FileDescription -match 'Google Chrome') {
+            throw "仅能分发 Chromium 开源构建。检测到 $($version.ProductName) ($($version.FileDescription))"
+        }
+        if ($version.FileMajorPart -ne $RequiredMajor) {
+            throw "Chromium 版本 $($version.FileVersion) 与 Patchright 要求的主版本 $RequiredMajor 不兼容"
+        }
+    }
+    $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($exe))
+    try {
+        if ($reader.ReadUInt16() -ne 0x5a4d) { throw 'Chromium 缺少 Windows PE 头' }
+        $reader.BaseStream.Position = 0x3c
+        $reader.BaseStream.Position = $reader.ReadUInt32()
+        if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
+            throw 'Chromium 必须为 Windows x64 构建'
+        }
+    } finally {
+        $reader.Dispose()
+    }
+    if ((Get-Content -LiteralPath $license -Raw -Encoding UTF8) -notmatch
+        '(?is)Copyright[^\r\n]*Chromium Authors.*Redistribution and use in source and binary forms.*Neither the name.*THIS SOFTWARE IS PROVIDED') {
+        throw 'Chromium LICENSE 缺少 Chromium Authors 的 BSD-3-Clause 许可声明'
+    }
+}
+
 $AppVersion = Resolve-AppVersion -OverrideVersion $Version
 if ($AppVersion -notmatch '^[a-zA-Z0-9][a-zA-Z0-9.+-]*$') { throw '无效的包版本号' }
 $ResolvedMinShell = if ($MinShellVersion.Trim()) { $MinShellVersion.Trim() -replace '^[vV]', '' } else { $DefaultMinShellVersion }
@@ -253,28 +267,24 @@ $env:Path = "$JdkHome\bin;$env:USERPROFILE\.cargo\bin;$env:Path"
 $NodeExe = Resolve-NodeExe
 $env:Path = "$([IO.Path]::GetDirectoryName($NodeExe));$env:Path"
 
-$EditionName = if ($IncludeChrome -or $ChromeDir) { 'ZeQi-Portable-Full' } else { 'ZeQi-Portable-Lite' }
-$ProjectDist = if ($env:ZEQI_DIST_ROOT) {
-    [IO.Path]::GetFullPath($env:ZEQI_DIST_ROOT).TrimEnd('\')
-} else {
-    'E:\dist\ZeQi'
-}
-$SharedDist = 'E:\dist'
-if ($ProjectDist.StartsWith('\\?\') -or $ProjectDist.StartsWith('\\.\') -or
-    [IO.Path]::GetPathRoot($ProjectDist).TrimEnd('\') -ieq $ProjectDist -or $ProjectDist -ieq $SharedDist -or
-    ($ProjectDist.StartsWith($SharedDist + '\', [StringComparison]::OrdinalIgnoreCase) -and
-        $ProjectDist -ine 'E:\dist\ZeQi' -and
-        -not $ProjectDist.StartsWith('E:\dist\ZeQi\', [StringComparison]::OrdinalIgnoreCase))) {
-    throw '请为择栖指定独立发布目录'
-}
+$IsFull = [bool]($IncludeChrome -or $ChromeDir)
+$EditionName = if ($IsFull) { 'ZeQi-Portable-Full' } else { 'ZeQi-Portable-Lite' }
+$ProjectDist = Resolve-ZeQiDistRoot $env:ZEQI_DIST_ROOT
 if (-not $OutDir) { $OutDir = $EditionName }
 $PackageDir = (Resolve-PackageOutputPath $OutDir $ProjectDist).TrimEnd('\')
 $DistParent = Split-Path -LiteralPath $PackageDir
 $Staging = Resolve-PackageOutputPath (Join-Path $ProjectDist '.staging') $ProjectDist
 $PackageLeaf = Split-Path -Path $PackageDir -Leaf
 $ZipName = "$EditionName-v$AppVersion-win-x64.zip"
-$ChecksumName = "SHA256SUMS-v$AppVersion.txt"
+$ChecksumName = if ($IsFull) { "SHA256SUMS-v$AppVersion.txt" } else { "SHA256SUMS-Lite-v$AppVersion.txt" }
 $TemplateName = 'zeqi.db.template'
+$GitCommit = $null
+if ($EmitUpdateArtifacts) {
+    if (-not $IsFull -or $SkipZip -or $SkipBackend -or $SkipTauri -or $KeepExistingChecksums) {
+        throw '发布资产需要完整 Full 压缩包、重新构建后端与桌面壳，以及独立生成的 SHA256SUMS'
+    }
+    $GitCommit = Get-CleanBuildCommit
+}
 $ReleaseAssetsLeaf = "release-assets-v$AppVersion"
 if ($PackageDir -ieq $Staging -or $PackageDir.StartsWith($Staging + '\', [StringComparison]::OrdinalIgnoreCase) -or
     $PackageLeaf -in @($ZipName, $ChecksumName, $TemplateName, $ReleaseAssetsLeaf, "$ReleaseAssetsLeaf-unsigned")) {
@@ -304,6 +314,13 @@ if (-not $SkipFrontend) {
     }
 }
 
+if ($EmitUpdateArtifacts) {
+    $frontendBuild = Join-Path $RepoRoot "src\main\resources\dist\_next\$GitCommit\_buildManifest.js"
+    if (-not (Test-Path -LiteralPath $frontendBuild -PathType Leaf)) {
+        throw '前端静态资源与发布提交不匹配。请在干净工作区重新构建前端并执行 copy-dist.mjs'
+    }
+}
+
 # 2. 构建精简 bootJar（排除无用 driver-bundle）与 patchright-driver
 if (-not $SkipBackend) {
     Write-Host "`n[2/7] 构建后端精简 bootJar..." -ForegroundColor Yellow
@@ -316,7 +333,7 @@ $BootJar = Get-ChildItem (Join-Path $RepoRoot 'build\libs') -Filter '*.jar' -Err
     Sort-Object LastWriteTime -Descending |
     Select-Object -First 1
 if (-not $BootJar) { throw '未找到 build/libs 下的 bootJar，请移除 -SkipBackend 重新构建' }
-if ($EmitUpdateArtifacts -and (Get-BootJarVersion $BootJar.FullName) -cne $AppVersion) {
+if ($EmitUpdateArtifacts -and (Get-BootJarVersion $BootJar.FullName $GitCommit) -cne $AppVersion) {
     throw '后端 JAR 的构建版本与发布版本不一致，请重新构建匹配版本的 bootJar'
 }
 
@@ -336,7 +353,7 @@ if (-not $SkipTauri) {
     Write-Host "`n[3/7] 编译 Tauri 2 Release 轻量桌面壳..." -ForegroundColor Yellow
     Push-Location (Join-Path $RepoRoot 'desktop\src-tauri')
     try {
-        & cargo build --release
+        & cargo build --release --offline
         if ($LASTEXITCODE -ne 0) { throw 'Cargo 编译 Tauri 桌面壳失败' }
     } finally {
         Pop-Location
@@ -363,7 +380,8 @@ Assert-NoReparsePoint $PatchrightPkg -Tree
 Copy-Item -LiteralPath $TauriExe -Destination (Join-Path $OutDir 'ZeQi.exe') -Force
 Copy-Item -LiteralPath $BootJar.FullName -Destination (Join-Path $AppDir 'zeqi.jar') -Force
 Copy-Item -LiteralPath $NodeExe -Destination (Join-Path $NodeDir 'node.exe') -Force
-Copy-Item -LiteralPath $PatchrightPkg -Destination (Join-Path $DriverDir 'package') -Recurse -Force
+& robocopy $PatchrightPkg (Join-Path $DriverDir 'package') /E /XD .local-browsers /XJ /NFL /NDL /NJH /NJS /NC /NS | Out-Null
+if ($LASTEXITCODE -ge 8) { throw "复制 Patchright 驱动失败 (robocopy exit=$LASTEXITCODE)" }
 foreach ($legalFile in @('LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md')) {
     $legalSource = Join-Path $RepoRoot $legalFile
     if (-not (Test-Path -LiteralPath $legalSource)) { throw "缺少分发合规文件：$legalFile" }
@@ -446,68 +464,48 @@ try {
 & (Join-Path $JdkHome 'bin\java.exe') -cp ($TemplateClasspath -join [IO.Path]::PathSeparator) (Join-Path $RepoRoot 'scripts\BuildCleanTemplateDb.java') $SourceDb (Join-Path $TemplateDir 'zeqi.db')
 if ($LASTEXITCODE -ne 0) { throw '生成纯净模板库失败' }
 
-# 7. 可选：内置便携开源 Chromium（优先读取 Patchright 配套开源 Chrome for Testing，杜绝误打闭源商业版 Chrome）
-if ($IncludeChrome -or $ChromeDir) {
+# 7. 验证并装配全内置 Chromium
+if ($IsFull) {
     Write-Host "`n[7/7] 打包内置开源 Chromium 到 runtime/chrome..." -ForegroundColor Yellow
     $ChromeOut = Join-Path $RuntimeDir 'chrome'
-    New-Item -ItemType Directory -Path $ChromeOut -Force | Out-Null
+    $browsers = Get-Content -LiteralPath (Join-Path $PatchrightPkg 'browsers.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $chromium = $browsers.browsers | Where-Object { $_.name -ceq 'chromium' } | Select-Object -First 1
+    if (-not $chromium -or $chromium.browserVersion -notmatch '^(\d+)\.') {
+        throw '无法读取 Patchright 对应的 Chromium 版本'
+    }
+    $requiredMajor = [int]$Matches[1]
 
     $SrcChrome = $ChromeDir
+    if (-not $SrcChrome) { $SrcChrome = $env:ZEQI_CHROME_DIR }
     if (-not $SrcChrome) {
-        $LocalPortable = Join-Path $RepoRoot 'runtime\chrome'
-        if (Test-Path (Join-Path $LocalPortable 'chrome.exe')) {
-            $SrcChrome = $LocalPortable
+        $portable = Join-Path $RepoRoot 'runtime\chrome'
+        $cache = if ($env:PLAYWRIGHT_BROWSERS_PATH -eq '0') {
+            Join-Path $PatchrightPkg '.local-browsers'
+        } elseif ($env:PLAYWRIGHT_BROWSERS_PATH) {
+            [IO.Path]::GetFullPath($env:PLAYWRIGHT_BROWSERS_PATH)
         } else {
-            # 自动定位与当前 Patchright 驱动精确匹配的开源 Chromium (Chrome for Testing)
-            $BrowsersJsonPath = Join-Path $PatchrightPkg 'browsers.json'
-            $PairedRevision = ''
-            if (Test-Path -LiteralPath $BrowsersJsonPath) {
-                try {
-                    $bJson = Get-Content -LiteralPath $BrowsersJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
-                    $chromiumEntry = $bJson.browsers | Where-Object { $_.name -eq 'chromium' } | Select-Object -First 1
-                    if ($chromiumEntry -and $chromiumEntry.revision) {
-                        $PairedRevision = "$($chromiumEntry.revision)".Trim()
-                    }
-                } catch {}
-            }
-            $PlaywrightCache = if ($env:PLAYWRIGHT_BROWSERS_PATH -and $env:PLAYWRIGHT_BROWSERS_PATH -ne '0') {
-                $env:PLAYWRIGHT_BROWSERS_PATH
-            } else {
-                Join-Path $env:LOCALAPPDATA 'ms-playwright'
-            }
-            $CandidateDirs = New-Object System.Collections.Generic.List[string]
-            if ($env:ZEQI_CHROME_DIR -and $env:ZEQI_CHROME_DIR.Trim()) {
-                $CandidateDirs.Add($env:ZEQI_CHROME_DIR.Trim())
-            }
-            if ($PairedRevision -and (Test-Path -LiteralPath $PlaywrightCache)) {
-                $CandidateDirs.Add((Join-Path $PlaywrightCache "chromium-$PairedRevision\chrome-win64"))
-                $CandidateDirs.Add((Join-Path $PlaywrightCache "chromium-$PairedRevision\chrome-win"))
-            }
-            foreach ($cand in $CandidateDirs) {
-                if (Test-Path -LiteralPath (Join-Path $cand 'chrome.exe')) {
-                    $SrcChrome = $cand
-                    break
-                }
-            }
+            Join-Path $env:LOCALAPPDATA 'ms-playwright'
         }
+        $candidates = @(
+            $portable,
+            (Join-Path $cache "chromium-$($chromium.revision)\chrome-win64"),
+            (Join-Path $cache "chromium-$($chromium.revision)\chrome-win")
+        )
+        $SrcChrome = $candidates | Where-Object {
+            Test-Path -LiteralPath (Join-Path $_ 'chrome.exe') -PathType Leaf
+        } | Select-Object -First 1
     }
-    if (-not $SrcChrome -or -not (Test-Path $SrcChrome)) {
-        throw '启用了 -IncludeChrome，但未找到开源 Chromium (Chrome for Testing) 目录；请先执行 "node build\patchright-driver\package\cli.js install chromium" 或通过 -ChromeDir 指定开源 Chromium 目录'
-    }
-    $SrcChrome = (Resolve-Path -LiteralPath $SrcChrome).Path
-    Write-Host "  开源 Chromium 源目录: $SrcChrome" -ForegroundColor DarkGray
-    Assert-NoReparsePoint $SrcChrome -Tree
+    if (-not $SrcChrome) { throw '请通过 -ChromeDir 指定已核验来源的开源 Chromium x64 便携目录' }
+    $SrcChrome = [IO.Path]::GetFullPath($SrcChrome)
+    Assert-ChromiumSource $SrcChrome $requiredMajor
 
-    # 用 robocopy 排除 Installer（如有）与 SetupMetrics / 临时文件
-    & robocopy $SrcChrome $ChromeOut /E /XD Installer SetupMetrics Temp /XF new_chrome.exe old_chrome.exe /NFL /NDL /NJH /NJS /NC /NS | Out-Null
-    if ($LASTEXITCODE -ge 8) {
-        throw "复制开源 Chromium 失败 (robocopy exit=$LASTEXITCODE)"
-    }
-    if (-not (Test-Path (Join-Path $ChromeOut 'chrome.exe'))) {
-        throw "打包后未在 $ChromeOut 中找到 chrome.exe，请检查源目录结构"
-    }
+    & robocopy $SrcChrome $ChromeOut /E /XJ /XD Installer SetupMetrics Temp /XF new_chrome.exe old_chrome.exe /NFL /NDL /NJH /NJS /NC /NS | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "复制开源 Chromium 失败 (robocopy exit=$LASTEXITCODE)" }
+    Assert-ChromiumSource $ChromeOut $requiredMajor
+    & $NodeExe (Join-Path $PSScriptRoot 'verify-bundled-chromium.cjs') (Join-Path $DriverDir 'package') (Join-Path $ChromeOut 'chrome.exe')
+    if ($LASTEXITCODE -ne 0) { throw '内置 Chromium 启动或许可校验失败' }
 } else {
-    Write-Host "`n[7/7] 轻量版模式：跳过内置浏览器（运行时将自动优先本机 Chrome，兜底 Windows 原生 Edge）" -ForegroundColor Yellow
+    Write-Host "`n[7/7] 轻量版开发包：跳过内置浏览器" -ForegroundColor Yellow
 }
 
 # 写入面向用户的简洁使用说明
@@ -551,7 +549,7 @@ Write-Host ("  {0,-38} {1,8:N2} MB" -f '目录总计（解压后）', (Get-DirSi
 Assert-NoReparsePoint $StageRoot -Tree
 $RequiredFiles = @('ZeQi.exe', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'app/zeqi.jar', 'app/template/zeqi.db',
     'runtime/jre/bin/java.exe', 'runtime/node/node.exe', 'runtime/patchright-driver/package/cli.js')
-if ($IncludeChrome -or $ChromeDir) { $RequiredFiles += 'runtime/chrome/chrome.exe' }
+if ($IsFull) { $RequiredFiles += @('runtime/chrome/chrome.exe', 'runtime/chrome/chrome.dll', 'runtime/chrome/LICENSE') }
 foreach ($relative in $RequiredFiles) {
     $file = Get-Item -LiteralPath (Join-Path $OutDir $relative)
     if ($file.PSIsContainer -or $file.Length -le 0) { throw "打包文件无效：$relative" }
@@ -592,8 +590,10 @@ if (-not $SkipZip) {
     $Hashes[$ZipName] = (Get-FileHash -LiteralPath $StagedZip -Algorithm SHA256).Hash.ToLowerInvariant()
     Add-PackageOutput $Outputs $ZipPath $StagedZip
 }
-$Hashes[$TemplateName] = (Get-FileHash -LiteralPath $StagedTemplate -Algorithm SHA256).Hash.ToLowerInvariant()
-Add-PackageOutput $Outputs $ReleaseTemplatePath $StagedTemplate
+if ($IsFull) {
+    $Hashes[$TemplateName] = (Get-FileHash -LiteralPath $StagedTemplate -Algorithm SHA256).Hash.ToLowerInvariant()
+    Add-PackageOutput $Outputs $ReleaseTemplatePath $StagedTemplate
+}
 
 $ReleaseUpdateDir = $null
 $SignedUpdateAssets = $false
@@ -660,7 +660,10 @@ if ($EmitUpdateArtifacts) {
         $HighlightList.Add("择栖 ZeQi v$AppVersion 常规功能升级与稳定性优化")
     }
 
+    if ((Get-CleanBuildCommit) -cne $GitCommit) { throw '构建期间 Git HEAD 已变化，请重新打包' }
     $ManifestObj = [ordered]@{
+        gitCommit       = $GitCommit
+        fullPackageSha256 = $Hashes[$ZipName]
         schemaVersion   = 1
         version         = $AppVersion
         publishedAt     = [DateTimeOffset]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -713,10 +716,8 @@ if ($EmitUpdateArtifacts) {
         }
     }
 
-    if ($FullPackageUrl) {
-        $ManifestObj['fullPackageUrl'] = $FullPackageUrl
-    } elseif (-not $SkipZip) {
-        $ManifestObj['fullPackageUrl'] = "https://github.com/banbanzhige/zeqi/releases/download/v$AppVersion/$ZipName"
+    $ManifestObj['fullPackageUrl'] = if ($FullPackageUrl) { $FullPackageUrl } else {
+        "https://github.com/banbanzhige/zeqi/releases/download/v$AppVersion/$ZipName"
     }
 
     $ManifestPath = Join-Path $StagedUpdateDir 'update-manifest.json'
@@ -752,8 +753,8 @@ if ($EmitUpdateArtifacts) {
         if ($LASTEXITCODE -ne 0) { throw '自检 update-manifest.json.sig 签名失败（私钥与内置公钥不匹配）' }
         Write-Host "✓ 已签发并校验 update-manifest.json.sig" -ForegroundColor Green
         $SignedUpdateAssets = $true
-    } else {
-        Write-Warning '未找到 Ed25519 私钥，已仅输出未签名的 update-manifest.json（可通过 -SigningKeyPath 或 ZEQI_UPDATE_SIGNING_KEY 指定私钥签名）'
+    } elseif (-not $SkipSign) {
+        throw '发布资产需要 Ed25519 私钥，可通过 -SigningKeyPath 或 ZEQI_UPDATE_SIGNING_KEY 指定'
     }
 
     $UpdateAssetsLeaf = if ($SignedUpdateAssets) { $ReleaseAssetsLeaf } else { "$ReleaseAssetsLeaf-unsigned" }
@@ -779,6 +780,12 @@ try {
     Assert-NoReparsePoint $StageRoot -Tree
     foreach ($destination in $Outputs.Keys) { Assert-NoReparsePoint $destination -Tree }
     if ($ReleaseUpdateDir) { Assert-OwnedUpdateAssets $ReleaseUpdateDir $SignedUpdateAssets }
+    if ($IsFull -and -not $SignedUpdateAssets) {
+        $existingSigned = Resolve-PackageOutputPath (Join-Path $DistParent $ReleaseAssetsLeaf) $ProjectDist
+        if (Test-Path -LiteralPath $existingSigned) {
+            throw '输出目录已包含发布资产。请为开发包选择单独的输出目录'
+        }
+    }
     if (Test-Path -LiteralPath $PackageDir) {
         $unexpected = Get-ChildItem -LiteralPath $PackageDir -Force |
             Where-Object { $_.Name -notin @('ZeQi.exe', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'app', 'runtime', 'data', '使用说明.txt') } |
@@ -798,6 +805,9 @@ try {
         }
     }
     [IO.Directory]::CreateDirectory($DistParent) | Out-Null
+    if ($EmitUpdateArtifacts -and (Get-CleanBuildCommit) -cne $GitCommit) {
+        throw '发布产物校验期间 Git HEAD 已变化，请重新打包'
+    }
     Write-PackageChecksums $ChecksumPath $StagedChecksums $Hashes ([bool]$KeepExistingChecksums)
     Publish-PackageOutputs $Outputs (Join-Path $StageRoot 'previous')
 } finally {

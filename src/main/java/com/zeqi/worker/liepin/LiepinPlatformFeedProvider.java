@@ -243,7 +243,7 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
     // ==================== 纯函数 JSON / DOM 解析器（支持单测） ====================
 
     public static List<DetectedExpectation> parseExpectationsFromJson(String json) {
-        ExpectationSnapshot snapshot = parseExpectationSnapshot(json, false);
+        ExpectationSnapshot snapshot = parseExpectationSnapshot(json, null, false);
         return snapshot != null ? snapshot.items() : List.of();
     }
 
@@ -262,10 +262,10 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
 
     public static ExpectationSnapshot parseExpectationResponse(CapturedJson payload) {
         if (!PlatformWebReadUtils.isAllowedHost(payload.url(), List.of(DOMAIN))) return null;
-        return parseExpectationSnapshot(payload.body(), PlatformFeedSnapshots.isExpectationListUrl(payload.url(), DOMAIN));
+        return parseExpectationSnapshot(payload.body(), payload.url(), PlatformFeedSnapshots.isExpectationListUrl(payload.url(), DOMAIN));
     }
 
-    private static ExpectationSnapshot parseExpectationSnapshot(String json, boolean dedicatedEndpoint) {
+    private static ExpectationSnapshot parseExpectationSnapshot(String json, String url, boolean dedicatedEndpoint) {
         if (json == null || json.isBlank()) return null;
         try {
             JsonNode root = MAPPER.readTree(json);
@@ -274,7 +274,7 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
             if (data == null) return null;
             List<JsonNode> arrays = new ArrayList<>();
             collectExpectArrays(data, arrays, 0);
-            ExpectationSnapshot snapshot = PlatformFeedSnapshots.parseExpectationLists(data, arrays,
+            ExpectationSnapshot snapshot = PlatformFeedSnapshots.parseExpectationLists(root, data, url, arrays,
                     dedicatedEndpoint, LiepinPlatformFeedProvider::parseSingleExpectNode);
             if (snapshot != null && (!snapshot.isEmpty() || snapshot.authoritativeComplete())) return snapshot;
             JsonNode single = PlatformWebReadUtils.firstObject(data, "expectInfo", "jobExpect", "intention", "resExpect");

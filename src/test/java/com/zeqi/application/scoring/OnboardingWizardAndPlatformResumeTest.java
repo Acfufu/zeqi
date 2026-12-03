@@ -506,6 +506,34 @@ class OnboardingWizardAndPlatformResumeTest {
     }
 
     @Test
+    void smartFillRequiresExplicitConfirmationForSpecificBigramsAndIgnoresGenericOnes() throws Exception {
+        Env env = createEnv("smart-fill-weak.db");
+        var resume = env.resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()
+                .title("测试简历")
+                .structuredMarkdown("# 工作经历\n负责跨境贸易与工程项目计划")
+                .draft(ResumeModels.ParsedResumeDraftDto.builder().coreSkills(List.of("贸易跟单")).build())
+                .build()).resume();
+        var weak = env.trackService.createTrack(CreateJobTrackRequest.builder().name("跨境仓储").build());
+        var generic = env.trackService.createTrack(CreateJobTrackRequest.builder().name("土建工程师").build());
+        var req = SmartFillTracksFromResumeRequest.builder()
+                .trackIds(List.of(weak.getId(), generic.getId())).resumeId(resume.getId()).useAi(false).build();
+
+        var preview = env.trackService.smartFillTracksFromResume(req);
+        assertEquals(0, preview.getFilledCount());
+        assertEquals(List.of("NEEDS_CONFIRMATION", "SKIPPED_CROSS_DOMAIN"),
+                preview.getItems().stream().map(item -> item.getStatus()).toList());
+        assertNull(env.trackService.getTrackDto(weak.getId()).getResumeId());
+        assertTrue(env.trackService.getProfileForTrack(weak.getId()).getCoreSkills().isEmpty());
+
+        req.setConfirmedWeakTrackIds(List.of(weak.getId(), generic.getId()));
+        var confirmed = env.trackService.smartFillTracksFromResume(req);
+        assertEquals(1, confirmed.getFilledCount());
+        assertEquals(resume.getId(), env.trackService.getTrackDto(weak.getId()).getResumeId());
+        assertEquals(List.of("贸易跟单"), env.trackService.getProfileForTrack(weak.getId()).getCoreSkills());
+        assertNull(env.trackService.getTrackDto(generic.getId()).getResumeId());
+    }
+
+    @Test
     void questionnaireRejectsExplicitEmptyAndPreservesAnotherCityAndExistingRedLines() {
         Env env = createEnv("onboarding-scope.db");
         var track = env.trackService.createTrack(CreateJobTrackRequest.builder().name("运营").build());
@@ -763,6 +791,24 @@ class OnboardingWizardAndPlatformResumeTest {
         assertTrue(aiDiff.getExecutiveSummary().contains("140%"));
         assertEquals(1, aiDiff.getChecklist().size());
         assertEquals("HIGH", aiDiff.getChecklist().get(0).getSeverity());
+    }
+
+    @Test
+    void aiResumeComparisonResanitizesAssembledDiffAtTheModelBoundary() {
+        Env env = createEnv("online-compare-privacy.db");
+        var received = new java.util.concurrent.atomic.AtomicReference<String>();
+        env.resumeService.setLlmCallerForTesting((system, user, expectJson, timeout) -> {
+            received.set(user);
+            return null;
+        });
+        ReflectionTestUtils.invokeMethod(env.resumeService, "runAiOnlineCompare", "Boss",
+                "在线内容", "本地内容", List.of("数据分析", "fixture.hr@example.test"),
+                List.of("协调项目交付，邮箱 example@example.test"), List.of("当前招呼号码 13800138000"));
+        assertNotNull(received.get());
+        assertTrue(received.get().contains("数据分析"));
+        assertFalse(received.get().contains("fixture.hr@example.test"));
+        assertFalse(received.get().contains("example@example.test"));
+        assertFalse(received.get().contains("13800138000"));
     }
 
     @Test

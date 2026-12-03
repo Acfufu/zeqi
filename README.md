@@ -215,7 +215,7 @@
 | **筛选与蹲岗** | 每天耗时重复手刷 | 无脑群发，封号风险高 | 仍需手动翻找 | 10 维打分排雷 + 托盘长期蹲岗 + 8 通道推送 |
 | **AI 门槛与可信度** | 无 | 模板套话千篇一律 | 自写提示词繁琐，易编造 | **零提示词开箱用**，严守零编造、诚实标未知 |
 | **投后与选 Offer** | 4 个 App 零散记录 | 止步于「点完投递」 | 对话散落难以跨岗沉淀 | 沟通聚合降噪 + 情报回填重评 + 多 Offer 对比 |
-| **隐私与安全** | 局限于单平台 | 高频自动操作易风控 | 原简历全文易直接外泄 | 100% 本地存储，外发前脱敏，`Alt + P` 一键打码 |
+| **隐私与安全** | 局限于单平台 | 高频自动操作易风控 | 原简历全文易直接外泄 | 本地存储，文本外发前脱敏，`Alt + P` 遮蔽界面 |
 
 <p align="center">
   <img src="doc/assets/divider-celadon.png" alt="" width="640" />
@@ -225,7 +225,7 @@
 
 ## <img src="doc/assets/icons/bird.svg" width="22" height="22" alt="" />&nbsp;&nbsp;90 秒快速上手
 
-1. 前往 [Releases 发布页](https://github.com/banbanzhige/zeqi/releases) 下载 Windows 全内置便携包 **`ZeQi-Portable-Full-*.zip`**（已内置运行环境与开源 Chromium 浏览器，不挑系统环境、零依赖直接运行）。
+1. 前往 [Releases 发布页](https://github.com/banbanzhige/zeqi/releases) 下载 Windows 全内置便携包 **`ZeQi-Portable-Full-*.zip`**（内置 Java、Node.js 与开源 Chromium）。桌面窗口依赖 Windows 10/11 的 WebView2 Runtime，精简系统缺少时可从 [微软官网下载](https://developer.microsoft.com/microsoft-edge/webview2/) 安装。
 2. 解压到不含中文与空格的路径（如 `D:\ZeQi`），双击 **`ZeQi.exe`**，跟着内置「5 步新手上手向导」点选即可：
 
 | 步骤 | 做什么 | 说明 |
@@ -257,14 +257,14 @@
 <details>
 <summary><b>Q3 · 会不会偷偷乱投、封号，或者改坏原平台账号的资料？</b></summary>
 
-不会。全部 4 个平台默认「纯采集模式」，每一次打招呼或申请都等你确认后再发出；自选方向、收藏、在线简历与沟通同步均为**单向只读**，绝不反向修改原账号。软件同时内置 3 档采集护栏、单账号串行轮转、老岗零重复点击与连续遇验证自动熔断保护。
+四个平台默认使用「纯采集模式」，打招呼或申请需要你手动触发。主动开启「自动沟通」或「自动投递」后，择栖会按你设置的方向、筛选条件与额度直接发送。自选方向、收藏、在线简历与沟通记录均为单向只读同步。采集受额度、单账号串行和安全验证熔断保护，平台仍可能要求验证。
 
 </details>
 
 <details>
 <summary><b>Q4 · 我的简历、薪资底线和面试笔记会不会泄露？</b></summary>
 
-全部个人数据（数据库、简历、登录凭证、笔记与密钥）100% 留在你电脑软件目录的 `data/` 文件夹，无云端服务器。外发大模型前会先本地抹去姓名、手机、邮箱等敏感信息；在工位或共享屏幕时按 **`Alt + P`** 可一键对全站隐私打码。
+个人数据保存在电脑的软件 `data/` 目录。文本简历、沟通记录和面试笔记发送给外部模型前会先在本机脱敏。使用截图识图时，所选原图会发送给视觉模型，上传前请先裁剪或遮挡敏感区域。共享屏幕时可按 **`Alt + P`** 遮蔽界面上的隐私信息。
 
 </details>
 
@@ -307,28 +307,30 @@ zeqi/
 ```
 
 ### 从源码运行（Windows / macOS / Linux）
-1. 准备 **JDK 21**、**Node.js 20+**（含 `npm` / `corepack`）以及本机 Chrome / Edge / Chromium。
+1. 准备 **JDK 21**、**Node.js 20.9+**（含 `npm` / `corepack`）以及本机 Chrome / Edge / Chromium。
 2. 克隆代码：
    ```bash
    git clone https://github.com/banbanzhige/zeqi.git
    cd zeqi
    ```
 3. 准备初始空库：从 [Releases 页面](https://github.com/banbanzhige/zeqi/releases) 下载脱敏模板库 `zeqi.db.template`，重命名为 `zeqi.db` 放入 `db/zeqi.db`（老用户升级勿覆盖）。
-4. 启动：
-   - Windows：双击 `start-zeqi.bat` 或执行 `.\start-local.ps1`
-   - macOS / Linux：`./gradlew bootRun`（首次自动装配 Patchright 驱动并构建前端，默认监听 `http://127.0.0.1:9527`）
-5. 前端热更新开发（可选）：`cd front && corepack pnpm install && corepack pnpm dev`；重新打入后端静态页执行 `./gradlew buildFrontend -PrebuildFrontend`。
+4. 首次构建需联网下载依赖。在仓库根目录执行 `cd front`、`corepack pnpm install --frozen-lockfile`，再回到根目录执行以下命令。
+   - Windows 使用 `.\gradlew.bat installPatchrightDriver buildFrontend -PrebuildFrontend bootJar`。
+   - macOS / Linux 使用 `./gradlew installPatchrightDriver buildFrontend -PrebuildFrontend bootJar`。
+5. Windows 可以双击 `start-zeqi.bat` 或运行 `.\start-local.ps1`。macOS / Linux 执行 `./gradlew bootRun`，默认监听 `http://127.0.0.1:9527`。
+6. 前端热更新开发可在 `front/` 运行 `corepack pnpm dev`。要重新生成后端内置的静态页面，运行 `./gradlew buildFrontend -PrebuildFrontend`。
 
 ### 打包 Windows 便携桌面版
-本机就绪 JDK 21、Node.js、Rust (`cargo`) 与 `db/zeqi.db` 后执行（自动通过 `scripts/BuildCleanTemplateDb.java` 生成零个人数据模板库与 `SHA256SUMS`）：
+
+准备 Rust（含 `cargo`）、Windows MSVC 构建工具和 `db/zeqi.db`。首次打包前在 `desktop/src-tauri/` 执行 `cargo fetch`，并按上节步骤构建后端与前端，预热离线构建缓存。
+
+读取 `build/patchright-driver/package/browsers.json` 的 Chromium 主版本。在 [Chromium Windows 便携构建发布页](https://github.com/ungoogled-software/ungoogled-chromium-windows/releases) 选择与其同主版本的 Windows x64 ZIP，核对上游 SHA-256 后解压。从 [Chromium 源码](https://github.com/chromium/chromium) 对应版本取得 `LICENSE`，放在 `chrome.exe` 同目录，并保留发行包原有声明。打包脚本会校验 Chromium 品牌、位数、版本及许可页面。
 
 ```powershell
-# 全内置便携版（推荐 · 自动内嵌 Patchright 配套开源 Chromium）
-.\scripts\package-desktop.ps1 -IncludeChrome
-
-# 轻量便携版（不含浏览器，复用本机 Chrome / 系统 Edge）
-.\scripts\package-desktop.ps1
+.\scripts\package-desktop.ps1 -IncludeChrome -ChromeDir '<Chromium 解压目录>'
 ```
+
+构建会基于字典表白名单生成模板库，产物默认位于 `E:\dist\ZeQi`。发布时在干净的候选提交上重新构建前端并执行 `node scripts/copy-dist.mjs`，再在打包命令加 `-SkipFrontend -EmitUpdateArtifacts`，最后运行 `.\scripts\publish-release.ps1 -DryRun` 完成本地预检。
 
 ### 更新日志
 - [doc/更新日志.md](doc/%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97.md)

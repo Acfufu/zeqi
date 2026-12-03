@@ -873,7 +873,7 @@ export default function JobIntelPanel({
 
                 {draftImages.length > 0 && bundle?.aiConfigured && (
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span id={recognitionNoteId} className="text-[10.5px] text-muted-foreground">原图会发送给当前模型{hasMoreImages ? "（仅识别前 4 张）" : ""}</span>
+                    <span id={recognitionNoteId} className="text-[10.5px] text-muted-foreground">原图会发送给当前视觉模型{hasMoreImages ? "（仅发送前 4 张）" : ""}，请先裁剪或遮挡敏感区域。</span>
                     <button
                       type="button"
                       disabled={extractingImages || uploadingImage || submitting}

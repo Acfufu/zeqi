@@ -111,7 +111,7 @@ public class Liepin {
             String companyName,
             String deliveryStatus,
             boolean skipAutoDeliver,
-            boolean cardIdVerified
+            Long verifiedCardJobId
     ) {}
 
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
@@ -1070,7 +1070,7 @@ public class Liepin {
 
                     String effStatus = Integer.valueOf(1).equals(saved.getDelivered())
                             ? "已投递" : (saved.getDeliveryStatus() != null ? saved.getDeliveryStatus() : "未投递");
-                    boolean cardIdVerified = cardJobId != null && cardJobId.equals(saved.getJobId());
+                    Long verifiedCardJobId = cardJobId != null && cardJobId.equals(incoming.getJobId()) ? cardJobId : null;
                     pageJobs.add(new PageJob(
                             i,
                             saved.getJobId(),
@@ -1078,7 +1078,7 @@ public class Liepin {
                             saved.getCompName(),
                             effStatus,
                             ignoredOrClosed,
-                            cardIdVerified
+                            verifiedCardJobId
                     ));
                 }
             } else if (!apiSnapshot.isEmpty()) {
@@ -1142,11 +1142,11 @@ public class Liepin {
                         hitSecurityVerify = true;
                         return -1;
                     }
-                    if ("已投递".equals(pj.deliveryStatus()) || pj.skipAutoDeliver() || !pj.cardIdVerified()) {
+                    if ("已投递".equals(pj.deliveryStatus()) || pj.skipAutoDeliver() || pj.verifiedCardJobId() == null) {
                         continue;
                     }
 
-                    ElementHandle card = safeElementHandle(resolveVerifiedCardForJob(pj.index(), pj.jobId()));
+                    ElementHandle card = safeElementHandle(resolveVerifiedCardForJob(pj.index(), pj.verifiedCardJobId()));
                     if (card == null) {
                         log.debug("猎聘自动沟通前未核对到与 jobId={} 一致的卡片，安全跳过", pj.jobId());
                         continue;
@@ -1158,13 +1158,13 @@ public class Liepin {
                         String cardToken = UUID.randomUUID().toString();
                         card.evaluate("(element, token) => element.dataset.zeqiChatCard = token", cardToken);
                         Locator currentJobCard = page.locator("[data-zeqi-chat-card='" + cardToken + "']");
-                        if (!pj.jobId().equals(extractJobIdFromCard(currentJobCard))) continue;
+                        if (!pj.verifiedCardJobId().equals(extractJobIdFromCard(currentJobCard))) continue;
                         scrollAndHoverCard(currentJobCard);
                         if (shouldStop()) {
                             stoppedByUser = true;
                             return -1;
                         }
-                        if (!pj.jobId().equals(extractJobIdFromCard(currentJobCard))) continue;
+                        if (!pj.verifiedCardJobId().equals(extractJobIdFromCard(currentJobCard))) continue;
 
                         Locator button = findCardChatButton(currentJobCard);
                         if (button == null) continue;
@@ -1190,7 +1190,7 @@ public class Liepin {
                             stoppedByUser = true;
                             return -1;
                         }
-                        if (!pj.jobId().equals(extractJobIdFromCard(currentJobCard))) continue;
+                        if (!pj.verifiedCardJobId().equals(extractJobIdFromCard(currentJobCard))) continue;
                         if (!liepinService.reserveDeliverAttempt(dailyCap)) {
                             isLimit = true;
                             log.info("猎聘自动沟通尝试已达今日自定义上限 {}", dailyCap);
@@ -1200,12 +1200,12 @@ public class Liepin {
                             stoppedByUser = true;
                             return -1;
                         }
-                        if (!pj.jobId().equals(extractJobIdFromCard(currentJobCard))) continue;
+                        if (!pj.verifiedCardJobId().equals(extractJobIdFromCard(currentJobCard))) continue;
 
                         clickedHandle.click(new ElementHandle.ClickOptions().setTimeout(8000));
                         waitForChatOverlayBriefly(page);
 
-                        Locator receiptScope = pj.jobId().equals(extractJobIdFromCard(currentJobCard)) ? currentJobCard : null;
+                        Locator receiptScope = pj.verifiedCardJobId().equals(extractJobIdFromCard(currentJobCard)) ? currentJobCard : null;
                         ChatOutcome outcome = evaluateChatOutcome(page, null, clickedHandle, receiptScope, chatOverlayPreExisting);
                         if (hitSecurityVerify || isLimit) {
                             return -1;
