@@ -822,6 +822,16 @@ class MultiPlatformP2BAndResumeSyncTest {
         assertEquals("网店店长", myJobTabs.get(0).positionName());
         assertEquals("南宁", myJobTabs.get(0).cityName());
         assertEquals("国内电商运营", myJobTabs.get(1).positionName());
+
+        var snakeJob51Expects = Job51PlatformFeedProvider.parseExpectationsFromJson("""
+                {"status":"1","resultbody":{"personInfo":{"intention_list":[
+                  {"intention_id":"51-sn-1","position_name":"网店店长","job_area_name":"南宁","salary_desc":"8-12K"}
+                ]}}}
+                """);
+        assertEquals(1, snakeJob51Expects.size());
+        assertEquals("51-sn-1", snakeJob51Expects.getFirst().expectId());
+        assertEquals("网店店长", snakeJob51Expects.getFirst().positionName());
+        assertEquals("南宁", snakeJob51Expects.getFirst().cityName());
     }
 
     private static PlatformResumeProvider mockProvider(String platform, String title, String md) {

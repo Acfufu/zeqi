@@ -144,6 +144,7 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
             if (!fromTabs.isEmpty()) parsed = new ExpectationSnapshot(fromTabs, false);
         }
         if (parsed == null || parsed.isEmpty()) {
+            logMyJobExpectationDiagnostics(page, capturedPayloads);
             // 二级入口：现代 SPA 简历页
             page.navigate(JOB51_MODERN_RESUME_URL, new Page.NavigateOptions()
                     .setTimeout(25_000)
@@ -381,11 +382,13 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
     private static void collectExpectArrays(JsonNode node, List<JsonNode> out, int depth) {
         if (node == null || depth > 3) return;
         if (!node.isObject()) return;
-        for (String k : List.of("intentionList", "expectList", "jobIntentionList", "expectations", "intentions", "jobintentList")) {
+        for (String k : List.of("intentionList", "intention_list", "expectList", "expect_list",
+                "jobIntentionList", "job_intention_list", "expectations", "intentions",
+                "jobintentList", "job_intent_list", "intentList", "intent_list", "expectJobs", "expect_jobs")) {
             JsonNode arr = PlatformWebReadUtils.getFieldIgnoreCase(node, k);
             if (arr != null && arr.isArray()) out.add(arr);
         }
-        for (String nested : List.of("resume", "resumeInfo", "resumeDetail", "detail", "data", "resultbody")) {
+        for (String nested : List.of("resume", "resumeInfo", "resumeDetail", "detail", "data", "resultbody", "userInfo", "personInfo")) {
             JsonNode child = PlatformWebReadUtils.getFieldIgnoreCase(node, nested);
             if (child != null && child.isObject()) collectExpectArrays(child, out, depth + 1);
         }
@@ -394,8 +397,9 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
     private static DetectedExpectation parseSingleExpectNode(JsonNode node) {
         if (node == null || !node.isObject()) return null;
         String positionName = PlatformWebReadUtils.firstText(node,
-                "positionName", "jobTitle", "expectPosition", "funtypeName", "expectJob",
-                "jobName", "expectJobName", "position", "funtype", "title");
+                "positionName", "position_name", "jobTitle", "job_title", "expectPosition", "expect_position",
+                "funtypeName", "funtype_name", "expectJob", "expect_job",
+                "jobName", "job_name", "expectJobName", "expect_job_name", "position", "funtype", "title");
         if (positionName == null || positionName.isBlank()) {
             JsonNode arr = PlatformWebReadUtils.firstArray(node, "funtypeList", "positionList", "expectJobs", "positions");
             List<String> names = PlatformWebReadUtils.extractStringList(arr, "name", "label", "funtypeName", "value");
@@ -404,12 +408,15 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
         if (positionName == null || positionName.isBlank()) return null;
 
         String cityName = PlatformWebReadUtils.firstText(node,
-                "jobAreaName", "cityName", "workCity", "jobArea", "city", "areaName", "location", "expectArea");
-        String cityCode = PlatformWebReadUtils.firstText(node, "jobAreaCode", "cityCode", "areaCode");
+                "jobAreaName", "job_area_name", "cityName", "city_name", "workCity", "work_city",
+                "jobArea", "job_area", "city", "areaName", "area_name", "location", "expectArea", "expect_area");
+        String cityCode = PlatformWebReadUtils.firstText(node,
+                "jobAreaCode", "job_area_code", "cityCode", "city_code", "areaCode", "area_code");
         String salaryDesc = PlatformWebReadUtils.firstText(node,
-                "salaryDesc", "expectSalary", "salaryName", "salary", "expectSalaryText", "providesalary");
-        Integer minK = PlatformWebReadUtils.parseOptionalPositiveInt(node, "minSalary", "salaryMin", "lowSalary");
-        Integer maxK = PlatformWebReadUtils.parseOptionalPositiveInt(node, "maxSalary", "salaryMax", "highSalary");
+                "salaryDesc", "salary_desc", "expectSalary", "expect_salary",
+                "salaryName", "salary_name", "salary", "expectSalaryText", "providesalary");
+        Integer minK = PlatformWebReadUtils.parseOptionalPositiveInt(node, "minSalary", "min_salary", "salaryMin", "lowSalary");
+        Integer maxK = PlatformWebReadUtils.parseOptionalPositiveInt(node, "maxSalary", "max_salary", "salaryMax", "highSalary");
         if (minK != null && minK >= 1000) minK = Math.round(minK / 1000f);
         if (maxK != null && maxK >= 1000) maxK = Math.round(maxK / 1000f);
         if ((minK == null || maxK == null) && salaryDesc != null) {
@@ -422,7 +429,7 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
         if ((salaryDesc == null || salaryDesc.isBlank()) && minK != null && maxK != null) {
             salaryDesc = minK + "-" + maxK + "K";
         }
-        String expectId = PlatformWebReadUtils.firstText(node, "intentionId", "expectId", "id");
+        String expectId = PlatformWebReadUtils.firstText(node, "intentionId", "intention_id", "expectId", "expect_id", "id");
         if (expectId == null || expectId.isBlank()) {
             expectId = "job51:" + positionName.trim() + "@" + (cityName != null ? cityName.trim() : "all");
         }
@@ -431,7 +438,7 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
                 expectId.trim(),
                 label,
                 positionName.trim(),
-                PlatformWebReadUtils.firstText(node, "funtypeCode", "positionCode"),
+                PlatformWebReadUtils.firstText(node, "funtypeCode", "funtype_code", "positionCode", "position_code"),
                 cityName != null && !cityName.matches("\\d+") ? cityName.trim() : null,
                 cityCode != null && cityCode.matches("\\d+") ? cityCode : null,
                 salaryDesc,
@@ -535,38 +542,109 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
         return expired;
     }
 
+    private void logMyJobExpectationDiagnostics(Page page, List<CapturedJson> capturedPayloads) {
+        try {
+            List<String> apiShapes = new ArrayList<>();
+            for (CapturedJson cap : capturedPayloads) {
+                String path = PlatformWebReadUtils.stripQueryForLog(cap.url());
+                if (path.contains("dictionary") || path.contains("sync-search-his") || path.contains("uninterested-reason")) {
+                    continue;
+                }
+                apiShapes.add(path + "=" + PlatformWebReadUtils.summarizeJsonKeysForLog(cap.body()));
+                if (apiShapes.size() >= 15) break;
+            }
+            Object domDiag = page.evaluate("""
+                    () => {
+                      const norm = (s) => (s || '').replace(/[^\\u4e00-\\u9fa5A-Za-z0-9]/g, '');
+                      const bodyText = document.body?.innerText || '';
+                      const allEls = Array.from(document.querySelectorAll('a, button, span, div, li, p, label, em, i, b, h2, h3, h4'));
+                      const addHits = [];
+                      const bracketHits = [];
+                      for (const el of allEls) {
+                        const r = el.getBoundingClientRect();
+                        if (!r || r.width <= 0 || r.height <= 0) continue;
+                        const raw = (el.innerText || el.textContent || '').replace(/[\\uE000-\\uF8FF]/g, '').replace(/\\s+/g, ' ').trim();
+                        if (!raw || raw.length > 50) continue;
+                        if (norm(raw) === '添加求职意向' && addHits.length < 5) {
+                          addHits.push(el.tagName.toLowerCase() + '@' + Math.round(r.left) + ',' + Math.round(r.top) + ',' + Math.round(r.width) + 'x' + Math.round(r.height) + ':len=' + raw.length);
+                        }
+                        if (r.top < 460 && r.height <= 80 && r.width <= 380 && /[（(][^（）()]{2,12}[)）]/.test(raw) && bracketHits.length < 10) {
+                          bracketHits.push(el.tagName.toLowerCase() + '@' + Math.round(r.left) + ',' + Math.round(r.top) + ',' + Math.round(r.width) + 'x' + Math.round(r.height) + ':ch=' + (el.children ? el.children.length : 0) + ':len=' + raw.length);
+                        }
+                      }
+                      return {
+                        vw: window.innerWidth,
+                        vh: window.innerHeight,
+                        hasIntentionPhrase: bodyText.includes('添加求职意向') || bodyText.includes('求职意向'),
+                        addHits,
+                        bracketHits
+                      };
+                    }
+                    """);
+            log.info("51job myjob 诊断（落地页={}，dom={}，接口结构={}）",
+                    PlatformWebReadUtils.stripQueryForLog(PlatformWebReadUtils.safePageUrl(page)),
+                    domDiag,
+                    apiShapes);
+        } catch (Exception ignored) {}
+    }
+
     private List<DetectedExpectation> extractMyJobExpectationTabsFromDom(Page page) {
         try {
             Object raw = page.evaluate("""
                     () => {
                       const out = [];
                       const seen = new Set();
-                      // 严格定位「添加求职意向」按钮所在同一水平行（±32px），严禁向下扫到下方推荐岗位卡片里的公司名（如 百胜餐饮(广东)）
-                      const allEls = Array.from(document.querySelectorAll('a, button, span, div, li'));
-                      const addBtn = allEls.find(el => {
-                        const t = (el.innerText || '').replace(/\\s+/g, ' ').trim();
-                        if (t !== '添加求职意向' && t !== '+ 添加求职意向') return false;
+                      const norm = (s) => (s || '').replace(/[^\\u4e00-\\u9fa5A-Za-z0-9]/g, '');
+                      const cleanLabel = (s) => (s || '')
+                        .replace(/[\\uE000-\\uF8FF]/g, '')
+                        .replace(/\\s+/g, ' ')
+                        .trim()
+                        .replace(/\\s*([（(])\\s*/g, '$1')
+                        .replace(/\\s*([)）])\\s*/g, '$1');
+                      const tabRe = /^.+?[（(][^（）()]{2,12}[)）]$/;
+                      // 按「添加求职意向」按钮所在同一水平行（垂直中心 ±32px 且位于按钮左侧）定位自选意向标签，
+                      // 去除图标字形后匹配，兼容任意标签/外层容器，同时严格避开下方推荐岗位卡片与右侧个人卡片
+                      const allEls = Array.from(document.querySelectorAll('a, button, span, div, li, p, label, em, i, b, h2, h3, h4'));
+                      const addCandidates = allEls.filter(el => {
+                        const rawText = el.innerText || el.textContent || '';
+                        if (norm(rawText) !== '添加求职意向') return false;
                         const r = el.getBoundingClientRect();
-                        return r && r.width > 0 && r.height > 0;
+                        return r && r.width > 0 && r.height > 0 && r.height <= 80;
                       });
-                      if (!addBtn || !addBtn.parentElement) return [];
+                      if (addCandidates.length === 0) return [];
+                      addCandidates.sort((a, b) => {
+                        const ra = a.getBoundingClientRect();
+                        const rb = b.getBoundingClientRect();
+                        return (ra.width * ra.height) - (rb.width * rb.height);
+                      });
+                      const addBtn = addCandidates[0];
                       const addRect = addBtn.getBoundingClientRect();
-                      const scope = addBtn.parentElement;
-                      const candidates = scope.querySelectorAll('a, button, li, span, div');
-                      for (const el of candidates) {
-                        if (el === addBtn || el.contains(addBtn)) continue;
-                        if (el.children && el.children.length > 2) continue;
+                      const addMidY = addRect.top + addRect.height / 2;
+                      const matchedEls = [];
+                      for (const el of allEls) {
+                        if (el === addBtn || el.contains(addBtn) || addBtn.contains(el)) continue;
                         const r = el.getBoundingClientRect();
-                        if (!r || r.width <= 0 || r.height <= 0) continue;
-                        if (Math.abs(r.top - addRect.top) > 32) continue;
-                        const t = (el.innerText || '').replace(/\\s+/g, ' ').trim();
-                        if (!t || t.length < 4 || t.length > 36 || seen.has(t)) continue;
+                        if (!r || r.width <= 0 || r.height <= 0 || r.height > 80 || r.width > 360) continue;
+                        const midY = r.top + r.height / 2;
+                        if (Math.abs(midY - addMidY) > 32) continue;
+                        if (r.right > addRect.left + 24) continue;
+                        const t = cleanLabel(el.innerText || el.textContent || '');
+                        if (!t || t.length < 4 || t.length > 36) continue;
                         if (/添加求职意向|搜索职位|升级VIP|编辑简历|我的申请|我的收藏/.test(t)) continue;
-                        if (/^.+?[（(][^（）()]{2,12}[)）]$/.test(t)) {
-                          seen.add(t);
-                          out.push(t);
-                          if (out.length >= 6) break;
+                        if (tabRe.test(t)) {
+                          matchedEls.push({ el, left: r.left, text: t });
                         }
+                      }
+                      // 若父子节点同时命中，只保留最内层节点并按从左到右去重输出
+                      const leaves = matchedEls.filter(item =>
+                        !matchedEls.some(other => other !== item && item.el.contains(other.el))
+                      );
+                      leaves.sort((a, b) => a.left - b.left);
+                      for (const h of leaves) {
+                        if (seen.has(h.text)) continue;
+                        seen.add(h.text);
+                        out.push(h.text);
+                        if (out.length >= 6) break;
                       }
                       return out;
                     }
