@@ -119,7 +119,7 @@ function Get-BootJarVersion([string]$Jar, [string]$Commit) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [IO.Compression.ZipFile]::OpenRead($Jar)
     try {
-        if ($Commit -and -not $archive.GetEntry("BOOT-INF/classes/dist/_next/$Commit/_buildManifest.js")) {
+        if ($Commit -and -not $archive.GetEntry("BOOT-INF/classes/dist/_next/static/$Commit/_buildManifest.js")) {
             throw '后端 JAR 嵌入的前端资源与发布提交不匹配'
         }
         foreach ($name in 'BOOT-INF/classes/META-INF/build-info.properties', 'META-INF/build-info.properties') {
@@ -315,7 +315,7 @@ if (-not $SkipFrontend) {
 }
 
 if ($EmitUpdateArtifacts) {
-    $frontendBuild = Join-Path $RepoRoot "src\main\resources\dist\_next\$GitCommit\_buildManifest.js"
+    $frontendBuild = Join-Path $RepoRoot "src\main\resources\dist\_next\static\$GitCommit\_buildManifest.js"
     if (-not (Test-Path -LiteralPath $frontendBuild -PathType Leaf)) {
         throw '前端静态资源与发布提交不匹配。请在干净工作区重新构建前端并执行 copy-dist.mjs'
     }
