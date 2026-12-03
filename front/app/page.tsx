@@ -273,7 +273,12 @@ function gradeBadgeClass(grade?: string): string {
 
 export default function HomeOverviewPage() {
   const { privacyMode } = usePrivacy()
+  const [greeting, setGreeting] = useState('你好')
   const [data, setData] = useState<OverviewSummary | null>(null)
+
+  useEffect(() => {
+    setGreeting(getGreetingByHour())
+  }, [])
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -881,7 +886,7 @@ export default function HomeOverviewPage() {
         <div className="relative z-10 flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0 flex flex-wrap items-center gap-x-3 gap-y-1.5">
             <h1 className="celadon-serif text-lg font-bold tracking-wide text-foreground">
-              {getGreetingByHour()}，择栖总览
+              {greeting}，择栖总览
             </h1>
             {profile?.configured && (
               <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">

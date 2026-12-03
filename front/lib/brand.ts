@@ -11,7 +11,7 @@ export const BRAND = {
   englishName: process.env.APP_ENGLISH_NAME || 'ZeQi',
   slogan: process.env.APP_SLOGAN || '良禽择善木而栖',
   subtitle: 'AI 求职决策工作台',
-  version: process.env.APP_VERSION || '1.1.1',
+  version: process.env.APP_VERSION || '1.1.2',
 } as const
 
 export const SEEN_CHANGELOG_VERSION_KEY = 'zeqi_seen_changelog_version_v1'
@@ -60,12 +60,41 @@ export const CHANGELOG_CATEGORY_META: Record<
 
 export const CHANGELOG: ChangelogRelease[] = [
   {
+    version: '1.1.2',
+    date: '2026-12-03',
+    title: '四平台自选方向、收藏与在线简历只读同步 · 新手 5 步上手向导与采集风控护栏',
+    summary:
+      '打通 Boss直聘、智联招聘、猎聘、51job 全四平台自选求职方向、收藏职位与在线简历单向只读同步，上线 90 秒新手 5 步上手向导、在线简历体检与「个人优势」改写，并全面加固采集上限护栏与数据防污染边界。',
+    highlight: true,
+    items: [
+      {
+        category: 'feat',
+        text: '全四平台（Boss / 智联 / 猎聘 / 51job）支持单向只读同步「平台自选求职方向」「平台收藏职位」与「平台在线简历」，同名方向自动跨平台归并，绝不反向修改平台账号',
+      },
+      {
+        category: 'feat',
+        text: '新增总览主页「5 步上手向导」（0 岗新用户专注首屏 + 老用户居中弹框），串联 API 配置（可 0-Key 跳过）、扫码登录同步、简历智能填充、15 秒偏好问卷与一键开扫',
+      },
+      {
+        category: 'feat',
+        text: '简历中心新增「在线简历实战工具」：支持在线简历与本地母版一致性体检、缺失技能/成果对比清单、HR 首屏 150 字「个人优势」零编造改写，以及在线简历更新自动联动旧 AI 报告刷新',
+      },
+      {
+        category: 'improve',
+        text: '升级采集安全护栏与行情客观性：提供 3 档采集强度预设、单轮/每日详情总桶共享、连续验证自动熔断保护，行情大盘支持按「全部来源 / 仅市场搜索（客观）/ 仅平台推荐」一键分流',
+      },
+      {
+        category: 'fix',
+        text: '加固跨平台同步与沟通降噪边界：仅凭可信完整快照执行方向/收藏对账、过滤账号公告与 404 样板防污染、恢复普通职业词未读回复保护、完善键盘无障碍菜单并修复总览问候语水合提示',
+      },
+    ],
+  },
+  {
     version: '1.1.1',
     date: '2026-12-01',
     title: '「查 · 择 · 研」全闭环正式版 · 简历中心、多轨意向、动态重评与安全自更新',
     summary:
       '全面落地简历档案中心、多方向求职意向调度、跨 4 平台全行业行情大盘、个人级多通道推送、一手情报回填重评、谈薪与多 Offer 决策台，以及 Windows 便携版签名自更新器。',
-    highlight: true,
     items: [
       {
         category: 'feat',
