@@ -11,6 +11,7 @@
 | **OpenJDK 21 (jlink JRE)** | 本地后端运行环境 | GPL-2.0 with Classpath Exception | 随便携包完整保留于 `runtime/jre/legal/` 目录 |
 | **Node.js** | 浏览器驱动进程运行时 | MIT | <https://github.com/nodejs/node/blob/main/LICENSE> |
 | **Patchright Core** | 浏览器自动化驱动 | Apache-2.0 | <https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-nodejs> |
+| **Chromium (Chrome for Testing)** | 全内置便携版内置开源浏览器内核 | BSD-3-Clause | <https://www.chromium.org/> / <https://github.com/GoogleChromeLabs/chrome-for-testing> |
 | **Tauri 2** | Windows 轻量桌面壳与系统托盘 | MIT / Apache-2.0 | <https://github.com/tauri-apps/tauri> |
 
 ---

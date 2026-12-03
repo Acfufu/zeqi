@@ -445,9 +445,9 @@ try {
 & (Join-Path $JdkHome 'bin\java.exe') -cp ($TemplateClasspath -join [IO.Path]::PathSeparator) (Join-Path $RepoRoot 'scripts\BuildCleanTemplateDb.java') $SourceDb (Join-Path $TemplateDir 'zeqi.db')
 if ($LASTEXITCODE -ne 0) { throw '生成纯净模板库失败' }
 
-# 7. 可选：内置便携 Chrome（剥离 Installer 等冗余目录）
+# 7. 可选：内置便携开源 Chromium（优先读取 Patchright 配套开源 Chrome for Testing，杜绝误打闭源商业版 Chrome）
 if ($IncludeChrome -or $ChromeDir) {
-    Write-Host "`n[7/7] 打包内置便携 Chrome 到 runtime/chrome..." -ForegroundColor Yellow
+    Write-Host "`n[7/7] 打包内置开源 Chromium 到 runtime/chrome..." -ForegroundColor Yellow
     $ChromeOut = Join-Path $RuntimeDir 'chrome'
     New-Item -ItemType Directory -Path $ChromeOut -Force | Out-Null
 
@@ -457,28 +457,56 @@ if ($IncludeChrome -or $ChromeDir) {
         if (Test-Path (Join-Path $LocalPortable 'chrome.exe')) {
             $SrcChrome = $LocalPortable
         } else {
-            $SystemChromeDir = Join-Path $env:ProgramFiles 'Google\Chrome\Application'
-            if (Test-Path (Join-Path $SystemChromeDir 'chrome.exe')) {
-                $SrcChrome = $SystemChromeDir
+            # 自动定位与当前 Patchright 驱动精确匹配的开源 Chromium (Chrome for Testing)
+            $BrowsersJsonPath = Join-Path $PatchrightPkg 'browsers.json'
+            $PairedRevision = ''
+            if (Test-Path -LiteralPath $BrowsersJsonPath) {
+                try {
+                    $bJson = Get-Content -LiteralPath $BrowsersJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                    $chromiumEntry = $bJson.browsers | Where-Object { $_.name -eq 'chromium' } | Select-Object -First 1
+                    if ($chromiumEntry -and $chromiumEntry.revision) {
+                        $PairedRevision = "$($chromiumEntry.revision)".Trim()
+                    }
+                } catch {}
+            }
+            $PlaywrightCache = if ($env:PLAYWRIGHT_BROWSERS_PATH -and $env:PLAYWRIGHT_BROWSERS_PATH -ne '0') {
+                $env:PLAYWRIGHT_BROWSERS_PATH
+            } else {
+                Join-Path $env:LOCALAPPDATA 'ms-playwright'
+            }
+            $CandidateDirs = New-Object System.Collections.Generic.List[string]
+            if ($env:ZEQI_CHROME_DIR -and $env:ZEQI_CHROME_DIR.Trim()) {
+                $CandidateDirs.Add($env:ZEQI_CHROME_DIR.Trim())
+            }
+            if ($PairedRevision -and (Test-Path -LiteralPath $PlaywrightCache)) {
+                $CandidateDirs.Add((Join-Path $PlaywrightCache "chromium-$PairedRevision\chrome-win64"))
+                $CandidateDirs.Add((Join-Path $PlaywrightCache "chromium-$PairedRevision\chrome-win"))
+            }
+            foreach ($cand in $CandidateDirs) {
+                if (Test-Path -LiteralPath (Join-Path $cand 'chrome.exe')) {
+                    $SrcChrome = $cand
+                    break
+                }
             }
         }
     }
     if (-not $SrcChrome -or -not (Test-Path $SrcChrome)) {
-        throw '启用了 -IncludeChrome，但未找到 Chrome 目录，请通过 -ChromeDir 指定便携 Chrome 目录'
+        throw '启用了 -IncludeChrome，但未找到开源 Chromium (Chrome for Testing) 目录；请先执行 "node build\patchright-driver\package\cli.js install chromium" 或通过 -ChromeDir 指定开源 Chromium 目录'
     }
     $SrcChrome = (Resolve-Path -LiteralPath $SrcChrome).Path
+    Write-Host "  开源 Chromium 源目录: $SrcChrome" -ForegroundColor DarkGray
     Assert-NoReparsePoint $SrcChrome -Tree
 
-    # 用 robocopy 排除 Installer（内含 ~110MB 重复安装压缩包）与 SetupMetrics
+    # 用 robocopy 排除 Installer（如有）与 SetupMetrics / 临时文件
     & robocopy $SrcChrome $ChromeOut /E /XD Installer SetupMetrics Temp /XF new_chrome.exe old_chrome.exe /NFL /NDL /NJH /NJS /NC /NS | Out-Null
     if ($LASTEXITCODE -ge 8) {
-        throw "复制便携 Chrome 失败 (robocopy exit=$LASTEXITCODE)"
+        throw "复制开源 Chromium 失败 (robocopy exit=$LASTEXITCODE)"
     }
     if (-not (Test-Path (Join-Path $ChromeOut 'chrome.exe'))) {
         throw "打包后未在 $ChromeOut 中找到 chrome.exe，请检查源目录结构"
     }
 } else {
-    Write-Host "`n[7/7] 轻量版模式：跳过内置 Chrome（运行时将自动优先本机 Chrome，兜底 Windows 原生 Edge）" -ForegroundColor Yellow
+    Write-Host "`n[7/7] 轻量版模式：跳过内置浏览器（运行时将自动优先本机 Chrome，兜底 Windows 原生 Edge）" -ForegroundColor Yellow
 }
 
 # 写入面向用户的简洁使用说明

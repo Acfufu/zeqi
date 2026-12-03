@@ -227,7 +227,7 @@
 
 ## <img src="doc/assets/icons/bird.svg" width="22" height="22" alt="" />&nbsp;&nbsp;90 秒快速上手
 
-1. 前往 [Releases 发布页](https://github.com/banbanzhige/zeqi/releases) 下载 Windows 便携包——推荐 **轻量版 `ZeQi-Portable-Lite-*.zip`**（自动复用本机 Chrome / Edge），或选内置浏览器的 **全内置版 `ZeQi-Portable-Full-*.zip`**。
+1. 前往 [Releases 发布页](https://github.com/banbanzhige/zeqi/releases) 下载 Windows 全内置便携包 **`ZeQi-Portable-Full-*.zip`**（已内置运行环境与开源 Chromium 浏览器，不挑系统环境、零依赖直接运行）。
 2. 解压到不含中文与空格的路径（如 `D:\ZeQi`），双击 **`ZeQi.exe`**，跟着内置「5 步新手上手向导」点选即可：
 
 | 步骤 | 做什么 | 说明 |
@@ -289,7 +289,7 @@
 ### 技术栈
 - **后端**：JDK 21 · Spring Boot 3.5 · Gradle 9.7 · MyBatis-Plus · SQLite 3 (WAL)
 - **前端**：Next.js 16 · React 19 · Tailwind CSS · Chart.js · Leaflet（静态导出嵌入后端）
-- **浏览器自动化**：Patchright 1.62（按需懒启动，优先链：自定义路径 → 内置便携 Chrome → 本机 Chrome → 系统 Edge / Chromium）
+- **浏览器自动化**：Patchright 1.62（按需懒启动，优先链：自定义路径 → 内置开源 Chromium → 本机 Chrome → 系统 Edge / Chromium）
 - **桌面壳（Windows）**：Tauri 2 (Rust) · 系统托盘守护 · JobObject 子进程清理 · 优雅停机 · Ed25519 验签差量热更新与事务回滚
 
 ### 目录结构
@@ -325,11 +325,11 @@ zeqi/
 本机就绪 JDK 21、Node.js、Rust (`cargo`) 与 `db/zeqi.db` 后执行（自动通过 `scripts/BuildCleanTemplateDb.java` 生成零个人数据模板库与 `SHA256SUMS`）：
 
 ```powershell
-# 轻量版
-.\scripts\package-desktop.ps1
-
-# 全内置版（包含便携 Chrome）
+# 全内置便携版（推荐 · 自动内嵌 Patchright 配套开源 Chromium）
 .\scripts\package-desktop.ps1 -IncludeChrome
+
+# 轻量便携版（不含浏览器，复用本机 Chrome / 系统 Edge）
+.\scripts\package-desktop.ps1
 ```
 
 ### 更新日志
