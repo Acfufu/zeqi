@@ -33,14 +33,14 @@
   "job51_config": [
     {
       "keywords": "[]",
-      "job_area": "[\"上海\"]",
+      "job_area": "[]",
       "salary": "[\"不限\"]"
     }
   ],
   "zhilian_config": [
     {
       "keywords": "[]",
-      "city_code": "538",
+      "city_code": "",
       "salary": "20000,40000"
     }
   ],

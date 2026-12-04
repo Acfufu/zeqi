@@ -103,4 +103,24 @@ class PlaywrightManagerLiepinLoginTest {
         assertFalse(mgr.isLoggedIn("liepin"));
         verify(page, never()).navigate(anyString(), any());
     }
+
+    @Test
+    void detectsLiveNavigationWhenCachedPageUrlStaysOnLoginPageAndIgnoresEvaluateErrors() {
+        PlaywrightManager mgr = new PlaywrightManager();
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+        mgr.setLiepinPageForTest(page);
+
+        // Java 端缓存仍停在登录页，但浏览器实时 URL 已跳转到个人中心域 -> 必须及时识别为已登录
+        when(page.url()).thenReturn("https://passport.liepin.com/account/v1/login");
+        when(page.evaluate("() => window.location.href")).thenReturn("https://c.liepin.com/");
+        assertTrue(mgr.checkIfLiepinLoggedIn(), "实时 window.location.href 已进入个人中心域时应识别为已登录");
+
+        // 已登录态下页面导航切换瞬间 evaluate 抛异常 -> 判 UNKNOWN，绝不误判掉线
+        mgr.setLoginStatus("liepin", true);
+        when(page.evaluate("() => window.location.href")).thenThrow(new RuntimeException("Execution context was destroyed"));
+        ReflectionTestUtils.invokeMethod(mgr, "checkLiepinLoginStatus", page);
+        assertTrue(mgr.isLoggedIn("liepin"), "导航中求值失败应判 UNKNOWN 并保留已登录状态");
+    }
 }

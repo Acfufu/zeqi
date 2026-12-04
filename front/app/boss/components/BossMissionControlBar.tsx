@@ -194,6 +194,7 @@ const BossMissionControlBar = memo(function BossMissionControlBar({
   const lastJsonRef = useRef<string>("")
   const latestPlatformRef = useRef(platform)
   const lastAppliedRequestRef = useRef(-Infinity)
+  const statusInFlightRef = useRef(false)
   const prevRunningRef = useRef<boolean | null>(null)
   const previousRunKeyRef = useRef<string | null>(null)
   const logSeqRef = useRef<number>(0)
@@ -278,13 +279,24 @@ const BossMissionControlBar = memo(function BossMissionControlBar({
     return () => controller.abort()
   }, [fetchStatus, refreshTrigger])
 
-  // 定时兜底轮询：停止中 1s 一次以最快收敛，运行中 4s 一次，空闲 20s 一次（JSON diff 保护下空闲无变更 0 次重渲染）
+  // 定时兜底轮询：停止中 1s 一次以最快收敛，运行中 4s 一次，空闲 20s 一次（防并发堆叠 + JSON diff 保护）
   const isRunning = Boolean(status?.isRunning)
   const isStopping = isRunning && Boolean(stopping || status?.stopping)
   useEffect(() => {
     const intervalMs = isStopping || stopping ? 1000 : isRunning ? 4000 : runningHint ? 1200 : 20_000
-    const timer = setInterval(fetchStatus, intervalMs)
-    return () => clearInterval(timer)
+    const controller = new AbortController()
+    const timer = setInterval(() => {
+      if (statusInFlightRef.current) return
+      statusInFlightRef.current = true
+      void fetchStatus(controller.signal).finally(() => {
+        statusInFlightRef.current = false
+      })
+    }, intervalMs)
+    return () => {
+      controller.abort()
+      clearInterval(timer)
+      statusInFlightRef.current = false
+    }
   }, [fetchStatus, isRunning, isStopping, runningHint, stopping])
 
   // 仅在运行中启动 1 秒计时器，完全隔离在本组件内，绝不触发图表或列表重渲染
@@ -296,8 +308,10 @@ const BossMissionControlBar = memo(function BossMissionControlBar({
     return () => clearInterval(tick)
   }, [isRunning])
 
-  // 直连后端 /api/${platformDesc.apiPrefix}/stream SSE，获取实时步骤与完成事件
+  // 按需直连 /api/${platformDesc.apiPrefix}/stream SSE：仅任务运行/启动/停止中才占用连接槽，空闲页释放给导航与资源加载
+  const needProgressStream = isRunning || runningHint || stopping
   useEffect(() => {
+    if (!needProgressStream) return
     if (typeof window === "undefined" || typeof EventSource === "undefined") return
     const client = createSSEWithBackoff(`${API_BASE}/api/${platformDesc.apiPrefix}/stream`, {
       listeners: [
@@ -361,7 +375,7 @@ const BossMissionControlBar = memo(function BossMissionControlBar({
       ],
     })
     return () => client.close()
-  }, [fetchStatus, platformDesc.apiPrefix])
+  }, [fetchStatus, needProgressStream, platformDesc.apiPrefix])
 
   // 实时日志展开时自动滚到底部
   useEffect(() => {

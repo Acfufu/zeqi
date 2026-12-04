@@ -277,13 +277,18 @@ class PlatformExpectationP2ATest {
                 .thenThrow(new IllegalStateException("模拟探测失败"));
         service.setExpectationProvidersForTesting(List.of(provider));
 
-        List<ExpectationSyncCompleted> events = new ArrayList<>();
+        List<ExpectationSyncCompleted> completedEvents = new ArrayList<>();
+        List<ExpectationSyncStateChanged> stateEvents = new ArrayList<>();
         ReflectionTestUtils.setField(service, "eventPublisher", (ApplicationEventPublisher) event -> {
-            var change = assertInstanceOf(ExpectationSyncCompleted.class, event);
-            assertEquals(change.status(), store.syncStates.get(change.platform()).getLastStatus());
-            assertEquals(STATUS_SUCCESS.equals(change.status()) ? 0 : 1,
-                    store.findByExpectId("synced-1").getRemovedOnPlatform());
-            events.add(change);
+            if (event instanceof ExpectationSyncStateChanged stateChange) {
+                stateEvents.add(stateChange);
+            } else {
+                var change = assertInstanceOf(ExpectationSyncCompleted.class, event);
+                assertEquals(change.status(), store.syncStates.get(change.platform()).getLastStatus());
+                assertEquals(STATUS_SUCCESS.equals(change.status()) ? 0 : 1,
+                        store.findByExpectId("synced-1").getRemovedOnPlatform());
+                completedEvents.add(change);
+            }
         });
 
         service.detectAndSync("boss", true);
@@ -292,10 +297,66 @@ class PlatformExpectationP2ATest {
         service.detectAndSync("boss", false);
 
         assertEquals(List.of(
-                new ExpectationSyncCompleted("boss", STATUS_SUCCESS, 1),
-                new ExpectationSyncCompleted("boss", STATUS_EMPTY, 0),
-                new ExpectationSyncCompleted("boss", STATUS_ERROR, 0)), events);
+                new ExpectationSyncStateChanged("boss", true),
+                new ExpectationSyncStateChanged("boss", true),
+                new ExpectationSyncStateChanged("boss", true)), stateEvents);
+        assertEquals(List.of(
+                new ExpectationSyncCompleted("boss", STATUS_SUCCESS, 1, true),
+                new ExpectationSyncCompleted("boss", STATUS_EMPTY, 0, false),
+                new ExpectationSyncCompleted("boss", STATUS_ERROR, 0, false)), completedEvents);
+        assertTrue(service.getSyncingPlatforms().isEmpty(), "同步结束后运行中集合应清空");
         verify(provider, times(3)).detectExpectations("boss");
+    }
+
+    @Test
+    void pendingAutoSyncLifecycleTracksSyncingStateAndIgnoresStaleTokens() {
+        InMemoryExpectationStore store = new InMemoryExpectationStore();
+        PlatformExpectationService service = new PlatformExpectationService(store.bindingMapper, store.syncStateMapper);
+        List<ExpectationSyncStateChanged> stateEvents = new ArrayList<>();
+        ReflectionTestUtils.setField(service, "eventPublisher", (ApplicationEventPublisher) event ->
+                stateEvents.add(assertInstanceOf(ExpectationSyncStateChanged.class, event)));
+
+        long firstToken = service.markAutoSyncPending("51job");
+        assertTrue(service.isPlatformSyncing("job51"));
+        assertEquals(List.of("job51"), service.getSyncingPlatforms());
+
+        // 防抖重排后旧令牌失效，清理旧令牌不得提前结束过渡态
+        long secondToken = service.markAutoSyncPending("job51");
+        service.clearAutoSyncPending("51job", firstToken);
+        assertTrue(service.isPlatformSyncing("job51"));
+
+        service.clearAutoSyncPending("job51", secondToken);
+        assertFalse(service.isPlatformSyncing("job51"));
+        assertTrue(service.getSyncingPlatforms().isEmpty());
+        assertEquals(List.of(
+                new ExpectationSyncStateChanged("job51", true),
+                new ExpectationSyncStateChanged("job51", true),
+                new ExpectationSyncStateChanged("job51", false)), stateEvents);
+    }
+
+    @Test
+    void detectAndFavoriteSyncFastReturnWhileAnotherScanOwnsBrowser() {
+        InMemoryExpectationStore store = new InMemoryExpectationStore();
+        PlatformExpectationService service = new PlatformExpectationService(store.bindingMapper, store.syncStateMapper);
+        PlatformExpectationProvider provider = mock(PlatformExpectationProvider.class);
+        when(provider.supportsExpectationDetection("boss")).thenReturn(true);
+        PlatformFavoriteSyncer syncer = mock(PlatformFavoriteSyncer.class);
+        when(syncer.supportsFavoriteSync("boss")).thenReturn(true);
+        service.setExpectationProvidersForTesting(List.of(provider));
+        service.setFavoriteSyncersForTesting(List.of(syncer));
+
+        var coordinator = mock(com.zeqi.worker.scheduler.PlatformMonitorCoordinator.class);
+        when(coordinator.getActiveBrowserPlatform()).thenReturn("boss");
+        ReflectionTestUtils.setField(service, "monitorCoordinator", coordinator);
+
+        var overview = service.detectAndSync("boss", false);
+        assertTrue(overview.message().contains("正在执行采集任务"));
+        verify(provider, never()).detectExpectations(anyString());
+
+        var favRes = service.syncFavorites("boss");
+        assertFalse(favRes.success());
+        assertTrue(favRes.message().contains("正在执行采集任务"));
+        verify(syncer, never()).fetchFavoriteList(anyString());
     }
 
     @Test

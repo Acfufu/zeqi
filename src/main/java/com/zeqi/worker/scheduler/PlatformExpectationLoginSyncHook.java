@@ -39,7 +39,9 @@ public class PlatformExpectationLoginSyncHook {
         t.setDaemon(true);
         return t;
     });
-    private final ConcurrentHashMap<String, ScheduledFuture<?>> pendingByPlatform = new ConcurrentHashMap<>();
+    private record PendingSync(ScheduledFuture<?> future, long token) {}
+
+    private final ConcurrentHashMap<String, PendingSync> pendingByPlatform = new ConcurrentHashMap<>();
 
     @PostConstruct
     void registerListener() {
@@ -50,15 +52,33 @@ public class PlatformExpectationLoginSyncHook {
 
     @PreDestroy
     void shutdown() {
+        pendingByPlatform.forEach((platform, pending) -> {
+            pending.future().cancel(false);
+            expectationService.clearAutoSyncPending(platform, pending.token());
+        });
+        pendingByPlatform.clear();
         scheduler.shutdownNow();
     }
 
     void onLoginStatusChange(PlaywrightManager.LoginStatusChange change) {
-        if (change == null || !change.isLoggedIn() || change.platform() == null) {
+        if (change == null || change.platform() == null) {
             return;
         }
         String rawKey = change.platform().trim();
-        String canonical = ScoringModels.normalizePlatform(rawKey);
+        String canonical;
+        try {
+            canonical = ScoringModels.normalizePlatform(rawKey);
+        } catch (IllegalArgumentException ignored) {
+            return;
+        }
+        if (!change.isLoggedIn()) {
+            PendingSync prev = pendingByPlatform.remove(canonical);
+            if (prev != null) {
+                prev.future().cancel(false);
+                expectationService.clearAutoSyncPending(canonical, prev.token());
+            }
+            return;
+        }
         if (!expectationService.supportsExpectationDetection(canonical)) {
             return;
         }
@@ -66,17 +86,19 @@ public class PlatformExpectationLoginSyncHook {
             log.debug("平台 {} 在 6 小时冷却期内，跳过登录自动同步自选期望", canonical);
             return;
         }
-        ScheduledFuture<?> prev = pendingByPlatform.remove(canonical);
+        PendingSync prev = pendingByPlatform.remove(canonical);
         if (prev != null) {
-            prev.cancel(false);
+            prev.future().cancel(false);
         }
-        ScheduledFuture<?> next = scheduler.schedule(() -> runDelayedAutoSync(rawKey, canonical),
+        long token = expectationService.markAutoSyncPending(canonical);
+        ScheduledFuture<?> next = scheduler.schedule(() -> runDelayedAutoSync(rawKey, canonical, token),
                 LOGIN_SYNC_DELAY_SECONDS, TimeUnit.SECONDS);
-        pendingByPlatform.put(canonical, next);
+        pendingByPlatform.put(canonical, new PendingSync(next, token));
     }
 
-    private void runDelayedAutoSync(String rawKey, String canonical) {
-        pendingByPlatform.remove(canonical);
+    private void runDelayedAutoSync(String rawKey, String canonical, long token) {
+        pendingByPlatform.compute(canonical, (k, existing) ->
+                existing != null && existing.token() == token ? null : existing);
         try {
             if (!playwrightManager.isLoggedIn(rawKey)) {
                 return;
@@ -92,6 +114,8 @@ public class PlatformExpectationLoginSyncHook {
             log.info("登录自动同步 {} 自选求职期望完成：{}", canonical, res != null ? res.message() : "");
         } catch (Exception e) {
             log.debug("登录自动同步 {} 自选求职期望异常（忽略）: {}", canonical, e.getMessage());
+        } finally {
+            expectationService.clearAutoSyncPending(canonical, token);
         }
     }
 }

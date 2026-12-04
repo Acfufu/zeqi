@@ -362,6 +362,42 @@ class OnboardingWizardAndPlatformResumeTest {
     }
 
     @Test
+    void onboardingPrefilledBlankDefaultCityBackfillsUnselectedBlankTracksWithoutOverwritingExistingCities() {
+        Env env = createEnv("onboarding_city_blank_default.db");
+        var defaultTrack = env.trackService.ensureDefaultTrackExists();
+        var defaultProfile = env.trackService.getProfileForTrack(defaultTrack.getId());
+        defaultProfile.setHomeCity("");
+        defaultProfile.setPreferredDistricts(List.of());
+        env.profileService.saveProfileById(defaultTrack.getProfileId(), defaultProfile, true);
+
+        var selectedTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("国内电商运营").platforms(List.of("boss")).inheritBaseline(false).build());
+        var unselectedBlankTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("跨境电商运营").platforms(List.of("zhilian")).inheritBaseline(false).build());
+        var unselectedExplicitTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("深圳运营").platforms(List.of("liepin")).inheritBaseline(false).build());
+        var explicitProf = env.trackService.getProfileForTrack(unselectedExplicitTrack.getId());
+        explicitProf.setHomeCity("深圳");
+        env.profileService.saveProfileById(unselectedExplicitTrack.getProfileId(), explicitProf, false);
+
+        // 向导第 4 步自动预填城市且用户直接确认（overwriteTrackCity=false）：默认基线由空补齐后，未勾选空白方向也应一并补齐
+        var result = env.trackService.applyOnboardingPreferences(ApplyOnboardingPreferencesRequest.builder()
+                .presetMode("BALANCED")
+                .trackIds(List.of(selectedTrack.getId()))
+                .homeCity("南宁")
+                .preferredDistricts(List.of("青秀区"))
+                .overwriteTrackCity(false)
+                .build());
+
+        assertEquals("南宁", env.trackService.getProfileForTrack(defaultTrack.getId()).getHomeCity());
+        assertEquals("南宁", env.trackService.getProfileForTrack(selectedTrack.getId()).getHomeCity());
+        assertEquals("南宁", env.trackService.getProfileForTrack(unselectedBlankTrack.getId()).getHomeCity());
+        assertEquals(List.of("青秀区"), env.trackService.getProfileForTrack(unselectedBlankTrack.getId()).getPreferredDistricts());
+        assertEquals("深圳", env.trackService.getProfileForTrack(unselectedExplicitTrack.getId()).getHomeCity());
+        assertEquals(List.of(defaultTrack.getId(), selectedTrack.getId(), unselectedBlankTrack.getId()), result.getUpdatedTrackIds());
+    }
+
+    @Test
     void smartFillFromResumePopulatesRelevantTrackAndHonestlySkipsCrossDomainTrack() throws Exception {
         Env env = createEnv("smart_fill_resume.db");
         env.trackService.ensureDefaultTrackExists();

@@ -103,8 +103,15 @@ public final class PlatformExpectationModels {
             String message
     ) {}
 
-    /** 同步入库后通知工作台重新读取，事件仅携带平台和结果状态。 */
-    public record ExpectationSyncCompleted(String platform, String status, int detectedCount) {}
+    /** 同步开始、排队或取消时通知工作台切换过渡加载态。 */
+    public record ExpectationSyncStateChanged(String platform, boolean syncing) {}
+
+    /** 同步入库后通知工作台重新读取，事件携带平台、结果状态与是否首次自动开启推荐流。 */
+    public record ExpectationSyncCompleted(String platform, String status, int detectedCount, boolean autoEnabledNow) {
+        public ExpectationSyncCompleted(String platform, String status, int detectedCount) {
+            this(platform, status, detectedCount, false);
+        }
+    }
 
     /** 更新单条期望绑定请求 */
     public record UpdateExpectationBindingRequest(

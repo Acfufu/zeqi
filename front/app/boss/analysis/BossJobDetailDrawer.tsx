@@ -5,6 +5,7 @@ import { createPortal } from "react-dom"
 import Link from "next/link"
 import { Button } from "@/components/ui/button"
 import { InfoTip, Tooltip } from "@/components/ui/tooltip"
+import { handleControlledJobLinkClick } from "@/lib/controlled-browser"
 import {
   Activity,
   AlertTriangle,
@@ -1261,7 +1262,13 @@ export default function BossJobDetailDrawer({
               </Button>
             ) : originalJobUrl ? (
               <Button asChild size="sm" className="h-8 px-3 text-xs">
-                <a href={originalJobUrl} target="_blank" rel="noopener noreferrer">
+                <a
+                  href={originalJobUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => handleControlledJobLinkClick(e, originalJobUrl, platform)}
+                  title={`在择栖已登录的受控浏览器中打开${platformDesc.shortLabel}原页`}
+                >
                   去原平台查看 <ExternalLink aria-hidden="true" className="ml-1 h-3.5 w-3.5" />
                 </a>
               </Button>
@@ -1302,6 +1309,8 @@ export default function BossJobDetailDrawer({
                 href={job.jobUrl}
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={(e) => handleControlledJobLinkClick(e, job.jobUrl, platform)}
+                title={`在择栖已登录的受控浏览器中打开${platformDesc.shortLabel}原页`}
                 className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-2.5 text-xs text-foreground/80 hover:text-blue-600 hover:border-blue-400 transition-colors"
               >
                 {platformDesc.shortLabel} 原页 <ExternalLink className="h-3 w-3" />

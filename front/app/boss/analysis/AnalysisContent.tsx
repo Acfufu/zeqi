@@ -57,6 +57,7 @@ import type { AnalysisTask, QueueSummary } from "./AiDeepReportPanel"
 import { enqueueAnalysisGroups, isActiveAnalysisTask, jobTrackKey, mergeAnalysisTasks } from "@/lib/analysis-tasks"
 import { type ApplicationTracker, trackerStageMeta } from "./ApplicationTrackerBar"
 import { API_BASE } from "@/lib/api"
+import { handleControlledJobLinkClick, openInControlledBrowser } from "@/lib/controlled-browser"
 import { getPlatformDescriptor, type PlatformId } from "@/lib/platforms"
 import { createSSEWithBackoff } from "@/lib/sse"
 import { usePrivacy } from "@/app/components/PrivacyProvider"
@@ -1147,7 +1148,7 @@ const AnalysisContent = memo(function AnalysisContent({
       setDeliveringId(job.id)
       setActionNotice(null)
       if (job.jobUrl) {
-        window.open(job.jobUrl, "_blank", "noopener,noreferrer")
+        void openInControlledBrowser(job.jobUrl, platform)
       }
       const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/${job.id}/mark-delivered`, { method: "POST" })
       const data = await res.json().catch(() => ({}))
@@ -2754,12 +2755,12 @@ const AnalysisContent = memo(function AnalysisContent({
                                 </span>
                               </Tooltip>
                               {it.jobUrl && (
-                                <Tooltip content={`打开${platformDesc.displayName}原岗位页`} className="shrink-0">
+                                <Tooltip content={`在受控浏览器打开${platformDesc.displayName}原岗位页`} className="shrink-0">
                                   <a
                                     href={it.jobUrl}
                                     target="_blank"
                                     rel="noopener noreferrer"
-                                    onClick={(e) => e.stopPropagation()}
+                                    onClick={(e) => handleControlledJobLinkClick(e, it.jobUrl, platform, true)}
                                     aria-label={`打开${platformDesc.displayName}原岗位页`}
                                     className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-slate-400 opacity-45 group-hover:opacity-100 hover:bg-blue-500/10 hover:text-blue-600 dark:hover:text-blue-400 transition-all"
                                   >
@@ -3473,10 +3474,13 @@ const AnalysisContent = memo(function AnalysisContent({
                 href={rowMenu.job.jobUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                onClick={() => setRowMenu(null)}
+                onClick={(e) => {
+                  handleControlledJobLinkClick(e, rowMenu.job.jobUrl, platform)
+                  setRowMenu(null)
+                }}
                 className="flex items-center justify-between w-full rounded-lg px-2.5 py-1.5 hover:bg-slate-100 dark:hover:bg-white/10 text-blue-600 dark:text-blue-400"
               >
-                <span>打开 Boss 原页</span>
+                <span>打开 {platformDesc.shortLabel} 原页</span>
                 <ExternalLink className="h-3 w-3" />
               </a>
             )}

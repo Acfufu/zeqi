@@ -9,6 +9,7 @@ import { Label } from "@/components/ui/label"
 import { InfoTip, Tooltip } from "@/components/ui/tooltip"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import PageHeader from "@/app/components/PageHeader"
+import { handleControlledJobLinkClick } from "@/lib/controlled-browser"
 import { isImeSafeEnter } from "@/lib/utils"
 import { BiRefresh, BiDownload, BiBarChart, BiLineChart, BiPieChart, BiBriefcase } from "react-icons/bi"
 
@@ -254,7 +255,7 @@ export default function AnalysisContent({ showHeader = false }:{ showHeader?: bo
                       <td className="px-4 py-3 text-sm leading-6 whitespace-nowrap align-top"><div className="truncate">{it.degree||'-'}</div></td>
                       <td className="px-4 py-3 text-sm leading-6 align-top"><Tooltip content={it.hrName||undefined} asBlock><div className="truncate">{it.hrName||'-'}</div></Tooltip></td>
                       <td className="px-4 py-3 text-sm leading-6 whitespace-nowrap align-top"><span className={`px-2 py-1 rounded-full text-xs ${ (it.deliveryStatus||'').includes('已投递') ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-300' : 'bg-slate-100 text-slate-700 dark:bg-slate-800/50 dark:text-slate-300' }`}>{it.deliveryStatus||'-'}</span></td>
-                      <td className="px-4 py-3 text-sm leading-6 whitespace-nowrap align-top">{it.jobUrl? (<a href={it.jobUrl} className="text-primary underline" target="_blank" rel="noreferrer">链接</a>):('-')}</td>
+                      <td className="px-4 py-3 text-sm leading-6 whitespace-nowrap align-top">{it.jobUrl? (<a href={it.jobUrl} className="text-primary underline" target="_blank" rel="noreferrer" onClick={(e) => handleControlledJobLinkClick(e, it.jobUrl, "job51")}>链接</a>):('-')}</td>
                       <td className="px-4 py-3 text-sm leading-6 align-top"><Tooltip content={it.industry||undefined} asBlock><div className="truncate">{it.industry||'-'}</div></Tooltip></td>
                       <td className="px-4 py-3 text-sm leading-6 align-top"><Tooltip content={it.companyScale||undefined} asBlock><div className="truncate">{it.companyScale||'-'}</div></Tooltip></td>
                       <td className="px-4 py-3 text-sm leading-6 whitespace-nowrap align-top"><div className="truncate">{it.publishTime||'-'}</div></td>

@@ -9,6 +9,7 @@ import { Select } from "@/components/ui/select"
 import { Label } from "@/components/ui/label"
 import { InfoTip } from "@/components/ui/tooltip"
 import PageHeader from "@/app/components/PageHeader"
+import { handleControlledJobLinkClick } from "@/lib/controlled-browser"
 import { BiRefresh, BiDownload, BiBarChart, BiLineChart, BiPieChart, BiBriefcase } from "react-icons/bi"
 import { parseSalary } from "@/lib/salary"
 
@@ -546,7 +547,7 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
                     </td>
                     <td className="py-2 px-3 whitespace-nowrap">
                       {it.jobLink ? (
-                        <a href={it.jobLink} target="_blank" rel="noreferrer" className="text-primary hover:underline">打开</a>
+                        <a href={it.jobLink} target="_blank" rel="noreferrer" onClick={(e) => handleControlledJobLinkClick(e, it.jobLink, "zhilian")} className="text-primary hover:underline">打开</a>
                       ) : (
                         <span className="text-muted-foreground">-</span>
                       )}

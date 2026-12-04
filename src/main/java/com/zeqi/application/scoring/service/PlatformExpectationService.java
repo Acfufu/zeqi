@@ -100,10 +100,15 @@ public class PlatformExpectationService {
     @Autowired(required = false)
     private PlatformTransactionManager transactionManager;
 
+    @Autowired(required = false)
+    private com.zeqi.worker.scheduler.PlatformMonitorCoordinator monitorCoordinator;
+
     @Autowired
     private ApplicationEventPublisher eventPublisher;
 
     private final ConcurrentHashMap<String, AtomicBoolean> detectingByPlatform = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Long> pendingAutoSyncTokenByPlatform = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicLong autoSyncTokenSeq = new java.util.concurrent.atomic.AtomicLong(0L);
     private final ConcurrentHashMap<String, AtomicBoolean> favSyncingByPlatform = new ConcurrentHashMap<>();
 
     // ==================== 单元测试注入钩子 ====================
@@ -175,6 +180,46 @@ public class PlatformExpectationService {
         return elapsedHours >= AUTO_SYNC_COOLDOWN_HOURS;
     }
 
+    public boolean isPlatformSyncing(String rawPlatform) {
+        String platform = ScoringModels.normalizePlatform(rawPlatform);
+        AtomicBoolean active = detectingByPlatform.get(platform);
+        return (active != null && active.get()) || pendingAutoSyncTokenByPlatform.containsKey(platform);
+    }
+
+    public List<String> getSyncingPlatforms() {
+        List<String> result = new ArrayList<>();
+        for (String platform : ScoringModels.ALL_PLATFORMS) {
+            if (isPlatformSyncing(platform)) {
+                result.add(platform);
+            }
+        }
+        return result;
+    }
+
+    /** 标记某平台已进入登录后自动同步排队窗口，向前端推送过渡加载态并返回本次排程令牌。 */
+    public long markAutoSyncPending(String rawPlatform) {
+        String platform = ScoringModels.normalizePlatform(rawPlatform);
+        long token = autoSyncTokenSeq.incrementAndGet();
+        pendingAutoSyncTokenByPlatform.put(platform, token);
+        publishSyncState(platform, true);
+        return token;
+    }
+
+    /** 清理指定令牌对应的自动同步排队标记；若该平台未在执行实际同步，则通知前端结束加载态。 */
+    public void clearAutoSyncPending(String rawPlatform, long token) {
+        String platform = ScoringModels.normalizePlatform(rawPlatform);
+        boolean removed = pendingAutoSyncTokenByPlatform.remove(platform, token);
+        if (removed && !isPlatformSyncing(platform)) {
+            publishSyncState(platform, false);
+        }
+    }
+
+    private void publishSyncState(String platform, boolean syncing) {
+        if (eventPublisher != null) {
+            eventPublisher.publishEvent(new ExpectationSyncStateChanged(platform, syncing));
+        }
+    }
+
     public ExpectationOverviewResponse getOverview(String rawPlatform) {
         return buildOverview(ScoringModels.normalizePlatform(rawPlatform), false, null);
     }
@@ -207,20 +252,28 @@ public class PlatformExpectationService {
         if (autoTriggered && !shouldAutoSyncOnLogin(platform)) {
             return buildOverview(platform, false, "6 小时内已同步过平台自选期望，沿用本地缓存");
         }
+        String activeScanPlatform = monitorCoordinator != null ? monitorCoordinator.getActiveBrowserPlatform() : null;
+        if (activeScanPlatform != null && !activeScanPlatform.isBlank()) {
+            return buildOverview(platform, false, "当前正在执行采集任务，请待本轮扫描结束或先停止任务后再同步平台期望");
+        }
         AtomicBoolean guard = detectingByPlatform.computeIfAbsent(platform, k -> new AtomicBoolean(false));
         if (!guard.compareAndSet(false, true)) {
             return buildOverview(platform, false, "正在同步该平台自选求职期望，请稍候");
         }
+        pendingAutoSyncTokenByPlatform.remove(platform);
+        publishSyncState(platform, true);
         ExpectationOverviewResponse overview;
         String syncStatus = STATUS_ERROR;
         int detectedCount = 0;
+        boolean autoEnabledNow = false;
         try {
             ExpectationDetectionResult detected = provider.detectExpectations(platform);
             if (detected == null) {
                 detected = ExpectationDetectionResult.ofError(platform, STATUS_ERROR, "未能读取到平台自选求职期望");
             }
             ReconcileOutcome outcome = reconcileDetectedExpectations(platform, detected);
-            overview = buildOverview(platform, outcome.autoEnabledNow(), outcome.message());
+            autoEnabledNow = outcome.autoEnabledNow();
+            overview = buildOverview(platform, autoEnabledNow, outcome.message());
             ExpectationSyncStateDto state = overview.syncState();
             if (state != null && state.lastStatus() != null) {
                 syncStatus = state.lastStatus();
@@ -234,7 +287,7 @@ public class PlatformExpectationService {
             guard.set(false);
         }
         if (eventPublisher != null) {
-            eventPublisher.publishEvent(new ExpectationSyncCompleted(platform, syncStatus, detectedCount));
+            eventPublisher.publishEvent(new ExpectationSyncCompleted(platform, syncStatus, detectedCount, autoEnabledNow));
         }
         return overview;
     }
@@ -666,6 +719,11 @@ public class PlatformExpectationService {
         PlatformFavoriteSyncer syncer = findFavoriteSyncer(platform);
         if (syncer == null) {
             return new FavoriteSyncResponse(false, platform, STATUS_UNSUPPORTED, "该平台暂未接入收藏同步", 0, 0, 0, 0, 0, 0);
+        }
+        String activeScanPlatform = monitorCoordinator != null ? monitorCoordinator.getActiveBrowserPlatform() : null;
+        if (activeScanPlatform != null && !activeScanPlatform.isBlank()) {
+            return new FavoriteSyncResponse(false, platform, STATUS_ERROR,
+                    "当前正在执行采集任务，请待本轮扫描结束或先停止任务后再同步收藏", 0, 0, 0, 0, 0, 0);
         }
         AtomicBoolean guard = favSyncingByPlatform.computeIfAbsent(platform, k -> new AtomicBoolean(false));
         if (!guard.compareAndSet(false, true)) {

@@ -4,6 +4,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.Resource;
+import org.springframework.http.CacheControl;
 import org.springframework.web.servlet.config.annotation.ResourceHandlerRegistry;
 import org.springframework.web.servlet.config.annotation.ViewControllerRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
@@ -18,6 +19,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 静态资源配置：同时兼容源码开发态文件系统 dist/ 与独立 Fat Jar 内嵌 classpath:/dist/。
@@ -58,8 +60,28 @@ public class StaticResourceConfiguration implements WebMvcConfigurer {
                 ? "检测到前端开发服务 (端口 " + FRONTEND_PORT + ")"
                 : (hasFsDist ? "文件系统 dist (" + distPath.toAbsolutePath() + ") + classpath:/dist/" : "JAR 内嵌 classpath:/dist/"));
 
+        String[] locationArray = locations.toArray(String[]::new);
+
+        // 带内容哈希的 Next.js 构建产物长期强缓存，切换平台页面时 0 网络开销
+        registry.addResourceHandler("/_next/static/**")
+                .addResourceLocations(toSubLocations(locations, "_next/static/"))
+                .setCacheControl(CacheControl.maxAge(365, TimeUnit.DAYS).cachePublic().immutable());
+
+        // 平台 Logo、品牌图标与插画资源启用浏览器缓存，避免扫描或切换平台时重复校验卡加载
+        registry.addResourceHandler("/logos/**")
+                .addResourceLocations(toSubLocations(locations, "logos/"))
+                .setCacheControl(CacheControl.maxAge(1, TimeUnit.DAYS).cachePublic());
+
+        registry.addResourceHandler("/icons/**")
+                .addResourceLocations(toSubLocations(locations, "icons/"))
+                .setCacheControl(CacheControl.maxAge(1, TimeUnit.DAYS).cachePublic());
+
+        registry.addResourceHandler("/*.png", "/*.svg", "/*.ico")
+                .addResourceLocations(locationArray)
+                .setCacheControl(CacheControl.maxAge(1, TimeUnit.DAYS).cachePublic());
+
         registry.addResourceHandler("/**")
-                .addResourceLocations(locations.toArray(String[]::new))
+                .addResourceLocations(locationArray)
                 .setCachePeriod(0)
                 .resourceChain(true)
                 .addResolver(new PathResourceResolver() {
@@ -129,5 +151,11 @@ public class StaticResourceConfiguration implements WebMvcConfigurer {
     @Override
     public void addViewControllers(ViewControllerRegistry registry) {
         registry.addViewController("/").setViewName("forward:/index.html");
+    }
+
+    private static String[] toSubLocations(List<String> baseLocations, String subPath) {
+        return baseLocations.stream()
+                .map(loc -> loc.endsWith("/") ? loc + subPath : loc + "/" + subPath)
+                .toArray(String[]::new);
     }
 }

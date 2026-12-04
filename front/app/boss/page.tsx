@@ -27,6 +27,7 @@ import PlatformExpectationsCard, { type ExpectationBindingItem } from '@/app/com
 import CollectionBudgetPresetsBar from '@/app/components/CollectionBudgetPresetsBar'
 import type { JobTrack } from '@/app/preferences/components/job-track-types'
 import { API_BASE } from '@/lib/api'
+import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from '@/lib/platforms'
 import {
   COLLECTION_LIMIT_BOUNDS,
   clampInt,
@@ -307,6 +308,7 @@ export default function BossPage() {
   const [selectedStage, setSelectedStage] = useState<string[]>([])
   const [selectedSalary, setSelectedSalary] = useState<string[]>([])
   const [loading, setLoading] = useState(true)
+  const [savingConfig, setSavingConfig] = useState(false)
   const [isLoggedIn, setIsLoggedIn] = useState(false)
   const [hasSavedSession, setHasSavedSession] = useState(false)
   const [isDelivering, setIsDelivering] = useState(false)
@@ -315,6 +317,7 @@ export default function BossPage() {
   const taskStartedAtRef = useRef(-Infinity)
   const seenRunningRef = useRef(false)
   const [checkingLogin, setCheckingLogin] = useState(true)
+  const [syncingPlatforms, setSyncingPlatforms] = useState<PlatformId[]>([])
   const [showLogoutDialog, setShowLogoutDialog] = useState(false)
   const [loggingOut, setLoggingOut] = useState(false)
   const [showSaveDialog, setShowSaveDialog] = useState(false)
@@ -515,15 +518,19 @@ export default function BossPage() {
   }, [])
 
   useEffect(() => {
-    fetchAllData()
+    const configAbortController = new AbortController()
+    void fetchAllData(configAbortController.signal)
 
     // 确保在客户端环境且 EventSource 可用
     if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
       console.warn('EventSource 不可用，无法连接SSE')
       setCheckingLogin(false)
-      return
+      return () => {
+        configAbortController.abort()
+      }
     }
 
+    let hasConnectedOnce = false
     const client = createSSEWithBackoff(`${API_BASE}/api/jobs/login-status/stream`, {
       onOpen: () => {
         console.log('[SSE] 连接已打开')
@@ -536,10 +543,18 @@ export default function BossPage() {
         {
           name: 'connected',
           handler: (event) => {
-            triggerDataRefresh()
-            triggerMonitorRefresh()
+            if (hasConnectedOnce) {
+              triggerDataRefresh()
+              triggerMonitorRefresh()
+            }
+            hasConnectedOnce = true
             try {
               const data = JSON.parse(event.data)
+              if (Array.isArray(data.syncingPlatforms)) {
+                setSyncingPlatforms(
+                  Array.from(new Set(data.syncingPlatforms.map((p: unknown) => normalizePlatformId(String(p)))))
+                )
+              }
               const logged = Boolean(data.bossLoggedIn)
               const checked = Boolean(data.bossChecked ?? logged)
               const savedSession = Boolean(data.bossSavedSession)
@@ -566,12 +581,36 @@ export default function BossPage() {
           },
         },
         {
+          name: 'expectations-syncing',
+          handler: (event) => {
+            try {
+              const payload = JSON.parse(event.data)
+              if (!payload?.platform) return
+              const pid = normalizePlatformId(String(payload.platform))
+              setSyncingPlatforms((prev) =>
+                payload.syncing
+                  ? prev.includes(pid) ? prev : [...prev, pid]
+                  : prev.filter((item) => item !== pid)
+              )
+            } catch {}
+          },
+        },
+        {
           name: 'expectations-synced',
           handler: (event) => {
             try {
               const sync = JSON.parse(event.data)
+              if (sync?.platform) {
+                const pid = normalizePlatformId(String(sync.platform))
+                setSyncingPlatforms((prev) => prev.filter((item) => item !== pid))
+              }
               if (sync.status === 'SUCCESS' || sync.status === 'EMPTY') triggerDataRefresh()
-              if (sync.platform === 'boss') triggerMonitorRefresh()
+              if (sync.platform === 'boss') {
+                if (sync.autoEnabledNow) {
+                  setConfig((prev) => ({ ...prev, enableExpectFeed: 1 }))
+                }
+                triggerMonitorRefresh()
+              }
             } catch {}
           },
         },
@@ -585,6 +624,7 @@ export default function BossPage() {
     }, 12000)
 
     return () => {
+      configAbortController.abort()
       window.clearTimeout(checkFallbackTimer)
       client.close()
     }
@@ -610,11 +650,13 @@ export default function BossPage() {
     }
   }, [applyEffectiveAutoGreet, applyLoginStatus])
 
-  const fetchAllData = async () => {
+  const fetchAllData = async (signal?: AbortSignal) => {
     const requestStartedAt = performance.now()
     try {
-      const response = await fetch(`${API_BASE}/api/boss/config`)
+      const response = await fetch(`${API_BASE}/api/boss/config`, { cache: 'no-store', signal })
+      if (signal?.aborted) return
       const data = await response.json()
+      if (signal?.aborted) return
 
       const fetchedResumeImage: ResumeImageInfo = data.resumeImage?.exists
         ? data.resumeImage
@@ -794,9 +836,12 @@ export default function BossPage() {
         setSelectedSalary(toCodes(data.options.salary || [], parseListString(data.config?.salary)))
       }
     } catch (error) {
+      if (signal?.aborted || (error instanceof DOMException && error.name === 'AbortError')) return
       console.error('Failed to fetch data:', error)
     } finally {
-      setLoading(false)
+      if (!signal?.aborted) {
+        setLoading(false)
+      }
     }
   }
 
@@ -821,6 +866,8 @@ export default function BossPage() {
   }
 
   const handleSave = async (silent: boolean = false, overrides?: Partial<BossConfig>) => {
+    if (savingConfig) return
+    setSavingConfig(true)
     try {
       // 组装要保存的负载：多选使用括号列表
       const effectiveDefaultResumeId =
@@ -875,17 +922,25 @@ export default function BossPage() {
         const savedAt = performance.now()
         applySavedCollectionConfig(payload, savedAt)
         applyEffectiveAutoGreet(payload.autoGreet === 1, savedAt)
-        // 统一保存 Cookie（Boss）
-        try {
-          await fetch(`${API_BASE}/api/cookie/save?platform=boss`, { method: 'POST' })
-        } catch (e) {
+        // 后台非阻塞同步 Cookie（扫描运行中由后端直接跳过并返回，绝不阻塞保存反馈）
+        void fetch(`${API_BASE}/api/cookie/save?platform=boss`, {
+          method: 'POST',
+          signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+            ? AbortSignal.timeout(2500)
+            : undefined,
+        }).catch((e) => {
           console.warn('保存 Cookie 失败（Boss）:', e)
-        }
+        })
 
-        fetchAllData()
+        void fetchAllData()
         triggerMonitorRefresh()
         if (!silent) {
-          setSaveResult({ success: true, message: '保存成功，配置与Cookie已更新。' })
+          setSaveResult({
+            success: true,
+            message: isDelivering
+              ? '配置已保存（将在下一轮扫描生效，不影响当前正在运行的采集任务）。'
+              : '保存成功，配置与登录凭证已更新。',
+          })
           setShowSaveDialog(true)
         }
       } else {
@@ -903,6 +958,8 @@ export default function BossPage() {
         setSaveResult({ success: false, message: '保存失败：网络或服务异常。' })
         setShowSaveDialog(true)
       }
+    } finally {
+      setSavingConfig(false)
     }
   }
 
@@ -1658,6 +1715,22 @@ export default function BossPage() {
         </div>
       </div>
 
+      {/* 登录后自动同步自选方向过渡态 */}
+      {syncingPlatforms.length > 0 && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center gap-2 rounded-xl border border-[#00BEBD]/35 bg-[#00BEBD]/[0.07] px-3.5 py-2 text-xs text-teal-900 dark:text-teal-200"
+        >
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600 dark:text-teal-400 shrink-0" />
+          <span>
+            {syncingPlatforms.includes('boss')
+              ? '已登录 Boss直聘，正在自动同步平台自选方向，完成后页面将自动更新…'
+              : `正在同步 ${syncingPlatforms.map((p) => getPlatformDescriptor(p).displayName).join('、')} 的自选方向，完成后方向列表将自动更新…`}
+          </span>
+        </div>
+      )}
+
       {/* 按需任务掌控条（独立隔离 SSE + 秒级计时：空闲态 0 占位，仅运行中 / 风控暂停 / 点「记录」时出现） */}
       <BossMissionControlBar
         refreshTrigger={monitorRefreshSeq}
@@ -1793,13 +1866,20 @@ export default function BossPage() {
               <Button
                 type="button"
                 size="sm"
+                disabled={savingConfig}
                 onClick={() => handleSave(false)}
                 className="h-8 shrink-0 rounded-lg px-3 text-xs font-semibold shadow-sm"
               >
-                <BiSave className="mr-1.5 text-sm" /> 保存配置
+                {savingConfig ? (
+                  <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <BiSave className="mr-1.5 text-sm" />
+                )}
+                {savingConfig ? '保存中…' : '保存配置'}
               </Button>
             }
             refreshTrigger={monitorRefreshSeq}
+            autoSyncing={syncingPlatforms.includes('boss')}
           />
 
           <div className="space-y-4">

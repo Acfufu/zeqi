@@ -10,6 +10,7 @@ import { Label } from "@/components/ui/label"
 import { InfoTip, Tooltip } from "@/components/ui/tooltip"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import PageHeader from "@/app/components/PageHeader"
+import { handleControlledJobLinkClick } from "@/lib/controlled-browser"
 import { BiRefresh, BiDownload, BiBarChart, BiLineChart, BiPieChart, BiBriefcase } from "react-icons/bi"
 import { parseSalary } from "@/lib/salary"
 
@@ -654,7 +655,7 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
                     </td>
                     <td className="py-2 px-3 whitespace-nowrap">
                       {it.jobLink ? (
-                        <a href={it.jobLink} target="_blank" rel="noreferrer" className="text-primary hover:underline">打开</a>
+                        <a href={it.jobLink} target="_blank" rel="noreferrer" onClick={(e) => handleControlledJobLinkClick(e, it.jobLink, "liepin")} className="text-primary hover:underline">打开</a>
                       ) : (
                         <span className="text-muted-foreground">-</span>
                       )}
@@ -688,7 +689,7 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
                 </div>
                 <div className="mt-4">
                   {detailJob.jobLink ? (
-                    <a href={detailJob.jobLink} target="_blank" rel="noreferrer" className="text-primary hover:underline">打开职位链接</a>
+                    <a href={detailJob.jobLink} target="_blank" rel="noreferrer" onClick={(e) => handleControlledJobLinkClick(e, detailJob.jobLink, "liepin")} className="text-primary hover:underline">打开职位链接</a>
                   ) : (
                     <span className="text-muted-foreground">暂无链接</span>
                   )}

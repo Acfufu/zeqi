@@ -18,6 +18,7 @@ import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Component;
 import org.springframework.scheduling.annotation.Scheduled;
 
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -923,7 +924,7 @@ public class PlaywrightManager {
     private LiepinLoginState observeLiepinLogin(Page page) {
         if (page == null) return LiepinLoginState.UNKNOWN;
         try {
-            String currentUrl = page.url();
+            String currentUrl = readLivePageUrl(page);
             if (currentUrl == null || currentUrl.isBlank() || currentUrl.startsWith("about:")) {
                 return LiepinLoginState.UNKNOWN;
             }
@@ -1118,9 +1119,8 @@ public class PlaywrightManager {
             if (page == null) {
                 return Job51LoginState.UNKNOWN;
             }
-            // page.url() 只读 Java 端缓存；停在登录页时必须主动向浏览器查询，才能处理扫码后的导航事件。
-            Object browserUrl = page.evaluate("() => window.location.href");
-            if (!(browserUrl instanceof String currentUrl)) {
+            String currentUrl = readLivePageUrl(page);
+            if (currentUrl == null) {
                 return Job51LoginState.UNKNOWN;
             }
             if (is51jobLoginUrl(currentUrl)) {
@@ -1446,6 +1446,31 @@ public class PlaywrightManager {
     }
 
     /**
+     * 读取浏览器当前真实 URL：
+     * page.url() 只读 Java 端缓存，停在登录页轮询期间可能滞后于扫码后的前端导航；
+     * 优先向浏览器求值 window.location.href（顺带冲刷 Playwright 事件队列），
+     * 若求值抛异常（导航切换上下文销毁/页面已关）返回 null 交由调用方判 UNKNOWN；
+     * 若返回 null（仅单元测试未 stub evaluate 时出现）则回落到缓存 page.url()。
+     */
+    private static String readLivePageUrl(Page page) {
+        if (page == null) {
+            return null;
+        }
+        try {
+            Object browserUrl = page.evaluate("() => window.location.href");
+            if (browserUrl instanceof String liveUrl && !liveUrl.isBlank()) {
+                return liveUrl;
+            }
+            if (browserUrl != null) {
+                return null;
+            }
+        } catch (Exception ignored) {
+            return null;
+        }
+        return safePageUrl(page);
+    }
+
+    /**
      * 设置智联招聘平台（加载Cookie、导航、监控）
      */
     private void setupZhilianPlatform() {
@@ -1627,8 +1652,8 @@ public class PlaywrightManager {
             return ZhilianLoginState.UNKNOWN;
         }
         try {
-            String currentUrl = safePageUrl(page);
-            if (currentUrl.isBlank() || currentUrl.toLowerCase(Locale.ROOT).startsWith("about:")) {
+            String currentUrl = readLivePageUrl(page);
+            if (currentUrl == null || currentUrl.isBlank() || currentUrl.toLowerCase(Locale.ROOT).startsWith("about:")) {
                 return ZhilianLoginState.UNKNOWN;
             }
 
@@ -1732,8 +1757,8 @@ public class PlaywrightManager {
                             if (candidate.isClosed()) {
                                 continue;
                             }
-                            String candidateUrl = safePageUrl(candidate);
-                            if (!isZhilianBusinessUrl(candidateUrl)) {
+                            String candidateUrl = readLivePageUrl(candidate);
+                            if (candidateUrl == null || !isZhilianBusinessUrl(candidateUrl)) {
                                 continue;
                             }
                             if (observeZhilianLogin(candidate) == ZhilianLoginState.SIGNED_IN) {
@@ -2082,6 +2107,193 @@ public class PlaywrightManager {
      */
     public void saveZhilianCookiesToDb(String remark) {
         saveCookiesToDb("zhilian", remark);
+    }
+
+    public record ValidatedPlatformUrl(String normalizedUrl, String platform) {}
+
+    public record OpenUrlResult(boolean opened, String platform, String mode, String message) {}
+
+    /**
+     * 校验并标准化招聘平台原岗链接：仅放行 Boss直聘 / 智联招聘 / 猎聘 / 51job 的 http(s) 域名，
+     * 杜绝把非招聘站、本机地址或非 http 协议传入受控浏览器。
+     */
+    public static ValidatedPlatformUrl validatePlatformJobUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.isBlank()) {
+            throw new IllegalArgumentException("职位原页链接不能为空");
+        }
+        String trimmed = rawUrl.trim();
+        for (int i = 0; i < trimmed.length(); i++) {
+            char ch = trimmed.charAt(i);
+            if (Character.isISOControl(ch) || Character.isWhitespace(ch)) {
+                throw new IllegalArgumentException("职位原页链接包含非法空白或控制字符");
+            }
+        }
+        URI uri;
+        try {
+            uri = URI.create(trimmed);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("职位原页链接格式无效");
+        }
+        String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.ROOT) : "";
+        if (!"https".equals(scheme) && !"http".equals(scheme)) {
+            throw new IllegalArgumentException("仅支持打开 http/https 职位链接");
+        }
+        if (uri.getRawUserInfo() != null) {
+            throw new IllegalArgumentException("职位原页链接不支持携带认证信息");
+        }
+        String host = uri.getHost();
+        if (host == null || host.isBlank()) {
+            throw new IllegalArgumentException("职位原页链接缺少有效域名");
+        }
+        String lowerHost = host.toLowerCase(Locale.ROOT);
+        while (lowerHost.endsWith(".")) {
+            lowerHost = lowerHost.substring(0, lowerHost.length() - 1);
+        }
+        String platform = resolvePlatformByHost(lowerHost);
+        if (platform == null) {
+            throw new IllegalArgumentException("仅支持在受控浏览器中打开 Boss直聘、智联招聘、猎聘或 51job 职位页面");
+        }
+        return new ValidatedPlatformUrl(uri.toASCIIString(), platform);
+    }
+
+    private static String resolvePlatformByHost(String lowerHost) {
+        if (matchesDomain(lowerHost, BOSS_DOMAIN)) return "boss";
+        if (matchesDomain(lowerHost, ZHILIAN_DOMAIN)) return "zhilian";
+        if (matchesDomain(lowerHost, LIEPIN_DOMAIN)) return "liepin";
+        if (matchesDomain(lowerHost, JOB51_DOMAIN)) return "51job";
+        return null;
+    }
+
+    private static boolean matchesDomain(String host, String rootDomain) {
+        return host.equals(rootDomain) || host.endsWith("." + rootDomain);
+    }
+
+    /**
+     * 在择栖已登录的受控浏览器中以新标签页打开职位原页，方便用户带登录态查看完整信息与直接沟通：
+     * 1. 若受控浏览器已运行，优先通过同 profile 的 Chromium 单实例 IPC 唤起新标签页并置前（扫描运行中也能秒开且零干扰）；
+     * 2. 若受控浏览器未启动，按需拉起持久化上下文并注入该平台已存 Cookie 后直接打开原岗页。
+     */
+    public OpenUrlResult openUrlInControlledBrowser(String rawUrl, String platformHint) {
+        ValidatedPlatformUrl validated = validatePlatformJobUrl(rawUrl);
+        String targetPlatform = validated.platform();
+        String url = validated.normalizedUrl();
+
+        if (isInitialized()) {
+            if (!isPlaywrightBusy() && !isPlatformReady(targetPlatform)) {
+                try {
+                    runOnPlaywright(() -> injectSavedCookiesIfPresent(targetPlatform));
+                } catch (Exception e) {
+                    log.debug("打开原页前补注 {} Cookie 失败（继续打开）: {}", targetPlatform, e.getMessage());
+                }
+            }
+            if (openViaRunningBrowserProcess(url)) {
+                return new OpenUrlResult(true, targetPlatform, "CONTROLLED_HANDOFF", "已在受控浏览器新标签页打开职位原页");
+            }
+            if (!isPlaywrightBusy()) {
+                runOnPlaywright(() -> openNewTabOnPlaywrightThread(url));
+                return new OpenUrlResult(true, targetPlatform, "CONTROLLED_TAB", "已在受控浏览器新标签页打开职位原页");
+            }
+            return new OpenUrlResult(false, targetPlatform, "BUSY_FALLBACK", "受控浏览器正在扫描，已回退系统浏览器打开");
+        }
+
+        ensureBrowserContextReady();
+        runOnPlaywright(() -> {
+            injectSavedCookiesIfPresent(targetPlatform);
+            openNewTabOnPlaywrightThread(url);
+        });
+        return new OpenUrlResult(true, targetPlatform, "CONTROLLED_LAUNCHED", "已拉起受控浏览器并打开职位原页");
+    }
+
+    private boolean openViaRunningBrowserProcess(String url) {
+        BrowserLauncherResolver.ResolvedBrowser resolved = activeBrowser;
+        if (resolved == null || resolved.executablePath() == null || !Files.isRegularFile(resolved.executablePath())) {
+            return false;
+        }
+        Path userDataDir = getUserDataDir().toAbsolutePath().normalize();
+        try {
+            ProcessBuilder pb = new ProcessBuilder(
+                    resolved.executablePath().toString(),
+                    "--user-data-dir=" + userDataDir,
+                    url
+            );
+            pb.redirectErrorStream(true);
+            pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
+            Process proc = pb.start();
+            boolean exited = proc.waitFor(2, TimeUnit.SECONDS);
+            if (exited && proc.exitValue() != 0) {
+                log.debug("受控浏览器单实例 IPC 打开标签页返回非零退出码: {}", proc.exitValue());
+                return false;
+            }
+            log.info("已通过受控浏览器打开原页: {}", stripUrlQuery(url));
+            return true;
+        } catch (Exception e) {
+            log.debug("受控浏览器单实例 IPC 唤起失败: {}", e.getMessage());
+            return false;
+        }
+    }
+
+    private void openNewTabOnPlaywrightThread(String url) {
+        if (context == null || browserClosed) {
+            throw new IllegalStateException("受控浏览器上下文不可用");
+        }
+        Page tab = context.newPage();
+        tab.setDefaultTimeout(DEFAULT_TIMEOUT);
+        closeStartupBlankPagesIfAny();
+        tab.bringToFront();
+        try {
+            tab.navigate(url, new Page.NavigateOptions()
+                    .setTimeout(15_000)
+                    .setWaitUntil(WaitUntilState.COMMIT));
+        } catch (Exception e) {
+            log.debug("受控浏览器打开原页导航超时或中断（保留标签页供用户查看）: {}", e.getMessage());
+        }
+        tab.bringToFront();
+    }
+
+    private void injectSavedCookiesIfPresent(String key) {
+        if (cookieService == null || context == null || browserClosed) {
+            return;
+        }
+        String domain = switch (key) {
+            case "boss" -> BOSS_DOMAIN;
+            case "liepin" -> LIEPIN_DOMAIN;
+            case "51job" -> JOB51_DOMAIN;
+            case "zhilian" -> ZHILIAN_DOMAIN;
+            default -> "";
+        };
+        if (domain.isEmpty()) {
+            return;
+        }
+        try {
+            CookieEntity cookieEntity = cookieService.getCookieByPlatform(key);
+            if (cookieEntity != null && cookieEntity.getCookieValue() != null && !cookieEntity.getCookieValue().isBlank()) {
+                List<Cookie> cookies = filterCookiesByDomain(parseCookiesFromString(cookieEntity.getCookieValue()), domain);
+                if (!cookies.isEmpty()) {
+                    context.addCookies(cookies);
+                }
+            }
+        } catch (Exception e) {
+            log.debug("按需补注 {} Cookie 失败（忽略）: {}", key, e.getMessage());
+        }
+    }
+
+    /**
+     * 非阻塞保存指定平台 Cookie：
+     * 若浏览器未启动或 Playwright 专用线程正忙（例如扫描/投递运行中），立即返回 false，
+     * 绝不阻塞 HTTP 请求线程或耗尽前端连接池（登录成功时已自动持久化 Cookie）。
+     */
+    public boolean trySaveCookiesToDb(String platform, String remark) {
+        String key = normalizePlatform(platform);
+        if (!isInitialized()) {
+            log.debug("抓岗浏览器未启动，跳过保存 {} Cookie", key);
+            return false;
+        }
+        if (isPlaywrightBusy()) {
+            log.debug("Playwright 线程正忙，跳过保存 {} Cookie（沿用已持久化登录凭证）", key);
+            return false;
+        }
+        saveCookiesToDb(key, remark);
+        return true;
     }
 
     /**

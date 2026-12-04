@@ -4,6 +4,7 @@ import { useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { ExternalLink, Loader2, Send } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { handleControlledJobLinkClick } from '@/lib/controlled-browser'
 import { getPlatformDescriptor, type PlatformId } from '@/lib/platforms'
 
 export interface SingleDeliverTargetJob {
@@ -132,6 +133,8 @@ export default function PlatformSingleDeliverModal({
                 href={job.jobUrl}
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={(e) => handleControlledJobLinkClick(e, job.jobUrl, platform)}
+                title={`在择栖已登录的受控浏览器中打开${desc.shortLabel}原页`}
                 className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
               >
                 打开{desc.shortLabel}原页 <ExternalLink className="h-3 w-3" />

@@ -30,6 +30,8 @@ import { FloatingTabBar, FloatingTopBar, floatingTabButtonClass } from '@/app/co
 import { JobIntentBrandIcon } from '@/app/components/PageBrandIcons'
 import { SearchableCitySelect, SearchableDistrictSelect } from '@/app/components/CityDistrictPicker'
 import { API_BASE } from '@/lib/api'
+import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from '@/lib/platforms'
+import { createSSEWithBackoff } from '@/lib/sse'
 import { isImeSafeEnter } from '@/lib/utils'
 import ResumeParseReviewModal, { AppliedResumeChanges } from './components/ResumeParseReviewModal'
 import ResumeSanitizePreviewModal, { SanitizePreviewTarget } from './components/ResumeSanitizePreviewModal'
@@ -749,6 +751,11 @@ export default function PreferencesPage() {
   }, [selectedTrack, trackDraft])
 
   const hasUnsavedChanges = hasDirtyProfile || hasDirtyTrackMeta
+  const [syncingPlatforms, setSyncingPlatforms] = useState<PlatformId[]>([])
+  const selectedTrackRef = useRef<JobTrack | null>(null)
+  selectedTrackRef.current = selectedTrack
+  const hasUnsavedChangesRef = useRef(false)
+  hasUnsavedChangesRef.current = hasUnsavedChanges
 
   const activeSkillGroup = useMemo(
     () => INDUSTRY_SKILL_GROUPS.find((g) => g.id === skillIndustryId) ?? INDUSTRY_SKILL_GROUPS[0],
@@ -757,6 +764,83 @@ export default function PreferencesPage() {
 
   useEffect(() => {
     void loadTracksAndInitialProfile()
+  }, [])
+
+  const refreshTracksQuietlyRef = useRef<() => Promise<void>>(async () => {})
+  refreshTracksQuietlyRef.current = async () => {
+    try {
+      const listRes = await fetch(`${API_BASE}/api/tracks`, { cache: 'no-store' })
+      if (!listRes.ok) return
+      const listData = await listRes.json()
+      const loadedTracks: JobTrack[] = Array.isArray(listData.tracks) ? listData.tracks : []
+      if (loadedTracks.length === 0) return
+      setTracks(loadedTracks)
+      const current = selectedTrackRef.current
+      if (!hasUnsavedChangesRef.current && (!current || current.baselineOnly)) {
+        const firstReal = loadedTracks.find((t) => !t.baselineOnly)
+        if (firstReal && firstReal.id !== current?.id) {
+          await loadTrackDetail(firstReal.id, false)
+        }
+      }
+    } catch {}
+  }
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof EventSource === 'undefined') return
+    let hasConnectedOnce = false
+    const client = createSSEWithBackoff(`${API_BASE}/api/jobs/login-status/stream`, {
+      listeners: [
+        {
+          name: 'connected',
+          handler: (event) => {
+            if (hasConnectedOnce) {
+              void refreshTracksQuietlyRef.current()
+            }
+            hasConnectedOnce = true
+            try {
+              const payload = JSON.parse(event.data)
+              if (Array.isArray(payload.syncingPlatforms)) {
+                setSyncingPlatforms(
+                  Array.from(new Set(payload.syncingPlatforms.map((p: unknown) => normalizePlatformId(String(p)))))
+                )
+              }
+            } catch {}
+          },
+        },
+        {
+          name: 'expectations-syncing',
+          handler: (event) => {
+            try {
+              const payload = JSON.parse(event.data)
+              if (!payload?.platform) return
+              const pid = normalizePlatformId(String(payload.platform))
+              setSyncingPlatforms((prev) =>
+                payload.syncing
+                  ? prev.includes(pid) ? prev : [...prev, pid]
+                  : prev.filter((item) => item !== pid)
+              )
+            } catch {}
+          },
+        },
+        {
+          name: 'expectations-synced',
+          handler: (event) => {
+            try {
+              const sync = JSON.parse(event.data)
+              if (sync?.platform) {
+                const pid = normalizePlatformId(String(sync.platform))
+                setSyncingPlatforms((prev) => prev.filter((item) => item !== pid))
+              }
+              if (sync.status === 'SUCCESS' || sync.status === 'EMPTY') {
+                void refreshTracksQuietlyRef.current()
+              }
+            } catch {}
+          },
+        },
+        { name: 'ping', handler: () => {} },
+      ],
+    })
+    return () => client.close()
   }, [])
 
   useEffect(() => {
@@ -1683,6 +1767,19 @@ export default function PreferencesPage() {
           </>
         }
       />
+
+      {syncingPlatforms.length > 0 && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center gap-2 rounded-xl border border-[#00BEBD]/35 bg-[#00BEBD]/[0.07] px-3.5 py-2 text-xs text-teal-900 dark:text-teal-200"
+        >
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600 dark:text-teal-400 shrink-0" />
+          <span>
+            正在同步 {syncingPlatforms.map((p) => getPlatformDescriptor(p).displayName).join('、')} 的平台自选方向，完成后方向栏将自动刷新（未保存的编辑不会丢失）…
+          </span>
+        </div>
+      )}
 
       {/* 双层一体化方向控台卡（上层切换方向与来源标识，下层展示来源/采集状态并绑定简历母版） */}
       {tracks.length > 0 && (

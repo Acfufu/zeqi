@@ -38,6 +38,7 @@ import {
   ExternalLink,
   Flame,
   Layers,
+  Loader2,
   MapPin,
   Play,
   RefreshCw,
@@ -294,6 +295,8 @@ export default function HomeOverviewPage() {
   const [liveLoginState, setLiveLoginState] = useState<
     Record<string, { isLoggedIn: boolean; checked: boolean; savedSession?: boolean }>
   >({})
+  const [syncingPlatforms, setSyncingPlatforms] = useState<PlatformId[]>([])
+  const [expectationSyncSeq, setExpectationSyncSeq] = useState(0)
 
   // 原地复用右侧滑出 JD 核对抽屉（按 platform + jobId 联合定位，杜绝跨平台自增 ID 碰撞）
   const [drawerTarget, setDrawerTarget] = useState<{ platform: PlatformId; jobId: number } | null>(null)
@@ -352,20 +355,34 @@ export default function HomeOverviewPage() {
     }
   }, [selectedTrackId])
 
+  const fetchOverviewRef = useRef(fetchOverview)
+  fetchOverviewRef.current = fetchOverview
+
   useEffect(() => {
     fetchOverview(false)
   }, [fetchOverview])
 
-  // 订阅后端登录状态 SSE 流：应用启动后浏览器完成 Cookie 校验、或用户扫码登录后实时刷新首页状态
+  // 订阅后端登录状态 SSE 流：应用启动后浏览器完成 Cookie 校验、或用户扫码登录后实时刷新首页状态与同步方向
   useEffect(() => {
     if (typeof window === 'undefined' || typeof EventSource === 'undefined') return
+    let hasConnectedOnce = false
     const client = createSSEWithBackoff(`${API_BASE}/api/jobs/login-status/stream`, {
       listeners: [
         {
           name: 'connected',
           handler: (event) => {
+            if (hasConnectedOnce) {
+              void fetchOverviewRef.current(true)
+              setExpectationSyncSeq((n) => n + 1)
+            }
+            hasConnectedOnce = true
             try {
               const payload = JSON.parse(event.data)
+              if (Array.isArray(payload.syncingPlatforms)) {
+                setSyncingPlatforms(
+                  Array.from(new Set(payload.syncingPlatforms.map((p: unknown) => normalizePlatformId(String(p)))))
+                )
+              }
               setLiveLoginState({
                 boss: {
                   isLoggedIn: Boolean(payload.bossLoggedIn),
@@ -406,6 +423,37 @@ export default function HomeOverviewPage() {
                     savedSession: logged ? false : Boolean(payload.savedSession),
                   },
                 }))
+              }
+            } catch {}
+          },
+        },
+        {
+          name: 'expectations-syncing',
+          handler: (event) => {
+            try {
+              const payload = JSON.parse(event.data)
+              if (!payload?.platform) return
+              const pid = normalizePlatformId(String(payload.platform))
+              setSyncingPlatforms((prev) =>
+                payload.syncing
+                  ? prev.includes(pid) ? prev : [...prev, pid]
+                  : prev.filter((item) => item !== pid)
+              )
+            } catch {}
+          },
+        },
+        {
+          name: 'expectations-synced',
+          handler: (event) => {
+            try {
+              const sync = JSON.parse(event.data)
+              if (sync?.platform) {
+                const pid = normalizePlatformId(String(sync.platform))
+                setSyncingPlatforms((prev) => prev.filter((item) => item !== pid))
+              }
+              if (sync.status === 'SUCCESS' || sync.status === 'EMPTY') {
+                void fetchOverviewRef.current(true)
+                setExpectationSyncSeq((n) => n + 1)
               }
             } catch {}
           },
@@ -968,6 +1016,20 @@ export default function HomeOverviewPage() {
           </div>
         ))}
 
+        {/* 登录后后台自动同步自选方向时显示过渡态 */}
+        {syncingPlatforms.length > 0 && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mt-2.5 flex items-center gap-2 rounded-xl border border-[#00BEBD]/35 bg-[#00BEBD]/[0.07] px-3 py-1.5 text-xs text-teal-900 dark:text-teal-200"
+          >
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600 dark:text-teal-400 shrink-0" />
+            <span>
+              正在同步 {syncingPlatforms.map((p) => getPlatformDescriptor(p).displayName).join('、')} 的平台自选方向，完成后总览与方向列表将自动刷新…
+            </span>
+          </div>
+        )}
+
         {/* 仅当真正缺失核心配置或触发风控时显示精简 1 行提示，平时零占位 */}
         {alerts.length > 0 && (
           <div className="mt-2.5 space-y-1.5">
@@ -1028,6 +1090,8 @@ export default function HomeOverviewPage() {
           }))}
           tracks={data?.tracks ?? []}
           busyPlatform={busyPlatform}
+          syncingPlatforms={syncingPlatforms}
+          syncCompletedSeq={expectationSyncSeq}
           defaultHomeCity={profile?.homeCity}
           defaultSalaryMinK={profile?.expectedSalaryMinK}
           onLoginPlatform={async (code) => {

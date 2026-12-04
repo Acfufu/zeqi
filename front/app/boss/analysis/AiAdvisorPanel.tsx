@@ -10,6 +10,7 @@ import { InfoTip, Tooltip } from "@/components/ui/tooltip"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import { InlineConfirm } from "@/components/ui/inline-confirm"
 import { API_BASE } from "@/lib/api"
+import { handleControlledJobLinkClick, openInControlledBrowser } from "@/lib/controlled-browser"
 import { usePrivacy } from "@/app/components/PrivacyProvider"
 import { getPlatformDescriptor, type PlatformId } from "@/lib/platforms"
 import { createSSEWithBackoff } from "@/lib/sse"
@@ -1090,7 +1091,7 @@ export default function AiAdvisorPanel({
       setDeliveringId(targetId)
       const targetUrl = ("jobUrl" in base ? base.jobUrl : undefined) ?? jobDetail?.jobUrl
       if (targetUrl) {
-        window.open(targetUrl, "_blank", "noopener,noreferrer")
+        void openInControlledBrowser(targetUrl, platform)
       }
       const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/${targetId}/mark-delivered`, { method: "POST" })
       const data = await res.json().catch(() => ({}))
@@ -1861,6 +1862,8 @@ export default function AiAdvisorPanel({
                           href={jobDetail.jobUrl}
                           target="_blank"
                           rel="noopener noreferrer"
+                          onClick={(e) => handleControlledJobLinkClick(e, jobDetail.jobUrl, platform)}
+                          title={`在择栖已登录的受控浏览器中打开${platformDesc.shortLabel}原页`}
                           className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 dark:border-white/15 px-2.5 text-[11.5px] font-medium text-blue-600 dark:text-blue-400 hover:bg-slate-50 dark:hover:bg-white/5"
                         >
                           {platformDesc.shortLabel} 原页 <ExternalLink className="h-3 w-3" />

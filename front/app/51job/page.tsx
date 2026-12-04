@@ -204,15 +204,17 @@ export default function Job51Page() {
     [config, savedConfig, configLoaded]
   )
 
-  const fetchConfig = useCallback(async () => {
+  const fetchConfig = useCallback(async (signal?: AbortSignal) => {
     try {
       setConfigLoadError(null)
-      const res = await fetch(`${API_BASE}/api/51job/config`)
+      const res = await fetch(`${API_BASE}/api/51job/config`, { cache: 'no-store', signal })
+      if (signal?.aborted) return false
       if (!res.ok) {
         setConfigLoadError(`读取 51job 配置失败（HTTP ${res.status}），为防止误覆盖旧配置已禁用保存，请点击重试`)
         return false
       }
       const data = await res.json()
+      if (signal?.aborted) return false
       const areas: Job51Option[] = Array.isArray(data.options?.jobArea) ? data.options.jobArea : []
       const salaries: Job51Option[] = Array.isArray(data.options?.salary) ? data.options.salary : []
       setAreaOptions(areas)
@@ -226,16 +228,21 @@ export default function Job51Page() {
       setConfigLoaded(true)
       return true
     } catch (e) {
+      if (signal?.aborted || (e instanceof DOMException && e.name === 'AbortError')) return false
       console.error('[51job] 加载配置失败:', e)
       setConfigLoadError('无法连接后端读取 51job 配置，为防止误覆盖旧配置已禁用保存，请稍后重试')
       return false
     } finally {
-      setLoadingConfig(false)
+      if (!signal?.aborted) {
+        setLoadingConfig(false)
+      }
     }
   }, [])
 
   useEffect(() => {
-    void fetchConfig()
+    const controller = new AbortController()
+    void fetchConfig(controller.signal)
+    return () => controller.abort()
   }, [fetchConfig])
 
   const handleSaveConfig = async (afterSave?: () => void) => {
@@ -297,9 +304,12 @@ export default function Job51Page() {
           setSavedConfig(normalized)
           setSelectedSalaries(selectedSalaryCodes)
         }
-        try {
-          await fetch(`${API_BASE}/api/cookie/save?platform=51job`, { method: 'POST' })
-        } catch {}
+        void fetch(`${API_BASE}/api/cookie/save?platform=51job`, {
+          method: 'POST',
+          signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+            ? AbortSignal.timeout(2500)
+            : undefined,
+        }).catch(() => {})
         await fetchConfig()
         setConfigSavedSeq((n) => n + 1)
         setConfigFeedback({ success: true, text: '51job 配置已保存，定时监控与采集模式已同步生效。' })

@@ -11,6 +11,7 @@ import { Input } from '@/components/ui/input'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { FloatingTabBar, FloatingTopBar, floatingTabButtonClass } from '@/app/components/FloatingTopBar'
 import { API_BASE } from '@/lib/api'
+import { handleControlledJobLinkClick } from '@/lib/controlled-browser'
 import { isImeSafeEnter } from '@/lib/utils'
 import { enqueueAnalysisGroups } from '@/lib/analysis-tasks'
 import { getPlatformDescriptor, type PlatformId } from '@/lib/platforms'
@@ -1685,6 +1686,8 @@ function OffersWorkbenchInner() {
                               href={safeHttpUrl(selectedItem.externalUrl)!}
                               target="_blank"
                               rel="noopener noreferrer"
+                              onClick={(e) => handleControlledJobLinkClick(e, safeHttpUrl(selectedItem.externalUrl), selectedItem.platform)}
+                              title="在择栖已登录的受控浏览器中打开原平台"
                               className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/15 px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground transition-colors"
                             >
                               原平台查看
@@ -1745,6 +1748,8 @@ function OffersWorkbenchInner() {
                                   href={safeHttpUrl(selectedItem.latestComm.externalUrl)!}
                                   target="_blank"
                                   rel="noopener noreferrer"
+                                  onClick={(e) => handleControlledJobLinkClick(e, safeHttpUrl(selectedItem.latestComm?.externalUrl), selectedItem.latestComm?.platform || selectedItem.platform)}
+                                  title="在择栖已登录的受控浏览器中打开沟通页回复"
                                   className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground transition-colors"
                                 >
                                   去原平台回复
@@ -3225,6 +3230,8 @@ function OffersWorkbenchInner() {
                         href={safeHttpUrl(commDrawerSnap.externalUrl)!}
                         target="_blank"
                         rel="noopener noreferrer"
+                        onClick={(e) => handleControlledJobLinkClick(e, safeHttpUrl(commDrawerSnap.externalUrl), commDrawerSnap.platform)}
+                        title="在择栖已登录的受控浏览器中查看原平台 JD"
                         className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] px-3 py-2 text-xs text-muted-foreground hover:text-foreground transition-colors"
                       >
                         直接看原平台 JD

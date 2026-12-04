@@ -3,11 +3,18 @@ package com.zeqi.application.controller;
 import com.zeqi.worker.manager.PlaywrightManager;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.options.WaitUntilState;
+import jakarta.servlet.http.HttpServletRequest;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -17,7 +24,9 @@ import java.util.Map;
  * Playwright管理控制器
  * 用于测试和管理Playwright实例
  */
+@Slf4j
 @RestController
+@CrossOrigin(origins = "*")
 @RequestMapping("/api/playwright")
 public class PlaywrightController {
 
@@ -45,6 +54,48 @@ public class PlaywrightController {
         status.put("bossLoggedIn", playwrightManager.isLoggedIn("boss"));
 
         return ResponseEntity.ok(status);
+    }
+
+    /**
+     * 在择栖已登录的受控浏览器中打开招聘平台职位原页（仅允许本机请求与四大招聘平台官方域名）。
+     */
+    @PostMapping("/open-url")
+    public ResponseEntity<Map<String, Object>> openUrlInControlledBrowser(
+            HttpServletRequest request,
+            @RequestBody(required = false) Map<String, Object> body
+    ) {
+        String host = request != null ? request.getServerName() : "";
+        boolean localHost = "localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host)
+                || "::1".equals(host) || "[::1]".equals(host);
+        if (request == null || !localHost || !SystemLifecycleController.isLoopbackAddress(request.getRemoteAddr())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "受控浏览器仅允许本机调用");
+        }
+        String rawUrl = body != null && body.get("url") != null ? String.valueOf(body.get("url")) : null;
+        String platformHint = body != null && body.get("platform") != null ? String.valueOf(body.get("platform")) : null;
+        try {
+            PlaywrightManager.OpenUrlResult result = playwrightManager.openUrlInControlledBrowser(rawUrl, platformHint);
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("success", result.opened());
+            resp.put("platform", result.platform());
+            resp.put("mode", result.mode());
+            resp.put("message", result.message());
+            if (!result.opened()) {
+                resp.put("fallbackToSystemBrowser", true);
+            }
+            return ResponseEntity.ok(resp);
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "success", false,
+                    "message", e.getMessage()
+            ));
+        } catch (Exception e) {
+            log.warn("在受控浏览器中打开原岗页失败: {}", e.getMessage());
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("success", false);
+            resp.put("fallbackToSystemBrowser", true);
+            resp.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "受控浏览器打开失败"));
+            return ResponseEntity.ok(resp);
+        }
     }
 
     /**

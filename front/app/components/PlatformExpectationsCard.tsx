@@ -87,6 +87,8 @@ interface PlatformExpectationsCardProps {
   /** 右侧附带的保存配置按钮（合并原顶栏「参与采集 + 保存配置」为一体） */
   saveButtonSlot?: ReactNode
   refreshTrigger?: number
+  /** 登录后后台自动同步平台自选方向进行中 */
+  autoSyncing?: boolean
 }
 
 /**
@@ -111,6 +113,7 @@ export default function PlatformExpectationsCard({
   onScanSingleTrack,
   saveButtonSlot,
   refreshTrigger = 0,
+  autoSyncing = false,
 }: PlatformExpectationsCardProps) {
   const platformCode = normalizePlatformCode(platform)
   const nativeRecommendations = platform === 'boss'
@@ -341,16 +344,17 @@ export default function PlatformExpectationsCard({
               type="button"
               size="sm"
               variant="outline"
-              disabled={detecting || overview?.supported === false}
+              disabled={isRunning || detecting || autoSyncing || overview?.supported === false}
+              title={isRunning ? '当前正在采集扫描，请待本轮结束或先停止后再同步' : undefined}
               onClick={() => void handleDetectNow()}
               className="h-8 rounded-lg px-3 text-xs gap-1.5"
             >
-              {detecting ? (
+              {detecting || autoSyncing ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
                 <RefreshCw className="h-3.5 w-3.5" />
               )}
-              <span>{detecting ? '同步中…' : '同步平台期望'}</span>
+              <span>{detecting || autoSyncing ? '同步中…' : '同步平台期望'}</span>
             </Button>
             {saveButtonSlot}
           </div>
@@ -377,7 +381,7 @@ export default function PlatformExpectationsCard({
           </div>
         )}
 
-        {hasNoneActive && (
+        {hasNoneActive && !autoSyncing && !detecting && (
           <div className="flex items-center gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
             <span>当前未开启任何参与采集的求职方向，请至少打开下方 1 个方向的开关。</span>
@@ -400,10 +404,22 @@ export default function PlatformExpectationsCard({
             )}
           </div>
 
-          {loading ? (
-            <div className="rounded-xl border border-dashed border-slate-200 dark:border-white/10 px-3.5 py-4 text-xs text-muted-foreground flex items-center gap-2">
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              <span>正在加载{platformLabel}自选方向…</span>
+          {loading || ((autoSyncing || detecting) && syncedExpectations.length === 0 && removedExpectations.length === 0) ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className={`rounded-xl border border-dashed px-3.5 py-4 text-xs flex items-center gap-2 ${
+                autoSyncing || detecting
+                  ? 'border-[#00BEBD]/40 bg-[#00BEBD]/[0.05] text-teal-900 dark:text-teal-200'
+                  : 'border-slate-200 dark:border-white/10 text-muted-foreground'
+              }`}
+            >
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600 dark:text-teal-400 shrink-0" />
+              <span>
+                {autoSyncing || detecting
+                  ? `正在同步${platformLabel}自选方向，完成后将自动更新列表…`
+                  : `正在加载${platformLabel}自选方向…`}
+              </span>
             </div>
           ) : syncedExpectations.length === 0 && removedExpectations.length === 0 ? (
             <div className="rounded-xl border border-dashed border-slate-200 dark:border-white/15 px-4 py-3.5 text-xs text-muted-foreground flex flex-wrap items-center justify-between gap-2">
@@ -587,27 +603,42 @@ export default function PlatformExpectationsCard({
                         : 'border-slate-200/70 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.02] opacity-80'
                     }`}
                   >
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className={`h-2.5 w-2.5 rounded-full shrink-0 ${color.dot}`} />
                         <span className="text-sm font-semibold text-foreground truncate">
                           {track.name}
                         </span>
-                        {sourcePlatforms.map((code) => (
-                          <PlatformBrandLogo
-                            key={code}
-                            platform={code}
-                            className="h-4 w-4 shrink-0 rounded-[3px]"
-                            description={`${source.kind === 'platform_removed' ? '原同步自' : '同步自'} ${formatPlatformLabel(code)} 自选意向`}
-                          />
-                        ))}
+                        {sourcePlatforms.map((code) => {
+                          const sourceLabel = formatPlatformLabel(code)
+                          const sourcePrefix = source.kind === 'platform_removed' ? '原自' : '来自'
+                          const fullTip = `${source.kind === 'platform_removed' ? '原同步自' : '同步自'} ${sourceLabel} 自选意向`
+                          return (
+                            <span
+                              key={code}
+                              title={fullTip}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200/90 dark:border-white/15 bg-slate-50/90 dark:bg-white/[0.06] pl-1 pr-2 py-0.5 text-[11px] font-medium text-foreground/80 shadow-[0_1px_2px_rgba(15,23,42,0.04)] shrink-0"
+                            >
+                              <span className="inline-flex h-5 w-5 items-center justify-center rounded-[5px] bg-white ring-1 ring-slate-200/75 dark:ring-white/15 shrink-0 overflow-hidden">
+                                <PlatformBrandLogo
+                                  platform={code}
+                                  className="h-4 w-4 shrink-0"
+                                  description={fullTip}
+                                />
+                              </span>
+                              <span className="leading-none whitespace-nowrap">
+                                {sourcePrefix} {sourceLabel}
+                              </span>
+                            </span>
+                          )
+                        })}
                         {track.homeCity && (
-                          <span className="rounded-md bg-slate-100 dark:bg-white/10 px-1.5 py-0.2 text-[11px] text-muted-foreground">
+                          <span className="rounded-md bg-slate-100 dark:bg-white/10 px-1.5 py-0.5 text-[11px] text-muted-foreground">
                             {track.homeCity}
                           </span>
                         )}
                         {track.expectedSalaryMinK != null && track.expectedSalaryMaxK != null && (
-                          <span className="rounded-md bg-slate-100 dark:bg-white/10 px-1.5 py-0.2 text-[11px] text-muted-foreground tabular-nums privacy-mask">
+                          <span className="rounded-md bg-slate-100 dark:bg-white/10 px-1.5 py-0.5 text-[11px] text-muted-foreground tabular-nums privacy-mask">
                             {track.expectedSalaryMinK}-{track.expectedSalaryMaxK}K
                           </span>
                         )}

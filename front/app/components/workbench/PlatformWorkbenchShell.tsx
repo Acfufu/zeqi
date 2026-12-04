@@ -20,7 +20,7 @@ import { Tooltip } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { API_BASE } from '@/lib/api'
 import { effectiveDetailClickLimit, formatScanQuotaPhrase } from '@/lib/collection-limits'
-import { getPlatformDescriptor, type PlatformId } from '@/lib/platforms'
+import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from '@/lib/platforms'
 import { createSSEWithBackoff } from '@/lib/sse'
 import AnalysisContent, {
   type BossFilterState,
@@ -118,6 +118,11 @@ export default function PlatformWorkbenchShell({
   const [isLoggedIn, setIsLoggedIn] = useState(false)
   const [hasSavedSession, setHasSavedSession] = useState(false)
   const [checkingLogin, setCheckingLogin] = useState(true)
+  const [syncingPlatforms, setSyncingPlatforms] = useState<PlatformId[]>([])
+  const onChangeEnableExpectFeedRef = useRef(onChangeEnableExpectFeed)
+  onChangeEnableExpectFeedRef.current = onChangeEnableExpectFeed
+  const onExpectationsAutoEnabledRef = useRef(onExpectationsAutoEnabled)
+  onExpectationsAutoEnabledRef.current = onExpectationsAutoEnabled
   const [openingLogin, setOpeningLogin] = useState(false)
   const [isDelivering, setIsDelivering] = useState(false)
   const [stoppingTask, setStoppingTask] = useState(false)
@@ -289,17 +294,26 @@ export default function PlatformWorkbenchShell({
       setCheckingLogin(false)
       return
     }
+    let hasConnectedOnce = false
     const client = createSSEWithBackoff(`${API_BASE}/api/jobs/login-status/stream`, {
       onError: () => setCheckingLogin(false),
       listeners: [
         {
           name: 'connected',
           handler: (event) => {
-            // 标签页在后台会关闭连接，重连后补读可能错过的方向变更。
-            triggerDataRefresh()
-            triggerMonitorRefresh()
+            // 标签页在后台断线重连后补读可能错过的方向变更；首次建连由首屏 effect 负责，不重复触发。
+            if (hasConnectedOnce) {
+              triggerDataRefresh()
+              triggerMonitorRefresh()
+            }
+            hasConnectedOnce = true
             try {
               const data = JSON.parse(event.data)
+              if (Array.isArray(data.syncingPlatforms)) {
+                setSyncingPlatforms(
+                  Array.from(new Set(data.syncingPlatforms.map((p: unknown) => normalizePlatformId(String(p)))))
+                )
+              }
               const loggedIn = Boolean(data[`${desc.sseKey}LoggedIn`])
               const saved = Boolean(data[`${desc.sseKey}SavedSession`])
               const checked = data[`${desc.sseKey}Checked`]
@@ -333,12 +347,37 @@ export default function PlatformWorkbenchShell({
           },
         },
         {
+          name: 'expectations-syncing',
+          handler: (event) => {
+            try {
+              const payload = JSON.parse(event.data)
+              if (!payload?.platform) return
+              const pid = normalizePlatformId(String(payload.platform))
+              setSyncingPlatforms((prev) =>
+                payload.syncing
+                  ? prev.includes(pid) ? prev : [...prev, pid]
+                  : prev.filter((item) => item !== pid)
+              )
+            } catch {}
+          },
+        },
+        {
           name: 'expectations-synced',
           handler: (event) => {
             try {
               const sync = JSON.parse(event.data)
+              const pid = sync?.platform ? normalizePlatformId(String(sync.platform)) : null
+              if (pid) {
+                setSyncingPlatforms((prev) => prev.filter((item) => item !== pid))
+              }
               if (sync.status === 'SUCCESS' || sync.status === 'EMPTY') triggerDataRefresh()
-              if (sync.platform === platform) triggerMonitorRefresh()
+              if (pid === platform) {
+                if (sync.autoEnabledNow) {
+                  onChangeEnableExpectFeedRef.current?.(true)
+                  onExpectationsAutoEnabledRef.current?.()
+                }
+                triggerMonitorRefresh()
+              }
             } catch {}
           },
         },
@@ -1191,6 +1230,22 @@ export default function PlatformWorkbenchShell({
         </div>
       )}
 
+      {/* 登录后自动同步自选方向过渡态 */}
+      {syncingPlatforms.length > 0 && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center gap-2 rounded-xl border border-[#00BEBD]/35 bg-[#00BEBD]/[0.07] px-3.5 py-2 text-xs text-teal-900 dark:text-teal-200"
+        >
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600 dark:text-teal-400 shrink-0" />
+          <span>
+            {syncingPlatforms.includes(platform)
+              ? `已登录 ${desc.displayName}，正在自动同步平台自选方向，完成后页面将自动更新…`
+              : `正在同步 ${syncingPlatforms.map((p) => getPlatformDescriptor(p).displayName).join('、')} 的自选方向，完成后方向列表将自动更新…`}
+          </span>
+        </div>
+      )}
+
       {/* 实时任务掌控条（空闲态 0 占位） */}
       {desc.supportsMonitor && (
         <BossMissionControlBar
@@ -1308,6 +1363,7 @@ export default function PlatformWorkbenchShell({
               onScanSingleTrack={desc.supportsMonitor ? (tid) => void handleScanNow(tid) : undefined}
               saveButtonSlot={renderConfigSaveAction?.({ triggerMonitorRefresh })}
               refreshTrigger={monitorRefreshSeq}
+              autoSyncing={syncingPlatforms.includes(platform)}
             />
           ) : (
             <PlatformBoundTracksCard

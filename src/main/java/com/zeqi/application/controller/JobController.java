@@ -5,7 +5,9 @@ import com.zeqi.application.entity.CookieEntity;
 import com.zeqi.application.entity.Job51ConfigEntity;
 import com.zeqi.application.entity.Job51OptionEntity;
 import com.zeqi.application.scoring.dto.PlatformExpectationModels.ExpectationSyncCompleted;
+import com.zeqi.application.scoring.dto.PlatformExpectationModels.ExpectationSyncStateChanged;
 import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.service.PlatformExpectationService;
 import com.zeqi.application.scoring.service.PreferenceProfileService;
 import com.zeqi.application.service.BossService;
 import com.zeqi.application.service.CookieService;
@@ -23,6 +25,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.catalina.connector.ClientAbortException;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.event.EventListener;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -67,6 +70,9 @@ public class JobController {
 
     @Autowired(required = false)
     private PreferenceProfileService preferenceProfileService;
+
+    @Autowired(required = false)
+    private PlatformExpectationService platformExpectationService;
 
     @PostConstruct
     void initJob51ProgressBroadcaster() {
@@ -160,6 +166,8 @@ public class JobController {
             connectedPayload.put("job51SavedSession", playwrightManager.hasSavedSession("51job"));
             connectedPayload.put("zhilianSavedSession", playwrightManager.hasSavedSession("zhilian"));
             connectedPayload.put("browserRunning", playwrightManager.isInitialized());
+            connectedPayload.put("syncingPlatforms", platformExpectationService != null
+                    ? platformExpectationService.getSyncingPlatforms() : List.of());
 
             emitter.send(SseEmitter.event()
                     .name("connected")
@@ -202,6 +210,11 @@ public class JobController {
                 "isLoggedIn", change.isLoggedIn(),
                 "savedSession", savedSession,
                 "timestamp", change.timestamp()));
+    }
+
+    @EventListener
+    public void onExpectationSyncStateChanged(ExpectationSyncStateChanged event) {
+        sendWorkbenchEvent("expectations-syncing", event);
     }
 
     @TransactionalEventListener(fallbackExecution = true)
@@ -542,9 +555,10 @@ public class JobController {
     public ResponseEntity<Map<String, Object>> save51jobCookie() {
         Map<String, Object> response = new HashMap<>();
         try {
-            playwrightManager.save51jobCookiesToDb("manual save");
+            boolean saved = playwrightManager.trySaveCookiesToDb("51job", "manual save");
             response.put("success", true);
-            response.put("message", "已主动保存51job Cookie到数据库");
+            response.put("deferred", !saved);
+            response.put("message", saved ? "已主动保存51job Cookie到数据库" : "当前采集任务运行中或浏览器未启动，已沿用 51job 本地登录凭证");
             return ResponseEntity.ok(response);
         } catch (Exception e) {
             log.error("保存 51job Cookie 失败", e);

@@ -2096,8 +2096,8 @@ public class JobTrackService {
         }
 
         int questionnaireTrackCount = updatedIds.size();
-        // 已存城市可能是继承的，也可能是用户单独设置的。未勾选方向只补齐空白的地点偏好。
-        if (req.isOverwriteTrackCity() && defaultCityChanged) {
+        // 默认城市被首次补齐或显式改写后，为未勾选且尚未设置地点偏好的空白方向同步补齐城市（绝不覆盖已有城市）。
+        if (defaultCityChanged) {
             for (JobTrackEntity other : allTracks) {
                 if (other == null || other.getId() == null || other.getProfileId() == null
                         || toUpdate.containsKey(other.getId())) {

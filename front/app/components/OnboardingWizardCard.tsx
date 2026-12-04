@@ -94,6 +94,8 @@ type Props = {
   platforms: WizardPlatformItem[]
   tracks: JobTrack[]
   busyPlatform: string | null
+  syncingPlatforms?: string[]
+  syncCompletedSeq?: number
   defaultHomeCity?: string | null
   defaultSalaryMinK?: number | null
   onLoginPlatform: (code: string) => Promise<void> | void
@@ -134,6 +136,8 @@ export default function OnboardingWizardCard({
   platforms,
   tracks,
   busyPlatform,
+  syncingPlatforms = [],
+  syncCompletedSeq = 0,
   defaultHomeCity,
   defaultSalaryMinK,
   onLoginPlatform,
@@ -335,6 +339,12 @@ export default function OnboardingWizardCard({
   useEffect(() => {
     void refreshWizardData()
   }, [refreshWizardData])
+
+  useEffect(() => {
+    if (syncCompletedSeq > 0) {
+      void refreshWizardData()
+    }
+  }, [syncCompletedSeq, refreshWizardData])
 
   // Step 1 handlers
   const changeGateway = (nextUrl: string) => {
@@ -909,7 +919,8 @@ export default function OnboardingWizardCard({
             {platforms.map((p) => {
               const norm = normalizePlatformCode(p.code)
               const ready = isPlatformReady(p)
-              const isSyncing = syncingPlatform === norm
+              const isAutoSyncing = syncingPlatforms.some((code) => normalizePlatformCode(code) === norm)
+              const isSyncing = syncingPlatform === norm || isAutoSyncing
               const isLogging = busyPlatform === p.code
               const supportsAutoSync = norm === 'boss' || supportedResumeSyncPlatforms.includes(norm)
               return (
@@ -927,15 +938,18 @@ export default function OnboardingWizardCard({
                       <span className="text-xs font-semibold text-foreground truncate">{p.name}</span>
                     </div>
                     <span
-                      className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium shrink-0 ${
-                        p.isLoggedIn
+                      className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium shrink-0 ${
+                        isSyncing
+                          ? 'bg-teal-500/15 text-teal-800 dark:text-teal-200'
+                          : p.isLoggedIn
                           ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                           : p.savedSession
                           ? 'bg-[#00BEBD]/15 text-[#007a79] dark:text-[#2dd4bf]'
                           : 'bg-slate-200/75 dark:bg-white/10 text-muted-foreground'
                       }`}
                     >
-                      {p.isLoggedIn ? '已在线' : p.savedSession ? '已存凭证' : '未登录'}
+                      {isSyncing && <Loader2 className="h-2.5 w-2.5 animate-spin shrink-0" />}
+                      <span>{isSyncing ? '同步中' : p.isLoggedIn ? '已在线' : p.savedSession ? '已存凭证' : '未登录'}</span>
                     </span>
                   </div>
 
@@ -953,14 +967,14 @@ export default function OnboardingWizardCard({
                       ) : (
                         <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
                       )}
-                      扫码登录
+                      {isLogging ? '正在打开登录页…' : '扫码登录'}
                     </Button>
                   ) : supportsAutoSync ? (
                     <div className="space-y-1">
                       <Button
                         type="button"
                         size="sm"
-                        disabled={Boolean(syncingPlatform)}
+                        disabled={Boolean(syncingPlatform) || isAutoSyncing}
                         onClick={() => void handleSyncPlatformAssets(p.code)}
                         className="w-full h-8 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs"
                       >
@@ -969,7 +983,11 @@ export default function OnboardingWizardCard({
                         ) : (
                           <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
                         )}
-                        {isSyncing ? '同步中…' : '同步自选与简历'}
+                        {isAutoSyncing && syncingPlatform !== norm
+                          ? '自动同步方向中…'
+                          : isSyncing
+                          ? '同步中…'
+                          : '同步自选与简历'}
                       </Button>
                       {!p.isLoggedIn && p.savedSession && (
                         <div className="text-[10.5px] text-muted-foreground text-center">
@@ -992,6 +1010,19 @@ export default function OnboardingWizardCard({
               )
             })}
           </div>
+
+          {syncingPlatforms.length > 0 && !syncingPlatform && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex items-center gap-2 rounded-xl border border-[#00BEBD]/35 bg-[#00BEBD]/[0.07] px-3 py-2 text-xs text-teal-900 dark:text-teal-200"
+            >
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600 dark:text-teal-400 shrink-0" />
+              <span>
+                已检测到平台登录，正在自动同步 {syncingPlatforms.map((code) => formatPlatformShort(code)).join('、')} 自选方向，完成后下方方向将自动更新…
+              </span>
+            </div>
+          )}
 
           {step2Notice && (
             <div
@@ -1209,7 +1240,20 @@ export default function OnboardingWizardCard({
                   </Button>
                 ))}
               </div>
-              {step2Notice && (
+              {syncingPlatforms.length > 0 && !syncingPlatform && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex items-center gap-2 rounded-xl border border-[#00BEBD]/35 bg-[#00BEBD]/[0.07] px-3 py-2 text-xs text-teal-900 dark:text-teal-200"
+            >
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600 dark:text-teal-400 shrink-0" />
+              <span>
+                已检测到平台登录，正在自动同步 {syncingPlatforms.map((code) => formatPlatformShort(code)).join('、')} 自选方向，完成后下方方向将自动更新…
+              </span>
+            </div>
+          )}
+
+          {step2Notice && (
                 <p role="status" className={step2Notice.ok ? 'text-xs text-muted-foreground' : 'text-xs text-destructive'}>
                   <span className="privacy-mask-strong">{step2Notice.text}</span>
                 </p>

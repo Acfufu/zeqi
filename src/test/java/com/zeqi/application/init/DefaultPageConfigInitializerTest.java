@@ -50,6 +50,8 @@ class DefaultPageConfigInitializerTest {
         initializer.run();
         assertEquals("", jdbc.queryForObject("SELECT city_code FROM boss_config", String.class));
         assertEquals("", jdbc.queryForObject("SELECT city FROM liepin_config", String.class));
+        assertEquals("[]", jdbc.queryForObject("SELECT job_area FROM job51_config", String.class));
+        assertEquals("", jdbc.queryForObject("SELECT city_code FROM zhilian_config", String.class));
         for (String table : List.of("boss_config", "liepin_config", "job51_config", "zhilian_config")) {
             assertEquals("[]", jdbc.queryForObject("SELECT keywords FROM " + table, String.class));
         }
