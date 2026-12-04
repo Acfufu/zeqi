@@ -151,6 +151,17 @@ export default function PlatformWorkbenchShell({
   const [boundTracks, setBoundTracks] = useState<JobTrack[]>([])
   const [requestedTrackId, setSelectedTrackId] = useState<number | null>(null)
   const selectedTrackId = boundTracks.find((track) => track.id === requestedTrackId)?.id ?? null
+  const trackStorageKey = `zeqi:selected-track:${platform}`
+
+  const handleSelectTrack = useCallback(
+    (tid: number | null) => {
+      setSelectedTrackId(tid)
+      try {
+        window.localStorage.setItem(trackStorageKey, tid != null ? String(tid) : 'all')
+      } catch {}
+    },
+    [trackStorageKey]
+  )
 
   const [notice, setNotice] = useState<{ success: boolean; tone?: 'success' | 'info' | 'error'; text: string } | null>(null)
   const [showLogoutDialog, setShowLogoutDialog] = useState(false)
@@ -223,6 +234,16 @@ export default function PlatformWorkbenchShell({
       if (Number.isFinite(parsedTid) && parsedTid > 0) {
         setSelectedTrackId(parsedTid)
       }
+    } else {
+      try {
+        const saved = window.localStorage.getItem(trackStorageKey)
+        if (saved && /^\d+$/.test(saved)) {
+          const parsedTid = Number(saved)
+          if (Number.isFinite(parsedTid) && parsedTid > 0) {
+            setSelectedTrackId(parsedTid)
+          }
+        }
+      } catch {}
     }
     const jobIdParam = params.get('jobId')
     if (jobIdParam) {
@@ -247,7 +268,7 @@ export default function PlatformWorkbenchShell({
     if (Object.keys(filterParams).length) {
       setSharedFilters((prev) => ({ ...prev, ...filterParams }))
     }
-  }, [])
+  }, [trackStorageKey])
 
   // 加载挂载到本平台的求职岗位列表（供顶部岗位胶囊与配置区多轨挂载卡使用）
   useEffect(() => {
@@ -1265,10 +1286,11 @@ export default function PlatformWorkbenchShell({
       )}
 
       {(() => {
+        const visibleTracks = boundTracks.filter((t) => !t.baselineOnly)
         const directionBarProps = {
           tracks: boundTracks,
           selectedTrackId,
-          onSelect: setSelectedTrackId,
+          onSelect: handleSelectTrack,
           activeScanningTrackId: monitorStatus?.activeTrackId ?? null,
           boundTrackIds: boundTracks.filter((t) => t.enabled).map((t) => t.id),
           alwaysShow: true,
@@ -1289,6 +1311,8 @@ export default function PlatformWorkbenchShell({
                 platform={platform}
                 viewMode="charts"
                 selectedTrackId={selectedTrackId}
+                availableTracks={visibleTracks}
+                onSelectTrack={handleSelectTrack}
                 directionBarSlot={embeddedDirectionBar}
                 filters={sharedFilters}
                 onFiltersChange={setSharedFilters}

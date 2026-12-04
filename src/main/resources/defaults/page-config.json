@@ -5,16 +5,16 @@
       "wait_time": 10,
       "keywords": "[]",
       "city_code": "",
-      "industry": "[互联网,互联网/AI,电子商务,计算机软件]",
+      "industry": "[不限]",
       "job_type": "不限",
-      "experience": "[3-5年,5-10年]",
+      "experience": "[不限]",
       "degree": "[不限]",
-      "salary": "[20-50K]",
-      "scale": "[20-99人,100-499人,500-999人,1000-9999人,10000人以上]",
+      "salary": "[不限]",
+      "scale": "[不限]",
       "stage": "[不限]",
       "say_hi": "您好，我对贵司这个岗位非常感兴趣，过往经历与岗位要求较为匹配，期待有机会与您进一步沟通！",
-      "expected_salary_min": 15,
-      "expected_salary_max": 30,
+      "expected_salary_min": null,
+      "expected_salary_max": null,
       "enable_ai": 0,
       "send_img_resume": 0,
       "filter_dead_hr": 1,
@@ -27,7 +27,7 @@
     {
       "keywords": "[]",
       "city": "",
-      "salary_code": "15$30"
+      "salary_code": ""
     }
   ],
   "job51_config": [
@@ -41,7 +41,7 @@
     {
       "keywords": "[]",
       "city_code": "",
-      "salary": "20000,40000"
+      "salary": ""
     }
   ],
   "ai": [

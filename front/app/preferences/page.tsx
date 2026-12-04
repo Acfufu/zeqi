@@ -81,9 +81,9 @@ type PreferenceProfile = {
   coreSkills: string[]
   bonusSkills: string[]
   resumeText: string
-  expectedSalaryMinK: number
-  expectedSalaryMaxK: number
-  hardFloorSalaryK: number
+  expectedSalaryMinK: number | null
+  expectedSalaryMaxK: number | null
+  hardFloorSalaryK: number | null
   homeCity: string
   preferredDistricts: string[]
   remotePreference: string
@@ -853,10 +853,20 @@ export default function PreferencesPage() {
     if (!rawP) return
     const p: PreferenceProfile = {
       ...rawP,
+      resumeText: rawP.resumeText || '',
+      expectedSalaryMinK: rawP.expectedSalaryMinK != null && rawP.expectedSalaryMinK > 0 ? rawP.expectedSalaryMinK : null,
+      expectedSalaryMaxK: rawP.expectedSalaryMaxK != null && rawP.expectedSalaryMaxK > 0 ? rawP.expectedSalaryMaxK : null,
+      hardFloorSalaryK: rawP.hardFloorSalaryK != null && rawP.hardFloorSalaryK > 0 ? rawP.hardFloorSalaryK : null,
       targetLevels:
         rawP.targetLevels && rawP.targetLevels.length > 0
           ? rawP.targetLevels
-          : [rawP.targetLevel || 'SENIOR'],
+          : rawP.targetLevel
+            ? [rawP.targetLevel]
+            : [],
+      targetLevel:
+        rawP.targetLevels && rawP.targetLevels.length > 0
+          ? rawP.targetLevels[0]
+          : rawP.targetLevel || '',
       dimensionStars: rawP.dimensionStars || {},
       preferredIndustries: rawP.preferredIndustries || [],
       preferredScales: rawP.preferredScales || [],
@@ -1094,14 +1104,8 @@ export default function PreferencesPage() {
   const toggleTargetLevel = (val: string) => {
     if (!profile) return
     const cur = profile.targetLevels || []
-    let next: string[]
-    if (cur.includes(val)) {
-      if (cur.length <= 1) return
-      next = cur.filter((x) => x !== val)
-    } else {
-      next = [...cur, val]
-    }
-    setProfile({ ...profile, targetLevels: next, targetLevel: next[0] })
+    const next = cur.includes(val) ? cur.filter((x) => x !== val) : [...cur, val]
+    setProfile({ ...profile, targetLevels: next, targetLevel: next[0] ?? '' })
   }
 
   const validateTab = (tab: TabId, p: PreferenceProfile): { errors: string[]; fieldKeys: string[] } => {
@@ -1112,20 +1116,28 @@ export default function PreferencesPage() {
         errors.push('目标岗位方向（至少填写 1 个）')
         fieldKeys.push('targetRoles')
       }
-      if (!p.targetLevels || p.targetLevels.length === 0) {
-        errors.push('期望职级（至少选择 1 项）')
-        fieldKeys.push('targetLevels')
-      }
     } else if (tab === 'filters') {
-      if (!p.expectedSalaryMinK || p.expectedSalaryMinK <= 0) {
-        errors.push('期望月薪下限需大于 0')
+      if (p.expectedSalaryMinK != null && p.expectedSalaryMinK <= 0) {
+        errors.push('期望月薪下限需大于 0（留空表示不限）')
         fieldKeys.push('expectedSalaryMinK')
       }
-      if (!p.expectedSalaryMaxK || p.expectedSalaryMaxK < (p.expectedSalaryMinK || 0)) {
+      if (p.expectedSalaryMaxK != null && p.expectedSalaryMaxK <= 0) {
+        errors.push('期望月薪上限需大于 0（留空表示不限）')
+        fieldKeys.push('expectedSalaryMaxK')
+      }
+      if (
+        p.expectedSalaryMinK != null &&
+        p.expectedSalaryMaxK != null &&
+        p.expectedSalaryMaxK < p.expectedSalaryMinK
+      ) {
         errors.push('期望月薪上限不能低于下限')
         fieldKeys.push('expectedSalaryMaxK')
       }
-      if (p.hardFloorSalaryK < 0 || (p.expectedSalaryMaxK > 0 && p.hardFloorSalaryK > p.expectedSalaryMaxK)) {
+      if (
+        p.hardFloorSalaryK != null &&
+        (p.hardFloorSalaryK < 0 ||
+          (p.expectedSalaryMaxK != null && p.expectedSalaryMaxK > 0 && p.hardFloorSalaryK > p.expectedSalaryMaxK))
+      ) {
         errors.push('底薪红线不能高于期望月薪上限')
         fieldKeys.push('hardFloorSalaryK')
       }
@@ -1223,7 +1235,17 @@ export default function PreferencesPage() {
       }
     }
     const { activeResumeId: _activeResumeId, ...payload } = targetProfile
-    const finalProfilePayload = resumeChoice ? { ...payload, activeResumeId: resumeChoice.id } : payload
+    const normalizedPayload = {
+      ...payload,
+      targetLevels: targetProfile.targetLevels || [],
+      targetLevel: targetProfile.targetLevels?.[0] ?? '',
+      expectedSalaryMinK: targetProfile.expectedSalaryMinK ?? 0,
+      expectedSalaryMaxK: targetProfile.expectedSalaryMaxK ?? 0,
+      hardFloorSalaryK: targetProfile.hardFloorSalaryK ?? 0,
+    }
+    const finalProfilePayload = resumeChoice
+      ? { ...normalizedPayload, activeResumeId: resumeChoice.id }
+      : normalizedPayload
     try {
       const res = savingTrackId
         ? await fetch(`${API_BASE}/api/tracks/${savingTrackId}/profile`, {
@@ -1561,7 +1583,7 @@ export default function PreferencesPage() {
       activeResumeId: changes.activeResumeId,
       userDegree: changes.userDegree !== undefined ? changes.userDegree : profile.userDegree,
       targetLevels: nextLevels,
-      targetLevel: nextLevels[0] || profile.targetLevel,
+      targetLevel: nextLevels[0] ?? '',
       targetRoles: changes.targetRoles !== undefined ? changes.targetRoles : profile.targetRoles,
       coreSkills: changes.coreSkills !== undefined ? changes.coreSkills : profile.coreSkills,
       bonusSkills: changes.bonusSkills !== undefined ? changes.bonusSkills : profile.bonusSkills,
@@ -1934,9 +1956,11 @@ export default function PreferencesPage() {
               <div className="space-y-1.5">
                 <div className="flex h-5 items-center justify-between gap-2">
                   <Label className="text-xs font-semibold text-foreground/90 leading-none">
-                    期望职级（可多选）<span className="ml-1 text-red-500">*</span>
+                    期望职级（可多选，不选表示不限）
                   </Label>
-                  <span className="text-[11px] leading-none text-muted-foreground">已选 {profile.targetLevels.length} 项</span>
+                  <span className="text-[11px] leading-none text-muted-foreground">
+                    {profile.targetLevels.length > 0 ? `已选 ${profile.targetLevels.length} 项` : '不限'}
+                  </span>
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
                   {LEVEL_OPTIONS.map((opt) => {
@@ -2157,16 +2181,19 @@ export default function PreferencesPage() {
                 <div className="space-y-1.5">
                   <div className="flex h-5 items-center justify-between gap-2">
                     <Label htmlFor="expectedMin" className="text-xs font-semibold text-foreground/90 leading-none">
-                      期望月薪下限（K）<span className="ml-1 text-red-500">*</span>
+                      期望月薪下限（K，选填）
                     </Label>
                   </div>
                   <Input
                     id="expectedMin"
                     type="number"
+                    min={1}
+                    placeholder="留空不限"
                     className={`privacy-mask ${missingFieldKeys.includes('expectedSalaryMinK') ? 'border-red-500 ring-2 ring-red-400/25' : ''}`}
-                    value={profile.expectedSalaryMinK}
+                    value={profile.expectedSalaryMinK ?? ''}
                     onChange={(e) => {
-                      setProfile({ ...profile, expectedSalaryMinK: Number(e.target.value) || 0 })
+                      const raw = e.target.value.trim()
+                      setProfile({ ...profile, expectedSalaryMinK: raw === '' ? null : Number(raw) })
                       setMissingFieldKeys((prev) => prev.filter((k) => k !== 'expectedSalaryMinK'))
                     }}
                   />
@@ -2174,16 +2201,19 @@ export default function PreferencesPage() {
                 <div className="space-y-1.5">
                   <div className="flex h-5 items-center justify-between gap-2">
                     <Label htmlFor="expectedMax" className="text-xs font-semibold text-foreground/90 leading-none">
-                      期望月薪上限（K）<span className="ml-1 text-red-500">*</span>
+                      期望月薪上限（K，选填）
                     </Label>
                   </div>
                   <Input
                     id="expectedMax"
                     type="number"
+                    min={1}
+                    placeholder="留空不限"
                     className={`privacy-mask ${missingFieldKeys.includes('expectedSalaryMaxK') ? 'border-red-500 ring-2 ring-red-400/25' : ''}`}
-                    value={profile.expectedSalaryMaxK}
+                    value={profile.expectedSalaryMaxK ?? ''}
                     onChange={(e) => {
-                      setProfile({ ...profile, expectedSalaryMaxK: Number(e.target.value) || 0 })
+                      const raw = e.target.value.trim()
+                      setProfile({ ...profile, expectedSalaryMaxK: raw === '' ? null : Number(raw) })
                       setMissingFieldKeys((prev) => prev.filter((k) => k !== 'expectedSalaryMaxK'))
                     }}
                   />
@@ -2191,16 +2221,19 @@ export default function PreferencesPage() {
                 <div className="space-y-1.5">
                   <div className="flex h-5 items-center justify-between gap-2">
                     <Label htmlFor="hardFloor" className="text-xs font-semibold text-foreground/90 leading-none">
-                      底薪红线（K）
+                      底薪红线（K，选填）
                     </Label>
                   </div>
                   <Input
                     id="hardFloor"
                     type="number"
+                    min={1}
+                    placeholder="留空不触发"
                     className={`privacy-mask ${missingFieldKeys.includes('hardFloorSalaryK') ? 'border-red-500 ring-2 ring-red-400/25' : ''}`}
-                    value={profile.hardFloorSalaryK}
+                    value={profile.hardFloorSalaryK ?? ''}
                     onChange={(e) => {
-                      setProfile({ ...profile, hardFloorSalaryK: Number(e.target.value) || 0 })
+                      const raw = e.target.value.trim()
+                      setProfile({ ...profile, hardFloorSalaryK: raw === '' ? null : Number(raw) })
                       setMissingFieldKeys((prev) => prev.filter((k) => k !== 'hardFloorSalaryK'))
                     }}
                   />
@@ -2534,7 +2567,9 @@ export default function PreferencesPage() {
                     title: '薪资上限低于底薪红线',
                     desc: privacyMode
                       ? '挂牌最高月薪低于底薪红线（**K）时触发红线'
-                      : `挂牌最高月薪低于 ${profile.hardFloorSalaryK}K 时触发红线`,
+                      : profile.hardFloorSalaryK != null && profile.hardFloorSalaryK > 0
+                        ? `挂牌最高月薪低于 ${profile.hardFloorSalaryK}K 时触发红线`
+                        : '设置底薪红线（K）后生效，留空则不触发底薪淘汰',
                   },
                   { key: 'vetoSingleRest' as const, title: '排除明确单休岗位', desc: 'JD 明确写明“单休”时直接判红线' },
                 ].map((item) => {

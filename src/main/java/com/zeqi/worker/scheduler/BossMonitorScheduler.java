@@ -19,6 +19,7 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ThreadLocalRandom;
@@ -167,11 +168,23 @@ public class BossMonitorScheduler {
     public synchronized Map<String, Object> triggerScanNow(Consumer<JobProgressMessage> progressListener,
                                                             Long requestedTrackId, Boolean expectedAutoGreet,
                                                             boolean forcePureCollect) {
+        return triggerScanNowForTracks(progressListener,
+                requestedTrackId != null && requestedTrackId > 0 ? List.of(requestedTrackId) : null,
+                expectedAutoGreet, forcePureCollect);
+    }
+
+    public synchronized Map<String, Object> triggerScanNowForTracks(Consumer<JobProgressMessage> progressListener,
+                                                                     List<Long> requestedTrackIds, Boolean expectedAutoGreet,
+                                                                     boolean forcePureCollect) {
         if (!forcePureCollect && expectedAutoGreet != null && !bossJobService.autoGreetingModeMatches(expectedAutoGreet)) {
             return Map.of("success", false, "message", BossJobService.AUTO_GREETING_CHANGED);
         }
         Map<String, Object> resp = new LinkedHashMap<>();
-        if (jobTrackService != null && !jobTrackService.hasExecutableTrack("boss", requestedTrackId)) {
+        Long singleTrackId = (requestedTrackIds != null && requestedTrackIds.size() == 1) ? requestedTrackIds.get(0) : null;
+        boolean hasMultiIds = requestedTrackIds != null && requestedTrackIds.size() > 1;
+        if (jobTrackService != null && !(hasMultiIds
+                ? jobTrackService.hasExecutableTracks("boss", requestedTrackIds)
+                : jobTrackService.hasExecutableTrack("boss", singleTrackId))) {
             resp.put("success", false);
             resp.put("message", "请先在「采集方向设置」为 Boss直聘启用要采集的方向");
             return resp;
@@ -195,9 +208,11 @@ public class BossMonitorScheduler {
         }
         pausedByRisk = false;
         pauseReason = null;
-        runScanAsync(progressListener, "MANUAL", requestedTrackId, expectedAutoGreet, forcePureCollect);
+        runScanAsync(progressListener, "MANUAL", requestedTrackIds, expectedAutoGreet, forcePureCollect);
         resp.put("success", true);
-        resp.put("message", requestedTrackId != null ? "已启动 Boss 单岗位增量快扫" : "已启动 Boss 增量快扫");
+        resp.put("message", hasMultiIds
+                ? "已启动 Boss 指定 " + requestedTrackIds.size() + " 个方向增量快扫"
+                : singleTrackId != null ? "已启动 Boss 单岗位增量快扫" : "已启动 Boss 增量快扫");
         return resp;
     }
 
@@ -353,7 +368,7 @@ public class BossMonitorScheduler {
     }
 
     private void runScanAsync(Consumer<JobProgressMessage> progressListener, String triggerSource,
-                              Long requestedTrackId, Boolean expectedAutoGreet, boolean forcePureCollect) {
+                              List<Long> requestedTrackIds, Boolean expectedAutoGreet, boolean forcePureCollect) {
         lastMessage = "正在执行增量快扫...";
         CompletableFuture.runAsync(() -> {
             BossConfig config = configService.getBossConfig();
@@ -365,11 +380,15 @@ public class BossMonitorScheduler {
                 }
                 log.info("[boss-monitor] {}", pm.getMessage());
             };
-            Boss.RunSummary summary = forcePureCollect
-                    ? bossJobService.executeMonitorScan(callback, triggerSource, requestedTrackId, expectedAutoGreet, true)
+            Long singleTrackId = (requestedTrackIds != null && requestedTrackIds.size() == 1) ? requestedTrackIds.get(0) : null;
+            boolean hasMultiIds = requestedTrackIds != null && requestedTrackIds.size() > 1;
+            Boss.RunSummary summary = hasMultiIds
+                    ? bossJobService.executeMonitorScanForTracks(callback, triggerSource, requestedTrackIds, expectedAutoGreet, forcePureCollect)
+                    : forcePureCollect
+                    ? bossJobService.executeMonitorScan(callback, triggerSource, singleTrackId, expectedAutoGreet, true)
                     : expectedAutoGreet != null
-                    ? bossJobService.executeMonitorScan(callback, triggerSource, requestedTrackId, expectedAutoGreet)
-                    : requestedTrackId != null ? bossJobService.executeMonitorScan(callback, triggerSource, requestedTrackId)
+                    ? bossJobService.executeMonitorScan(callback, triggerSource, singleTrackId, expectedAutoGreet)
+                    : singleTrackId != null ? bossJobService.executeMonitorScan(callback, triggerSource, singleTrackId)
                     : bossJobService.executeMonitorScan(callback, triggerSource);
             lastScanAt = LocalDateTime.now();
             if (summary != null) {

@@ -364,7 +364,7 @@ public class ScoringSchemaInitializer {
                     profile_input_hash TEXT,
                     scoring_revision INTEGER NOT NULL DEFAULT 1,
                     target_roles_json TEXT,
-                    target_level TEXT DEFAULT '["SENIOR"]',
+                    target_level TEXT DEFAULT '[]',
                     core_skills_json TEXT,
                     bonus_skills_json TEXT,
                     resume_text TEXT,

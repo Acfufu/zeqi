@@ -1,5 +1,6 @@
 package com.zeqi.application.scoring.entity;
 
+import com.baomidou.mybatisplus.annotation.FieldStrategy;
 import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
@@ -45,13 +46,13 @@ public class UserPreferenceProfileEntity {
     @TableField("resume_text")
     private String resumeText;
 
-    @TableField("expected_salary_min_k")
+    @TableField(value = "expected_salary_min_k", updateStrategy = FieldStrategy.ALWAYS)
     private Integer expectedSalaryMinK;
 
-    @TableField("expected_salary_max_k")
+    @TableField(value = "expected_salary_max_k", updateStrategy = FieldStrategy.ALWAYS)
     private Integer expectedSalaryMaxK;
 
-    @TableField("hard_floor_salary_k")
+    @TableField(value = "hard_floor_salary_k", updateStrategy = FieldStrategy.ALWAYS)
     private Integer hardFloorSalaryK;
 
     @TableField("home_city")

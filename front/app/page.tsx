@@ -553,7 +553,8 @@ export default function HomeOverviewPage() {
   const handlePlatformAction = async (
     platform: PlatformSummary,
     action: 'login' | 'scan' | 'stop',
-    forcePureCollect = false
+    forcePureCollect = false,
+    scanTrackIds?: number[]
   ) => {
     const desc = getPlatformDescriptor(platform.code)
     try {
@@ -565,14 +566,32 @@ export default function HomeOverviewPage() {
           : action === 'scan'
           ? `${API_BASE}/api/${desc.apiPrefix}/monitor/scan-now`
           : `${API_BASE}/api/${desc.apiPrefix}/stop`
-      const scanOptions = action !== 'scan' ? null
-        : forcePureCollect && desc.platform === 'boss' ? { forcePureCollect: true }
-        : desc.platform !== 'boss' ? { autoDeliver: !forcePureCollect && Boolean(platform.autoGreet) }
-        : null
+      const normalizedTrackIds = Array.isArray(scanTrackIds)
+        ? Array.from(new Set(scanTrackIds.filter((id) => Number.isFinite(id) && id > 0)))
+        : []
+      const trackScopePayload =
+        normalizedTrackIds.length > 1
+          ? { trackIds: normalizedTrackIds }
+          : normalizedTrackIds.length === 1
+          ? { trackId: normalizedTrackIds[0] }
+          : {}
+      const scanOptions =
+        action !== 'scan'
+          ? null
+          : desc.platform === 'boss'
+          ? {
+              ...(forcePureCollect ? { forcePureCollect: true } : {}),
+              ...trackScopePayload,
+            }
+          : {
+              autoDeliver: !forcePureCollect && Boolean(platform.autoGreet),
+              ...trackScopePayload,
+            }
+      const hasScanBody = scanOptions != null && Object.keys(scanOptions).length > 0
       const res = await fetch(endpoint, {
         method: 'POST',
-        headers: scanOptions ? { 'Content-Type': 'application/json' } : undefined,
-        body: scanOptions ? JSON.stringify(scanOptions) : undefined,
+        headers: hasScanBody ? { 'Content-Type': 'application/json' } : undefined,
+        body: hasScanBody ? JSON.stringify(scanOptions) : undefined,
       })
       const body = await res.json().catch(() => ({}))
       const isCancelled = Boolean(body.cancelled)
@@ -1102,9 +1121,9 @@ export default function HomeOverviewPage() {
             const target = platforms.find((p) => p.code === code)
             if (target) await handlePlatformAction(target, 'login')
           }}
-          onScanPlatform={async (code) => {
+          onScanPlatform={async (code, trackIds) => {
             const target = platforms.find((p) => p.code === code)
-            return target ? handlePlatformAction(target, 'scan', true) : false
+            return target ? handlePlatformAction(target, 'scan', true, trackIds) : false
           }}
           onRefreshOverview={async () => {
             await fetchOverview(true)

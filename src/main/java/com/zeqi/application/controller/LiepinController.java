@@ -315,10 +315,17 @@ public class LiepinController {
         Long requestedTrackId = trackIdParam != null && trackIdParam > 0
                 ? trackIdParam
                 : parseOptionalLong(body != null ? body.get("trackId") : null);
-        Map<String, Object> result = liepinMonitorScheduler.triggerScanNow(pm -> {
-            sendProgress(pm);
-            log.info("[{}] {}", pm.getPlatform(), pm.getMessage());
-        }, requestedAutoDeliver, requestedTrackId);
+        java.util.List<Long> requestedTrackIds = com.zeqi.application.scoring.service.JobTrackService
+                .parseRequestedTrackIds(body != null ? body.get("trackIds") : null, requestedTrackId);
+        Map<String, Object> result = requestedTrackIds.size() > 1
+                ? liepinMonitorScheduler.triggerScanNowForTracks(pm -> {
+                    sendProgress(pm);
+                    log.info("[{}] {}", pm.getPlatform(), pm.getMessage());
+                }, requestedAutoDeliver, requestedTrackIds)
+                : liepinMonitorScheduler.triggerScanNow(pm -> {
+                    sendProgress(pm);
+                    log.info("[{}] {}", pm.getPlatform(), pm.getMessage());
+                }, requestedAutoDeliver, requestedTrackIds.isEmpty() ? null : requestedTrackIds.get(0));
         boolean ok = Boolean.TRUE.equals(result.get("success"));
         return ok ? ResponseEntity.ok(result) : ResponseEntity.badRequest().body(result);
     }

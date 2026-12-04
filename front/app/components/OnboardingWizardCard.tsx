@@ -14,7 +14,7 @@ import {
 } from '@/app/components/CityDistrictPicker'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { API_BASE } from '@/lib/api'
-import { gatewayOrigin } from '@/lib/llm-gateway'
+import { gatewayOrigin, needsGatewayKeyConfirmation } from '@/lib/llm-gateway'
 import { isImeSafeEnter } from '@/lib/utils'
 import {
   type JobTrack,
@@ -99,7 +99,7 @@ type Props = {
   defaultHomeCity?: string | null
   defaultSalaryMinK?: number | null
   onLoginPlatform: (code: string) => Promise<void> | void
-  onScanPlatform: (code: string) => Promise<boolean>
+  onScanPlatform: (code: string, trackIds?: number[]) => Promise<boolean>
   onRefreshOverview: () => Promise<void> | void
   onClose: () => void
 }
@@ -161,8 +161,9 @@ export default function OnboardingWizardCard({
   const [aiConfigured, setAiConfigured] = useState(false)
   const [aiSkipped, setAiSkipped] = useState(false)
   const effectiveUseAi = aiConfigured && !aiSkipped
-  const apiKeyOrigin = useRef<string | null>(null)
+  const [confirmedKeyOrigin, setConfirmedKeyOrigin] = useState<string | null>(null)
   const aiDraftTouched = useRef(false)
+  const modelRequest = useRef(0)
   const [savingAi, setSavingAi] = useState(false)
   const [testingAi, setTestingAi] = useState(false)
   const [fetchingModels, setFetchingModels] = useState(false)
@@ -211,6 +212,8 @@ export default function OnboardingWizardCard({
   const [preferredDistricts, setPreferredDistricts] = useState<string[]>([])
   const [districtsDirty, setDistrictsDirty] = useState(false)
   const [userDegree, setUserDegree] = useState('')
+  const [expectedSalaryMinK, setExpectedSalaryMinK] = useState('')
+  const [expectedSalaryMaxK, setExpectedSalaryMaxK] = useState('')
   const [hardFloorSalaryK, setHardFloorSalaryK] = useState('')
   const editedPrefs = useRef(new Set<string>())
   const [scanFailed, setScanFailed] = useState(false)
@@ -269,12 +272,12 @@ export default function OnboardingWizardCard({
         const b = (d.BASE_URL || '').trim()
         const k = (d.API_KEY || '').trim()
         const m = (d.MODEL || '').trim()
+        setSavedAiSnapshot({ baseUrl: b, apiKey: k, model: m })
         if (!aiDraftTouched.current) {
           setBaseUrl(b)
           setApiKey(k)
           setModel(m)
-          apiKeyOrigin.current = gatewayOrigin(b)
-          setSavedAiSnapshot({ baseUrl: b, apiKey: k, model: m })
+          setConfirmedKeyOrigin(null)
         }
         setAiConfigured(Boolean(b && k && m))
       }
@@ -349,28 +352,45 @@ export default function OnboardingWizardCard({
   }, [syncCompletedSeq, refreshWizardData])
 
   // Step 1 handlers
-  const changeGateway = (nextUrl: string) => {
+  const draftGatewayOrigin = gatewayOrigin(baseUrl)
+  const needsKeyConfirmation = needsGatewayKeyConfirmation({
+    draftBaseUrl: baseUrl,
+    draftApiKey: apiKey,
+    savedBaseUrl: savedAiSnapshot.baseUrl,
+    savedApiKey: savedAiSnapshot.apiKey,
+    confirmedKeyOrigin,
+  })
+
+  const updateAiConnection = (patch: { baseUrl?: string; apiKey?: string; model?: string }) => {
     aiDraftTouched.current = true
-    if (gatewayOrigin(nextUrl) !== gatewayOrigin(baseUrl)) {
-      setApiKey('')
-      setShowApiKey(false)
-      apiKeyOrigin.current = null
+    if (patch.baseUrl !== undefined || patch.apiKey !== undefined) {
+      modelRequest.current += 1
+      setFetchingModels(false)
       setAvailableModels([])
     }
-    setBaseUrl(nextUrl)
+    if (patch.baseUrl !== undefined) setBaseUrl(patch.baseUrl)
+    if (patch.apiKey !== undefined) {
+      setConfirmedKeyOrigin(null)
+      setApiKey(patch.apiKey)
+    }
+    if (patch.model !== undefined) setModel(patch.model)
     setStep1Notice(null)
   }
 
-  const gatewayHasKey = () => {
-    const origin = gatewayOrigin(baseUrl)
-    return Boolean(origin && apiKey.trim() && origin === apiKeyOrigin.current)
-  }
-
   const handleFetchModels = async () => {
-    if (!gatewayHasKey()) {
+    if (!baseUrl.trim() || !apiKey.trim()) {
       setStep1Notice({ ok: false, text: '请先填写接口地址（Base URL）和 API Key' })
       return
     }
+    if (!draftGatewayOrigin) {
+      setStep1Notice({ ok: false, text: '接口地址格式无效，请填写以 http:// 或 https:// 开头的完整地址' })
+      return
+    }
+    if (needsKeyConfirmation) {
+      setStep1Notice({ ok: false, text: `网关已改为 ${draftGatewayOrigin}，请填写新的 API Key，或先确认在此地址使用当前 Key` })
+      return
+    }
+    const request = ++modelRequest.current
     setFetchingModels(true)
     setStep1Notice(null)
     try {
@@ -380,6 +400,7 @@ export default function OnboardingWizardCard({
         body: JSON.stringify({ baseUrl: baseUrl.trim(), apiKey: apiKey.trim() }),
       })
       const data = await res.json().catch(() => ({}))
+      if (request !== modelRequest.current) return
       if (res.ok && data.success && Array.isArray(data.models)) {
         const ids = data.models
           .map((m: { id?: string } | string) => (typeof m === 'string' ? m : m?.id || ''))
@@ -392,15 +413,24 @@ export default function OnboardingWizardCard({
         setStep1Notice({ ok: false, text: data.message || '拉取模型列表失败，也可手动输入模型名' })
       }
     } catch {
+      if (request !== modelRequest.current) return
       setStep1Notice({ ok: false, text: '无法连接模型网关，请检查地址或网络' })
     } finally {
-      setFetchingModels(false)
+      if (request === modelRequest.current) setFetchingModels(false)
     }
   }
 
   const handleTestAi = async () => {
-    if (!gatewayHasKey() || !model.trim()) {
+    if (!baseUrl.trim() || !apiKey.trim() || !model.trim()) {
       setStep1Notice({ ok: false, text: '请完整填写接口地址、API Key 和模型名后再测试' })
+      return
+    }
+    if (!draftGatewayOrigin) {
+      setStep1Notice({ ok: false, text: '接口地址格式无效，请填写以 http:// 或 https:// 开头的完整地址' })
+      return
+    }
+    if (needsKeyConfirmation) {
+      setStep1Notice({ ok: false, text: `网关已改为 ${draftGatewayOrigin}，请填写新的 API Key，或先确认在此地址使用当前 Key` })
       return
     }
     setTestingAi(true)
@@ -424,8 +454,16 @@ export default function OnboardingWizardCard({
   }
 
   const handleSaveAiAndNext = async () => {
-    if (!gatewayHasKey() || !model.trim()) {
+    if (!baseUrl.trim() || !apiKey.trim() || !model.trim()) {
       setStep1Notice({ ok: false, text: '请填写完整的接口地址、API Key 与模型名，或点击「暂不配置，0-Key 跳过」' })
+      return
+    }
+    if (!draftGatewayOrigin) {
+      setStep1Notice({ ok: false, text: '接口地址格式无效，请填写以 http:// 或 https:// 开头的完整地址' })
+      return
+    }
+    if (needsKeyConfirmation) {
+      setStep1Notice({ ok: false, text: `网关已改为 ${draftGatewayOrigin}，请填写新的 API Key，或先确认在此地址使用当前 Key` })
       return
     }
     setSavingAi(true)
@@ -442,9 +480,11 @@ export default function OnboardingWizardCard({
         const k = apiKey.trim()
         const m = model.trim()
         setSavedAiSnapshot({ baseUrl: b, apiKey: k, model: m })
+        setConfirmedKeyOrigin(null)
         setAiConfigured(true)
         setAiSkipped(false)
         setStep1Notice(null)
+        void onRefreshOverview()
         setStep(2)
       } else {
         setStep1Notice({ ok: false, text: data.message || '保存 API 配置失败' })
@@ -640,6 +680,16 @@ export default function OnboardingWizardCard({
       setStep4Notice({ ok: false, text: '请先选择至少一个要应用偏好的求职方向' })
       return
     }
+    const minTrim = expectedSalaryMinK.trim()
+    const maxTrim = expectedSalaryMaxK.trim()
+    const minNum = minTrim !== '' ? Number(minTrim) : NaN
+    const maxNum = maxTrim !== '' ? Number(maxTrim) : NaN
+    const validMin = Number.isFinite(minNum) && minNum > 0 ? Math.round(minNum) : undefined
+    const validMax = Number.isFinite(maxNum) && maxNum > 0 ? Math.round(maxNum) : undefined
+    if (validMin != null && validMax != null && validMax < validMin) {
+      setStep4Notice({ ok: false, text: '期望月薪上限不能低于下限' })
+      return
+    }
     setApplyingPrefs(true)
     setStep4Notice(null)
     try {
@@ -654,6 +704,9 @@ export default function OnboardingWizardCard({
           preferredDistricts: districtsDirty ? preferredDistricts : undefined,
           overwriteTrackCity: homeCityDirty,
           userDegree: userDegree || undefined,
+          expectedSalaryMinK: validMin,
+          expectedSalaryMaxK: validMax,
+          overwriteTrackSalary: editedPrefs.current.has('expectedSalary'),
           hardFloorSalaryK: editedPrefs.current.has('floor') && Number.isFinite(floorNum) && floorNum > 0
             ? Math.round(floorNum) : undefined,
           vetoPatch: {
@@ -699,7 +752,38 @@ export default function OnboardingWizardCard({
 
   const activePresetMeta = presets.find((p) => p.code === presetMode) ?? presets[0]
   const selectedResumeObj = masterResumes.find((r) => r.id === selectedResumeId) ?? null
-  const selectedTracksObj = localTracks.filter((t) => selectedTrackIds.includes(t.id))
+  const selectedTracksObj = useMemo(
+    () => localTracks.filter((t) => selectedTrackIds.includes(t.id)),
+    [localTracks, selectedTrackIds]
+  )
+
+  // 从所选方向（已同步平台自选期望 / 简历解析）自动汇总期望月薪预填值；用户未手工改动前保持同步
+  const syncedSalarySummary = useMemo(() => {
+    const scope = selectedTracksObj.length > 0 ? selectedTracksObj : localTracks
+    const mins = scope
+      .map((t) => t.expectedSalaryMinK)
+      .filter((v): v is number => typeof v === 'number' && v > 0)
+    const maxes = scope
+      .map((t) => t.expectedSalaryMaxK)
+      .filter((v): v is number => typeof v === 'number' && v > 0)
+    const distinctRanges = new Set(
+      scope
+        .filter((t) => (t.expectedSalaryMinK ?? 0) > 0 || (t.expectedSalaryMaxK ?? 0) > 0)
+        .map((t) => `${t.expectedSalaryMinK ?? ''}-${t.expectedSalaryMaxK ?? ''}`)
+    )
+    return {
+      minK: mins.length > 0 ? Math.min(...mins) : null,
+      maxK: maxes.length > 0 ? Math.max(...maxes) : null,
+      distinctCount: distinctRanges.size,
+      hasSynced: mins.length > 0 || maxes.length > 0,
+    }
+  }, [selectedTracksObj, localTracks])
+
+  useEffect(() => {
+    if (editedPrefs.current.has('expectedSalary')) return
+    setExpectedSalaryMinK(syncedSalarySummary.minK != null ? String(syncedSalarySummary.minK) : '')
+    setExpectedSalaryMaxK(syncedSalarySummary.maxK != null ? String(syncedSalarySummary.maxK) : '')
+  }, [syncedSalarySummary.minK, syncedSalarySummary.maxK])
 
   const stepContent = (
     <>
@@ -732,9 +816,7 @@ export default function OnboardingWizardCard({
                 key={p.id}
                 type="button"
                 onClick={() => {
-                  changeGateway(p.baseUrl)
-                  setModel(p.model)
-                  setStep1Notice(null)
+                  updateAiConnection({ baseUrl: p.baseUrl, model: p.model })
                 }}
                 className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
                   baseUrl.trim() === p.baseUrl
@@ -753,9 +835,12 @@ export default function OnboardingWizardCard({
                 <label className="text-[11.5px] font-medium text-foreground/85 leading-none">接口地址（Base URL）</label>
               </div>
               <Input
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
                 value={baseUrl}
                 onChange={(e) => {
-                  changeGateway(e.target.value)
+                  updateAiConnection({ baseUrl: e.target.value })
                 }}
                 placeholder="https://api.deepseek.com"
                 className="h-9 text-xs"
@@ -767,24 +852,28 @@ export default function OnboardingWizardCard({
               </div>
               <div className="relative">
                 <Input
-                  type={showApiKey ? 'text' : 'password'}
+                  type={showApiKey && !privacyMode ? 'text' : 'password'}
+                  autoComplete="off"
+                  spellCheck={false}
+                  data-lpignore="true"
+                  data-1p-ignore="true"
+                  data-form-type="other"
                   value={apiKey}
                   onChange={(e) => {
-                    aiDraftTouched.current = true
-                    apiKeyOrigin.current = gatewayOrigin(baseUrl)
-                    setApiKey(e.target.value)
-                    setStep1Notice(null)
+                    updateAiConnection({ apiKey: e.target.value })
                   }}
                   placeholder="sk-..."
                   className="h-9 pr-9 text-xs privacy-mask-strong"
                 />
                 <button
                   type="button"
+                  disabled={privacyMode}
+                  title={privacyMode ? '隐私模式下禁止明文显示密钥' : undefined}
                   onClick={() => setShowApiKey((v) => !v)}
-                  aria-label={showApiKey ? '隐藏 API Key' : '显示 API Key'}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer"
+                  aria-label={showApiKey && !privacyMode ? '隐藏 API Key' : '显示 API Key'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                 >
-                  {showApiKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  {showApiKey && !privacyMode ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                 </button>
               </div>
             </div>
@@ -793,7 +882,7 @@ export default function OnboardingWizardCard({
                 <label className="text-[11.5px] font-medium text-foreground/85 leading-none">模型名称</label>
                 <button
                   type="button"
-                  disabled={fetchingModels}
+                  disabled={fetchingModels || needsKeyConfirmation}
                   onClick={() => void handleFetchModels()}
                   className="text-[11px] leading-none font-medium text-teal-700 dark:text-teal-300 hover:underline disabled:opacity-50 cursor-pointer"
                 >
@@ -836,6 +925,27 @@ export default function OnboardingWizardCard({
             </div>
           )}
 
+          {needsKeyConfirmation && draftGatewayOrigin && (
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+            >
+              <span>网关已改为 {draftGatewayOrigin}。可填写新的 API Key，或确认在此地址使用当前 Key。</span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setConfirmedKeyOrigin(draftGatewayOrigin)
+                  setStep1Notice(null)
+                }}
+                className="h-7 rounded-full px-3 text-[11px] shrink-0"
+              >
+                使用当前 Key
+              </Button>
+            </div>
+          )}
+
           {step1Notice && (
             <div
               className={`rounded-xl border px-3 py-2 text-xs ${
@@ -854,7 +964,7 @@ export default function OnboardingWizardCard({
                 type="button"
                 size="sm"
                 variant="outline"
-                disabled={testingAi || savingAi}
+                disabled={testingAi || savingAi || needsKeyConfirmation}
                 onClick={() => void handleTestAi()}
                 className="h-8 rounded-full px-3.5 text-xs"
               >
@@ -891,7 +1001,7 @@ export default function OnboardingWizardCard({
               <Button
                 type="button"
                 size="sm"
-                disabled={savingAi}
+                disabled={savingAi || needsKeyConfirmation}
                 onClick={() => void handleSaveAiAndNext()}
                 className="h-8 rounded-full bg-teal-600 hover:bg-teal-700 text-white px-4 text-xs"
               >
@@ -1500,6 +1610,9 @@ export default function OnboardingWizardCard({
                 setDistrictsDirty(true)
               }}
             />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-start">
             <div className="space-y-1.5">
               <div className="h-5 flex items-center">
                 <label className="text-[11.5px] font-medium text-foreground/85 leading-none">本人学历</label>
@@ -1520,6 +1633,50 @@ export default function OnboardingWizardCard({
               </select>
             </div>
             <div className="space-y-1.5">
+              <div className="h-5 flex items-center justify-between gap-1">
+                <label className="text-[11.5px] font-medium text-foreground/85 leading-none">期望月薪（K，选填）</label>
+                {syncedSalarySummary.hasSynced && !editedPrefs.current.has('expectedSalary') && (
+                  <span className="text-[10px] text-teal-700 dark:text-teal-300 leading-none">已自动带出</span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <Input
+                  type="number"
+                  min={1}
+                  max={200}
+                  value={expectedSalaryMinK}
+                  onChange={(e) => {
+                    editedPrefs.current.add('expectedSalary')
+                    setExpectedSalaryMinK(e.target.value)
+                    setStep4Notice(null)
+                  }}
+                  placeholder="如：6"
+                  aria-label="期望月薪下限（K）"
+                  className="h-9 rounded-lg text-xs privacy-mask"
+                />
+                <span className="text-xs text-muted-foreground shrink-0">–</span>
+                <Input
+                  type="number"
+                  min={1}
+                  max={300}
+                  value={expectedSalaryMaxK}
+                  onChange={(e) => {
+                    editedPrefs.current.add('expectedSalary')
+                    setExpectedSalaryMaxK(e.target.value)
+                    setStep4Notice(null)
+                  }}
+                  placeholder="如：10"
+                  aria-label="期望月薪上限（K）"
+                  className="h-9 rounded-lg text-xs privacy-mask"
+                />
+              </div>
+              {syncedSalarySummary.distinctCount > 1 && !editedPrefs.current.has('expectedSalary') && (
+                <p className="text-[10.5px] text-muted-foreground leading-snug">
+                  未改时保留各方向各自薪资；改动后统一覆盖所选方向。
+                </p>
+              )}
+            </div>
+            <div className="space-y-1.5">
               <div className="h-5 flex items-center">
                 <label className="text-[11.5px] font-medium text-foreground/85 leading-none">最低月薪底线（K，选填）</label>
               </div>
@@ -1532,7 +1689,13 @@ export default function OnboardingWizardCard({
                   editedPrefs.current.add('floor')
                   setHardFloorSalaryK(e.target.value)
                 }}
-                placeholder={defaultSalaryMinK ? `如：${Math.max(1, Math.floor(defaultSalaryMinK * 0.85))}` : '如：12'}
+                placeholder={
+                  Number(expectedSalaryMinK) > 0
+                    ? `如：${Math.max(1, Math.floor(Number(expectedSalaryMinK) * 0.85))}`
+                    : defaultSalaryMinK
+                      ? `如：${Math.max(1, Math.floor(defaultSalaryMinK * 0.85))}`
+                      : '如：5'
+                }
                 className="h-9 rounded-lg text-xs privacy-mask"
               />
             </div>
@@ -1631,6 +1794,23 @@ export default function OnboardingWizardCard({
               {platforms.map((p) => {
                 const ready = isPlatformReady(p)
                 const isBusy = busyPlatform === p.code || p.isRunning
+                const normCode = normalizePlatformCode(p.code)
+                const selectedForPlatform = selectedTracksObj.filter(
+                  (t) => t.enabled && (t.platforms ?? []).some((pl) => normalizePlatformCode(pl) === normCode)
+                )
+                const allForPlatform = localTracks.filter(
+                  (t) => t.enabled && (t.platforms ?? []).some((pl) => normalizePlatformCode(pl) === normCode)
+                )
+                const scanTrackIds =
+                  selectedForPlatform.length > 0 ? selectedForPlatform.map((t) => t.id) : undefined
+                const scopeLabel =
+                  selectedForPlatform.length === 1
+                    ? `将扫：${selectedForPlatform[0].name}`
+                    : selectedForPlatform.length > 1
+                    ? `将扫 ${selectedForPlatform.length} 个已选方向`
+                    : allForPlatform.length > 0
+                    ? `未勾选该平台方向（共 ${allForPlatform.length} 个可用）`
+                    : '尚未绑定该平台方向'
                 return (
                   <div
                     key={p.code}
@@ -1640,22 +1820,29 @@ export default function OnboardingWizardCard({
                         : 'border-slate-200/80 dark:border-white/10 bg-slate-50/50 dark:bg-white/[0.02] opacity-80'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <PlatformBrandLogo platform={p.code} className="h-5 w-5 rounded-[4px] shrink-0" />
-                        <span className="text-xs font-semibold text-foreground truncate">{p.name}</span>
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <PlatformBrandLogo platform={p.code} className="h-5 w-5 rounded-[4px] shrink-0" />
+                          <span className="text-xs font-semibold text-foreground truncate">{p.name}</span>
+                        </div>
+                        <span
+                          className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium shrink-0 ${
+                            p.isLoggedIn
+                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                              : p.savedSession
+                              ? 'bg-[#00BEBD]/15 text-[#007a79] dark:text-[#2dd4bf]'
+                              : 'bg-slate-200/75 dark:bg-white/10 text-muted-foreground'
+                          }`}
+                        >
+                          {p.isLoggedIn ? '已在线' : p.savedSession ? '已存凭证' : '未登录'}
+                        </span>
                       </div>
-                      <span
-                        className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium shrink-0 ${
-                          p.isLoggedIn
-                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                            : p.savedSession
-                            ? 'bg-[#00BEBD]/15 text-[#007a79] dark:text-[#2dd4bf]'
-                            : 'bg-slate-200/75 dark:bg-white/10 text-muted-foreground'
-                        }`}
-                      >
-                        {p.isLoggedIn ? '已在线' : p.savedSession ? '已存凭证' : '未登录'}
-                      </span>
+                      {ready && (
+                        <div className="text-[11px] text-muted-foreground truncate" title={scopeLabel}>
+                          {scopeLabel}
+                        </div>
+                      )}
                     </div>
 
                     <div className="space-y-1.5">
@@ -1663,10 +1850,10 @@ export default function OnboardingWizardCard({
                         <Button
                           type="button"
                           size="sm"
-                          disabled={isBusy || !p.supportsQuickScan}
+                          disabled={isBusy || !p.supportsQuickScan || allForPlatform.length === 0}
                           onClick={async () => {
                             setScanFailed(false)
-                            const started = await onScanPlatform(p.code)
+                            const started = await onScanPlatform(p.code, scanTrackIds)
                             if (!started) setScanFailed(true)
                             else if (mode === 'modal') onClose()
                           }}
@@ -1678,7 +1865,13 @@ export default function OnboardingWizardCard({
                             <Play className="mr-1.5 h-3 w-3 fill-current" />
                           )}
                           <span>
-                            {p.isRunning ? '采集中…' : p.isLoggedIn ? '立即快扫' : '唤醒并快扫'}
+                            {p.isRunning
+                              ? '采集中…'
+                              : selectedForPlatform.length === 0 && allForPlatform.length > 0
+                              ? `采全部 ${allForPlatform.length} 个方向`
+                              : p.isLoggedIn
+                              ? '立即快扫'
+                              : '唤醒并快扫'}
                           </span>
                         </Button>
                       ) : (

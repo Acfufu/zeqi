@@ -392,14 +392,14 @@ public class JobTrackService {
             seed = PreferenceProfileDto.builder()
                     .presetMode("BALANCED")
                     .targetRoles(new ArrayList<>())
-                    .targetLevel("MID")
-                    .targetLevels(new ArrayList<>(List.of("MID")))
+                    .targetLevel("")
+                    .targetLevels(new ArrayList<>())
                     .coreSkills(new ArrayList<>())
                     .bonusSkills(new ArrayList<>())
                     .resumeText("")
-                    .expectedSalaryMinK(10)
-                    .expectedSalaryMaxK(20)
-                    .hardFloorSalaryK(8)
+                    .expectedSalaryMinK(null)
+                    .expectedSalaryMaxK(null)
+                    .hardFloorSalaryK(null)
                     .homeCity("")
                     .preferredDistricts(new ArrayList<>())
                     .remotePreference("ANY")
@@ -544,6 +544,7 @@ public class JobTrackService {
                     entity.setCreatedAt(now);
                     entity.setUpdatedAt(now);
                     jobTrackMapper.insert(entity);
+                    retireBlankBaselineLocked(entity.getId());
                     return entity;
                 }
         );
@@ -887,8 +888,52 @@ public class JobTrackService {
         return listEnabledTracksForPlatform(platform);
     }
 
+    public List<JobTrackEntity> resolveExecutionTracksForIds(String platform, List<Long> explicitTrackIds) {
+        if (explicitTrackIds == null || explicitTrackIds.isEmpty()) {
+            return listEnabledTracksForPlatform(platform);
+        }
+        String norm = ScoringModels.normalizePlatform(platform);
+        List<JobTrackEntity> out = new ArrayList<>();
+        for (Long id : new LinkedHashSet<>(explicitTrackIds)) {
+            if (id == null || id <= 0) continue;
+            JobTrackEntity track = getTrackEntityById(id);
+            if (isEnabledOnPlatform(track, norm)) {
+                out.add(track);
+            }
+        }
+        return out;
+    }
+
     public boolean hasExecutableTrack(String platform, Long explicitTrackId) {
         return !resolveExecutionTracks(platform, explicitTrackId).isEmpty();
+    }
+
+    public boolean hasExecutableTracks(String platform, List<Long> explicitTrackIds) {
+        return !resolveExecutionTracksForIds(platform, explicitTrackIds).isEmpty();
+    }
+
+    /**
+     * 解析监控快扫接口传入的可选 trackIds 数组（兼容单个 trackId）。
+     */
+    public static List<Long> parseRequestedTrackIds(Object rawTrackIds, Long fallbackTrackId) {
+        LinkedHashSet<Long> ids = new LinkedHashSet<>();
+        if (rawTrackIds instanceof Collection<?> col) {
+            for (Object item : col) {
+                if (item instanceof Number n) {
+                    long v = n.longValue();
+                    if (v > 0) ids.add(v);
+                } else if (item != null) {
+                    try {
+                        long v = Long.parseLong(String.valueOf(item).trim());
+                        if (v > 0) ids.add(v);
+                    } catch (NumberFormatException ignored) {}
+                }
+            }
+        }
+        if (ids.isEmpty() && fallbackTrackId != null && fallbackTrackId > 0) {
+            ids.add(fallbackTrackId);
+        }
+        return new ArrayList<>(ids);
     }
 
     /**
@@ -1518,6 +1563,229 @@ public class JobTrackService {
         return DEFAULT_TRACK_NAME.equals(track.getName()) && platforms.isEmpty() && keywords.isEmpty();
     }
 
+    private boolean isRetirableBlankBaseline(JobTrackEntity track) {
+        if (track == null || track.getId() == null) return false;
+        if (track.getLastRunAt() != null) return false;
+        List<String> platforms = resolveStoredPlatforms(track.getPlatformsJson());
+        PreferenceProfileDto profile = track.getProfileId() != null
+                ? preferenceProfileService.getProfileById(track.getProfileId()) : null;
+        List<String> keywords = resolveTrackKeywords(track, profile);
+        if (!isBaselineOnly(track, platforms, keywords)) return false;
+        if (evaluationMapper != null
+                && evaluationMapper.selectCount(new QueryWrapper<JobEvaluationEntity>().eq("track_id", track.getId())) > 0) {
+            return false;
+        }
+        if (expectationBindingMapper != null
+                && expectationBindingMapper.selectCount(
+                        new QueryWrapper<com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity>()
+                                .eq("track_id", track.getId())) > 0) {
+            return false;
+        }
+        if (analysisTaskMapper != null
+                && analysisTaskMapper.selectCount(new QueryWrapper<JobAnalysisTaskEntity>().eq("track_id", track.getId())) > 0) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * 只要库中已存在至少 1 条真实求职方向，自动将空白「默认求职岗位（baselineOnly）」占位轨退位并物理删除，
+     * 把主方向（is_default=1 / is_active=1）切给真实方向，根治隐藏幽灵基线引发的薪资与筛选错位。
+     */
+    public boolean retireBlankBaselineIfRealTrackExists() {
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::primeTrackWriteLock,
+                () -> retireBlankBaselineLocked(null)
+        );
+    }
+
+    /**
+     * 清理历史旧版冷启动在空白默认基线档案上残留的出厂写死高薪（如 20-50K / 15-30K），不影响已手工编辑过的档案。
+     */
+    public boolean clearLegacyFactorySalaryOnBlankBaseline() {
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::primeTrackWriteLock,
+                () -> {
+                    boolean cleared = false;
+                    for (JobTrackEntity track : listTrackEntitiesRaw()) {
+                        if (!isRetirableBlankBaseline(track) || track.getProfileId() == null) continue;
+                        PreferenceProfileDto prof = preferenceProfileService.getProfileById(track.getProfileId());
+                        if (prof == null) continue;
+                        Long rev = prof.getScoringRevision();
+                        if (rev != null && rev > 1L) continue;
+                        Integer minK = prof.getExpectedSalaryMinK();
+                        Integer maxK = prof.getExpectedSalaryMaxK();
+                        boolean legacyBossDefault = Integer.valueOf(20).equals(minK) && Integer.valueOf(50).equals(maxK);
+                        boolean legacyProfileDefault = Integer.valueOf(15).equals(minK) && Integer.valueOf(30).equals(maxK);
+                        if (!legacyBossDefault && !legacyProfileDefault) continue;
+                        prof.setExpectedSalaryMinK(0);
+                        prof.setExpectedSalaryMaxK(0);
+                        prof.setHardFloorSalaryK(0);
+                        preferenceProfileService.saveProfileById(track.getProfileId(), prof, false);
+                        cleared = true;
+                        log.info("已清理空白默认基线档案(profileId={})残留的出厂高薪默认值 {}-{}K", track.getProfileId(), minK, maxK);
+                    }
+                    return cleared;
+                }
+        );
+    }
+
+    private boolean retireBlankBaselineLocked(Long preferredPromotedTrackId) {
+        List<JobTrackEntity> all = listTrackEntitiesRaw();
+        if (all.size() <= 1) return false;
+
+        List<JobTrackEntity> blankBaselines = new ArrayList<>();
+        List<JobTrackEntity> realTracks = new ArrayList<>();
+        for (JobTrackEntity track : all) {
+            if (isRetirableBlankBaseline(track)) {
+                blankBaselines.add(track);
+            } else {
+                realTracks.add(track);
+            }
+        }
+        if (blankBaselines.isEmpty() || realTracks.isEmpty()) {
+            return false;
+        }
+
+        boolean defaultRemoved = blankBaselines.stream().anyMatch(t -> Integer.valueOf(1).equals(t.getIsDefault()));
+        boolean hasRealDefault = realTracks.stream().anyMatch(t -> Integer.valueOf(1).equals(t.getIsDefault()));
+
+        JobTrackEntity promoted = null;
+        if (defaultRemoved || !hasRealDefault) {
+            if (preferredPromotedTrackId != null) {
+                promoted = realTracks.stream()
+                        .filter(t -> preferredPromotedTrackId.equals(t.getId()))
+                        .findFirst()
+                        .orElse(null);
+            }
+            if (promoted == null) {
+                promoted = realTracks.stream()
+                        .filter(t -> Integer.valueOf(1).equals(t.getEnabled()))
+                        .findFirst()
+                        .orElse(realTracks.get(0));
+            }
+            jobTrackMapper.update(null, new UpdateWrapper<JobTrackEntity>()
+                    .ne("id", promoted.getId())
+                    .eq("is_default", 1)
+                    .set("is_default", 0));
+            promoted.setIsDefault(1);
+            promoted.setUpdatedAt(LocalDateTime.now());
+            jobTrackMapper.updateById(promoted);
+            preferenceProfileService.setActiveProfileId(promoted.getProfileId());
+            if (promoted.getResumeId() != null && promoted.getResumeId() > 0) {
+                preferenceProfileService.updateProfileActiveResumeId(promoted.getProfileId(), promoted.getResumeId(), true);
+            }
+        }
+
+        for (JobTrackEntity blank : blankBaselines) {
+            jobTrackMapper.deleteById(blank.getId());
+            if (blank.getProfileId() != null && (promoted == null || !blank.getProfileId().equals(promoted.getProfileId()))) {
+                preferenceProfileService.deleteProfileById(blank.getProfileId());
+            }
+            log.info("已自动退位并清理空白默认基线轨道 Track #{}「{}」(profileId={})，主方向切换为 Track #{}",
+                    blank.getId(), blank.getName(), blank.getProfileId(),
+                    promoted != null ? promoted.getId() : pickDefaultEntity(realTracks).getId());
+        }
+        return true;
+    }
+
+    /**
+     * 为「全部方向」（trackId == null）聚合已启用真实方向的偏好画像（期望薪资包络、一致城市、目标角色与技能）。
+     */
+    public PreferenceProfileDto resolveProfileForAllTracks() {
+        List<JobTrackEntity> all = listTrackEntities();
+        List<JobTrackEntity> realTracks = new ArrayList<>();
+        for (JobTrackEntity t : all) {
+            if (t == null || t.getProfileId() == null) continue;
+            PreferenceProfileDto prof = preferenceProfileService.getProfileById(t.getProfileId());
+            List<String> plats = resolveStoredPlatforms(t.getPlatformsJson());
+            List<String> kws = resolveTrackKeywords(t, prof);
+            if (!isBaselineOnly(t, plats, kws)) {
+                realTracks.add(t);
+            }
+        }
+        if (realTracks.isEmpty()) {
+            return preferenceProfileService.getOrCreateActiveProfile();
+        }
+        List<JobTrackEntity> scope = realTracks.stream()
+                .filter(t -> Integer.valueOf(1).equals(t.getEnabled()))
+                .toList();
+        if (scope.isEmpty()) {
+            scope = realTracks;
+        }
+        JobTrackEntity primary = scope.stream()
+                .filter(t -> Integer.valueOf(1).equals(t.getIsDefault()))
+                .findFirst()
+                .orElse(scope.get(0));
+        PreferenceProfileDto primaryProf = preferenceProfileService.getProfileById(primary.getProfileId());
+        PreferenceProfileDto agg = copyProfile(primaryProf != null ? primaryProf : preferenceProfileService.getOrCreateActiveProfile());
+        if (scope.size() == 1) {
+            return agg;
+        }
+
+        Integer aggMinK = null;
+        Integer aggMaxK = null;
+        Integer aggFloorK = null;
+        LinkedHashSet<String> cities = new LinkedHashSet<>();
+        LinkedHashSet<String> districts = new LinkedHashSet<>();
+        LinkedHashSet<String> roles = new LinkedHashSet<>();
+        LinkedHashSet<String> coreSkills = new LinkedHashSet<>();
+        LinkedHashSet<String> bonusSkills = new LinkedHashSet<>();
+
+        for (JobTrackEntity t : scope) {
+            PreferenceProfileDto p = preferenceProfileService.getProfileById(t.getProfileId());
+            if (p == null) continue;
+            if (p.getExpectedSalaryMinK() != null && p.getExpectedSalaryMinK() > 0) {
+                aggMinK = aggMinK == null ? p.getExpectedSalaryMinK() : Math.min(aggMinK, p.getExpectedSalaryMinK());
+            }
+            if (p.getExpectedSalaryMaxK() != null && p.getExpectedSalaryMaxK() > 0) {
+                aggMaxK = aggMaxK == null ? p.getExpectedSalaryMaxK() : Math.max(aggMaxK, p.getExpectedSalaryMaxK());
+            }
+            if (p.getHardFloorSalaryK() != null && p.getHardFloorSalaryK() > 0) {
+                aggFloorK = aggFloorK == null ? p.getHardFloorSalaryK() : Math.min(aggFloorK, p.getHardFloorSalaryK());
+            }
+            if (p.getHomeCity() != null && !p.getHomeCity().isBlank()) {
+                cities.add(p.getHomeCity().trim());
+            }
+            if (p.getPreferredDistricts() != null) {
+                districts.addAll(p.getPreferredDistricts());
+            }
+            List<String> kws = resolveTrackKeywords(t, p);
+            if (!kws.isEmpty()) {
+                roles.addAll(kws);
+            } else if (t.getName() != null && !t.getName().isBlank()) {
+                roles.add(t.getName().trim());
+            }
+            if (p.getCoreSkills() != null) {
+                coreSkills.addAll(p.getCoreSkills());
+            }
+            if (p.getBonusSkills() != null) {
+                bonusSkills.addAll(p.getBonusSkills());
+            }
+        }
+        if (aggMinK != null && aggMaxK != null && aggMaxK < aggMinK) {
+            aggMaxK = aggMinK;
+        }
+        agg.setExpectedSalaryMinK(aggMinK);
+        agg.setExpectedSalaryMaxK(aggMaxK);
+        agg.setHardFloorSalaryK(aggFloorK);
+        if (cities.size() == 1) {
+            agg.setHomeCity(cities.iterator().next());
+        } else if ((agg.getHomeCity() == null || agg.getHomeCity().isBlank()) && !cities.isEmpty()) {
+            agg.setHomeCity(cities.iterator().next());
+        }
+        agg.setPreferredDistricts(new ArrayList<>(districts));
+        if (!roles.isEmpty()) {
+            agg.setTargetRoles(new ArrayList<>(roles));
+        }
+        agg.setCoreSkills(new ArrayList<>(coreSkills));
+        bonusSkills.removeAll(coreSkills);
+        agg.setBonusSkills(new ArrayList<>(bonusSkills));
+        return agg;
+    }
+
     private List<BossJobDataEntity> loadPlatformJobsQuietly(String platform) {
         try {
             if (adapterRegistry != null && adapterRegistry.find(platform).isPresent()) {
@@ -1920,6 +2188,16 @@ public class JobTrackService {
                 if (!draftCity.isBlank() && (profile.getHomeCity() == null || profile.getHomeCity().isBlank())) {
                     profile.setHomeCity(draftCity);
                 }
+                boolean trackMissingSalary = (profile.getExpectedSalaryMinK() == null || profile.getExpectedSalaryMinK() <= 0)
+                        && (profile.getExpectedSalaryMaxK() == null || profile.getExpectedSalaryMaxK() <= 0);
+                if (trackMissingSalary) {
+                    if (draft.getExpectedSalaryMinK() != null && draft.getExpectedSalaryMinK() > 0) {
+                        profile.setExpectedSalaryMinK(draft.getExpectedSalaryMinK());
+                    }
+                    if (draft.getExpectedSalaryMaxK() != null && draft.getExpectedSalaryMaxK() > 0) {
+                        profile.setExpectedSalaryMaxK(draft.getExpectedSalaryMaxK());
+                    }
+                }
                 if (!summaryText.isBlank() && (profile.getGreetingIntroduce() == null || profile.getGreetingIntroduce().isBlank())) {
                     profile.setGreetingIntroduce(summaryText);
                 }
@@ -1998,8 +2276,9 @@ public class JobTrackService {
         JobTrackEntity defaultTrack = pickDefaultEntity(allTracks);
 
         LinkedHashMap<Long, JobTrackEntity> toUpdate = new LinkedHashMap<>();
-        if (defaultTrack != null && defaultTrack.getId() != null) {
-            // 始终同步默认主岗基线，确保后续新导入/新建方向自动继承本次选定的求职倾向
+        if (defaultTrack != null && defaultTrack.getId() != null
+                && (targetTracks.isEmpty() || isRetirableBlankBaseline(defaultTrack))) {
+            // 仅当尚无真实方向（空白基线占位）时自动纳入默认占位轨；真实方向严格按用户所选范围更新，绝不悄悄改写未勾选方向
             toUpdate.put(defaultTrack.getId(), defaultTrack);
         }
         for (JobTrackEntity t : targetTracks) {
@@ -2032,7 +2311,7 @@ public class JobTrackService {
                     && !cleanCity.equals(priorCity)) {
                 prof.setHomeCity(cleanCity);
                 prof.setPreferredDistricts(new ArrayList<>());
-                defaultCityChanged |= defaultTrack != null && track.getId().equals(defaultTrack.getId());
+                defaultCityChanged = true;
             }
             if (cleanDistricts != null && !cleanCity.isBlank() && cleanCity.equals(prof.getHomeCity())) {
                 prof.setPreferredDistricts(new ArrayList<>(cleanDistricts));
@@ -2065,24 +2344,51 @@ public class JobTrackService {
                 merged.addAll(cleanExcludes);
                 prof.setExcludeKeywords(new ArrayList<>(merged));
             }
+            Integer reqMinK = (req.getExpectedSalaryMinK() != null && req.getExpectedSalaryMinK() > 0)
+                    ? req.getExpectedSalaryMinK() : null;
+            Integer reqMaxK = (req.getExpectedSalaryMaxK() != null && req.getExpectedSalaryMaxK() > 0)
+                    ? req.getExpectedSalaryMaxK() : null;
+            if (reqMinK != null && reqMaxK != null && reqMaxK < reqMinK) {
+                Integer tmp = reqMinK;
+                reqMinK = reqMaxK;
+                reqMaxK = tmp;
+            }
+            if (reqMinK != null || reqMaxK != null) {
+                boolean hasSalary = (prof.getExpectedSalaryMinK() != null && prof.getExpectedSalaryMinK() > 0)
+                        || (prof.getExpectedSalaryMaxK() != null && prof.getExpectedSalaryMaxK() > 0);
+                if (req.isOverwriteTrackSalary() || !hasSalary) {
+                    if (reqMinK != null) {
+                        prof.setExpectedSalaryMinK(reqMinK);
+                    } else if (req.isOverwriteTrackSalary()) {
+                        prof.setExpectedSalaryMinK(0);
+                    }
+                    if (reqMaxK != null) {
+                        prof.setExpectedSalaryMaxK(reqMaxK);
+                    } else if (req.isOverwriteTrackSalary()) {
+                        prof.setExpectedSalaryMaxK(0);
+                    }
+                    if (prof.getExpectedSalaryMinK() != null && prof.getExpectedSalaryMinK() > 0
+                            && prof.getExpectedSalaryMaxK() != null && prof.getExpectedSalaryMaxK() > 0
+                            && prof.getExpectedSalaryMaxK() < prof.getExpectedSalaryMinK()) {
+                        prof.setExpectedSalaryMaxK(prof.getExpectedSalaryMinK());
+                    }
+                    if ((req.getHardFloorSalaryK() == null || req.getHardFloorSalaryK() <= 0)
+                            && prof.getHardFloorSalaryK() != null && prof.getExpectedSalaryMinK() != null
+                            && prof.getExpectedSalaryMinK() > 0 && prof.getHardFloorSalaryK() > prof.getExpectedSalaryMinK()) {
+                        prof.setHardFloorSalaryK(Math.max(1, (int) Math.floor(prof.getExpectedSalaryMinK() * 0.85)));
+                    }
+                }
+            }
             if (req.getHardFloorSalaryK() != null && req.getHardFloorSalaryK() > 0) {
                 int floor = req.getHardFloorSalaryK();
                 prof.setHardFloorSalaryK(floor);
                 if (prof.getExpectedSalaryMinK() == null || prof.getExpectedSalaryMinK() <= 0) {
                     prof.setExpectedSalaryMinK(floor);
                 }
-                if (prof.getExpectedSalaryMaxK() == null || prof.getExpectedSalaryMaxK() < prof.getExpectedSalaryMinK()) {
-                    prof.setExpectedSalaryMaxK(Math.max(prof.getExpectedSalaryMinK(), floor + 5));
+                if (prof.getExpectedSalaryMaxK() != null && prof.getExpectedSalaryMaxK() > 0
+                        && prof.getExpectedSalaryMaxK() < prof.getExpectedSalaryMinK()) {
+                    prof.setExpectedSalaryMaxK(prof.getExpectedSalaryMinK());
                 }
-            }
-            if (req.getExpectedSalaryMinK() != null && req.getExpectedSalaryMinK() > 0
-                    && (prof.getExpectedSalaryMinK() == null || prof.getExpectedSalaryMinK() <= 0)) {
-                prof.setExpectedSalaryMinK(req.getExpectedSalaryMinK());
-            }
-            if (req.getExpectedSalaryMaxK() != null && req.getExpectedSalaryMaxK() > 0
-                    && (prof.getExpectedSalaryMaxK() == null || prof.getExpectedSalaryMaxK() < prof.getExpectedSalaryMinK())) {
-                prof.setExpectedSalaryMaxK(Math.max(req.getExpectedSalaryMaxK(),
-                        prof.getExpectedSalaryMinK() != null ? prof.getExpectedSalaryMinK() : req.getExpectedSalaryMaxK()));
             }
             if ("FRESH_GRAD".equalsIgnoreCase(preset.getCode())
                     && (prof.getTargetLevels() == null || prof.getTargetLevels().isEmpty() || List.of("MID").equals(prof.getTargetLevels()))) {

@@ -42,6 +42,8 @@ public class DefaultPageConfigInitializer implements CommandLineRunner {
         jdbc.execute("CREATE TABLE IF NOT EXISTS default_page_config_seed (id INTEGER PRIMARY KEY)");
         if (jdbc.queryForObject("SELECT COUNT(*) FROM default_page_config_seed WHERE id = 1", Integer.class) > 0) {
             retireLegacyDemoOnce();
+            retireLegacySalaryDefaultsOnce();
+            retireBlankBaselineTracksSafely();
             return;
         }
         boolean fresh = true;
@@ -76,7 +78,63 @@ public class DefaultPageConfigInitializer implements CommandLineRunner {
             log.info("检测到已有页面配置，保留用户设置，不加载项目默认值");
         }
         // Remember even skipped installations, so a deliberately cleared blacklist stays empty.
-        jdbc.update("INSERT INTO default_page_config_seed (id) VALUES (1), (2)");
+        jdbc.update("INSERT INTO default_page_config_seed (id) VALUES (1), (2), (3)");
+        retireBlankBaselineTracksSafely();
+    }
+
+    private void retireBlankBaselineTracksSafely() {
+        if (jobTrackService == null) return;
+        try {
+            jobTrackService.retireBlankBaselineIfRealTrackExists();
+        } catch (Exception e) {
+            log.warn("启动清理空白默认基线轨道时跳过: {}", e.getMessage());
+        }
+    }
+
+    private void retireLegacySalaryDefaultsOnce() {
+        if (jdbc.update("INSERT OR IGNORE INTO default_page_config_seed (id) VALUES (3)") != 1) return;
+        Set<String> bossCols = columnsOf("boss_config");
+        if (bossCols.containsAll(Set.of("salary", "expected_salary_min", "expected_salary_max", "created_at", "updated_at"))) {
+            jdbc.update("""
+                    UPDATE boss_config
+                    SET salary = '[不限]', expected_salary_min = NULL, expected_salary_max = NULL
+                    WHERE salary = '[20-50K]' AND expected_salary_min = 15 AND expected_salary_max = 30
+                      AND created_at = updated_at
+                    """);
+            if (bossCols.contains("industry")) {
+                jdbc.update("""
+                        UPDATE boss_config SET industry = '[不限]'
+                        WHERE industry = '[互联网,互联网/AI,电子商务,计算机软件]' AND created_at = updated_at
+                        """);
+            }
+            if (bossCols.contains("experience")) {
+                jdbc.update("""
+                        UPDATE boss_config SET experience = '[不限]'
+                        WHERE experience = '[3-5年,5-10年]' AND created_at = updated_at
+                        """);
+            }
+            if (bossCols.contains("scale")) {
+                jdbc.update("""
+                        UPDATE boss_config SET scale = '[不限]'
+                        WHERE scale = '[20-99人,100-499人,500-999人,1000-9999人,10000人以上]' AND created_at = updated_at
+                        """);
+            }
+        }
+        Set<String> liepinCols = columnsOf("liepin_config");
+        if (liepinCols.containsAll(Set.of("salary_code", "created_at", "updated_at"))) {
+            jdbc.update("UPDATE liepin_config SET salary_code = '' WHERE salary_code = '15$30' AND created_at = updated_at");
+        }
+        Set<String> zhilianCols = columnsOf("zhilian_config");
+        if (zhilianCols.containsAll(Set.of("salary", "created_at", "updated_at"))) {
+            jdbc.update("UPDATE zhilian_config SET salary = '' WHERE salary = '20000,40000' AND created_at = updated_at");
+        }
+        if (jobTrackService != null) {
+            try {
+                jobTrackService.clearLegacyFactorySalaryOnBlankBaseline();
+            } catch (Exception e) {
+                log.warn("清理空白默认基线残留高薪默认值失败: {}", e.getMessage());
+            }
+        }
     }
 
     private void retireLegacyDemoOnce() {

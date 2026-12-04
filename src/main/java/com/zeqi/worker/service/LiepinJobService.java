@@ -98,11 +98,12 @@ public class LiepinJobService implements JobPlatformService {
     }
 
     public void executeDelivery(Boolean requestedAutoDeliver, Long requestedTrackId, Consumer<JobProgressMessage> progressCallback) {
-        executeWithMode(Liepin.ExecutionMode.FULL_DELIVERY, "MANUAL", requestedAutoDeliver, requestedTrackId, progressCallback);
+        executeWithMode(Liepin.ExecutionMode.FULL_DELIVERY, "MANUAL", requestedAutoDeliver,
+                requestedTrackId != null && requestedTrackId > 0 ? List.of(requestedTrackId) : null, progressCallback);
     }
 
     public Liepin.RunSummary executeMonitorScan(Consumer<JobProgressMessage> progressCallback, String triggerSource) {
-        return executeMonitorScan(progressCallback, triggerSource, null, null);
+        return executeMonitorScan(progressCallback, triggerSource, null, (Long) null);
     }
 
     public Liepin.RunSummary executeMonitorScan(
@@ -110,7 +111,7 @@ public class LiepinJobService implements JobPlatformService {
             String triggerSource,
             Boolean requestedAutoDeliver
     ) {
-        return executeMonitorScan(progressCallback, triggerSource, requestedAutoDeliver, null);
+        return executeMonitorScan(progressCallback, triggerSource, requestedAutoDeliver, (Long) null);
     }
 
     public Liepin.RunSummary executeMonitorScan(
@@ -119,11 +120,21 @@ public class LiepinJobService implements JobPlatformService {
             Boolean requestedAutoDeliver,
             Long requestedTrackId
     ) {
+        return executeMonitorScanForTracks(progressCallback, triggerSource, requestedAutoDeliver,
+                requestedTrackId != null && requestedTrackId > 0 ? List.of(requestedTrackId) : null);
+    }
+
+    public Liepin.RunSummary executeMonitorScanForTracks(
+            Consumer<JobProgressMessage> progressCallback,
+            String triggerSource,
+            Boolean requestedAutoDeliver,
+            List<Long> requestedTrackIds
+    ) {
         return executeWithMode(
                 Liepin.ExecutionMode.MONITOR_SCAN,
                 triggerSource != null ? triggerSource : "MANUAL",
                 requestedAutoDeliver,
-                requestedTrackId,
+                requestedTrackIds,
                 progressCallback
         );
     }
@@ -132,7 +143,7 @@ public class LiepinJobService implements JobPlatformService {
             Liepin.ExecutionMode mode,
             String triggerSource,
             Boolean requestedAutoDeliver,
-            Long requestedTrackId,
+            List<Long> requestedTrackIds,
             Consumer<JobProgressMessage> progressCallback
     ) {
         Consumer<JobProgressMessage> rawCb = progressCallback != null ? progressCallback : pm -> {};
@@ -207,7 +218,7 @@ public class LiepinJobService implements JobPlatformService {
 
             var trackSvc = jobTrackServiceProvider != null ? jobTrackServiceProvider.getIfAvailable() : null;
             List<com.zeqi.application.scoring.entity.JobTrackEntity> executionTracks = trackSvc != null
-                    ? trackSvc.resolveExecutionTracks(PLATFORM, requestedTrackId)
+                    ? trackSvc.resolveExecutionTracksForIds(PLATFORM, requestedTrackIds)
                     : Collections.emptyList();
             if (trackSvc != null && executionTracks.isEmpty()) {
                 cb.accept(JobProgressMessage.warning(PLATFORM, "猎聘当前未选择参与采集的求职岗位，请先在「平台配置」中勾选至少 1 个求职岗位"));

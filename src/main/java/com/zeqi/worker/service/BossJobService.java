@@ -151,8 +151,9 @@ public class BossJobService implements JobPlatformService {
 
     public void executeDelivery(Long requestedTrackId, Boolean expectedAutoGreet, boolean forcePureCollect,
                                 Consumer<JobProgressMessage> progressCallback) {
-        executeWithMode(Boss.ExecutionMode.FULL_DELIVERY, "MANUAL", requestedTrackId, expectedAutoGreet,
-                forcePureCollect, progressCallback);
+        executeWithMode(Boss.ExecutionMode.FULL_DELIVERY, "MANUAL",
+                requestedTrackId != null && requestedTrackId > 0 ? List.of(requestedTrackId) : null,
+                expectedAutoGreet, forcePureCollect, progressCallback);
     }
 
     /**
@@ -177,8 +178,15 @@ public class BossJobService implements JobPlatformService {
 
     public Boss.RunSummary executeMonitorScan(Consumer<JobProgressMessage> progressCallback, String triggerSource,
                                              Long requestedTrackId, Boolean expectedAutoGreet, boolean forcePureCollect) {
+        return executeMonitorScanForTracks(progressCallback, triggerSource,
+                requestedTrackId != null && requestedTrackId > 0 ? List.of(requestedTrackId) : null,
+                expectedAutoGreet, forcePureCollect);
+    }
+
+    public Boss.RunSummary executeMonitorScanForTracks(Consumer<JobProgressMessage> progressCallback, String triggerSource,
+                                                      List<Long> requestedTrackIds, Boolean expectedAutoGreet, boolean forcePureCollect) {
         return executeWithMode(Boss.ExecutionMode.MONITOR_SCAN, triggerSource != null ? triggerSource : "MANUAL",
-                requestedTrackId, expectedAutoGreet, forcePureCollect, progressCallback);
+                requestedTrackIds, expectedAutoGreet, forcePureCollect, progressCallback);
     }
 
     public static final String AUTO_GREETING_CHANGED = "自动打招呼开关已变更，请确认当前模式后重试";
@@ -194,7 +202,7 @@ public class BossJobService implements JobPlatformService {
     private Boss.RunSummary executeWithMode(
             Boss.ExecutionMode mode,
             String triggerSource,
-            Long requestedTrackId,
+            List<Long> requestedTrackIds,
             Boolean expectedAutoGreet,
             boolean forcePureCollect,
             Consumer<JobProgressMessage> progressCallback
@@ -265,7 +273,7 @@ public class BossJobService implements JobPlatformService {
 
             var trackSvc = jobTrackServiceProvider != null ? jobTrackServiceProvider.getIfAvailable() : null;
             List<com.zeqi.application.scoring.entity.JobTrackEntity> executionTracks = trackSvc != null
-                    ? trackSvc.resolveExecutionTracks(PLATFORM, requestedTrackId)
+                    ? trackSvc.resolveExecutionTracksForIds(PLATFORM, requestedTrackIds)
                     : java.util.Collections.emptyList();
             if (trackSvc != null && executionTracks.isEmpty()) {
                 cb.accept(JobProgressMessage.warning(PLATFORM, "Boss直聘当前未选择参与采集的求职岗位，请先在「平台配置」中勾选至少 1 个求职岗位"));

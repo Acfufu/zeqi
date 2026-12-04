@@ -55,6 +55,11 @@ class DefaultPageConfigInitializerTest {
         for (String table : List.of("boss_config", "liepin_config", "job51_config", "zhilian_config")) {
             assertEquals("[]", jdbc.queryForObject("SELECT keywords FROM " + table, String.class));
         }
+        assertEquals("[不限]", jdbc.queryForObject("SELECT salary FROM boss_config", String.class));
+        assertNull(jdbc.queryForObject("SELECT expected_salary_min FROM boss_config", Integer.class));
+        assertNull(jdbc.queryForObject("SELECT expected_salary_max FROM boss_config", Integer.class));
+        assertEquals("", jdbc.queryForObject("SELECT salary_code FROM liepin_config", String.class));
+        assertEquals("", jdbc.queryForObject("SELECT salary FROM zhilian_config", String.class));
         assertEquals(7, jdbc.queryForObject("SELECT COUNT(*) FROM boss_blacklist", Integer.class));
         assertEquals(5, jdbc.queryForObject("SELECT prompt FROM ai", String.class).split("%s", -1).length - 1);
         assertEquals("existing-session", jdbc.queryForObject("SELECT value FROM cookie", String.class));
@@ -88,5 +93,28 @@ class DefaultPageConfigInitializerTest {
         assertEquals("[]", jdbc.queryForObject("SELECT keywords FROM boss_config", String.class));
         assertEquals(demo, jdbc.queryForObject("SELECT keywords FROM liepin_config", String.class));
         verify(tracks, times(1)).retireUnusedDefaultDemo(anyList());
+    }
+
+    @Test
+    void retiresUntouchedLegacyHighSalaryDefaultsOnceAndPreservesUserEditedSalary() throws Exception {
+        jdbc.execute("CREATE TABLE default_page_config_seed (id INTEGER PRIMARY KEY)");
+        jdbc.update("INSERT INTO default_page_config_seed VALUES (1), (2)");
+        jdbc.update("INSERT INTO boss_config (keywords, salary, expected_salary_min, expected_salary_max, industry, experience, scale) " +
+                "VALUES ('[]', '[20-50K]', 15, 30, '[互联网,互联网/AI,电子商务,计算机软件]', '[3-5年,5-10年]', '[20-99人,100-499人,500-999人,1000-9999人,10000人以上]')");
+        jdbc.update("INSERT INTO liepin_config (keywords, salary_code, updated_at) VALUES ('[]', '15$30', 'later edit')");
+        jdbc.update("INSERT INTO zhilian_config (keywords, salary) VALUES ('[]', '20000,40000')");
+
+        initializer.run();
+        initializer.run();
+
+        assertEquals("[不限]", jdbc.queryForObject("SELECT salary FROM boss_config", String.class));
+        assertNull(jdbc.queryForObject("SELECT expected_salary_min FROM boss_config", Integer.class));
+        assertNull(jdbc.queryForObject("SELECT expected_salary_max FROM boss_config", Integer.class));
+        assertEquals("[不限]", jdbc.queryForObject("SELECT industry FROM boss_config", String.class));
+        assertEquals("[不限]", jdbc.queryForObject("SELECT experience FROM boss_config", String.class));
+        assertEquals("15$30", jdbc.queryForObject("SELECT salary_code FROM liepin_config", String.class));
+        assertEquals("", jdbc.queryForObject("SELECT salary FROM zhilian_config", String.class));
+        verify(tracks, times(1)).clearLegacyFactorySalaryOnBlankBaseline();
+        verify(tracks, times(2)).retireBlankBaselineIfRealTrackExists();
     }
 }

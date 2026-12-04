@@ -732,6 +732,70 @@ class PlatformExpectationP2ATest {
     }
 
     @Test
+    void reconcileBackfillsBlankSalaryOnExistingBoundTrackWithoutOverwritingConfiguredTrack() {
+        InMemoryExpectationStore store = new InMemoryExpectationStore();
+        PlatformExpectationService service = new PlatformExpectationService(store.bindingMapper, store.syncStateMapper);
+        JobTrackService tracks = mock(JobTrackService.class);
+        PreferenceProfileService profiles = mock(PreferenceProfileService.class);
+        service.setJobTrackServiceForTesting(tracks);
+        service.setPreferenceProfileServiceForTesting(profiles);
+
+        var blankTrack = makeTrack(10L, "国内电商运营", 0, "[\"boss\"]");
+        blankTrack.setProfileId(100L);
+        var configuredTrack = makeTrack(11L, "运维工程师", 0, "[\"boss\"]");
+        configuredTrack.setProfileId(110L);
+        when(tracks.listTrackEntities()).thenReturn(List.of(blankTrack, configuredTrack));
+
+        var blankProfile = ScoringModels.PreferenceProfileDto.builder()
+                .id(100L)
+                .homeCity("南宁")
+                .expectedSalaryMinK(null)
+                .expectedSalaryMaxK(null)
+                .hardFloorSalaryK(null)
+                .build();
+        var configuredProfile = ScoringModels.PreferenceProfileDto.builder()
+                .id(110L)
+                .homeCity("南宁")
+                .expectedSalaryMinK(12)
+                .expectedSalaryMaxK(18)
+                .hardFloorSalaryK(10)
+                .build();
+        when(profiles.getProfileById(100L)).thenReturn(blankProfile);
+        when(profiles.getProfileById(110L)).thenReturn(configuredProfile);
+
+        // 首次同步：先建立绑定（假设平台尚未返回薪资）
+        service.reconcileDetectedExpectations("boss", ExpectationDetectionResult.success(
+                "boss", "ok",
+                List.of(
+                        new DetectedExpectation("exp_ecom", "国内电商运营 · 南宁", "国内电商运营", null, "南宁", "101300100", null, null, null),
+                        new DetectedExpectation("exp_ops", "运维工程师 · 南宁", "运维工程师", null, "南宁", "101300100", null, null, null)
+                ),
+                true
+        ));
+        verify(profiles, never()).saveProfileById(any(), any(), anyBoolean());
+
+        // 二次同步：平台侧返回了期望薪资 -> 空白方向温和回填 6-8K，已有 12-18K 的方向绝不覆盖
+        service.reconcileDetectedExpectations("boss", ExpectationDetectionResult.success(
+                "boss", "ok",
+                List.of(
+                        new DetectedExpectation("exp_ecom", "国内电商运营 · 南宁", "国内电商运营", null, "南宁", "101300100", "6-8K", 6, 8),
+                        new DetectedExpectation("exp_ops", "运维工程师 · 南宁", "运维工程师", null, "南宁", "101300100", "20-30K", 20, 30)
+                ),
+                true
+        ));
+
+        assertEquals(6, blankProfile.getExpectedSalaryMinK());
+        assertEquals(8, blankProfile.getExpectedSalaryMaxK());
+        assertEquals(5, blankProfile.getHardFloorSalaryK());
+        verify(profiles, times(1)).saveProfileById(eq(100L), eq(blankProfile), eq(false));
+
+        assertEquals(12, configuredProfile.getExpectedSalaryMinK(), "已有薪资的方向绝不能被二次同步覆盖");
+        assertEquals(18, configuredProfile.getExpectedSalaryMaxK());
+        assertEquals(10, configuredProfile.getHardFloorSalaryK());
+        verify(profiles, never()).saveProfileById(eq(110L), any(), anyBoolean());
+    }
+
+    @Test
     void sharedBossInsertSerializesRecruiterKeyCheckAndPreservesExistingDelivery() throws Exception {
         BossJobDataMapper mapper = mock(BossJobDataMapper.class);
         BossService service = new BossService(null, null, null, null, mapper, null);

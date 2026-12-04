@@ -202,8 +202,10 @@ public class OverviewService {
         if (trackFilter != null && jobTrackService != null) {
             profile = jobTrackService.getProfileForTrack(trackFilter);
         } else {
-            profile = preferenceProfileService != null
-                    ? preferenceProfileService.getOrCreateActiveProfile() : null;
+            PreferenceProfileDto aggregated = jobTrackService != null ? jobTrackService.resolveProfileForAllTracks() : null;
+            profile = aggregated != null
+                    ? aggregated
+                    : (preferenceProfileService != null ? preferenceProfileService.getOrCreateActiveProfile() : null);
         }
         long defaultTrackId = jobTrackService != null
                 ? jobTrackService.resolveTrackIdOrDefault(null)

@@ -240,12 +240,19 @@ public class BossController {
         Long requestedTrackId = trackIdParam != null && trackIdParam > 0
                 ? trackIdParam
                 : parseOptionalLong(body != null ? body.get("trackId") : null);
+        java.util.List<Long> requestedTrackIds = com.zeqi.application.scoring.service.JobTrackService
+                .parseRequestedTrackIds(body != null ? body.get("trackIds") : null, requestedTrackId);
         Boolean expectedAutoGreet = parseOptionalBoolean(body != null ? body.get("expectedAutoGreet") : null);
         boolean forcePureCollect = body != null && Boolean.TRUE.equals(body.get("forcePureCollect"));
-        Map<String, Object> result = bossMonitorScheduler.triggerScanNow(pm -> {
-            sendBossProgress(pm);
-            log.info("[{}] {}", pm.getPlatform(), pm.getMessage());
-        }, requestedTrackId, expectedAutoGreet, forcePureCollect);
+        Map<String, Object> result = requestedTrackIds.size() > 1
+                ? bossMonitorScheduler.triggerScanNowForTracks(pm -> {
+                    sendBossProgress(pm);
+                    log.info("[{}] {}", pm.getPlatform(), pm.getMessage());
+                }, requestedTrackIds, expectedAutoGreet, forcePureCollect)
+                : bossMonitorScheduler.triggerScanNow(pm -> {
+                    sendBossProgress(pm);
+                    log.info("[{}] {}", pm.getPlatform(), pm.getMessage());
+                }, requestedTrackIds.isEmpty() ? null : requestedTrackIds.get(0), expectedAutoGreet, forcePureCollect);
         boolean ok = Boolean.TRUE.equals(result.get("success"));
         return ok ? ResponseEntity.ok(result) : ResponseEntity.badRequest().body(result);
     }

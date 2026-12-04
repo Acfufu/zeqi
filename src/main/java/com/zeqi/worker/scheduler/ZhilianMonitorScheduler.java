@@ -140,14 +140,14 @@ public class ZhilianMonitorScheduler {
     }
 
     public synchronized Map<String, Object> triggerScanNow(Consumer<JobProgressMessage> progressListener) {
-        return triggerScanNow(progressListener, null, null);
+        return triggerScanNow(progressListener, null, (Long) null);
     }
 
     public synchronized Map<String, Object> triggerScanNow(
             Consumer<JobProgressMessage> progressListener,
             Boolean requestedAutoDeliver
     ) {
-        return triggerScanNow(progressListener, requestedAutoDeliver, null);
+        return triggerScanNow(progressListener, requestedAutoDeliver, (Long) null);
     }
 
     public synchronized Map<String, Object> triggerScanNow(
@@ -155,8 +155,21 @@ public class ZhilianMonitorScheduler {
             Boolean requestedAutoDeliver,
             Long requestedTrackId
     ) {
+        return triggerScanNowForTracks(progressListener, requestedAutoDeliver,
+                requestedTrackId != null && requestedTrackId > 0 ? List.of(requestedTrackId) : null);
+    }
+
+    public synchronized Map<String, Object> triggerScanNowForTracks(
+            Consumer<JobProgressMessage> progressListener,
+            Boolean requestedAutoDeliver,
+            List<Long> requestedTrackIds
+    ) {
         Map<String, Object> resp = new LinkedHashMap<>();
-        if (jobTrackService != null && !jobTrackService.hasExecutableTrack(PLATFORM, requestedTrackId)) {
+        Long singleTrackId = (requestedTrackIds != null && requestedTrackIds.size() == 1) ? requestedTrackIds.get(0) : null;
+        boolean hasMultiIds = requestedTrackIds != null && requestedTrackIds.size() > 1;
+        if (jobTrackService != null && !(hasMultiIds
+                ? jobTrackService.hasExecutableTracks(PLATFORM, requestedTrackIds)
+                : jobTrackService.hasExecutableTrack(PLATFORM, singleTrackId))) {
             resp.put("success", false);
             resp.put("message", "请先在「采集方向设置」为智联招聘启用要采集的方向");
             return resp;
@@ -180,9 +193,11 @@ public class ZhilianMonitorScheduler {
         }
         pausedByRisk = false;
         pauseReason = null;
-        runScanAsync(progressListener, "MANUAL", requestedAutoDeliver, requestedTrackId);
+        runScanAsync(progressListener, "MANUAL", requestedAutoDeliver, requestedTrackIds);
         resp.put("success", true);
-        resp.put("message", requestedTrackId != null ? "已启动智联招聘单岗位增量快扫" : "已启动智联招聘增量快扫");
+        resp.put("message", hasMultiIds
+                ? "已启动智联招聘指定 " + requestedTrackIds.size() + " 个方向增量快扫"
+                : singleTrackId != null ? "已启动智联招聘单岗位增量快扫" : "已启动智联招聘增量快扫");
         return resp;
     }
 
@@ -341,7 +356,7 @@ public class ZhilianMonitorScheduler {
             Consumer<JobProgressMessage> progressListener,
             String triggerSource,
             Boolean requestedAutoDeliver,
-            Long requestedTrackId
+            List<Long> requestedTrackIds
     ) {
         lastMessage = "正在执行智联增量快扫...";
         CompletableFuture.runAsync(() -> {
@@ -354,8 +369,12 @@ public class ZhilianMonitorScheduler {
                 }
                 log.info("[zhilian-monitor] {}", pm.getMessage());
             };
-            ZhiLian.RunSummary summary = requestedTrackId != null
-                    ? zhilianJobService.executeMonitorScan(callback, triggerSource, requestedAutoDeliver, requestedTrackId)
+            Long singleTrackId = (requestedTrackIds != null && requestedTrackIds.size() == 1) ? requestedTrackIds.get(0) : null;
+            boolean hasMultiIds = requestedTrackIds != null && requestedTrackIds.size() > 1;
+            ZhiLian.RunSummary summary = hasMultiIds
+                    ? zhilianJobService.executeMonitorScanForTracks(callback, triggerSource, requestedAutoDeliver, requestedTrackIds)
+                    : singleTrackId != null
+                    ? zhilianJobService.executeMonitorScan(callback, triggerSource, requestedAutoDeliver, singleTrackId)
                     : zhilianJobService.executeMonitorScan(callback, triggerSource, requestedAutoDeliver);
 
             lastScanAt = LocalDateTime.now();

@@ -54,7 +54,9 @@ export default function CrossPlatformMarketPage() {
   const { privacyMode } = usePrivacy()
 
   const [tracks, setTracks] = useState<JobTrack[]>([])
-  const [selectedTrackId, setSelectedTrackId] = useState<number | null>(null)
+  const [requestedTrackId, setRequestedTrackId] = useState<number | null>(null)
+  const visibleTracks = useMemo(() => tracks.filter((t) => !t.baselineOnly), [tracks])
+  const selectedTrackId = visibleTracks.find((t) => t.id === requestedTrackId)?.id ?? null
   const [selectedPlatforms, setSelectedPlatforms] = useState<PlatformId[]>(ALL_PLATFORMS)
 
   const [draftFilters, setDraftFilters] = useState<BossFilterState>(DEFAULT_BOSS_FILTER)
@@ -90,9 +92,14 @@ export default function CrossPlatformMarketPage() {
     detailReqRef.current++
     setDrawerJob(null)
   }, [])
-  const selectTrack = useCallback((trackId: number | null) => {
+  const selectTrack = useCallback((trackId: number | null, persist = true) => {
     closeJobDetail()
-    setSelectedTrackId(trackId)
+    setRequestedTrackId(trackId)
+    if (persist) {
+      try {
+        window.localStorage.setItem('zeqi:selected-track:market', trackId != null ? String(trackId) : 'all')
+      } catch {}
+    }
   }, [closeJobDetail])
 
   // 读取 URL 查询参数（?trackId=&location=&keyword=），静态导出安全
@@ -101,7 +108,17 @@ export default function CrossPlatformMarketPage() {
     const sp = new URLSearchParams(window.location.search)
     const tidRaw = sp.get('trackId')
     if (tidRaw && /^\d+$/.test(tidRaw)) {
-      selectTrack(Number(tidRaw))
+      selectTrack(Number(tidRaw), false)
+    } else {
+      try {
+        const saved = window.localStorage.getItem('zeqi:selected-track:market')
+        if (saved && /^\d+$/.test(saved)) {
+          const parsedTid = Number(saved)
+          if (Number.isFinite(parsedTid) && parsedTid > 0) {
+            selectTrack(parsedTid, false)
+          }
+        }
+      } catch {}
     }
     const filters = readJobFilterParams(sp)
     if (Object.keys(filters).length) {
@@ -1071,6 +1088,8 @@ export default function CrossPlatformMarketPage() {
         platform="all"
         selectedPlatforms={selectedPlatforms}
         selectedTrackId={selectedTrackId}
+        availableTracks={visibleTracks}
+        onSelectTrack={(tid) => selectTrack(tid)}
         filters={appliedFilters}
         windowDays={windowDays}
         includeInactive={includeInactive}

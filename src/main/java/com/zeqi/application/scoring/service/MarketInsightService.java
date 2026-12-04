@@ -303,8 +303,7 @@ public class MarketInsightService {
                     .filter(j -> JobTrackService.jobBelongsToTrack(j, effectiveTrackFilter, defaultTrackId, trackKws))
                     .toList();
         } else {
-            profile = preferenceProfileService != null
-                    ? preferenceProfileService.getOrCreateActiveProfile() : null;
+            profile = resolveAllTracksProfile();
         }
         PreScreenSnapshotLookup preScreenLookup = loadEffectivePreScreenLookup(normPlatform, allJobs, profile, effectiveTrackFilter);
         return analyzeJobsSingleInternal(
@@ -452,8 +451,7 @@ public class MarketInsightService {
                     .filter(j -> JobTrackService.jobBelongsToTrack(j, effectiveTrackFilter, defaultTrackId, trackKws))
                     .toList();
         } else {
-            profile = preferenceProfileService != null
-                    ? preferenceProfileService.getOrCreateActiveProfile() : null;
+            profile = resolveAllTracksProfile();
         }
         PreScreenSnapshotLookup preScreenLookup = loadEffectivePreScreenLookup(normPlatform, allJobs, profile, effectiveTrackFilter);
         List<BossJobDataEntity> capturedJobs = new ArrayList<>();
@@ -495,8 +493,7 @@ public class MarketInsightService {
             var trackEntity = jobTrackService.getTrackEntityById(effectiveTrackFilter);
             trackKws = JobTrackService.resolveTrackKeywords(trackEntity, profile);
         } else {
-            profile = preferenceProfileService != null
-                    ? preferenceProfileService.getOrCreateActiveProfile() : null;
+            profile = resolveAllTracksProfile();
         }
 
         Map<String, List<BossJobDataEntity>> jobsByPlatform = new LinkedHashMap<>();
@@ -1964,6 +1961,14 @@ public class MarketInsightService {
     }
 
     private record PreScreenSnapshotLookup(Map<String, String> gradesByJobKey, Map<String, Double> scoresByJobKey) {}
+
+    private PreferenceProfileDto resolveAllTracksProfile() {
+        PreferenceProfileDto aggregated = jobTrackService != null ? jobTrackService.resolveProfileForAllTracks() : null;
+        if (aggregated != null) {
+            return aggregated;
+        }
+        return preferenceProfileService != null ? preferenceProfileService.getOrCreateActiveProfile() : null;
+    }
 
     private PreScreenSnapshotLookup loadEffectivePreScreenLookup(
             String platform,

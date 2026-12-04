@@ -50,6 +50,13 @@ export type PlatformBreakdownItem = {
   sharePct: number
 }
 
+export type InsightTrackOption = {
+  id: number
+  name: string
+  colorTag?: string | null
+  matchedJobCount?: number
+}
+
 export type MarketInsightsMetaSnapshot = {
   uniqueJobCount: number
   crossPlatformMergedCount: number
@@ -327,15 +334,19 @@ function createDynamicOverlayPlugin(dataRef: { current?: LocalChartPluginData })
           }
           if (lines.length > 0) {
             ctx.save()
-            if (minK != null && maxK != null && maxK > minK) {
-              const yTop = Math.max(chartArea.top, Math.min(chartArea.bottom, yScale.getPixelForValue(maxK)))
+            const yMax = typeof yScale.max === "number" ? yScale.max : Infinity
+            const overflowLines = lines.filter((l) => l.val > yMax)
+            const visibleLines = lines.filter((l) => l.val <= yMax)
+
+            if (minK != null && maxK != null && maxK > minK && minK <= yMax) {
+              const yTop = Math.max(chartArea.top, Math.min(chartArea.bottom, yScale.getPixelForValue(Math.min(maxK, yMax))))
               const yBot = Math.max(chartArea.top, Math.min(chartArea.bottom, yScale.getPixelForValue(minK)))
               if (yBot > yTop) {
                 ctx.fillStyle = "rgba(16, 185, 129, 0.07)"
                 ctx.fillRect(chartArea.left, yTop, chartArea.right - chartArea.left, yBot - yTop)
               }
             }
-            for (const line of lines) {
+            for (const line of visibleLines) {
               const yPos = yScale.getPixelForValue(line.val)
               if (yPos < chartArea.top - 4 || yPos > chartArea.bottom + 4) continue
               ctx.beginPath()
@@ -362,6 +373,28 @@ function createDynamicOverlayPlugin(dataRef: { current?: LocalChartPluginData })
               ctx.textAlign = "left"
               ctx.textBaseline = "middle"
               ctx.fillText(line.label, boxX + padX, boxY + boxH / 2 + 0.5)
+            }
+            if (overflowLines.length > 0) {
+              const label =
+                minK != null && maxK != null && minK > yMax
+                  ? `↑ 期望 ${minK}–${maxK}K（高于纵轴）`
+                  : `↑ ${overflowLines[overflowLines.length - 1].label}（高于纵轴）`
+              ctx.setLineDash([])
+              ctx.font = "600 10px system-ui, -apple-system, sans-serif"
+              const textWidth = ctx.measureText(label).width
+              const padX = 6
+              const boxW = textWidth + padX * 2
+              const boxH = 17
+              const boxX = chartArea.right - boxW - 4
+              const boxY = chartArea.top + 3
+              ctx.fillStyle = "rgba(245, 158, 11, 0.92)"
+              ctx.beginPath()
+              ctx.roundRect(boxX, boxY, boxW, boxH, 4)
+              ctx.fill()
+              ctx.fillStyle = "#ffffff"
+              ctx.textAlign = "left"
+              ctx.textBaseline = "middle"
+              ctx.fillText(label, boxX + padX, boxY + boxH / 2 + 0.5)
             }
             ctx.restore()
           }
@@ -514,13 +547,16 @@ function buildSalaryQuartileChart(
   if (valid.length === 0) return null
   const isSmall = (b: QuartileChartItem) => b.salaryValidCount < SMALL_SAMPLE_MIN
   const hasSmallSample = valid.some(isSmall)
-  const maxDataVal = Math.max(
+  const dataPeak = Math.max(
     ...valid.map((b) =>
       isSmall(b) ? b.medianK ?? 0 : Math.max(b.p75K ?? 0, b.medianK ?? 0, b.p25K ?? 0)
-    ),
-    expectedMaxK ?? 0,
-    expectedMinK ?? 0
+    )
   )
+  // 防压扁保护：若期望薪资远高于当前市场实际挂牌分位，不强行拉爆 Y 轴压扁数据柱（超出部分以顶角标签提示）
+  const refStretchCap = dataPeak > 0 ? Math.max(dataPeak * 1.8, dataPeak + 10) : Infinity
+  const boundedExpectedMax = expectedMaxK != null && expectedMaxK <= refStretchCap ? expectedMaxK : 0
+  const boundedExpectedMin = expectedMinK != null && expectedMinK <= refStretchCap ? expectedMinK : 0
+  const maxDataVal = Math.max(dataPeak, boundedExpectedMax, boundedExpectedMin)
   const suggestedMax = Math.ceil((maxDataVal * 1.15) / 5) * 5
 
   const config: ChartConfiguration = {
@@ -601,6 +637,8 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
   onOpenJobDetail,
   onSourceKeywordsLoaded,
   selectedTrackId = null,
+  availableTracks,
+  onSelectTrack,
   showCrossPlatformLink,
   aiSummaryTriggerSeq = 0,
   hideInlineAiTrigger = false,
@@ -620,6 +658,8 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
   onOpenJobDetail?: (jobId: number, platform?: PlatformId) => void
   onSourceKeywordsLoaded?: (counts: NameCount[]) => void
   selectedTrackId?: number | null
+  availableTracks?: InsightTrackOption[]
+  onSelectTrack?: (trackId: number) => void
   showCrossPlatformLink?: boolean
   aiSummaryTriggerSeq?: number
   hideInlineAiTrigger?: boolean
@@ -628,6 +668,7 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
   onChangeSourceFilter?: (nextSourceFilter: string) => void
 }) {
   const { privacyMode } = usePrivacy()
+  const [mixedScopeHintDismissed, setMixedScopeHintDismissed] = useState(false)
   const [seniorityView, setSeniorityView] = useState<"salary" | "experience" | "histogram" | "share">("salary")
   const [skillSortMode, setSkillSortMode] = useState<"coverage" | "salary">("coverage")
   const [skillCategoryFilter, setSkillCategoryFilter] = useState<string>("ALL")
@@ -1551,6 +1592,49 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
           </div>
         )
       )}
+
+      {/* 多方向合并视角轻提示：存在 2 个及以上方向且处于「全部方向」时，引导按单方向查看避免跨领域口径混杂 */}
+      {selectedTrackId == null &&
+        !mixedScopeHintDismissed &&
+        availableTracks &&
+        availableTracks.length >= 2 &&
+        (meta?.uniqueJobCount ?? 0) > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-teal-500/20 bg-teal-50/45 dark:border-teal-400/20 dark:bg-teal-950/20 px-3.5 py-2 text-xs text-slate-700 dark:text-slate-200">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              <Layers className="h-3.5 w-3.5 shrink-0 text-teal-600 dark:text-teal-400" />
+              <span>
+                当前合并统计 <strong className="font-semibold tabular-nums">{availableTracks.length}</strong> 个方向，跨领域岗位可能拉偏薪资与技能分布，按单方向查看更准确
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              {onSelectTrack &&
+                availableTracks.slice(0, 4).map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => onSelectTrack(t.id)}
+                    className="inline-flex items-center gap-1 rounded-full border border-teal-500/30 bg-white/90 dark:bg-black/25 px-2.5 py-0.5 text-[11px] font-medium text-teal-800 dark:text-teal-200 hover:bg-teal-500/15 transition-colors cursor-pointer"
+                  >
+                    <span className="max-w-[120px] truncate">{t.name}</span>
+                    {typeof t.matchedJobCount === "number" && t.matchedJobCount > 0 && (
+                      <span className="text-[10px] opacity-70 tabular-nums">{t.matchedJobCount}</span>
+                    )}
+                  </button>
+                ))}
+              {availableTracks.length > 4 && (
+                <span className="text-[11px] text-muted-foreground">+{availableTracks.length - 4}</span>
+              )}
+              <button
+                type="button"
+                onClick={() => setMixedScopeHintDismissed(true)}
+                aria-label="收起多方向合并提示"
+                className="inline-flex h-5 w-5 items-center justify-center rounded-md text-muted-foreground hover:bg-teal-500/10 hover:text-foreground transition-colors cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
 
       {/* 4 张去噪核心 KPI（严格遵守「1 标题 + 1 主数 + 1 副行」，容器查询自适应 1 → 2 → 4 列） */}
       <div className="market-kpi-grid">

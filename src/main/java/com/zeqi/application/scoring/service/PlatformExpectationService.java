@@ -333,7 +333,7 @@ public class PlatformExpectationService {
             ExpectationMatches matches = matchExpectationBindings(platform, existingRows, detected, cities);
             List<JobTrackEntity> workingTracks = detected.isEmpty() ? List.of() : new ArrayList<>(loadTracks());
             Map<Long, JobTrackEntity> trackById = toTrackMap(workingTracks);
-            Set<Long> migratedTrackIds = new LinkedHashSet<>();
+            Set<Long> tracksToRescore = new LinkedHashSet<>();
             int createdTrackCount = 0;
             Set<Long> seenRows = new HashSet<>(matches.ambiguousRowIds());
             for (DetectedExpectation item : detected) {
@@ -372,7 +372,7 @@ public class PlatformExpectationService {
                     if (changedBinding && resolved.migratedFromTrackId() != null
                             && reassignPlatformExpectationJobsTrack(platform, expectId,
                                     resolved.migratedFromTrackId(), resolved.targetTrackId()) > 0) {
-                        migratedTrackIds.add(resolved.targetTrackId());
+                        tracksToRescore.add(resolved.targetTrackId());
                     }
                 } else {
                     PlatformExpectationBindingEntity created = new PlatformExpectationBindingEntity();
@@ -394,6 +394,20 @@ public class PlatformExpectationService {
                     created.setCreatedAt(now);
                     created.setUpdatedAt(now);
                     bindingMapper.insert(created);
+                }
+
+                // 已有绑定方向若本地薪资为空，再次同步拿到平台期望薪资时温和回填（绝不覆盖用户已填薪资）
+                Long activeBoundTrackId = null;
+                if (existing != null) {
+                    if (Integer.valueOf(1).equals(existing.getEnabled()) && !Integer.valueOf(1).equals(existing.getDismissed())) {
+                        activeBoundTrackId = existing.getTrackId();
+                    }
+                } else {
+                    activeBoundTrackId = resolved.targetTrackId();
+                }
+                if (!resolved.createdTrack() && activeBoundTrackId != null
+                        && backfillBlankTrackSalary(activeBoundTrackId, item.salaryMinK(), item.salaryMaxK(), trackById)) {
+                    tracksToRescore.add(activeBoundTrackId);
                 }
             }
 
@@ -435,7 +449,7 @@ public class PlatformExpectationService {
                 state.setUpdatedAt(now);
                 syncStateMapper.updateById(state);
             }
-            return new AppliedExpectations(migratedTrackIds, new ReconcileOutcome(autoEnabledNow, detected.size(), summaryMsg));
+            return new AppliedExpectations(tracksToRescore, new ReconcileOutcome(autoEnabledNow, detected.size(), summaryMsg));
         });
 
         if (preScreenScoringService != null && jobTrackService != null) {
@@ -684,6 +698,47 @@ public class PlatformExpectationService {
             }
         }
         return createdTrack;
+    }
+
+    /**
+     * 仅在已绑定方向本地未设置任何期望薪资（下限与上限均为空）时，温和回填平台期望薪资；
+     * 若用户已手动配置过薪资（下限或上限任一已填），绝不覆盖。
+     */
+    private boolean backfillBlankTrackSalary(
+            Long trackId,
+            Integer salaryMinK,
+            Integer salaryMaxK,
+            Map<Long, JobTrackEntity> trackById
+    ) {
+        if (trackId == null || preferenceProfileService == null) return false;
+        boolean incomingMin = salaryMinK != null && salaryMinK > 0;
+        boolean incomingMax = salaryMaxK != null && salaryMaxK > 0;
+        if (!incomingMin && !incomingMax) return false;
+
+        JobTrackEntity track = trackById != null ? trackById.get(trackId) : null;
+        if (track == null && jobTrackService != null) {
+            track = jobTrackService.getTrackEntityById(trackId);
+        }
+        if (track == null || track.getProfileId() == null) return false;
+
+        ScoringModels.PreferenceProfileDto profile = preferenceProfileService.getProfileById(track.getProfileId());
+        if (profile == null) return false;
+        boolean hasExistingMin = profile.getExpectedSalaryMinK() != null && profile.getExpectedSalaryMinK() > 0;
+        boolean hasExistingMax = profile.getExpectedSalaryMaxK() != null && profile.getExpectedSalaryMaxK() > 0;
+        if (hasExistingMin || hasExistingMax) return false;
+
+        if (incomingMin) {
+            profile.setExpectedSalaryMinK(salaryMinK);
+            if (profile.getHardFloorSalaryK() == null || profile.getHardFloorSalaryK() > salaryMinK) {
+                profile.setHardFloorSalaryK(Math.max(1, (int) Math.floor(salaryMinK * 0.85)));
+            }
+        }
+        if (incomingMax) {
+            int maxK = incomingMin ? Math.max(salaryMinK, salaryMaxK) : salaryMaxK;
+            profile.setExpectedSalaryMaxK(maxK);
+        }
+        preferenceProfileService.saveProfileById(track.getProfileId(), profile, false);
+        return true;
     }
 
     /**

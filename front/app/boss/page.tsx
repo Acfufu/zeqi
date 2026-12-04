@@ -231,6 +231,18 @@ export default function BossPage() {
   const [syncedMetaByTrackId, setSyncedMetaByTrackId] = useState<Record<number, SyncedDirectionMeta>>({})
   const [favoriteCount, setFavoriteCount] = useState<number>(0)
 
+  const handleSelectTrack = useCallback((tid: number | null) => {
+    setSelectedTrackId(tid)
+    try {
+      window.localStorage.setItem('zeqi:selected-track:boss', tid != null ? String(tid) : 'all')
+    } catch {}
+    if (tid === null) {
+      setSharedFilters((prev) =>
+        prev.sourceFilter === 'PLATFORM_FAVORITE' ? { ...prev, sourceFilter: '' } : prev
+      )
+    }
+  }, [])
+
   // 支持从首页指挥台直达具体视图、预设筛选或平台配置（纯客户端读取 URL 参数，兼容 Next.js 静态导出）
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -245,6 +257,16 @@ export default function BossPage() {
       if (Number.isFinite(parsedTid) && parsedTid > 0) {
         setSelectedTrackId(parsedTid)
       }
+    } else {
+      try {
+        const saved = window.localStorage.getItem('zeqi:selected-track:boss')
+        if (saved && /^\d+$/.test(saved)) {
+          const parsedTid = Number(saved)
+          if (Number.isFinite(parsedTid) && parsedTid > 0) {
+            setSelectedTrackId(parsedTid)
+          }
+        }
+      } catch {}
     }
     const jobIdParam = params.get('jobId')
     if (jobIdParam) {
@@ -1755,15 +1777,11 @@ export default function BossPage() {
       />
 
       {(() => {
+        const visibleTracks = boundTracks.filter((t) => !t.baselineOnly)
         const directionBarProps = {
           tracks: boundTracks,
           selectedTrackId,
-          onSelect: (tid: number | null) => {
-            setSelectedTrackId(tid)
-            if (tid === null && sharedFilters.sourceFilter === 'PLATFORM_FAVORITE') {
-              setSharedFilters((prev) => ({ ...prev, sourceFilter: '' }))
-            }
-          },
+          onSelect: handleSelectTrack,
           activeScanningTrackId: monitorStatus?.activeTrackId ?? null,
           boundTrackIds: boundTracks.filter((t) => t.enabled).map((t) => t.id),
           platformSyncedMetaByTrackId: syncedMetaByTrackId,
@@ -1796,6 +1814,8 @@ export default function BossPage() {
               <AnalysisContent
                 viewMode="charts"
                 selectedTrackId={selectedTrackId}
+                availableTracks={visibleTracks}
+                onSelectTrack={handleSelectTrack}
                 directionBarSlot={embeddedDirectionBar}
                 filters={sharedFilters}
                 onFiltersChange={setSharedFilters}

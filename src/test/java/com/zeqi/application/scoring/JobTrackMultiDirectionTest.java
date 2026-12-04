@@ -544,7 +544,8 @@ class JobTrackMultiDirectionTest {
     @Test
     void suggestionsAndDismissalsUseTheSameDirectionAsDelivery() throws Exception {
         TestEnv env = createTestEnv("scoped_suggestions.db");
-        JobTrackEntity primary = env.trackService.ensureDefaultTrackExists();
+        JobTrackDto primary = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("物流运营").platforms(List.of("boss")).build());
         JobTrackDto other = env.trackService.createTrack(CreateJobTrackRequest.builder()
                 .name("生产运营").platforms(List.of("boss")).build());
         Long motherId = env.resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()

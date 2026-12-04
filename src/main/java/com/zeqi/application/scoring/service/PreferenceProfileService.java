@@ -1500,9 +1500,9 @@ public class PreferenceProfileService {
 
         List<String> targetRoles = new ArrayList<>();
         String homeCity = "";
-        int minK = 15;
-        int maxK = 30;
-        List<String> targetLevels = new ArrayList<>(List.of("SENIOR"));
+        Integer minK = null;
+        Integer maxK = null;
+        List<String> targetLevels = new ArrayList<>();
         List<String> industries = new ArrayList<>();
         List<String> scales = new ArrayList<>();
         List<String> stages = new ArrayList<>();
@@ -1547,12 +1547,12 @@ public class PreferenceProfileService {
         List<String> coreSkills = extractSkillsFromText(introduce, targetRoles);
         Map<String, Integer> defaultStars = ScoringModels.defaultPresets().get(0).getStars();
         Map<String, Double> defaultWeights = ScoringModels.starsToWeights(defaultStars);
-        int floorK = Math.max(1, (int) Math.floor(minK * 0.85));
+        Integer floorK = minK != null && minK > 0 ? Math.max(1, (int) Math.floor(minK * 0.85)) : null;
 
         PreferenceProfileDto dto = PreferenceProfileDto.builder()
                 .presetMode("BALANCED")
                 .targetRoles(targetRoles)
-                .targetLevel(targetLevels.get(0))
+                .targetLevel(targetLevels.isEmpty() ? "" : targetLevels.get(0))
                 .targetLevels(targetLevels)
                 .coreSkills(coreSkills)
                 .bonusSkills(new ArrayList<>())
@@ -1671,15 +1671,15 @@ public class PreferenceProfileService {
     private PreferenceProfileDto sanitizeRequest(PreferenceProfileDto req, PreferenceProfileDto fallback) {
         PreferenceProfileDto base = fallback != null ? fallback : PreferenceProfileDto.builder()
                 .presetMode("BALANCED")
-                .targetLevel("SENIOR")
-                .targetLevels(List.of("SENIOR"))
+                .targetLevel("")
+                .targetLevels(new ArrayList<>())
                 .remotePreference("ANY")
                 .dimensionStars(ScoringModels.defaultPresets().get(0).getStars())
                 .weights(ScoringModels.defaultPresets().get(0).getWeights())
                 .hardVetoRules(new HardVetoRules())
-                .expectedSalaryMinK(15)
-                .expectedSalaryMaxK(30)
-                .hardFloorSalaryK(12)
+                .expectedSalaryMinK(null)
+                .expectedSalaryMaxK(null)
+                .hardFloorSalaryK(null)
                 .unseenWarnDays(7)
                 .unseenDemoteDays(14)
                 .syncWithBossConfig(true)
@@ -1700,30 +1700,43 @@ public class PreferenceProfileService {
         }
         double subRatio = ScoringAggregator.computeSubjectiveRatio(normalizedWeights);
 
-        // 兼容处理多选 targetLevels 与旧单选 targetLevel
+        // 兼容处理多选 targetLevels 与旧单选 targetLevel；空列表表示「不限职级」，不再静默回退 SENIOR
         List<String> targetLevels = new ArrayList<>();
+        boolean explicitClearLevels = req != null
+                && req.getTargetLevel() != null
+                && req.getTargetLevel().isEmpty()
+                && (req.getTargetLevels() == null || req.getTargetLevels().isEmpty());
         if (req != null && req.getTargetLevels() != null && !req.getTargetLevels().isEmpty()) {
             targetLevels = cleanStringList(req.getTargetLevels());
         } else if (req != null && req.getTargetLevel() != null && !req.getTargetLevel().isBlank()) {
             targetLevels = parseTargetLevelsField(req.getTargetLevel());
-        } else if (base.getTargetLevels() != null && !base.getTargetLevels().isEmpty()) {
+        } else if (!explicitClearLevels && base.getTargetLevels() != null && !base.getTargetLevels().isEmpty()) {
             targetLevels = cleanStringList(base.getTargetLevels());
         }
-        if (targetLevels.isEmpty()) {
-            targetLevels = List.of("SENIOR");
-        }
 
-        int minK = req != null && req.getExpectedSalaryMinK() != null && req.getExpectedSalaryMinK() > 0
-                ? req.getExpectedSalaryMinK() : (base.getExpectedSalaryMinK() != null ? base.getExpectedSalaryMinK() : 15);
-        int maxK = req != null && req.getExpectedSalaryMaxK() != null && req.getExpectedSalaryMaxK() > 0
-                ? req.getExpectedSalaryMaxK() : (base.getExpectedSalaryMaxK() != null ? base.getExpectedSalaryMaxK() : Math.max(minK + 10, 30));
-        if (maxK < minK) {
-            int tmp = minK;
+        Integer minK;
+        if (req != null && req.getExpectedSalaryMinK() != null) {
+            minK = req.getExpectedSalaryMinK() > 0 ? req.getExpectedSalaryMinK() : null;
+        } else {
+            minK = (base.getExpectedSalaryMinK() != null && base.getExpectedSalaryMinK() > 0) ? base.getExpectedSalaryMinK() : null;
+        }
+        Integer maxK;
+        if (req != null && req.getExpectedSalaryMaxK() != null) {
+            maxK = req.getExpectedSalaryMaxK() > 0 ? req.getExpectedSalaryMaxK() : null;
+        } else {
+            maxK = (base.getExpectedSalaryMaxK() != null && base.getExpectedSalaryMaxK() > 0) ? base.getExpectedSalaryMaxK() : null;
+        }
+        if (minK != null && maxK != null && maxK < minK) {
+            Integer tmp = minK;
             minK = maxK;
             maxK = tmp;
         }
-        int floorK = req != null && req.getHardFloorSalaryK() != null && req.getHardFloorSalaryK() >= 0
-                ? req.getHardFloorSalaryK() : (base.getHardFloorSalaryK() != null ? base.getHardFloorSalaryK() : Math.max(0, minK - 3));
+        Integer floorK;
+        if (req != null && req.getHardFloorSalaryK() != null) {
+            floorK = req.getHardFloorSalaryK() > 0 ? req.getHardFloorSalaryK() : null;
+        } else {
+            floorK = (base.getHardFloorSalaryK() != null && base.getHardFloorSalaryK() > 0) ? base.getHardFloorSalaryK() : null;
+        }
 
         int warnDays = req != null && req.getUnseenWarnDays() != null && req.getUnseenWarnDays() >= 1
                 ? Math.min(90, req.getUnseenWarnDays()) : (base.getUnseenWarnDays() != null ? base.getUnseenWarnDays() : 7);
@@ -1740,7 +1753,7 @@ public class PreferenceProfileService {
                 .id(base.getId())
                 .presetMode(nonBlankOr(req != null ? req.getPresetMode() : null, base.getPresetMode(), "BALANCED"))
                 .targetRoles(cleanStringList(req != null && req.getTargetRoles() != null ? req.getTargetRoles() : base.getTargetRoles()))
-                .targetLevel(targetLevels.get(0))
+                .targetLevel(targetLevels.isEmpty() ? "" : targetLevels.get(0))
                 .targetLevels(targetLevels)
                 .coreSkills(cleanStringList(req != null && req.getCoreSkills() != null ? req.getCoreSkills() : base.getCoreSkills()))
                 .bonusSkills(cleanStringList(req != null && req.getBonusSkills() != null ? req.getBonusSkills() : base.getBonusSkills()))
@@ -1799,7 +1812,9 @@ public class PreferenceProfileService {
             canonical.put("targetRoles", cleanStringList(dto.getTargetRoles()));
             List<String> levels = dto.getTargetLevels() != null && !dto.getTargetLevels().isEmpty()
                     ? cleanStringList(dto.getTargetLevels())
-                    : (dto.getTargetLevel() != null && !dto.getTargetLevel().isBlank() ? List.of(dto.getTargetLevel()) : List.of("SENIOR"));
+                    : (dto.getTargetLevel() != null && !dto.getTargetLevel().isBlank()
+                            ? parseTargetLevelsField(dto.getTargetLevel())
+                            : Collections.emptyList());
             canonical.put("targetLevels", levels);
             canonical.put("coreSkills", cleanStringList(dto.getCoreSkills()));
             canonical.put("bonusSkills", cleanStringList(dto.getBonusSkills()));
@@ -1886,9 +1901,6 @@ public class PreferenceProfileService {
         }
 
         List<String> targetLevels = parseTargetLevelsField(entity.getTargetLevel());
-        if (targetLevels.isEmpty()) {
-            targetLevels = List.of("SENIOR");
-        }
         HardVetoRules veto = fromJsonVeto(entity.getHardVetoRulesJson());
 
         return PreferenceProfileDto.builder()
@@ -1897,14 +1909,14 @@ public class PreferenceProfileService {
                 .profileInputHash(entity.getProfileInputHash())
                 .scoringRevision(entity.getScoringRevision())
                 .targetRoles(fromJsonList(entity.getTargetRolesJson()))
-                .targetLevel(targetLevels.get(0))
+                .targetLevel(targetLevels.isEmpty() ? "" : targetLevels.get(0))
                 .targetLevels(targetLevels)
                 .coreSkills(fromJsonList(entity.getCoreSkillsJson()))
                 .bonusSkills(fromJsonList(entity.getBonusSkillsJson()))
                 .resumeText(entity.getResumeText() != null ? entity.getResumeText() : "")
-                .expectedSalaryMinK(entity.getExpectedSalaryMinK() != null ? entity.getExpectedSalaryMinK() : 15)
-                .expectedSalaryMaxK(entity.getExpectedSalaryMaxK() != null ? entity.getExpectedSalaryMaxK() : 30)
-                .hardFloorSalaryK(entity.getHardFloorSalaryK() != null ? entity.getHardFloorSalaryK() : 12)
+                .expectedSalaryMinK(entity.getExpectedSalaryMinK() != null && entity.getExpectedSalaryMinK() > 0 ? entity.getExpectedSalaryMinK() : null)
+                .expectedSalaryMaxK(entity.getExpectedSalaryMaxK() != null && entity.getExpectedSalaryMaxK() > 0 ? entity.getExpectedSalaryMaxK() : null)
+                .hardFloorSalaryK(entity.getHardFloorSalaryK() != null && entity.getHardFloorSalaryK() > 0 ? entity.getHardFloorSalaryK() : null)
                 .homeCity(entity.getHomeCity() != null ? entity.getHomeCity() : "")
                 .preferredDistricts(fromJsonList(entity.getPreferredDistrictsJson()))
                 .remotePreference(nonBlankOr(entity.getRemotePreference(), "ANY", "ANY"))
@@ -1962,8 +1974,7 @@ public class PreferenceProfileService {
         if (raw == null || raw.isBlank()) return new ArrayList<>();
         String s = raw.trim();
         if (s.startsWith("[")) {
-            List<String> list = fromJsonList(s);
-            if (!list.isEmpty()) return cleanStringList(list);
+            return cleanStringList(fromJsonList(s));
         }
         return cleanStringList(Arrays.asList(s.split("[,，]")));
     }

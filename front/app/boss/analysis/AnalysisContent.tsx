@@ -47,7 +47,7 @@ import {
   Wand2,
   XCircle,
 } from "lucide-react"
-import MarketInsightsPanel, { type MarketInsightsMetaSnapshot } from "./MarketInsightsPanel"
+import MarketInsightsPanel, { type InsightTrackOption, type MarketInsightsMetaSnapshot } from "./MarketInsightsPanel"
 import BossJobDetailDrawer, {
   type BossJob,
   type DrawerTab,
@@ -265,6 +265,8 @@ function resolveFreshness(job: BossJob): { label: string; cls: string; tip: stri
 const AnalysisContent = memo(function AnalysisContent({
   platform = "boss",
   selectedTrackId = null,
+  availableTracks,
+  onSelectTrack,
   showHeader = false,
   viewMode = "all",
   directionBarSlot,
@@ -279,6 +281,8 @@ const AnalysisContent = memo(function AnalysisContent({
 }: {
   platform?: PlatformId
   selectedTrackId?: number | null
+  availableTracks?: InsightTrackOption[]
+  onSelectTrack?: (trackId: number) => void
   showHeader?: boolean
   viewMode?: "all" | "jobs" | "charts"
   directionBarSlot?: ReactNode
@@ -1938,6 +1942,8 @@ const AnalysisContent = memo(function AnalysisContent({
         <MarketInsightsPanel
           platform={platform}
           selectedTrackId={selectedTrackId}
+          availableTracks={availableTracks}
+          onSelectTrack={onSelectTrack}
           filters={appliedChartFilters}
           windowDays={windowDays}
           includeInactive={includeInactive}

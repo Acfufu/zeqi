@@ -1074,16 +1074,20 @@ public class PreScreenScoringService {
             score += Math.min(6.0, bHit * 3.0);
         }
 
-        // 4. 经验/职级兼容度微调（支持多选职级，命中任一期望职级即加分）
+        // 4. 经验/职级兼容度微调（仅在用户设定了期望职级时参与加减分，未设定期望职级不默认按 SENIOR 扣分）
         List<String> targetLevels = profile.getTargetLevels() != null && !profile.getTargetLevels().isEmpty()
                 ? profile.getTargetLevels()
-                : (profile.getTargetLevel() != null ? List.of(profile.getTargetLevel()) : List.of("SENIOR"));
-        int minAbsDelta = compareExperienceToTargetLevels(job.getExperience(), targetLevels);
-        if (minAbsDelta == 0) {
-            score += 4.0;
-        } else if (minAbsDelta >= 2) {
-            score -= 8.0;
-            notes.add("经验要求(" + safe(job.getExperience()) + ")与期望职级跨度较大");
+                : (profile.getTargetLevel() != null && !profile.getTargetLevel().isBlank()
+                        ? List.of(profile.getTargetLevel().trim())
+                        : Collections.emptyList());
+        if (!targetLevels.isEmpty()) {
+            int minAbsDelta = compareExperienceToTargetLevels(job.getExperience(), targetLevels);
+            if (minAbsDelta == 0) {
+                score += 4.0;
+            } else if (minAbsDelta >= 2) {
+                score -= 8.0;
+                notes.add("经验要求(" + safe(job.getExperience()) + ")与期望职级跨度较大");
+            }
         }
 
         // 5. 参考全局意向行业偏好（命中加分）
@@ -1170,9 +1174,17 @@ public class PreScreenScoringService {
         if (info == null || info.medianK == null) {
             return unknownDimension(ScoringModels.DIM_SALARY_FIT, "薪资标注为面议或无法解析");
         }
-        double minExp = profile.getExpectedSalaryMinK() != null ? profile.getExpectedSalaryMinK() : 15.0;
-        double maxExp = profile.getExpectedSalaryMaxK() != null ? profile.getExpectedSalaryMaxK() : Math.max(minExp + 10.0, 30.0);
-        double floor = profile.getHardFloorSalaryK() != null ? profile.getHardFloorSalaryK() : Math.max(1.0, minExp * 0.8);
+        Integer rawMin = profile.getExpectedSalaryMinK();
+        Integer rawMax = profile.getExpectedSalaryMaxK();
+        boolean hasMin = rawMin != null && rawMin > 0;
+        boolean hasMax = rawMax != null && rawMax > 0;
+        if (!hasMin && !hasMax) {
+            return unknownDimension(ScoringModels.DIM_SALARY_FIT, "尚未设置期望月薪区间，暂不评价薪资匹配度");
+        }
+        double minExp = hasMin ? rawMin : rawMax;
+        double maxExp = hasMax ? Math.max(minExp, rawMax) : Math.max(minExp + 5.0, minExp * 1.4);
+        double floor = (profile.getHardFloorSalaryK() != null && profile.getHardFloorSalaryK() > 0)
+                ? profile.getHardFloorSalaryK() : Math.max(1.0, minExp * 0.8);
 
         // 折算月均（把 14/15/16 薪折入等价月薪 K）
         double effectiveMonthlyK = info.medianK * (info.months != null ? info.months : 12) / 12.0;
@@ -1700,13 +1712,15 @@ public class PreScreenScoringService {
         if (targetLevels == null || targetLevels.isEmpty()) return 0;
         int minAbs = Integer.MAX_VALUE;
         for (String level : targetLevels) {
-            int userLvl = switch (level != null ? level : "SENIOR") {
+            if (level == null || level.isBlank()) continue;
+            int userLvl = switch (level.trim()) {
                 case "JUNIOR" -> 1;
                 case "MID" -> 2;
                 case "SENIOR" -> 3;
                 case "STAFF_EXPERT", "MANAGER" -> 4;
-                default -> 3;
+                default -> -1;
             };
+            if (userLvl < 0) continue;
             minAbs = Math.min(minAbs, Math.abs(jobLvl - userLvl));
         }
         return minAbs == Integer.MAX_VALUE ? 0 : minAbs;

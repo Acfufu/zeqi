@@ -1276,6 +1276,102 @@ class ScoringPhase1ATest {
         assertTrue(prompt.endsWith("Reference greeting"));
     }
 
+    @Test
+    void unsetTargetLevelsDoesNotApplySeniorExperiencePenaltyAndAllowsExplicitClear() {
+        PreScreenScoringService scoring = new PreScreenScoringService(null, null);
+
+        BossJobDataEntity juniorJob = new BossJobDataEntity();
+        juniorJob.setId(201L);
+        juniorJob.setEncryptId("enc201");
+        juniorJob.setEncryptUserId("usr201");
+        juniorJob.setCompanyName("某电商公司");
+        juniorJob.setJobName("国内电商运营");
+        juniorJob.setSalary("6-8K");
+        juniorJob.setLocation("南宁");
+        juniorJob.setExperience("1-3年");
+        juniorJob.setDegree("大专");
+        juniorJob.setJobDescription("负责国内电商店铺日常运营、活动策划与数据分析复盘。");
+
+        PreferenceProfileDto unsetLevelProfile = PreferenceProfileDto.builder()
+                .targetRoles(List.of("电商运营"))
+                .targetLevel("")
+                .targetLevels(new ArrayList<>())
+                .coreSkills(List.of("电商运营", "数据分析"))
+                .expectedSalaryMinK(6)
+                .expectedSalaryMaxK(8)
+                .homeCity("南宁")
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .hardVetoRules(new HardVetoRules())
+                .build();
+
+        PreferenceProfileDto seniorLevelProfile = PreferenceProfileDto.builder()
+                .targetRoles(List.of("电商运营"))
+                .targetLevel("SENIOR")
+                .targetLevels(List.of("SENIOR"))
+                .coreSkills(List.of("电商运营", "数据分析"))
+                .expectedSalaryMinK(6)
+                .expectedSalaryMaxK(8)
+                .homeCity("南宁")
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .hardVetoRules(new HardVetoRules())
+                .build();
+
+        JobEvaluationEntity unsetEval = scoring.evaluateSingleBossJob(
+                juniorJob, unsetLevelProfile, Set.of(), Set.of(), Set.of(), null, LocalDateTime.of(2026, 12, 4, 10, 0));
+        JobEvaluationEntity seniorEval = scoring.evaluateSingleBossJob(
+                juniorJob, seniorLevelProfile, Set.of(), Set.of(), Set.of(), null, LocalDateTime.of(2026, 12, 4, 10, 0));
+
+        DimensionScore unsetFit = PreScreenScoringService.parseDimensions(unsetEval.getDimensionScoresJson())
+                .get(ScoringModels.DIM_ROLE_SKILL_FIT);
+        DimensionScore seniorFit = PreScreenScoringService.parseDimensions(seniorEval.getDimensionScoresJson())
+                .get(ScoringModels.DIM_ROLE_SKILL_FIT);
+
+        assertFalse(unsetFit.getReason().contains("跨度较大"), "未设定期望职级时不应静默按 SENIOR 扣分");
+        assertTrue(seniorFit.getReason().contains("跨度较大"), "显式设定 SENIOR 时应仍能识别 1-3年 跨度较大");
+        assertTrue(unsetFit.getScore() >= seniorFit.getScore() + 7.5,
+                "未设职级应免除 SENIOR 的 -8 惩罚分");
+
+        // 校验 PreferenceProfileService 持久化与显式清空职级（targetLevel="" + targetLevels=[]）
+        UserPreferenceProfileMapper profileMapper = mock(UserPreferenceProfileMapper.class);
+        Map<Long, com.zeqi.application.scoring.entity.UserPreferenceProfileEntity> store = new ConcurrentHashMap<>();
+        com.zeqi.application.scoring.entity.UserPreferenceProfileEntity existing =
+                new com.zeqi.application.scoring.entity.UserPreferenceProfileEntity();
+        existing.setId(1L);
+        existing.setIsActive(1);
+        existing.setTargetRolesJson("[\"电商运营\"]");
+        existing.setTargetLevel("[\"SENIOR\"]");
+        existing.setDimensionStarsJson("{}");
+        existing.setWeightsJson("{}");
+        existing.setScoringRevision(1L);
+        store.put(1L, existing);
+
+        when(profileMapper.selectById(1L)).thenAnswer(inv -> store.get(1L));
+        when(profileMapper.updateById(any(com.zeqi.application.scoring.entity.UserPreferenceProfileEntity.class))).thenAnswer(inv -> {
+            com.zeqi.application.scoring.entity.UserPreferenceProfileEntity e = inv.getArgument(0);
+            store.put(e.getId(), e);
+            return 1;
+        });
+
+        PreferenceProfileService profileService = new PreferenceProfileService(profileMapper, null, null);
+        // 显式清空为不限
+        var cleared = profileService.saveProfileById(1L, PreferenceProfileDto.builder()
+                .targetRoles(List.of("电商运营"))
+                .targetLevel("")
+                .targetLevels(new ArrayList<>())
+                .build(), false);
+        assertTrue(cleared.profile().getTargetLevels().isEmpty(), "清空期望职级后应返回空列表而非回退 SENIOR");
+        assertEquals("", cleared.profile().getTargetLevel());
+        assertEquals("[]", store.get(1L).getTargetLevel());
+        assertTrue(profileService.toDto(store.get(1L)).getTargetLevels().isEmpty(), "空 JSON 数组 [] 回读时必须保持为空列表");
+
+        // 兼容旧单选 targetLevel="SENIOR"
+        var restored = profileService.saveProfileById(1L, PreferenceProfileDto.builder()
+                .targetRoles(List.of("电商运营"))
+                .targetLevel("SENIOR")
+                .build(), false);
+        assertEquals(List.of("SENIOR"), restored.profile().getTargetLevels());
+    }
+
     private JobEvaluationMapper createInMemoryEvaluationMapper(
             Map<String, JobEvaluationEntity> store,
             AtomicLong idGen

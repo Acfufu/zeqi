@@ -255,6 +255,9 @@ public final class JobTrackModels {
         /** 是否同时把城市覆盖到已设城市的轨道（默认 false：仅填补空城市或统一新用户默认城市） */
         @Builder.Default
         private boolean overwriteTrackCity = false;
+        /** 是否同时把期望薪资覆盖到已设薪资的轨道（默认 false：仅填补空白薪资，保留各方向平台同步到的专属薪资） */
+        @Builder.Default
+        private boolean overwriteTrackSalary = false;
     }
 
     public record OnboardingVetoPatch(Boolean vetoOutsource, Boolean vetoHeadhunter,

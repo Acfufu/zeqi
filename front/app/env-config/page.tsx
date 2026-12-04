@@ -34,7 +34,7 @@ import AiAdvisorPolicyCard from './components/AiAdvisorPolicyCard'
 import GlobalBlacklistPanel from './components/GlobalBlacklistPanel'
 import AppearancePrivacyPanel from './components/AppearancePrivacyPanel'
 import { API_BASE } from '@/lib/api'
-import { gatewayOrigin } from '@/lib/llm-gateway'
+import { gatewayOrigin, needsGatewayKeyConfirmation } from '@/lib/llm-gateway'
 
 type EnvTab = 'ai' | 'ai-policy' | 'blacklist' | 'services' | 'appearance'
 
@@ -288,8 +288,13 @@ export default function EnvConfig() {
   const hasChanges = Object.keys(envChanges).length > 0 || Object.keys(greetingChanges).length > 0
   const draftGatewayOrigin = gatewayOrigin(envDraft.BASE_URL)
   const savedGatewayOrigin = gatewayOrigin(savedEnv?.BASE_URL ?? '')
-  const needsKeyConfirmation = Boolean(draftGatewayOrigin && draftGatewayOrigin !== savedGatewayOrigin &&
-    envDraft.API_KEY && envDraft.API_KEY === savedEnv?.API_KEY && confirmedKeyOrigin !== draftGatewayOrigin)
+  const needsKeyConfirmation = needsGatewayKeyConfirmation({
+    draftBaseUrl: envDraft.BASE_URL,
+    draftApiKey: envDraft.API_KEY,
+    savedBaseUrl: savedEnv?.BASE_URL ?? '',
+    savedApiKey: savedEnv?.API_KEY ?? '',
+    confirmedKeyOrigin,
+  })
   const canUseGateway = Boolean(draftGatewayOrigin && envDraft.API_KEY) && !needsKeyConfirmation
   const llmConfigured = canUseGateway && Boolean(envDraft.MODEL)
 
@@ -370,7 +375,12 @@ export default function EnvConfig() {
         if (envChanges.BASE_URL !== undefined && (!draftGatewayOrigin || draftGatewayOrigin !== savedGatewayOrigin)) {
           envChanges.API_KEY = envDraft.API_KEY
         }
-        writes.push(saveConfig('/api/config', envChanges).then(() => setSavedEnv(envDraft)))
+        writes.push(
+          saveConfig('/api/config', envChanges).then(() => {
+            setSavedEnv(envDraft)
+            setConfirmedKeyOrigin(null)
+          })
+        )
       }
       if (Object.keys(greetingChanges).length) {
         writes.push(saveConfig('/api/ai/config', greetingChanges).then(() => setSavedGreeting(aiGreetingConfig)))
