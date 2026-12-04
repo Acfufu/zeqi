@@ -555,10 +555,10 @@ public class JobController {
     public ResponseEntity<Map<String, Object>> save51jobCookie() {
         Map<String, Object> response = new HashMap<>();
         try {
-            boolean saved = playwrightManager.trySaveCookiesToDb("51job", "manual save");
+            boolean accepted = playwrightManager.trySaveCookiesToDb("51job", "manual save");
             response.put("success", true);
-            response.put("deferred", !saved);
-            response.put("message", saved ? "已主动保存51job Cookie到数据库" : "当前采集任务运行中或浏览器未启动，已沿用 51job 本地登录凭证");
+            response.put("deferred", !accepted);
+            response.put("message", accepted ? "已安排后台保存 51job 登录凭证" : "浏览器正忙或尚未启动，请稍后再同步 51job 登录凭证");
             return ResponseEntity.ok(response);
         } catch (Exception e) {
             log.error("保存 51job Cookie 失败", e);

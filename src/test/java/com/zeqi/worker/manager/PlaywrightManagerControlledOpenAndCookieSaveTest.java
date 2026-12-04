@@ -1,5 +1,9 @@
 package com.zeqi.worker.manager;
 
+import com.microsoft.playwright.BrowserContext;
+import com.microsoft.playwright.Page;
+import com.microsoft.playwright.Playwright;
+import com.microsoft.playwright.PlaywrightException;
 import com.zeqi.application.controller.CookieController;
 import com.zeqi.application.controller.PlaywrightController;
 import com.zeqi.application.service.CookieService;
@@ -9,8 +13,13 @@ import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -53,22 +62,72 @@ class PlaywrightManagerControlledOpenAndCookieSaveTest {
     }
 
     @Test
-    void trySaveCookiesToDbReturnsImmediatelyWhenUninitializedOrBusy() {
+    void trySaveCookiesToDbReturnsImmediatelyWhenUninitializedOrBusy() throws Exception {
         PlaywrightManager mgr = new PlaywrightManager();
         assertFalse(mgr.trySaveCookiesToDb("boss", "config save"), "浏览器未初始化时应立即返回 false");
 
-        // 模拟浏览器已运行但 Playwright 单线程正被扫描任务占用
-        ReflectionTestUtils.setField(mgr, "context", mock(com.microsoft.playwright.BrowserContext.class));
-        ReflectionTestUtils.setField(mgr, "browserClosed", false);
-        AtomicInteger depth = (AtomicInteger) ReflectionTestUtils.getField(mgr, "playwrightQueueDepth");
-        assertNotNull(depth);
-        depth.incrementAndGet();
-        try {
-            assertTrue(mgr.isPlaywrightBusy());
-            assertFalse(mgr.trySaveCookiesToDb("boss", "config save"),
-                    "扫描占用 Playwright 线程期间保存 Cookie 必须非阻塞立即返回 false");
+        BrowserContext context = initializeBrowser(mgr);
+        try (var requests = Executors.newSingleThreadExecutor()) {
+            CountDownLatch scanStarted = new CountDownLatch(1);
+            CountDownLatch releaseScan = new CountDownLatch(1);
+            assertTrue(mgr.tryRunOnPlaywright(() -> {
+                scanStarted.countDown();
+                try {
+                    assertTrue(releaseScan.await(10, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+            }));
+            try {
+                assertTrue(scanStarted.await(5, TimeUnit.SECONDS));
+                assertTrue(mgr.isInitialized());
+                assertTrue(mgr.isPlaywrightBusy());
+                assertFalse(requests.submit(() -> mgr.trySaveCookiesToDb("boss", "config save"))
+                        .get(5, TimeUnit.SECONDS));
+                verify(context, never()).cookies();
+            } finally {
+                releaseScan.countDown();
+            }
         } finally {
-            depth.decrementAndGet();
+            mgr.destroy();
+        }
+    }
+
+    @Test
+    void concurrentCookieSaveRequestsSubmitOnlyOneAndReturnBeforePersistenceFinishes() throws Exception {
+        PlaywrightManager mgr = new PlaywrightManager();
+        BrowserContext context = initializeBrowser(mgr);
+        CookieService cookieService = mock(CookieService.class);
+        ReflectionTestUtils.setField(mgr, "cookieService", cookieService);
+        CountDownLatch saveStarted = new CountDownLatch(1);
+        CountDownLatch releaseSave = new CountDownLatch(1);
+        when(context.cookies()).thenAnswer(invocation -> {
+            saveStarted.countDown();
+            assertTrue(releaseSave.await(10, TimeUnit.SECONDS));
+            return List.of();
+        });
+        var requests = Executors.newFixedThreadPool(2);
+        try {
+            CyclicBarrier concurrentRequests = new CyclicBarrier(2);
+            Callable<Boolean> request = () -> {
+                concurrentRequests.await(5, TimeUnit.SECONDS);
+                return mgr.trySaveCookiesToDb("boss", "config save");
+            };
+            var first = requests.submit(request);
+            var second = requests.submit(request);
+            assertNotEquals(first.get(5, TimeUnit.SECONDS), second.get(5, TimeUnit.SECONDS));
+            assertTrue(saveStarted.await(5, TimeUnit.SECONDS));
+            assertTrue(mgr.isPlaywrightBusy());
+            verifyNoInteractions(cookieService);
+            releaseSave.countDown();
+            mgr.runOnPlaywright(() -> {});
+            verify(context, times(1)).cookies();
+            verify(cookieService).saveOrUpdateCookie("boss", "[]", "config save");
+        } finally {
+            releaseSave.countDown();
+            requests.shutdownNow();
+            mgr.destroy();
         }
     }
 
@@ -118,5 +177,34 @@ class PlaywrightManagerControlledOpenAndCookieSaveTest {
         assertEquals(HttpStatus.OK, okResp.getStatusCode());
         assertEquals(Boolean.TRUE, okResp.getBody().get("success"));
         assertEquals("CONTROLLED_HANDOFF", okResp.getBody().get("mode"));
+    }
+
+    @Test
+    void navigationFailureClosesControlledTabAndRequestsSystemBrowserFallback() {
+        PlaywrightManager mgr = new PlaywrightManager();
+        BrowserContext context = initializeBrowser(mgr);
+        Page tab = mock(Page.class);
+        String url = "https://www.zhipin.com/job_detail/1.html";
+        when(context.newPage()).thenReturn(tab);
+        when(tab.navigate(eq(url), any(Page.NavigateOptions.class)))
+                .thenThrow(new PlaywrightException("模拟导航失败"));
+        try {
+            var resp = new PlaywrightController(mgr)
+                    .openUrlInControlledBrowser(new MockHttpServletRequest(), Map.of("url", url));
+            assertNotNull(resp.getBody());
+            assertEquals(Boolean.FALSE, resp.getBody().get("success"));
+            assertEquals(Boolean.TRUE, resp.getBody().get("fallbackToSystemBrowser"));
+            verify(tab).close();
+        } finally {
+            mgr.destroy();
+        }
+    }
+
+    private static BrowserContext initializeBrowser(PlaywrightManager manager) {
+        BrowserContext context = mock(BrowserContext.class);
+        ReflectionTestUtils.setField(manager, "playwright", mock(Playwright.class));
+        ReflectionTestUtils.setField(manager, "context", context);
+        ReflectionTestUtils.setField(manager, "browserClosed", false);
+        return context;
     }
 }

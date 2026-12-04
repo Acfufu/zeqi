@@ -7,6 +7,7 @@ const config: Config = {
     "./pages/**/*.{ts,tsx}",
     "./components/**/*.{ts,tsx}",
     "./app/**/*.{ts,tsx}",
+    "./lib/controlled-browser.ts",
     "./src/**/*.{ts,tsx}",
   ],
   prefix: "",

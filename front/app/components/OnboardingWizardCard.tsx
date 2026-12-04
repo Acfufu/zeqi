@@ -312,14 +312,16 @@ export default function OnboardingWizardCard({
 
       if (profRes.status === 'fulfilled' && profRes.value?.success && profRes.value.profile) {
         const p = profRes.value.profile
-        if (p.presetMode && p.presetMode !== 'CUSTOM') setPresetMode(p.presetMode)
+        if (!editedPrefs.current.has('presetMode') && p.presetMode && p.presetMode !== 'CUSTOM') {
+          setPresetMode(p.presetMode)
+        }
         if (!editedPrefs.current.has('homeCity')) {
           if (p.homeCity) setHomeCity((prev) => prev || p.homeCity)
           if (!editedPrefs.current.has('districts') && Array.isArray(p.preferredDistricts)) {
             setPreferredDistricts(p.preferredDistricts)
           }
         }
-        if (p.userDegree) setUserDegree((prev) => prev || p.userDegree)
+        if (!editedPrefs.current.has('userDegree') && p.userDegree) setUserDegree(p.userDegree)
         if (!editedPrefs.current.has('floor')) {
           setHardFloorSalaryK(p.hardFloorSalaryK > 0 ? String(p.hardFloorSalaryK) : '')
         }
@@ -464,6 +466,10 @@ export default function OnboardingWizardCard({
     try {
       const expRes = await fetch(`${API_BASE}/api/platforms/${norm}/expectations/detect`, { method: 'POST' })
       const expData = await expRes.json().catch(() => ({}))
+      if (expData.skipped) {
+        setStep2Notice({ ok: false, text: expData.message || '当前无法同步平台自选方向，请稍后重试' })
+        return
+      }
       if (expRes.ok && expData.supported) {
         const { lastStatus, detectedCount } = expData.syncState ?? {}
         if (lastStatus === 'SUCCESS' || lastStatus === 'EMPTY') {
@@ -1415,7 +1421,10 @@ export default function OnboardingWizardCard({
                   <button
                     key={p.code}
                     type="button"
-                    onClick={() => setPresetMode(p.code)}
+                    onClick={() => {
+                      editedPrefs.current.add('presetMode')
+                      setPresetMode(p.code)
+                    }}
                     className={`rounded-xl border p-2.5 text-left transition-all cursor-pointer ${
                       active
                         ? 'border-teal-600 bg-teal-600/10 shadow-xs'
@@ -1497,7 +1506,10 @@ export default function OnboardingWizardCard({
               </div>
               <select
                 value={userDegree}
-                onChange={(e) => setUserDegree(e.target.value)}
+                onChange={(e) => {
+                  editedPrefs.current.add('userDegree')
+                  setUserDegree(e.target.value)
+                }}
                 className="h-9 w-full box-border rounded-lg border border-slate-300/80 dark:border-white/15 bg-white dark:bg-white/5 px-2.5 py-1 text-xs text-foreground shadow-xs outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-400/25"
               >
                 <option value="">暂不填写</option>

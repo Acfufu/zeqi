@@ -65,6 +65,7 @@ export interface ExpectationOverviewResponse {
   enableExpectFeed: boolean
   enableKeywordSearch: boolean
   autoEnabledNow: boolean
+  skipped?: boolean
   syncState?: ExpectationSyncState | null
   expectations: ExpectationBindingItem[]
   message?: string | null
@@ -227,6 +228,10 @@ export default function PlatformExpectationsCard({
         method: 'POST',
       })
       const data: ExpectationOverviewResponse = await res.json()
+      if (!res.ok || data.skipped) {
+        setNotice({ success: false, text: data.message || '同步未完成，请稍后重试' })
+        return
+      }
       latestOverviewRequest.current++
       setOverview(data)
       setLoading(false)
@@ -238,7 +243,6 @@ export default function PlatformExpectationsCard({
         text: data.message || (ok ? '已完成平台自选方向同步' : '同步未完成，请检查登录状态'),
       })
       if (data.autoEnabledNow) {
-        onChangeEnableExpectFeed(true)
         onAutoEnabled?.()
       }
       onTracksMutated?.()

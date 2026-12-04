@@ -119,8 +119,6 @@ export default function PlatformWorkbenchShell({
   const [hasSavedSession, setHasSavedSession] = useState(false)
   const [checkingLogin, setCheckingLogin] = useState(true)
   const [syncingPlatforms, setSyncingPlatforms] = useState<PlatformId[]>([])
-  const onChangeEnableExpectFeedRef = useRef(onChangeEnableExpectFeed)
-  onChangeEnableExpectFeedRef.current = onChangeEnableExpectFeed
   const onExpectationsAutoEnabledRef = useRef(onExpectationsAutoEnabled)
   onExpectationsAutoEnabledRef.current = onExpectationsAutoEnabled
   const [openingLogin, setOpeningLogin] = useState(false)
@@ -373,7 +371,6 @@ export default function PlatformWorkbenchShell({
               if (sync.status === 'SUCCESS' || sync.status === 'EMPTY') triggerDataRefresh()
               if (pid === platform) {
                 if (sync.autoEnabledNow) {
-                  onChangeEnableExpectFeedRef.current?.(true)
                   onExpectationsAutoEnabledRef.current?.()
                 }
                 triggerMonitorRefresh()
@@ -1349,7 +1346,7 @@ export default function PlatformWorkbenchShell({
               onChangeEnableExpectFeed={onChangeEnableExpectFeed}
               onChangeEnableKeywordSearch={onChangeEnableKeywordSearch}
               onAutoEnabled={() => {
-                onExpectationsAutoEnabled?.()
+                onExpectationsAutoEnabledRef.current?.()
                 triggerMonitorRefresh()
               }}
               onTracksMutated={() => {

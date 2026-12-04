@@ -36,6 +36,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -218,6 +219,29 @@ public class PlaywrightManager {
 
     // 排队中 + 执行中的任务数，给定时监控做"忙就跳过"判断，避免任务堆积
     private final AtomicInteger playwrightQueueDepth = new AtomicInteger();
+    private final Object playwrightSubmissionLock = new Object();
+
+    private <T> Future<T> submitPlaywrightTask(Callable<T> task, boolean onlyIfIdle) {
+        synchronized (playwrightSubmissionLock) {
+            if (onlyIfIdle) {
+                if (!playwrightQueueDepth.compareAndSet(0, 1)) return null;
+            } else {
+                playwrightQueueDepth.incrementAndGet();
+            }
+            try {
+                return playwrightExecutor.submit(() -> {
+                    try {
+                        return task.call();
+                    } finally {
+                        playwrightQueueDepth.decrementAndGet();
+                    }
+                });
+            } catch (RejectedExecutionException e) {
+                playwrightQueueDepth.decrementAndGet();
+                throw e;
+            }
+        }
+    }
 
     /** 当前是否已经在 Playwright 线程上（嵌套调用要就地执行，否则自己等自己会死锁） */
     private boolean onPlaywrightThread() {
@@ -235,15 +259,8 @@ public class PlaywrightManager {
                 throw toRuntime(e);
             }
         }
-        playwrightQueueDepth.incrementAndGet();
         try {
-            return playwrightExecutor.submit(() -> {
-                try {
-                    return task.call();
-                } finally {
-                    playwrightQueueDepth.decrementAndGet();
-                }
-            }).get();
+            return submitPlaywrightTask(task, false).get();
         } catch (ExecutionException e) {
             throw toRuntime(e.getCause());
         } catch (InterruptedException e) {
@@ -269,20 +286,18 @@ public class PlaywrightManager {
      * @return 是否真的提交了任务
      */
     public boolean tryRunOnPlaywright(Runnable task) {
-        if (playwrightQueueDepth.get() > 0) {
+        try {
+            return submitPlaywrightTask(() -> {
+                try {
+                    task.run();
+                } catch (Exception e) {
+                    log.debug("Playwright后台任务异常: {}", e.getMessage());
+                }
+                return null;
+            }, true) != null;
+        } catch (RejectedExecutionException e) {
             return false;
         }
-        playwrightQueueDepth.incrementAndGet();
-        playwrightExecutor.execute(() -> {
-            try {
-                task.run();
-            } catch (Exception e) {
-                log.debug("Playwright后台任务异常: {}", e.getMessage());
-            } finally {
-                playwrightQueueDepth.decrementAndGet();
-            }
-        });
-        return true;
     }
 
     /**
@@ -2242,10 +2257,11 @@ public class PlaywrightManager {
         tab.bringToFront();
         try {
             tab.navigate(url, new Page.NavigateOptions()
-                    .setTimeout(15_000)
+                    .setTimeout(6_000)
                     .setWaitUntil(WaitUntilState.COMMIT));
-        } catch (Exception e) {
-            log.debug("受控浏览器打开原页导航超时或中断（保留标签页供用户查看）: {}", e.getMessage());
+        } catch (RuntimeException e) {
+            closeQuietly(tab, "未打开的原页标签页");
+            throw e;
         }
         tab.bringToFront();
     }
@@ -2278,9 +2294,8 @@ public class PlaywrightManager {
     }
 
     /**
-     * 非阻塞保存指定平台 Cookie：
-     * 若浏览器未启动或 Playwright 专用线程正忙（例如扫描/投递运行中），立即返回 false，
-     * 绝不阻塞 HTTP 请求线程或耗尽前端连接池（登录成功时已自动持久化 Cookie）。
+     * 浏览器空闲时提交后台 Cookie 保存任务，返回值表示任务是否已提交。
+     * 浏览器未启动或正在处理其他任务时直接跳过，登录成功时会自动持久化 Cookie。
      */
     public boolean trySaveCookiesToDb(String platform, String remark) {
         String key = normalizePlatform(platform);
@@ -2288,12 +2303,11 @@ public class PlaywrightManager {
             log.debug("抓岗浏览器未启动，跳过保存 {} Cookie", key);
             return false;
         }
-        if (isPlaywrightBusy()) {
-            log.debug("Playwright 线程正忙，跳过保存 {} Cookie（沿用已持久化登录凭证）", key);
-            return false;
+        boolean accepted = tryRunOnPlaywright(() -> saveCookiesToDb(key, remark));
+        if (!accepted) {
+            log.debug("Playwright 线程正忙或已关闭，跳过保存 {} Cookie", key);
         }
-        saveCookiesToDb(key, remark);
-        return true;
+        return accepted;
     }
 
     /**
@@ -2722,7 +2736,7 @@ public class PlaywrightManager {
         }
         log.info("开始优雅关闭Playwright管理器...");
         try {
-            Future<?> closeFuture = playwrightExecutor.submit(() -> {
+            Future<?> closeFuture = submitPlaywrightTask(() -> {
                 closeQuietly(bossPage, "Boss直聘页面");
                 closeQuietly(liepinPage, "猎聘页面");
                 closeQuietly(job51Page, "51job页面");
@@ -2757,7 +2771,8 @@ public class PlaywrightManager {
                 initializedPlatforms.clear();
                 initializingPlatforms.clear();
                 browserClosed = true;
-            });
+                return null;
+            }, false);
             closeFuture.get(5, TimeUnit.SECONDS);
             log.info("Playwright管理器关闭完成！");
         } catch (Exception e) {

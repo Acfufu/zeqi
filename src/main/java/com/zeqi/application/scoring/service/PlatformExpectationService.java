@@ -254,11 +254,11 @@ public class PlatformExpectationService {
         }
         String activeScanPlatform = monitorCoordinator != null ? monitorCoordinator.getActiveBrowserPlatform() : null;
         if (activeScanPlatform != null && !activeScanPlatform.isBlank()) {
-            return buildOverview(platform, false, "当前正在执行采集任务，请待本轮扫描结束或先停止任务后再同步平台期望");
+            return buildOverview(platform, false, "当前正在执行采集任务，请待本轮扫描结束或先停止任务后再同步平台期望", true);
         }
         AtomicBoolean guard = detectingByPlatform.computeIfAbsent(platform, k -> new AtomicBoolean(false));
         if (!guard.compareAndSet(false, true)) {
-            return buildOverview(platform, false, "正在同步该平台自选求职期望，请稍候");
+            return buildOverview(platform, false, "正在同步该平台自选求职期望，请稍候", true);
         }
         pendingAutoSyncTokenByPlatform.remove(platform);
         publishSyncState(platform, true);
@@ -1482,6 +1482,10 @@ public class PlatformExpectationService {
     // ==================== 内部辅助 ====================
 
     private ExpectationOverviewResponse buildOverview(String platform, boolean autoEnabledNow, String overrideMsg) {
+        return buildOverview(platform, autoEnabledNow, overrideMsg, false);
+    }
+
+    private ExpectationOverviewResponse buildOverview(String platform, boolean autoEnabledNow, String overrideMsg, boolean skipped) {
         List<PlatformExpectationBindingEntity> rows = bindingMapper.selectList(
                 new QueryWrapper<PlatformExpectationBindingEntity>()
                         .eq("platform", platform)
@@ -1517,7 +1521,8 @@ public class PlatformExpectationService {
                 autoEnabledNow,
                 stateDto,
                 dtos,
-                msg
+                msg,
+                skipped
         );
     }
 

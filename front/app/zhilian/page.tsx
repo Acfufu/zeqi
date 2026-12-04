@@ -1,6 +1,7 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { mergeAutoEnabledExpectFeed } from '@/lib/platforms'
 import { BiRadar, BiSave, BiSlider } from 'react-icons/bi'
 import { Send } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -127,6 +128,7 @@ export default function ZhilianPage() {
   const [config, setConfig] = useState<ZhilianConfig>(DEFAULT_ZHILIAN_CONFIG)
   // 独立记录后端已持久化的生效配置，避免草稿未保存时顶栏错误宣称「纯采集」却仍触发已保存的自动投递
   const [savedConfig, setSavedConfig] = useState<ZhilianConfig>(DEFAULT_ZHILIAN_CONFIG)
+  const savedExpectFeedRef = useRef(savedConfig.enableExpectFeed)
   const [loadingConfig, setLoadingConfig] = useState(true)
   const [configLoaded, setConfigLoaded] = useState(false)
   const [configLoadError, setConfigLoadError] = useState<string | null>(null)
@@ -154,6 +156,7 @@ export default function ZhilianPage() {
       if (data.config) {
         const normalized = normalizeLoadedConfig(data.config)
         setConfig(normalized)
+        savedExpectFeedRef.current = normalized.enableExpectFeed
         setSavedConfig(normalized)
       }
       setConfigLoaded(true)
@@ -218,6 +221,7 @@ export default function ZhilianPage() {
         if (savedEntity && typeof savedEntity === 'object') {
           const normalized = normalizeLoadedConfig(savedEntity)
           setConfig(normalized)
+          savedExpectFeedRef.current = normalized.enableExpectFeed
           setSavedConfig(normalized)
         }
         void fetch(`${API_BASE}/api/cookie/save?platform=zhilian`, {
@@ -259,7 +263,9 @@ export default function ZhilianPage() {
       onChangeEnableExpectFeed={(enabled) => setConfig((prev) => ({ ...prev, enableExpectFeed: enabled ? 1 : 0 }))}
       onChangeEnableKeywordSearch={(enabled) => setConfig((prev) => ({ ...prev, enableKeywordSearch: enabled ? 1 : 0 }))}
       onExpectationsAutoEnabled={() => {
-        setConfig((prev) => ({ ...prev, enableExpectFeed: 1 }))
+        const previousSaved = savedExpectFeedRef.current
+        savedExpectFeedRef.current = 1
+        setConfig((prev) => mergeAutoEnabledExpectFeed(prev, previousSaved))
         setSavedConfig((prev) => ({ ...prev, enableExpectFeed: 1 }))
       }}
       renderConfigSaveAction={({ triggerMonitorRefresh }) => (

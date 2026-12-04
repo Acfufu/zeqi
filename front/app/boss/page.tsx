@@ -27,7 +27,7 @@ import PlatformExpectationsCard, { type ExpectationBindingItem } from '@/app/com
 import CollectionBudgetPresetsBar from '@/app/components/CollectionBudgetPresetsBar'
 import type { JobTrack } from '@/app/preferences/components/job-track-types'
 import { API_BASE } from '@/lib/api'
-import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from '@/lib/platforms'
+import { getPlatformDescriptor, mergeAutoEnabledExpectFeed, normalizePlatformId, type PlatformId } from '@/lib/platforms'
 import {
   COLLECTION_LIMIT_BOUNDS,
   clampInt,
@@ -170,6 +170,12 @@ export default function BossPage() {
     enableExpectFeed: 0,
     enableKeywordSearch: 1,
   })
+  const savedExpectFeedRef = useRef(config.enableExpectFeed)
+  const applyAutoEnabledExpectFeed = useCallback(() => {
+    const previousSaved = savedExpectFeedRef.current
+    savedExpectFeedRef.current = 1
+    setConfig((prev) => mergeAutoEnabledExpectFeed(prev, previousSaved))
+  }, [])
   const [showMonitorAdvanced, setShowMonitorAdvanced] = useState(false)
   const [savedCollectionConfig, setSavedCollectionConfig] = useState(() => ({
     ...normalizeCollectionLimits({}, false),
@@ -607,7 +613,7 @@ export default function BossPage() {
               if (sync.status === 'SUCCESS' || sync.status === 'EMPTY') triggerDataRefresh()
               if (sync.platform === 'boss') {
                 if (sync.autoEnabledNow) {
-                  setConfig((prev) => ({ ...prev, enableExpectFeed: 1 }))
+                  applyAutoEnabledExpectFeed()
                 }
                 triggerMonitorRefresh()
               }
@@ -628,7 +634,7 @@ export default function BossPage() {
       window.clearTimeout(checkFallbackTimer)
       client.close()
     }
-  }, [applyLoginStatus, triggerDataRefresh, triggerMonitorRefresh])
+  }, [applyAutoEnabledExpectFeed, applyLoginStatus, triggerDataRefresh, triggerMonitorRefresh])
 
   // 与后端 /api/boss/monitor/status 交叉对齐登录态与停止过渡态（避免仅依赖 SSE 导致状态滞后）
   const syncMonitorStatus = useCallback((status: MonitorStatus, requestStartedAt: number, snapshotChanged: boolean) => {
@@ -671,6 +677,7 @@ export default function BossPage() {
       setResumeImageCacheBuster(Date.now())
 
       if (data.config) {
+        savedExpectFeedRef.current = data.config.enableExpectFeed
         applySavedCollectionConfig(data.config, requestStartedAt)
         applyEffectiveAutoGreet(Number(data.config.autoGreet ?? 0) === 1, requestStartedAt)
         // 规范化城市编码：后端可能返回单值或括号列表，此处取第一个值用于下拉回显
@@ -920,6 +927,7 @@ export default function BossPage() {
 
       if (response.ok) {
         const savedAt = performance.now()
+        savedExpectFeedRef.current = payload.enableExpectFeed
         applySavedCollectionConfig(payload, savedAt)
         applyEffectiveAutoGreet(payload.autoGreet === 1, savedAt)
         // 后台非阻塞同步 Cookie（扫描运行中由后端直接跳过并返回，绝不阻塞保存反馈）
@@ -939,7 +947,7 @@ export default function BossPage() {
             success: true,
             message: isDelivering
               ? '配置已保存（将在下一轮扫描生效，不影响当前正在运行的采集任务）。'
-              : '保存成功，配置与登录凭证已更新。',
+              : '配置已保存。',
           })
           setShowSaveDialog(true)
         }
@@ -1849,7 +1857,7 @@ export default function BossPage() {
               setConfig((prev) => ({ ...prev, enableKeywordSearch: enabled ? 1 : 0 }))
             }
             onAutoEnabled={() => {
-              void fetchAllData()
+              applyAutoEnabledExpectFeed()
               triggerMonitorRefresh()
             }}
             onTracksMutated={() => {

@@ -100,7 +100,8 @@ public final class PlatformExpectationModels {
             boolean autoEnabledNow,
             ExpectationSyncStateDto syncState,
             List<ExpectationBindingDto> expectations,
-            String message
+            String message,
+            boolean skipped
     ) {}
 
     /** 同步开始、排队或取消时通知工作台切换过渡加载态。 */

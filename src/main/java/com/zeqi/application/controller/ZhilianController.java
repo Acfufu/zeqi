@@ -375,10 +375,10 @@ public class ZhilianController {
     public ResponseEntity<Map<String, Object>> saveZhilianCookie() {
         Map<String, Object> response = new HashMap<>();
         try {
-            boolean saved = playwrightManager.trySaveCookiesToDb("zhilian", "manual save");
+            boolean accepted = playwrightManager.trySaveCookiesToDb("zhilian", "manual save");
             response.put("success", true);
-            response.put("deferred", !saved);
-            response.put("message", saved ? "已主动保存智联招聘Cookie到数据库" : "当前采集任务运行中或浏览器未启动，已沿用智联招聘本地登录凭证");
+            response.put("deferred", !accepted);
+            response.put("message", accepted ? "已安排后台保存智联招聘登录凭证" : "浏览器正忙或尚未启动，请稍后再同步智联招聘登录凭证");
             return ResponseEntity.ok(response);
         } catch (Exception e) {
             log.error("保存智联招聘 Cookie 失败", e);

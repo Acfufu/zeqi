@@ -76,12 +76,12 @@ public class CookieController {
                 return ResponseEntity.badRequest().body(response);
             }
 
-            boolean saved = playwrightManager.trySaveCookiesToDb(platform, remark);
+            boolean accepted = playwrightManager.trySaveCookiesToDb(platform, remark);
             response.put("success", true);
-            response.put("deferred", !saved);
-            response.put("message", saved
-                    ? String.format("已主动保存 %s Cookie 到数据库", platform)
-                    : String.format("当前采集任务运行中或浏览器未启动，已沿用 %s 本地登录凭证", platform));
+            response.put("deferred", !accepted);
+            response.put("message", accepted
+                    ? String.format("已安排后台保存 %s 登录凭证", platform)
+                    : String.format("浏览器正忙或尚未启动，请稍后再同步 %s 登录凭证", platform));
             return ResponseEntity.ok(response);
         } catch (IllegalArgumentException e) {
             response.put("success", false);

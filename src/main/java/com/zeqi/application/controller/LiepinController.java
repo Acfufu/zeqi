@@ -589,10 +589,10 @@ public class LiepinController {
     public ResponseEntity<Map<String, Object>> saveLiepinCookie() {
         Map<String, Object> response = new HashMap<>();
         try {
-            boolean saved = playwrightManager.trySaveCookiesToDb("liepin", "manual save");
+            boolean accepted = playwrightManager.trySaveCookiesToDb("liepin", "manual save");
             response.put("success", true);
-            response.put("deferred", !saved);
-            response.put("message", saved ? "已主动保存猎聘Cookie到数据库" : "当前采集任务运行中或浏览器未启动，已沿用猎聘本地登录凭证");
+            response.put("deferred", !accepted);
+            response.put("message", accepted ? "已安排后台保存猎聘登录凭证" : "浏览器正忙或尚未启动，请稍后再同步猎聘登录凭证");
             return ResponseEntity.ok(response);
         } catch (Exception e) {
             log.error("保存猎聘 Cookie 失败", e);

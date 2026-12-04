@@ -1,6 +1,7 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { mergeAutoEnabledExpectFeed } from '@/lib/platforms'
 import { BiRadar, BiSave, BiSlider } from 'react-icons/bi'
 import { Send } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -188,6 +189,7 @@ export default function Job51Page() {
   const [config, setConfig] = useState<Job51Config>(DEFAULT_JOB51_CONFIG)
   // 独立记录后端已持久化的生效配置，杜绝未保存草稿导致顶栏模式错位
   const [savedConfig, setSavedConfig] = useState<Job51Config>(DEFAULT_JOB51_CONFIG)
+  const savedExpectFeedRef = useRef(savedConfig.enableExpectFeed)
   const [areaOptions, setAreaOptions] = useState<Job51Option[]>([])
   const [salaryOptions, setSalaryOptions] = useState<Job51Option[]>([])
   const [selectedSalaries, setSelectedSalaries] = useState<string[]>([])
@@ -222,6 +224,7 @@ export default function Job51Page() {
       if (data.config) {
         const { normalized, selectedSalaryCodes } = normalizeLoadedConfig(data.config, areas, salaries)
         setConfig(normalized)
+        savedExpectFeedRef.current = normalized.enableExpectFeed
         setSavedConfig(normalized)
         setSelectedSalaries(selectedSalaryCodes)
       }
@@ -301,6 +304,7 @@ export default function Job51Page() {
             salaryOptions
           )
           setConfig(normalized)
+          savedExpectFeedRef.current = normalized.enableExpectFeed
           setSavedConfig(normalized)
           setSelectedSalaries(selectedSalaryCodes)
         }
@@ -343,7 +347,9 @@ export default function Job51Page() {
       onChangeEnableExpectFeed={(enabled) => setConfig((prev) => ({ ...prev, enableExpectFeed: enabled ? 1 : 0 }))}
       onChangeEnableKeywordSearch={(enabled) => setConfig((prev) => ({ ...prev, enableKeywordSearch: enabled ? 1 : 0 }))}
       onExpectationsAutoEnabled={() => {
-        setConfig((prev) => ({ ...prev, enableExpectFeed: 1 }))
+        const previousSaved = savedExpectFeedRef.current
+        savedExpectFeedRef.current = 1
+        setConfig((prev) => mergeAutoEnabledExpectFeed(prev, previousSaved))
         setSavedConfig((prev) => ({ ...prev, enableExpectFeed: 1 }))
       }}
       renderConfigSaveAction={({ triggerMonitorRefresh }) => (

@@ -337,6 +337,11 @@ class PlatformExpectationP2ATest {
     @Test
     void detectAndFavoriteSyncFastReturnWhileAnotherScanOwnsBrowser() {
         InMemoryExpectationStore store = new InMemoryExpectationStore();
+        PlatformExpectationSyncStateEntity previous = new PlatformExpectationSyncStateEntity();
+        previous.setPlatform("boss");
+        previous.setLastStatus(STATUS_SUCCESS);
+        previous.setDetectedCount(2);
+        store.syncStates.put("boss", previous);
         PlatformExpectationService service = new PlatformExpectationService(store.bindingMapper, store.syncStateMapper);
         PlatformExpectationProvider provider = mock(PlatformExpectationProvider.class);
         when(provider.supportsExpectationDetection("boss")).thenReturn(true);
@@ -346,10 +351,14 @@ class PlatformExpectationP2ATest {
         service.setFavoriteSyncersForTesting(List.of(syncer));
 
         var coordinator = mock(com.zeqi.worker.scheduler.PlatformMonitorCoordinator.class);
-        when(coordinator.getActiveBrowserPlatform()).thenReturn("boss");
+        when(coordinator.getActiveBrowserPlatform()).thenReturn("liepin");
         ReflectionTestUtils.setField(service, "monitorCoordinator", coordinator);
 
         var overview = service.detectAndSync("boss", false);
+        assertTrue(overview.skipped());
+        assertEquals(STATUS_SUCCESS, overview.syncState().lastStatus());
+        assertEquals(2, overview.syncState().detectedCount());
+        assertFalse(service.getOverview("boss").skipped());
         assertTrue(overview.message().contains("正在执行采集任务"));
         verify(provider, never()).detectExpectations(anyString());
 

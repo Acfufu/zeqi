@@ -114,7 +114,7 @@ function CreateJobTrackForm({
       const data = await res.json().catch(() => ({}))
       const status = data?.syncState?.lastStatus
       const detectedCount = Number(data?.syncState?.detectedCount ?? 0)
-      if (res.ok && (status === 'SUCCESS' || status === 'EMPTY')) {
+      if (res.ok && !data?.skipped && (status === 'SUCCESS' || status === 'EMPTY')) {
         if (detectedCount > 0) await onTracksImported?.()
         setImportNotice({
           ok: true,

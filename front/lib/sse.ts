@@ -44,6 +44,8 @@ type SharedSSEChannel = {
 
 const INITIAL_REPLAY_EVENTS = new Set(['connected', 'snapshot']);
 const STATEFUL_REPLAY_EVENTS = new Set(['login-status', 'task-update']);
+const EXPECTATIONS_SYNCING = 'expectations-syncing';
+const EXPECTATIONS_SYNCED = 'expectations-synced';
 const sharedChannels = new Map<string, SharedSSEChannel>();
 let nextSubscriberId = 1;
 
@@ -71,6 +73,8 @@ function closeUnderlying(ch: SharedSSEChannel) {
     ch.es = null;
   }
   ch.boundEventNames.clear();
+  ch.lastInitialEvents.clear();
+  ch.lastStateEvents.clear();
 }
 
 function bindEventName(ch: SharedSSEChannel, eventName: string) {
@@ -82,6 +86,17 @@ function bindEventName(ch: SharedSSEChannel, eventName: string) {
       ch.lastInitialEvents.set(eventName, msgEvent);
       // 收到新的服务端完整快照（如重连后的 connected / snapshot）时，清空旧的增量状态缓存
       ch.lastStateEvents.clear();
+    } else if (eventName === EXPECTATIONS_SYNCING || eventName === EXPECTATIONS_SYNCED) {
+      try {
+        const { platform, syncing } = JSON.parse(msgEvent.data);
+        if (typeof platform === 'string' && platform) {
+          // 切页只补齐同步状态。完成事件的刷新和设置更新只在实时收到时执行。
+          const event = new MessageEvent(EXPECTATIONS_SYNCING, {
+            data: JSON.stringify({ platform, syncing: eventName === EXPECTATIONS_SYNCING && syncing === true }),
+          });
+          ch.lastStateEvents.set(`${EXPECTATIONS_SYNCING}:${platform}`, { eventName: EXPECTATIONS_SYNCING, event });
+        }
+      } catch {}
     } else if (STATEFUL_REPLAY_EVENTS.has(eventName)) {
       try {
         const parsed = JSON.parse(String(msgEvent.data || '{}'));
@@ -127,6 +142,11 @@ function connectChannel(ch: SharedSSEChannel) {
     const es = new EventSource(ch.url);
     ch.es = es;
     ch.boundEventNames.clear();
+    // 登录流只剩常驻侧栏订阅时，也要保留平台同步状态供下一页使用。
+    if (ch.url.endsWith('/api/jobs/login-status/stream')) {
+      bindEventName(ch, EXPECTATIONS_SYNCING);
+      bindEventName(ch, EXPECTATIONS_SYNCED);
+    }
     bindAllSubscriberEvents(ch);
 
     es.onopen = () => {
@@ -237,8 +257,6 @@ function destroyChannelIfEmpty(ch: SharedSSEChannel) {
   if (typeof window !== 'undefined' && ch.unloadHandler) {
     window.removeEventListener('beforeunload', ch.unloadHandler);
   }
-  ch.lastInitialEvents.clear();
-  ch.lastStateEvents.clear();
   sharedChannels.delete(ch.url);
 }
 

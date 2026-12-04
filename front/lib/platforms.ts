@@ -145,6 +145,13 @@ export function getPlatformDescriptor(platform?: string | null): PlatformDescrip
   return PLATFORM_DESCRIPTORS[normalizePlatformId(platform)]
 }
 
+/** 首次同步开启推荐流时，仅更新与原保存值相同的草稿。 */
+export function mergeAutoEnabledExpectFeed<T extends { enableExpectFeed?: number }>(draft: T, previousSaved?: number): T {
+  return (draft.enableExpectFeed ?? 0) === (previousSaved ?? 0) && draft.enableExpectFeed !== 1
+    ? { ...draft, enableExpectFeed: 1 }
+    : draft
+}
+
 export function scoringPlatformPath(platform: PlatformId, subPath: string): string {
   const cleanSub = subPath.startsWith('/') ? subPath : `/${subPath}`
   return `/api/scoring/${platform}${cleanSub}`
