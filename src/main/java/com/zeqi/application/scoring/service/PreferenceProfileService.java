@@ -28,7 +28,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -101,6 +101,9 @@ public class PreferenceProfileService {
     @Autowired(required = false)
     private UserResumeMapper userResumeMapper;
 
+    @Autowired(required = false)
+    private PlatformTransactionManager transactionManager;
+
     public void setMultiPlatformServicesForTesting(
             ZhilianService zhilianService,
             LiepinService liepinService,
@@ -132,14 +135,27 @@ public class PreferenceProfileService {
 
     /**
      * 获取当前活跃偏好档案；首次使用时从现有 Boss 配置与 ai.introduce 自动引导生成。
+     * <p>
+     * 读路径先走无锁快查；仅在空库首次缺失时进入 {@link ScoringWriteLock#executeInWriteTransaction}
+     * 先抢占 SQLite 写锁再二次确认建档，避免首屏并发请求（如总览与侧边栏气泡）在 DEFERRED 事务中
+     * 读后升级写锁触发 SQLITE_BUSY（HTTP 500）或写入重复默认档案。
      */
-    @Transactional
     public PreferenceProfileDto getOrCreateActiveProfile() {
         UserPreferenceProfileEntity entity = findActiveEntity();
-        if (entity == null) {
-            entity = createBootstrapProfile();
+        if (entity != null) {
+            return toDto(entity);
         }
-        return toDto(entity);
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockProfileWrites,
+                () -> {
+                    UserPreferenceProfileEntity existing = findActiveEntity();
+                    if (existing != null) {
+                        return toDto(existing);
+                    }
+                    return toDto(createBootstrapProfile());
+                }
+        );
     }
 
     /**
@@ -154,103 +170,121 @@ public class PreferenceProfileService {
     /**
      * 为新建「求职岗位（Job Track）」创建独立偏好档案行（不覆写全局默认档案，也不污染 ai.introduce）。
      */
-    @Transactional
     public PreferenceProfileDto createProfile(PreferenceProfileDto seed, boolean markActive) {
-        lockProfileWrites();
-        PreferenceProfileDto normalized = sanitizeRequest(seed, null);
-        String newInputHash = computeInputHash(normalized);
-        normalized.setProfileInputHash(newInputHash);
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockProfileWrites,
+                () -> {
+                    PreferenceProfileDto normalized = sanitizeRequest(seed, null);
+                    String newInputHash = computeInputHash(normalized);
+                    normalized.setProfileInputHash(newInputHash);
 
-        LocalDateTime now = LocalDateTime.now();
-        UserPreferenceProfileEntity entity = new UserPreferenceProfileEntity();
-        applyDtoToEntity(normalized, entity);
-        entity.setScoringRevision(1L);
-        entity.setIsActive(markActive ? 1 : 0);
-        entity.setCreatedAt(now);
-        entity.setUpdatedAt(now);
-        profileMapper.insert(entity);
+                    LocalDateTime now = LocalDateTime.now();
+                    UserPreferenceProfileEntity entity = new UserPreferenceProfileEntity();
+                    applyDtoToEntity(normalized, entity);
+                    entity.setScoringRevision(1L);
+                    entity.setIsActive(markActive ? 1 : 0);
+                    entity.setCreatedAt(now);
+                    entity.setUpdatedAt(now);
+                    profileMapper.insert(entity);
 
-        normalized.setId(entity.getId());
-        normalized.setScoringRevision(1L);
-        normalized.setUpdatedAt(now);
-        return normalized;
+                    normalized.setId(entity.getId());
+                    normalized.setScoringRevision(1L);
+                    normalized.setUpdatedAt(now);
+                    return normalized;
+                }
+        );
     }
 
     /**
      * 切换默认求职岗位时同步切换 user_preference_profile.is_active（保持与旧单轨接口 100% 一致）。
      */
-    @Transactional
     public void setActiveProfileId(Long profileId) {
         if (profileId == null || profileId <= 0) return;
-        lockProfileWrites();
-        profileMapper.update(null, new UpdateWrapper<UserPreferenceProfileEntity>()
-                .ne("id", profileId)
-                .eq("is_active", 1)
-                .set("is_active", 0));
-        profileMapper.update(null, new UpdateWrapper<UserPreferenceProfileEntity>()
-                .eq("id", profileId)
-                .set("is_active", 1));
+        ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockProfileWrites,
+                () -> {
+                    profileMapper.update(null, new UpdateWrapper<UserPreferenceProfileEntity>()
+                            .ne("id", profileId)
+                            .eq("is_active", 1)
+                            .set("is_active", 0));
+                    profileMapper.update(null, new UpdateWrapper<UserPreferenceProfileEntity>()
+                            .eq("id", profileId)
+                            .set("is_active", 1));
+                    return null;
+                }
+        );
     }
 
     /**
      * 删除指定轨道的偏好档案行。
      */
-    @Transactional
     public void deleteProfileById(Long profileId) {
         if (profileId == null || profileId <= 0) return;
-        lockProfileWrites();
-        profileMapper.deleteById(profileId);
+        ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockProfileWrites,
+                () -> {
+                    profileMapper.deleteById(profileId);
+                    return null;
+                }
+        );
     }
 
     /**
      * 按 profileId 保存指定求职岗位的偏好档案。
      * 仅默认轨道才联动同步 ai.introduce / 全局活跃简历与 Boss 默认配置，彻底防止多轨互相污染。
      */
-    @Transactional
     public SaveProfileOutcome saveProfileById(Long profileId, PreferenceProfileDto request, boolean isDefaultTrack) {
-        if (profileId == null || profileId <= 0) {
-            return saveProfileInternal(request, isDefaultTrack);
-        }
-        lockProfileWrites();
-        UserPreferenceProfileEntity existing = profileMapper.selectById(profileId);
-        if (existing == null) {
-            throw new NoSuchElementException("未找到对应的求职偏好档案 (profileId=" + profileId + ")");
-        }
-        String oldInputHash = existing.getProfileInputHash();
-        PreferenceProfileDto previous = toDto(existing);
-        PreferenceProfileDto normalized = sanitizeRequest(request, previous);
-        String newInputHash = computeInputHash(normalized);
-        normalized.setProfileInputHash(newInputHash);
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockProfileWrites,
+                () -> {
+                    if (profileId == null || profileId <= 0) {
+                        return saveProfileInternal(request, isDefaultTrack);
+                    }
+                    UserPreferenceProfileEntity existing = profileMapper.selectById(profileId);
+                    if (existing == null) {
+                        throw new NoSuchElementException("未找到对应的求职偏好档案 (profileId=" + profileId + ")");
+                    }
+                    String oldInputHash = existing.getProfileInputHash();
+                    PreferenceProfileDto previous = toDto(existing);
+                    PreferenceProfileDto normalized = sanitizeRequest(request, previous);
+                    String newInputHash = computeInputHash(normalized);
+                    normalized.setProfileInputHash(newInputHash);
 
-        LocalDateTime now = LocalDateTime.now();
-        applyDtoToEntity(normalized, existing);
-        existing.setScoringRevision(existing.getScoringRevision() != null ? existing.getScoringRevision() + 1 : 1L);
-        if (isDefaultTrack) {
-            existing.setIsActive(1);
-        }
-        existing.setUpdatedAt(now);
-        profileMapper.updateById(existing);
+                    LocalDateTime now = LocalDateTime.now();
+                    applyDtoToEntity(normalized, existing);
+                    existing.setScoringRevision(existing.getScoringRevision() != null ? existing.getScoringRevision() + 1 : 1L);
+                    if (isDefaultTrack) {
+                        existing.setIsActive(1);
+                    }
+                    existing.setUpdatedAt(now);
+                    profileMapper.updateById(existing);
 
-        normalized.setId(existing.getId());
-        normalized.setScoringRevision(existing.getScoringRevision());
-        normalized.setUpdatedAt(now);
+                    normalized.setId(existing.getId());
+                    normalized.setScoringRevision(existing.getScoringRevision());
+                    normalized.setUpdatedAt(now);
 
-        BossCascadeResult cascade = new BossCascadeResult(Collections.emptyList(), Collections.emptyList());
-        if (isDefaultTrack) {
-            syncResumeToAiIntroduce(normalized.getGreetingIntroduce(), normalized.getResumeText());
-            syncActiveResumeSelection(normalized.getActiveResumeId());
-            cascade = cascadeNonOverriddenFiltersToBoss(previous, normalized);
-        }
+                    BossCascadeResult cascade = new BossCascadeResult(Collections.emptyList(), Collections.emptyList());
+                    if (isDefaultTrack) {
+                        syncResumeToAiIntroduce(normalized.getGreetingIntroduce(), normalized.getResumeText());
+                        syncActiveResumeSelection(normalized.getActiveResumeId());
+                        cascade = cascadeNonOverriddenFiltersToBoss(previous, normalized);
+                    }
 
-        boolean inputChanged = oldInputHash == null || !Objects.equals(oldInputHash, newInputHash);
-        boolean weightsOnlyChanged = !inputChanged
-                && PreScreenScoringService.freshnessWeighted(previous) == PreScreenScoringService.freshnessWeighted(normalized);
-        return new SaveProfileOutcome(
-                normalized,
-                weightsOnlyChanged,
-                inputChanged,
-                cascade.syncedFields(),
-                cascade.preservedOverrides()
+                    boolean inputChanged = oldInputHash == null || !Objects.equals(oldInputHash, newInputHash);
+                    boolean weightsOnlyChanged = !inputChanged
+                            && PreScreenScoringService.freshnessWeighted(previous) == PreScreenScoringService.freshnessWeighted(normalized);
+                    return new SaveProfileOutcome(
+                            normalized,
+                            weightsOnlyChanged,
+                            inputChanged,
+                            cascade.syncedFields(),
+                            cascade.preservedOverrides()
+                    );
+                }
         );
     }
 
@@ -258,58 +292,61 @@ public class PreferenceProfileService {
      * 将个人共享基线（真实学历、常驻城市、通勤偏好区域、全局排雷红线、屏蔽词、沉降天数）
      * 同步到其他求职岗位档案，并返回被更新后的目标档案列表（供调用方按轨道重算）。
      */
-    @Transactional
     public List<PreferenceProfileDto> syncPersonalBaselineToProfiles(PreferenceProfileDto source, List<Long> targetProfileIds) {
         if (source == null || targetProfileIds == null || targetProfileIds.isEmpty()) {
             return Collections.emptyList();
         }
-        lockProfileWrites();
-        List<PreferenceProfileDto> updatedList = new ArrayList<>();
-        LocalDateTime now = LocalDateTime.now();
-        for (Long targetId : new LinkedHashSet<>(targetProfileIds)) {
-            if (targetId == null || targetId <= 0 || Objects.equals(targetId, source.getId())) continue;
-            UserPreferenceProfileEntity entity = profileMapper.selectById(targetId);
-            if (entity == null) continue;
-            PreferenceProfileDto dto = toDto(entity);
-            dto.setUserDegree(source.getUserDegree());
-            dto.setHomeCity(source.getHomeCity());
-            dto.setPreferredDistricts(source.getPreferredDistricts() != null
-                    ? new ArrayList<>(source.getPreferredDistricts()) : new ArrayList<>());
-            dto.setHardVetoRules(source.getHardVetoRules() != null
-                    ? HardVetoRules.builder()
-                            .vetoBlacklist(source.getHardVetoRules().isVetoBlacklist())
-                            .vetoOutsource(source.getHardVetoRules().isVetoOutsource())
-                            .vetoHeadhunter(source.getHardVetoRules().isVetoHeadhunter())
-                            .vetoBelowFloorSalary(source.getHardVetoRules().isVetoBelowFloorSalary())
-                            .vetoSingleRest(source.getHardVetoRules().isVetoSingleRest())
-                            .build()
-                    : new HardVetoRules());
-            dto.setExcludeKeywords(source.getExcludeKeywords() != null
-                    ? new ArrayList<>(source.getExcludeKeywords()) : new ArrayList<>());
-            dto.setUnseenWarnDays(source.getUnseenWarnDays());
-            dto.setUnseenDemoteDays(source.getUnseenDemoteDays());
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockProfileWrites,
+                () -> {
+                    List<PreferenceProfileDto> updatedList = new ArrayList<>();
+                    LocalDateTime now = LocalDateTime.now();
+                    for (Long targetId : new LinkedHashSet<>(targetProfileIds)) {
+                        if (targetId == null || targetId <= 0 || Objects.equals(targetId, source.getId())) continue;
+                        UserPreferenceProfileEntity entity = profileMapper.selectById(targetId);
+                        if (entity == null) continue;
+                        PreferenceProfileDto dto = toDto(entity);
+                        dto.setUserDegree(source.getUserDegree());
+                        dto.setHomeCity(source.getHomeCity());
+                        dto.setPreferredDistricts(source.getPreferredDistricts() != null
+                                ? new ArrayList<>(source.getPreferredDistricts()) : new ArrayList<>());
+                        dto.setHardVetoRules(source.getHardVetoRules() != null
+                                ? HardVetoRules.builder()
+                                        .vetoBlacklist(source.getHardVetoRules().isVetoBlacklist())
+                                        .vetoOutsource(source.getHardVetoRules().isVetoOutsource())
+                                        .vetoHeadhunter(source.getHardVetoRules().isVetoHeadhunter())
+                                        .vetoBelowFloorSalary(source.getHardVetoRules().isVetoBelowFloorSalary())
+                                        .vetoSingleRest(source.getHardVetoRules().isVetoSingleRest())
+                                        .build()
+                                : new HardVetoRules());
+                        dto.setExcludeKeywords(source.getExcludeKeywords() != null
+                                ? new ArrayList<>(source.getExcludeKeywords()) : new ArrayList<>());
+                        dto.setUnseenWarnDays(source.getUnseenWarnDays());
+                        dto.setUnseenDemoteDays(source.getUnseenDemoteDays());
 
-            String newHash = computeInputHash(dto);
-            boolean changed = !Objects.equals(newHash, entity.getProfileInputHash());
-            dto.setProfileInputHash(newHash);
-            applyDtoToEntity(dto, entity);
-            if (changed) {
-                entity.setScoringRevision(entity.getScoringRevision() != null ? entity.getScoringRevision() + 1 : 1L);
-            }
-            entity.setUpdatedAt(now);
-            profileMapper.updateById(entity);
-            dto.setScoringRevision(entity.getScoringRevision());
-            dto.setUpdatedAt(now);
-            updatedList.add(dto);
-        }
-        return updatedList;
+                        String newHash = computeInputHash(dto);
+                        boolean changed = !Objects.equals(newHash, entity.getProfileInputHash());
+                        dto.setProfileInputHash(newHash);
+                        applyDtoToEntity(dto, entity);
+                        if (changed) {
+                            entity.setScoringRevision(entity.getScoringRevision() != null ? entity.getScoringRevision() + 1 : 1L);
+                        }
+                        entity.setUpdatedAt(now);
+                        profileMapper.updateById(entity);
+                        dto.setScoringRevision(entity.getScoringRevision());
+                        dto.setUpdatedAt(now);
+                        updatedList.add(dto);
+                    }
+                    return updatedList;
+                }
+        );
     }
 
     /**
      * 统一更新全部求职岗位共享的个人基线（学历、默认常驻城市/商圈、远程偏好、通用一票否决红线、沉降天数），
      * 绝不覆盖各求职岗位各自独立的搜索词、技能栈、期望薪资与 10 维打星权重。
      */
-    @Transactional
     public List<PreferenceProfileDto> updatePersonalBaselineAcrossProfiles(
             com.zeqi.application.scoring.dto.JobTrackModels.UpdatePersonalBaselineRequest req,
             List<Long> allProfileIds
@@ -317,115 +354,131 @@ public class PreferenceProfileService {
         if (req == null || allProfileIds == null || allProfileIds.isEmpty()) {
             return Collections.emptyList();
         }
-        lockProfileWrites();
-        List<PreferenceProfileDto> updatedList = new ArrayList<>();
-        LocalDateTime now = LocalDateTime.now();
-        for (Long targetId : new LinkedHashSet<>(allProfileIds)) {
-            if (targetId == null || targetId <= 0) continue;
-            UserPreferenceProfileEntity entity = profileMapper.selectById(targetId);
-            if (entity == null) continue;
-            PreferenceProfileDto dto = toDto(entity);
-            if (req.getUserDegree() != null) {
-                dto.setUserDegree(req.getUserDegree().trim());
-            }
-            if (req.isApplyCityToAllTracks()) {
-                if (req.getHomeCity() != null && !req.getHomeCity().trim().isEmpty()) {
-                    dto.setHomeCity(req.getHomeCity().trim());
-                }
-                if (req.getPreferredDistricts() != null) {
-                    dto.setPreferredDistricts(cleanStringList(req.getPreferredDistricts()));
-                }
-            }
-            if (req.getRemotePreference() != null && !req.getRemotePreference().isBlank()) {
-                dto.setRemotePreference(req.getRemotePreference().trim());
-            }
-            if (req.getHardVetoRules() != null) {
-                HardVetoRules curVeto = dto.getHardVetoRules() != null ? dto.getHardVetoRules() : new HardVetoRules();
-                HardVetoRules inc = req.getHardVetoRules();
-                dto.setHardVetoRules(HardVetoRules.builder()
-                        .vetoBlacklist(inc.isVetoBlacklist())
-                        .vetoOutsource(inc.isVetoOutsource())
-                        .vetoHeadhunter(inc.isVetoHeadhunter())
-                        .vetoBelowFloorSalary(curVeto.isVetoBelowFloorSalary())
-                        .vetoSingleRest(inc.isVetoSingleRest())
-                        .build());
-            }
-            if (req.getUnseenWarnDays() != null && req.getUnseenWarnDays() >= 1) {
-                dto.setUnseenWarnDays(Math.min(90, req.getUnseenWarnDays()));
-            }
-            if (req.getUnseenDemoteDays() != null && req.getUnseenDemoteDays() >= 1) {
-                int minDemote = dto.getUnseenWarnDays() != null ? dto.getUnseenWarnDays() : 1;
-                dto.setUnseenDemoteDays(Math.max(minDemote, Math.min(180, req.getUnseenDemoteDays())));
-            }
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockProfileWrites,
+                () -> {
+                    List<PreferenceProfileDto> updatedList = new ArrayList<>();
+                    LocalDateTime now = LocalDateTime.now();
+                    for (Long targetId : new LinkedHashSet<>(allProfileIds)) {
+                        if (targetId == null || targetId <= 0) continue;
+                        UserPreferenceProfileEntity entity = profileMapper.selectById(targetId);
+                        if (entity == null) continue;
+                        PreferenceProfileDto dto = toDto(entity);
+                        if (req.getUserDegree() != null) {
+                            dto.setUserDegree(req.getUserDegree().trim());
+                        }
+                        if (req.isApplyCityToAllTracks()) {
+                            if (req.getHomeCity() != null && !req.getHomeCity().trim().isEmpty()) {
+                                dto.setHomeCity(req.getHomeCity().trim());
+                            }
+                            if (req.getPreferredDistricts() != null) {
+                                dto.setPreferredDistricts(cleanStringList(req.getPreferredDistricts()));
+                            }
+                        }
+                        if (req.getRemotePreference() != null && !req.getRemotePreference().isBlank()) {
+                            dto.setRemotePreference(req.getRemotePreference().trim());
+                        }
+                        if (req.getHardVetoRules() != null) {
+                            HardVetoRules curVeto = dto.getHardVetoRules() != null ? dto.getHardVetoRules() : new HardVetoRules();
+                            HardVetoRules inc = req.getHardVetoRules();
+                            dto.setHardVetoRules(HardVetoRules.builder()
+                                    .vetoBlacklist(inc.isVetoBlacklist())
+                                    .vetoOutsource(inc.isVetoOutsource())
+                                    .vetoHeadhunter(inc.isVetoHeadhunter())
+                                    .vetoBelowFloorSalary(curVeto.isVetoBelowFloorSalary())
+                                    .vetoSingleRest(inc.isVetoSingleRest())
+                                    .build());
+                        }
+                        if (req.getUnseenWarnDays() != null && req.getUnseenWarnDays() >= 1) {
+                            dto.setUnseenWarnDays(Math.min(90, req.getUnseenWarnDays()));
+                        }
+                        if (req.getUnseenDemoteDays() != null && req.getUnseenDemoteDays() >= 1) {
+                            int minDemote = dto.getUnseenWarnDays() != null ? dto.getUnseenWarnDays() : 1;
+                            dto.setUnseenDemoteDays(Math.max(minDemote, Math.min(180, req.getUnseenDemoteDays())));
+                        }
 
-            String newHash = computeInputHash(dto);
-            boolean changed = !Objects.equals(newHash, entity.getProfileInputHash());
-            dto.setProfileInputHash(newHash);
-            applyDtoToEntity(dto, entity);
-            if (changed) {
-                entity.setScoringRevision(entity.getScoringRevision() != null ? entity.getScoringRevision() + 1 : 1L);
-            }
-            entity.setUpdatedAt(now);
-            profileMapper.updateById(entity);
-            dto.setScoringRevision(entity.getScoringRevision());
-            dto.setUpdatedAt(now);
-            updatedList.add(dto);
-        }
-        return updatedList;
+                        String newHash = computeInputHash(dto);
+                        boolean changed = !Objects.equals(newHash, entity.getProfileInputHash());
+                        dto.setProfileInputHash(newHash);
+                        applyDtoToEntity(dto, entity);
+                        if (changed) {
+                            entity.setScoringRevision(entity.getScoringRevision() != null ? entity.getScoringRevision() + 1 : 1L);
+                        }
+                        entity.setUpdatedAt(now);
+                        profileMapper.updateById(entity);
+                        dto.setScoringRevision(entity.getScoringRevision());
+                        dto.setUpdatedAt(now);
+                        updatedList.add(dto);
+                    }
+                    return updatedList;
+                }
+        );
     }
 
     /**
      * 轻量更新指定偏好档案的关联简历 ID（不修改 profile_input_hash，也不覆盖其他偏好字段）。
      */
-    @Transactional
     public void updateProfileActiveResumeId(Long profileId, Long resumeId, boolean syncGlobalActiveFlag) {
         if (profileId == null || profileId <= 0) return;
-        lockProfileWrites();
-        profileMapper.update(null, new UpdateWrapper<UserPreferenceProfileEntity>()
-                .eq("id", profileId)
-                .set("active_resume_id", resumeId));
-        if (syncGlobalActiveFlag && resumeId != null && resumeId > 0) {
-            syncActiveResumeSelection(resumeId);
-        }
+        ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockProfileWrites,
+                () -> {
+                    profileMapper.update(null, new UpdateWrapper<UserPreferenceProfileEntity>()
+                            .eq("id", profileId)
+                            .set("active_resume_id", resumeId));
+                    if (syncGlobalActiveFlag && resumeId != null && resumeId > 0) {
+                        syncActiveResumeSelection(resumeId);
+                    }
+                    return null;
+                }
+        );
     }
 
     /**
      * 轻量同步轨道的搜索词到其偏好档案的 target_roles_json。
      */
-    @Transactional
     public PreferenceProfileDto updateProfileTargetRoles(Long profileId, List<String> roles) {
         if (profileId == null || profileId <= 0) return null;
-        lockProfileWrites();
-        UserPreferenceProfileEntity entity = profileMapper.selectById(profileId);
-        if (entity == null) return null;
-        PreferenceProfileDto dto = toDto(entity);
-        List<String> cleaned = cleanStringList(roles);
-        dto.setTargetRoles(cleaned);
-        String newHash = computeInputHash(dto);
-        boolean changed = !Objects.equals(newHash, entity.getProfileInputHash());
-        dto.setProfileInputHash(newHash);
-        applyDtoToEntity(dto, entity);
-        if (changed) {
-            entity.setScoringRevision(entity.getScoringRevision() != null ? entity.getScoringRevision() + 1 : 1L);
-        }
-        entity.setUpdatedAt(LocalDateTime.now());
-        profileMapper.updateById(entity);
-        dto.setScoringRevision(entity.getScoringRevision());
-        dto.setUpdatedAt(entity.getUpdatedAt());
-        return dto;
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockProfileWrites,
+                () -> {
+                    UserPreferenceProfileEntity entity = profileMapper.selectById(profileId);
+                    if (entity == null) return null;
+                    PreferenceProfileDto dto = toDto(entity);
+                    List<String> cleaned = cleanStringList(roles);
+                    dto.setTargetRoles(cleaned);
+                    String newHash = computeInputHash(dto);
+                    boolean changed = !Objects.equals(newHash, entity.getProfileInputHash());
+                    dto.setProfileInputHash(newHash);
+                    applyDtoToEntity(dto, entity);
+                    if (changed) {
+                        entity.setScoringRevision(entity.getScoringRevision() != null ? entity.getScoringRevision() + 1 : 1L);
+                    }
+                    entity.setUpdatedAt(LocalDateTime.now());
+                    profileMapper.updateById(entity);
+                    dto.setScoringRevision(entity.getScoringRevision());
+                    dto.setUpdatedAt(entity.getUpdatedAt());
+                    return dto;
+                }
+        );
     }
 
     /**
      * 保存或更新偏好档案，返回变更类型（仅改星级权重 vs 输入条件变更），
      * 并自动将“原本与旧全局一致（未单独覆写）”的 Boss 抓取筛选条件联动更新为新全局值，同时完整保留 Boss 独立覆写项。
      */
-    @Transactional
     public SaveProfileOutcome saveProfile(PreferenceProfileDto request) {
-        return saveProfileInternal(request, true);
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockProfileWrites,
+                () -> saveProfileInternal(request, true)
+        );
     }
 
     private SaveProfileOutcome saveProfileInternal(PreferenceProfileDto request, boolean cascadeToBoss) {
-        lockProfileWrites();
         UserPreferenceProfileEntity existing = findActiveEntity();
         String oldInputHash = existing != null ? existing.getProfileInputHash() : null;
 
@@ -486,56 +539,60 @@ public class PreferenceProfileService {
      *
      * @param force true=用户手动点击「一键同步」；false=Boss 保存配置自动联动（仅当开启 syncWithBossConfig 时生效）
      */
-    @Transactional
     public SaveProfileOutcome syncFromBossConfig(boolean force) {
         if (bossService == null) return null;
-        lockProfileWrites();
-        BossConfigEntity bossCfg = bossService.getFirstConfig();
-        if (bossCfg == null) return null;
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockProfileWrites,
+                () -> {
+                    BossConfigEntity bossCfg = bossService.getFirstConfig();
+                    if (bossCfg == null) return null;
 
-        PreferenceProfileDto current = getOrCreateActiveProfile();
-        if (!force && !current.isSyncWithBossConfig()) {
-            return null;
-        }
+                    PreferenceProfileDto current = getOrCreateActiveProfile();
+                    if (!force && !current.isSyncWithBossConfig()) {
+                        return null;
+                    }
 
-        List<String> bossKeywords = parseFlexibleList(bossCfg.getKeywords());
-        if (!bossKeywords.isEmpty()) {
-            current.setTargetRoles(bossKeywords);
-        }
+                    List<String> bossKeywords = parseFlexibleList(bossCfg.getKeywords());
+                    if (!bossKeywords.isEmpty()) {
+                        current.setTargetRoles(bossKeywords);
+                    }
 
-        String bossCity = bossService.normalizeCityToName(bossCfg.getCityCode());
-        if (bossCity != null && !bossCity.isBlank() && !"不限".equals(bossCity) && !"全国".equals(bossCity)) {
-            if (!Objects.equals(bossCity, current.getHomeCity())) {
-                current.setHomeCity(bossCity);
-            }
-        }
+                    String bossCity = bossService.normalizeCityToName(bossCfg.getCityCode());
+                    if (bossCity != null && !bossCity.isBlank() && !"不限".equals(bossCity) && !"全国".equals(bossCity)) {
+                        if (!Objects.equals(bossCity, current.getHomeCity())) {
+                            current.setHomeCity(bossCity);
+                        }
+                    }
 
-        SalaryBand band = resolveBossSalaryBand(bossCfg);
-        if (band != null) {
-            current.setExpectedSalaryMinK(band.minK());
-            current.setExpectedSalaryMaxK(band.maxK());
-            if (current.getHardFloorSalaryK() == null || current.getHardFloorSalaryK() > band.minK()) {
-                current.setHardFloorSalaryK(Math.max(1, (int) Math.floor(band.minK() * 0.85)));
-            }
-        }
+                    SalaryBand band = resolveBossSalaryBand(bossCfg);
+                    if (band != null) {
+                        current.setExpectedSalaryMinK(band.minK());
+                        current.setExpectedSalaryMaxK(band.maxK());
+                        if (current.getHardFloorSalaryK() == null || current.getHardFloorSalaryK() > band.minK()) {
+                            current.setHardFloorSalaryK(Math.max(1, (int) Math.floor(band.minK() * 0.85)));
+                        }
+                    }
 
-        List<String> mappedLevels = inferTargetLevels(bossCfg.getExperience());
-        if (!mappedLevels.isEmpty()) {
-            current.setTargetLevels(mappedLevels);
-            current.setTargetLevel(mappedLevels.get(0));
-        }
+                    List<String> mappedLevels = inferTargetLevels(bossCfg.getExperience());
+                    if (!mappedLevels.isEmpty()) {
+                        current.setTargetLevels(mappedLevels);
+                        current.setTargetLevel(mappedLevels.get(0));
+                    }
 
-        current.setPreferredExperiences(filterUnlimited(parseFlexibleList(bossCfg.getExperience())));
-        current.setJobType(nonBlankOr(bossCfg.getJobType(), current.getJobType(), "全职"));
-        if (bossCfg.getFilterDeadHr() != null) {
-            current.setFilterDeadHr(bossCfg.getFilterDeadHr() == 1);
-        }
-        current.setPreferredIndustries(filterUnlimited(parseFlexibleList(bossCfg.getIndustry())));
-        current.setPreferredScales(filterUnlimited(parseFlexibleList(bossCfg.getScale())));
-        current.setPreferredStages(filterUnlimited(parseFlexibleList(bossCfg.getStage())));
-        current.setPreferredDegrees(filterUnlimited(parseFlexibleList(bossCfg.getDegree())));
+                    current.setPreferredExperiences(filterUnlimited(parseFlexibleList(bossCfg.getExperience())));
+                    current.setJobType(nonBlankOr(bossCfg.getJobType(), current.getJobType(), "全职"));
+                    if (bossCfg.getFilterDeadHr() != null) {
+                        current.setFilterDeadHr(bossCfg.getFilterDeadHr() == 1);
+                    }
+                    current.setPreferredIndustries(filterUnlimited(parseFlexibleList(bossCfg.getIndustry())));
+                    current.setPreferredScales(filterUnlimited(parseFlexibleList(bossCfg.getScale())));
+                    current.setPreferredStages(filterUnlimited(parseFlexibleList(bossCfg.getStage())));
+                    current.setPreferredDegrees(filterUnlimited(parseFlexibleList(bossCfg.getDegree())));
 
-        return saveProfileInternal(current, false);
+                    return saveProfileInternal(current, false);
+                }
+        );
     }
 
     /**
@@ -570,11 +627,18 @@ public class PreferenceProfileService {
      * 将当前全局求职偏好作为默认选项下发映射到 Boss 平台配置（boss_config）。
      * 各平台保存后仍可独立覆写差异化条件，互不冲突。
      */
-    @Transactional
     public Map<String, Object> applyProfileToBossConfig() {
         if (bossService == null) {
             throw new IllegalStateException("BossService 未就绪");
         }
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockProfileWrites,
+                this::applyProfileToBossConfigInternal
+        );
+    }
+
+    private Map<String, Object> applyProfileToBossConfigInternal() {
         PreferenceProfileDto profile = getOrCreateActiveProfile();
         BossConfigEntity patch = new BossConfigEntity();
 
@@ -672,8 +736,15 @@ public class PreferenceProfileService {
      * 2. 绝不覆盖任何平台的 autoDeliver / autoGreet / monitorEnabled 安全开关；
      * 3. 某平台城市字典未匹配到时保留其原城市并在 warnings 中明确提示。
      */
-    @Transactional
     public Map<String, Object> applyProfileToAllPlatforms() {
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockProfileWrites,
+                this::applyProfileToAllPlatformsInternal
+        );
+    }
+
+    private Map<String, Object> applyProfileToAllPlatformsInternal() {
         PreferenceProfileDto profile = getOrCreateActiveProfile();
         List<String> roles = cleanStringList(profile.getTargetRoles());
         String rawCity = profile.getHomeCity() != null ? profile.getHomeCity().trim() : "";
@@ -1345,37 +1416,41 @@ public class PreferenceProfileService {
      * 当用户在「AI配置」页更新了 ai.introduce 时，按 R2 双粒度边界同步至打招呼精炼简介 greeting_introduce，
      * 严禁反向覆盖完整履历 resume_text（当历史用户尚无 resume_text 时才兼容补齐 resume_text）。
      */
-    @Transactional
     public boolean syncResumeFromAiIntroduce(String newIntroduce) {
-        lockProfileWrites();
-        UserPreferenceProfileEntity entity = findActiveEntity();
-        if (entity == null) {
-            return false;
-        }
-        String normalizedIntro = newIntroduce == null ? "" : newIntroduce.trim();
-        String currentGreeting = entity.getGreetingIntroduce() == null ? "" : entity.getGreetingIntroduce().trim();
-        String currentResume = entity.getResumeText() == null ? "" : entity.getResumeText().trim();
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockProfileWrites,
+                () -> {
+                    UserPreferenceProfileEntity entity = findActiveEntity();
+                    if (entity == null) {
+                        return false;
+                    }
+                    String normalizedIntro = newIntroduce == null ? "" : newIntroduce.trim();
+                    String currentGreeting = entity.getGreetingIntroduce() == null ? "" : entity.getGreetingIntroduce().trim();
+                    String currentResume = entity.getResumeText() == null ? "" : entity.getResumeText().trim();
 
-        boolean resumeWasEmpty = currentResume.isEmpty() && entity.getActiveResumeId() == null;
-        if (Objects.equals(normalizedIntro, currentGreeting) && (!resumeWasEmpty || normalizedIntro.isEmpty())) {
-            return false;
-        }
+                    boolean resumeWasEmpty = currentResume.isEmpty() && entity.getActiveResumeId() == null;
+                    if (Objects.equals(normalizedIntro, currentGreeting) && (!resumeWasEmpty || normalizedIntro.isEmpty())) {
+                        return false;
+                    }
 
-        entity.setGreetingIntroduce(normalizedIntro);
-        boolean inputHashChanged = false;
-        if (resumeWasEmpty && !normalizedIntro.isEmpty()) {
-            // 仅对从未填写过完整履历且未关联本地简历的纯老用户提供冷启动补齐
-            entity.setResumeText(normalizedIntro);
-            PreferenceProfileDto dto = toDto(entity);
-            String newHash = computeInputHash(dto);
-            inputHashChanged = !Objects.equals(newHash, entity.getProfileInputHash());
-            entity.setProfileInputHash(newHash);
-            entity.setScoringRevision(entity.getScoringRevision() != null ? entity.getScoringRevision() + 1 : 1L);
-        }
-        entity.setUpdatedAt(LocalDateTime.now());
-        profileMapper.updateById(entity);
-        log.info("已将 ai.introduce 同步至求职偏好打招呼精炼简介（id={}，完整履历保持保护状态）", entity.getId());
-        return inputHashChanged;
+                    entity.setGreetingIntroduce(normalizedIntro);
+                    boolean inputHashChanged = false;
+                    if (resumeWasEmpty && !normalizedIntro.isEmpty()) {
+                        // 仅对从未填写过完整履历且未关联本地简历的纯老用户提供冷启动补齐
+                        entity.setResumeText(normalizedIntro);
+                        PreferenceProfileDto dto = toDto(entity);
+                        String newHash = computeInputHash(dto);
+                        inputHashChanged = !Objects.equals(newHash, entity.getProfileInputHash());
+                        entity.setProfileInputHash(newHash);
+                        entity.setScoringRevision(entity.getScoringRevision() != null ? entity.getScoringRevision() + 1 : 1L);
+                    }
+                    entity.setUpdatedAt(LocalDateTime.now());
+                    profileMapper.updateById(entity);
+                    log.info("已将 ai.introduce 同步至求职偏好打招呼精炼简介（id={}，完整履历保持保护状态）", entity.getId());
+                    return inputHashChanged;
+                }
+        );
     }
 
     private void syncResumeToAiIntroduce(String greetingIntroduce, String resumeText) {

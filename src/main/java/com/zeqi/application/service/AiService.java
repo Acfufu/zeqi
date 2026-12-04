@@ -1,12 +1,16 @@
 package com.zeqi.application.service;
 
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.zeqi.application.entity.AiEntity;
 import com.zeqi.application.mapper.AiMapper;
+import com.zeqi.application.scoring.service.ScoringWriteLock;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.net.InetSocketAddress;
@@ -50,6 +54,9 @@ public class AiService {
 
     private final ConfigService configService;
     private final AiMapper aiMapper;
+
+    @Autowired(required = false)
+    private PlatformTransactionManager transactionManager;
 
     public record WebCitation(
             String title,
@@ -1359,14 +1366,31 @@ public class AiService {
 
     // ================= 合并的 AI 配置管理方法 =================
 
-    @Transactional(readOnly = true)
-    public AiEntity getAiConfig() {
+    private void lockAiWrites() {
+        aiMapper.update(null, new UpdateWrapper<AiEntity>().setSql("id = id").apply("1 = 0"));
+    }
+
+    private AiEntity findLatestAiConfig() {
         var list = aiMapper.selectList(null);
-        AiEntity aiEntity = (list == null || list.isEmpty()) ? null : list.get(list.size() - 1);
-        if (aiEntity == null) {
-            aiEntity = createDefaultConfig();
+        return (list == null || list.isEmpty()) ? null : list.get(list.size() - 1);
+    }
+
+    public AiEntity getAiConfig() {
+        AiEntity aiEntity = findLatestAiConfig();
+        if (aiEntity != null) {
+            return aiEntity;
         }
-        return aiEntity;
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockAiWrites,
+                () -> {
+                    AiEntity existing = findLatestAiConfig();
+                    if (existing != null) {
+                        return existing;
+                    }
+                    return createDefaultConfig();
+                }
+        );
     }
 
     @Transactional(readOnly = true)
@@ -1379,46 +1403,54 @@ public class AiService {
         return aiMapper.selectById(id);
     }
 
-    @Transactional
     public AiEntity saveOrUpdateAiConfig(String introduce, String prompt) {
-        var list = aiMapper.selectList(null);
-        AiEntity aiEntity = (list == null || list.isEmpty()) ? null : list.get(list.size() - 1);
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockAiWrites,
+                () -> {
+                    AiEntity aiEntity = findLatestAiConfig();
 
-        if (aiEntity == null) {
-            aiEntity = new AiEntity();
-            aiEntity.setIntroduce(introduce != null ? introduce : "");
-            aiEntity.setPrompt(prompt != null ? prompt : "");
-            aiEntity.setCreatedAt(java.time.LocalDateTime.now());
-            aiEntity.setUpdatedAt(java.time.LocalDateTime.now());
-            aiMapper.insert(aiEntity);
-            log.info("创建新的AI配置，ID: {}", aiEntity.getId());
-        } else {
-            AiEntity patch = new AiEntity();
-            patch.setId(aiEntity.getId());
-            patch.setIntroduce(introduce);
-            patch.setPrompt(prompt);
-            patch.setUpdatedAt(LocalDateTime.now());
-            aiMapper.updateById(patch);
-            if (introduce != null) aiEntity.setIntroduce(introduce);
-            if (prompt != null) aiEntity.setPrompt(prompt);
-            aiEntity.setUpdatedAt(patch.getUpdatedAt());
-            log.info("更新AI配置，ID: {}", aiEntity.getId());
-        }
+                    if (aiEntity == null) {
+                        aiEntity = new AiEntity();
+                        aiEntity.setIntroduce(introduce != null ? introduce : "");
+                        aiEntity.setPrompt(prompt != null ? prompt : "");
+                        aiEntity.setCreatedAt(java.time.LocalDateTime.now());
+                        aiEntity.setUpdatedAt(java.time.LocalDateTime.now());
+                        aiMapper.insert(aiEntity);
+                        log.info("创建新的AI配置，ID: {}", aiEntity.getId());
+                    } else {
+                        AiEntity patch = new AiEntity();
+                        patch.setId(aiEntity.getId());
+                        patch.setIntroduce(introduce);
+                        patch.setPrompt(prompt);
+                        patch.setUpdatedAt(LocalDateTime.now());
+                        aiMapper.updateById(patch);
+                        if (introduce != null) aiEntity.setIntroduce(introduce);
+                        if (prompt != null) aiEntity.setPrompt(prompt);
+                        aiEntity.setUpdatedAt(patch.getUpdatedAt());
+                        log.info("更新AI配置，ID: {}", aiEntity.getId());
+                    }
 
-        return aiEntity;
+                    return aiEntity;
+                }
+        );
     }
 
-    @Transactional
     public boolean deleteAiConfig(Long id) {
-        int result = aiMapper.deleteById(id);
-        if (result > 0) {
-            log.info("删除AI配置成功，ID: {}", id);
-            return true;
-        }
-        return false;
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockAiWrites,
+                () -> {
+                    int result = aiMapper.deleteById(id);
+                    if (result > 0) {
+                        log.info("删除AI配置成功，ID: {}", id);
+                        return true;
+                    }
+                    return false;
+                }
+        );
     }
 
-    @Transactional
     protected AiEntity createDefaultConfig() {
         AiEntity aiEntity = new AiEntity();
         aiEntity.setIntroduce("请在此填写您的技能介绍");

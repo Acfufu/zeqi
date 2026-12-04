@@ -1,8 +1,10 @@
 package com.zeqi.application.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.zeqi.application.entity.ConfigEntity;
 import com.zeqi.application.mapper.ConfigMapper;
+import com.zeqi.application.scoring.service.ScoringWriteLock;
 import com.zeqi.application.entity.LiepinConfigEntity;
 import com.zeqi.application.service.LiepinService;
 import com.zeqi.application.service.BossService;
@@ -14,8 +16,9 @@ import com.zeqi.worker.liepin.LiepinConfig;
 import com.zeqi.worker.zhilian.ZhilianConfig;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
 
 import java.time.LocalDateTime;
 import java.util.HashMap;
@@ -34,6 +37,13 @@ public class ConfigService {
     private final BossService bossService;
     private final ZhilianService zhilianService;
     private final Job51Service job51Service;
+
+    @Autowired(required = false)
+    private PlatformTransactionManager transactionManager;
+
+    private void lockConfigWrites() {
+        configMapper.update(null, new UpdateWrapper<ConfigEntity>().setSql("id = id").apply("1 = 0"));
+    }
 
     /**
      * 获取所有配置（以Map形式返回）
@@ -131,20 +141,25 @@ public class ConfigService {
      * @param configMap 配置Map，key为config_key，value为config_value
      * @return 成功写入的配置数量
      */
-    @Transactional
     public int batchUpdateConfigs(Map<String, String> configMap) {
-        validateAiGatewayUpdate(configMap);
-        int updateCount = 0;
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockConfigWrites,
+                () -> {
+                    validateAiGatewayUpdate(configMap);
+                    int updateCount = 0;
 
-        for (Map.Entry<String, String> entry : configMap.entrySet()) {
-            if (upsertConfig(entry.getKey(), entry.getValue())) {
-                updateCount++;
-            } else if ("BASE_URL".equals(entry.getKey()) || "API_KEY".equals(entry.getKey())) {
-                throw new IllegalStateException("无法保存完整的大模型网关配置");
-            }
-        }
+                    for (Map.Entry<String, String> entry : configMap.entrySet()) {
+                        if (upsertConfig(entry.getKey(), entry.getValue())) {
+                            updateCount++;
+                        } else if ("BASE_URL".equals(entry.getKey()) || "API_KEY".equals(entry.getKey())) {
+                            throw new IllegalStateException("无法保存完整的大模型网关配置");
+                        }
+                    }
 
-        return updateCount;
+                    return updateCount;
+                }
+        );
     }
 
     /**
@@ -153,10 +168,15 @@ public class ConfigService {
      * @param configValue 配置值
      * @return 是否写入成功
      */
-    @Transactional
     public boolean updateConfig(String configKey, String configValue) {
-        if ("BASE_URL".equals(configKey)) validateAiGatewayUpdate(Map.of(configKey, configValue));
-        return upsertConfig(configKey, configValue);
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockConfigWrites,
+                () -> {
+                    if ("BASE_URL".equals(configKey)) validateAiGatewayUpdate(Map.of(configKey, configValue));
+                    return upsertConfig(configKey, configValue);
+                }
+        );
     }
 
     private void validateAiGatewayUpdate(Map<String, String> changes) {
@@ -222,19 +242,24 @@ public class ConfigService {
      * @param config 配置实体
      * @return 是否创建成功
      */
-    @Transactional
     public boolean createConfig(ConfigEntity config) {
-        config.setCreatedAt(LocalDateTime.now());
-        config.setUpdatedAt(LocalDateTime.now());
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockConfigWrites,
+                () -> {
+                    config.setCreatedAt(LocalDateTime.now());
+                    config.setUpdatedAt(LocalDateTime.now());
 
-        int result = configMapper.insert(config);
+                    int result = configMapper.insert(config);
 
-        if (result > 0) {
-            log.info("创建配置成功: {} = {}", config.getConfigKey(), config.getConfigValue());
-            return true;
-        }
+                    if (result > 0) {
+                        log.info("创建配置成功: {} = {}", config.getConfigKey(), config.getConfigValue());
+                        return true;
+                    }
 
-        return false;
+                    return false;
+                }
+        );
     }
 
     /**
