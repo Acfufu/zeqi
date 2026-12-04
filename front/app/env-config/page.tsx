@@ -821,22 +821,31 @@ export default function EnvConfig() {
               </div>
             </CardHeader>
             <CardContent className="space-y-4 overflow-visible">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
+              <div className="whale-api-grid grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
                 <div className="space-y-1.5">
                   <div className="flex h-5 items-center gap-1.5">
                     <Label htmlFor="baseUrl">API Base URL</Label>
                     <InfoTip content="本地/局域网地址会自动直连绕过 AI 代理，支持 OpenAI Chat 与 Responses 端点。" />
                   </div>
-                  <Input
-                    id="baseUrl"
-                    type="text"
-                    autoComplete="off"
-                    spellCheck={false}
-                    value={envConfig.baseUrl}
-                    onChange={(e) => updateModelConnection({ baseUrl: e.target.value })}
-                    placeholder="https://api.openai.com/v1"
-                    className="privacy-mask"
-                  />
+                  <div className="relative">
+                    <img
+                      src="/whale-api-peek.webp"
+                      alt=""
+                      draggable={false}
+                      aria-hidden="true"
+                      className="whale-only pointer-events-none select-none hidden lg:block absolute right-1 bottom-[calc(100%-6px)] z-10 h-[76px] xl:h-[84px] w-auto object-contain drop-shadow-[0_2px_4px_rgba(30,42,82,0.08)]"
+                    />
+                    <Input
+                      id="baseUrl"
+                      type="text"
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={envConfig.baseUrl}
+                      onChange={(e) => updateModelConnection({ baseUrl: e.target.value })}
+                      placeholder="https://api.openai.com/v1"
+                      className="privacy-mask"
+                    />
+                  </div>
                 </div>
 
                 <div className="space-y-1.5">

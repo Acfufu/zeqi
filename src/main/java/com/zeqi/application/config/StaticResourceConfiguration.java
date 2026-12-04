@@ -76,7 +76,7 @@ public class StaticResourceConfiguration implements WebMvcConfigurer {
                 .addResourceLocations(toSubLocations(locations, "icons/"))
                 .setCacheControl(CacheControl.maxAge(1, TimeUnit.DAYS).cachePublic());
 
-        registry.addResourceHandler("/*.png", "/*.svg", "/*.ico")
+        registry.addResourceHandler("/*.png", "/*.webp", "/*.svg", "/*.ico")
                 .addResourceLocations(locationArray)
                 .setCacheControl(CacheControl.maxAge(1, TimeUnit.DAYS).cachePublic());
 

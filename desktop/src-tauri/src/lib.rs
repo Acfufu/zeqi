@@ -165,6 +165,7 @@ fn open_logs_dir(app: AppHandle) -> Result<(), String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DesktopTheme {
     Celadon,
+    Whale,
     Light,
     Dark,
 }
@@ -174,6 +175,7 @@ impl DesktopTheme {
         match raw.trim().to_ascii_lowercase().as_str() {
             "dark" => Self::Dark,
             "light" => Self::Light,
+            "whale" => Self::Whale,
             _ => Self::Celadon,
         }
     }
@@ -181,6 +183,7 @@ impl DesktopTheme {
     fn as_str(self) -> &'static str {
         match self {
             Self::Celadon => "celadon",
+            Self::Whale => "whale",
             Self::Light => "light",
             Self::Dark => "dark",
         }
@@ -191,6 +194,8 @@ impl DesktopTheme {
         match self {
             // 宋瓷天青画布 #EBF0EC
             Self::Celadon => rgb_to_colorref(0xEB, 0xF0, 0xEC),
+            // 大肥鱼海雾浅蓝画布 #EBF2FA
+            Self::Whale => rgb_to_colorref(0xEB, 0xF2, 0xFA),
             // 经典冷灰画布 #E9EEF5
             Self::Light => rgb_to_colorref(0xE9, 0xEE, 0xF5),
             // 深邃冷炭画布 #080B11
@@ -201,6 +206,7 @@ impl DesktopTheme {
     const fn text_colorref(self) -> u32 {
         match self {
             Self::Celadon => rgb_to_colorref(0x1E, 0x2B, 0x27),
+            Self::Whale => rgb_to_colorref(0x1E, 0x25, 0x43),
             Self::Light => rgb_to_colorref(0x0F, 0x17, 0x2A),
             Self::Dark => rgb_to_colorref(0xF1, 0xF5, 0xF9),
         }
@@ -209,6 +215,7 @@ impl DesktopTheme {
     const fn border_colorref(self) -> u32 {
         match self {
             Self::Celadon => rgb_to_colorref(0xD2, 0xDD, 0xD5),
+            Self::Whale => rgb_to_colorref(0xCB, 0xDC, 0xEF),
             Self::Light => rgb_to_colorref(0xD7, 0xE0, 0xEC),
             Self::Dark => rgb_to_colorref(0x26, 0x2E, 0x3F),
         }
@@ -1506,16 +1513,19 @@ mod tests {
     #[test]
     fn desktop_theme_parses_and_encodes_win32_bgr_colorref() {
         assert_eq!(DesktopTheme::parse("celadon"), DesktopTheme::Celadon);
+        assert_eq!(DesktopTheme::parse("WHALE"), DesktopTheme::Whale);
         assert_eq!(DesktopTheme::parse("LIGHT"), DesktopTheme::Light);
         assert_eq!(DesktopTheme::parse("dark"), DesktopTheme::Dark);
         assert_eq!(DesktopTheme::parse("unknown"), DesktopTheme::Celadon);
 
         // Windows COLORREF 采用 0x00BBGGRR 字节序
         assert_eq!(DesktopTheme::Celadon.caption_colorref(), 0x00EC_F0EB);
+        assert_eq!(DesktopTheme::Whale.caption_colorref(), 0x00FA_F2EB);
         assert_eq!(DesktopTheme::Light.caption_colorref(), 0x00F5_EEE9);
         assert_eq!(DesktopTheme::Dark.caption_colorref(), 0x0011_0B08);
         assert!(DesktopTheme::Dark.is_dark());
         assert!(!DesktopTheme::Celadon.is_dark());
+        assert!(!DesktopTheme::Whale.is_dark());
     }
 
     #[test]

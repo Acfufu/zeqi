@@ -9,8 +9,11 @@ type TauriGlobal = {
   }
 }
 
-const THEME_TITLEBAR_COLORS: Record<'celadon' | 'light' | 'dark', string> = {
+type AppThemeId = 'celadon' | 'whale' | 'light' | 'dark'
+
+const THEME_TITLEBAR_COLORS: Record<AppThemeId, string> = {
   celadon: '#EBF0EC',
+  whale: '#EBF2FA',
   light: '#E9EEF5',
   dark: '#080B11',
 }
@@ -26,11 +29,13 @@ export default function DesktopThemeSync() {
   useEffect(() => {
     if (typeof window === 'undefined' || typeof document === 'undefined') return
 
-    const resolved: 'celadon' | 'light' | 'dark' =
-      theme === 'dark' || theme === 'light' || theme === 'celadon'
+    const resolved: AppThemeId =
+      theme === 'dark' || theme === 'light' || theme === 'celadon' || theme === 'whale'
         ? theme
         : document.documentElement.classList.contains('dark')
         ? 'dark'
+        : document.documentElement.classList.contains('whale')
+        ? 'whale'
         : document.documentElement.classList.contains('light')
         ? 'light'
         : 'celadon'

@@ -50,6 +50,7 @@ export default function Radar10DimChart({
   const [hoverSeriesId, setHoverSeriesId] = useState<string | null>(null)
 
   const isCeladon = mounted ? (theme === "celadon" || resolvedTheme === "celadon") : true
+  const isWhale = mounted && (theme === "whale" || resolvedTheme === "whale")
   const isCompareMode = Array.isArray(compareSeries) && compareSeries.length > 0
 
   const padX = 56
@@ -120,6 +121,8 @@ export default function Radar10DimChart({
                 showPreOverlay
                   ? isCeladon
                     ? "border-[#196b67]/35 bg-[#196b67]/[0.09] text-[#145552] font-medium"
+                    : isWhale
+                    ? "border-[#3262ae]/35 bg-[#3262ae]/[0.09] text-[#233f78] font-medium"
                     : "border-violet-500/35 bg-violet-500/[0.08] text-violet-800 dark:text-violet-300 font-medium"
                   : "border-slate-200 dark:border-white/15 bg-slate-50/80 dark:bg-white/[0.04] text-muted-foreground hover:text-foreground"
               }`}
@@ -128,7 +131,9 @@ export default function Radar10DimChart({
                 type="checkbox"
                 checked={showPreOverlay}
                 onChange={(e) => setShowPreOverlay(e.target.checked)}
-                className={`h-3 w-3 rounded cursor-pointer ${isCeladon ? "accent-[#196b67]" : "accent-violet-600"}`}
+                className={`h-3 w-3 rounded cursor-pointer ${
+                  isCeladon ? "accent-[#196b67]" : isWhale ? "accent-[#3262ae]" : "accent-violet-600"
+                }`}
               />
               <span>对照初筛</span>
             </label>
@@ -145,8 +150,16 @@ export default function Radar10DimChart({
       >
         <defs>
           <linearGradient id={gradId} x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%" stopColor={isCeladon ? "#196b67" : "#8b5cf6"} stopOpacity={isCeladon ? "0.24" : "0.26"} />
-            <stop offset="100%" stopColor={isCeladon ? "#2b628e" : "#0ea5e9"} stopOpacity={isCeladon ? "0.16" : "0.18"} />
+            <stop
+              offset="0%"
+              stopColor={isCeladon ? "#196b67" : isWhale ? "#3262ae" : "#8b5cf6"}
+              stopOpacity={isCeladon ? "0.24" : isWhale ? "0.25" : "0.26"}
+            />
+            <stop
+              offset="100%"
+              stopColor={isCeladon ? "#2b628e" : isWhale ? "#4fa2d8" : "#0ea5e9"}
+              stopOpacity={isCeladon ? "0.16" : isWhale ? "0.17" : "0.18"}
+            />
           </linearGradient>
         </defs>
 
@@ -156,9 +169,17 @@ export default function Radar10DimChart({
             cx={cx}
             cy={cy}
             r={((maxR * lvl) / 100).toFixed(1)}
-            fill={lvl === 100 ? (isCeladon ? "rgba(25,107,103,0.03)" : "rgba(148,163,184,0.035)") : "none"}
+            fill={
+              lvl === 100
+                ? isCeladon
+                  ? "rgba(25,107,103,0.03)"
+                  : isWhale
+                  ? "rgba(50,98,174,0.035)"
+                  : "rgba(148,163,184,0.035)"
+                : "none"
+            }
             stroke="currentColor"
-            className={isCeladon ? "text-[#c8d6ce]" : "text-slate-200 dark:text-white/10"}
+            className={isCeladon ? "text-[#c8d6ce]" : isWhale ? "text-[#c5d7ee]" : "text-slate-200 dark:text-white/10"}
             strokeOpacity={lvl === 100 ? 0.95 : 0.65}
             strokeWidth={lvl === 100 ? 1 : 0.8}
           />
@@ -175,7 +196,7 @@ export default function Radar10DimChart({
               x2={x2.toFixed(1)}
               y2={y2.toFixed(1)}
               stroke="currentColor"
-              className={isCeladon ? "text-[#cfdcd5]" : "text-slate-200 dark:text-white/10"}
+              className={isCeladon ? "text-[#cfdcd5]" : isWhale ? "text-[#cbddf1]" : "text-slate-200 dark:text-white/10"}
               strokeOpacity={isUnknown ? 0.48 : 0.82}
               strokeWidth={0.8}
               strokeDasharray={isUnknown ? "2 3" : undefined}
@@ -247,8 +268,16 @@ export default function Radar10DimChart({
             {showPreOverlay && hasPreOverlay && (
               <path
                 d={buildClosedPath(preValues, preScoredIndices)}
-                fill={preScoredIndices.length >= 3 ? (isCeladon ? "rgba(184,138,68,0.07)" : "rgba(148,163,184,0.09)") : "none"}
-                stroke={isCeladon ? "#b88a44" : "#94a3b8"}
+                fill={
+                  preScoredIndices.length >= 3
+                    ? isCeladon
+                      ? "rgba(184,138,68,0.07)"
+                      : isWhale
+                      ? "rgba(197,160,89,0.08)"
+                      : "rgba(148,163,184,0.09)"
+                    : "none"
+                }
+                stroke={isCeladon ? "#b88a44" : isWhale ? "#c5a059" : "#94a3b8"}
                 strokeWidth={1.25}
                 strokeDasharray="3 3"
                 strokeLinejoin="round"
@@ -259,7 +288,7 @@ export default function Radar10DimChart({
               <path
                 d={buildClosedPath(aiValues, aiScoredIndices)}
                 fill={aiScoredIndices.length >= 3 ? `url(#${gradId})` : "none"}
-                stroke={isCeladon ? "#196b67" : "#7c3aed"}
+                stroke={isCeladon ? "#196b67" : isWhale ? "#3262ae" : "#7c3aed"}
                 strokeOpacity={0.86}
                 strokeWidth={1.85}
                 strokeLinejoin="round"
@@ -278,6 +307,12 @@ export default function Radar10DimChart({
                   : dim.axis === "SUBJECTIVE"
                   ? "#196b67"
                   : "#2b628e"
+                : isWhale
+                ? val >= 90
+                  ? "#c59a45"
+                  : dim.axis === "SUBJECTIVE"
+                  ? "#3262ae"
+                  : "#2b7db8"
                 : dim.axis === "SUBJECTIVE"
                 ? "#7c3aed"
                 : "#0284c7"
@@ -317,13 +352,17 @@ export default function Radar10DimChart({
                   fontWeight={val == null ? "400" : "600"}
                   className={
                     val == null
-                      ? isCeladon
+                      ? isCeladon || isWhale
                         ? "fill-[#9a7432]"
                         : "fill-slate-400/80 dark:fill-slate-500"
                       : isCeladon
                       ? isSub
                         ? "fill-[#145552]"
                         : "fill-[#214d70]"
+                      : isWhale
+                      ? isSub
+                        ? "fill-[#244a8a]"
+                        : "fill-[#236194]"
                       : isSub
                       ? "fill-violet-700 dark:fill-violet-300"
                       : "fill-sky-700 dark:fill-sky-300"
@@ -366,15 +405,32 @@ export default function Radar10DimChart({
         <div className="mt-2 flex flex-wrap items-center justify-center gap-x-3.5 gap-y-1 text-[11px] text-muted-foreground">
           <span className="inline-flex items-center gap-1.5">
             <span className="inline-flex items-center gap-0.5">
-              <span className={`inline-block h-2 w-2 rounded-full ${isCeladon ? "bg-[#196b67]" : "bg-violet-600"}`} />
-              <span className={`inline-block h-2 w-2 rounded-full ${isCeladon ? "bg-[#2b628e]" : "bg-sky-600"}`} />
+              <span
+                className={`inline-block h-2 w-2 rounded-full ${
+                  isCeladon ? "bg-[#196b67]" : isWhale ? "bg-[#3262ae]" : "bg-violet-600"
+                }`}
+              />
+              <span
+                className={`inline-block h-2 w-2 rounded-full ${
+                  isCeladon ? "bg-[#2b628e]" : isWhale ? "bg-[#2b7db8]" : "bg-sky-600"
+                }`}
+              />
               {isCeladon && <span className="inline-block h-2 w-2 rounded-full bg-[#c84b37]" />}
+              {isWhale && <span className="inline-block h-2 w-2 rounded-full bg-[#c59a45]" />}
             </span>
-            {isCeladon ? "AI 深度（青主观 / 靛客观 / 朱砂≥90）" : "AI 深度（紫主观 / 蓝客观）"}
+            {isCeladon
+              ? "AI 深度（青主观 / 靛客观 / 朱砂≥90）"
+              : isWhale
+              ? "AI 深度（鲸蓝主观 / 晴海客观 / 鎏金≥90）"
+              : "AI 深度（紫主观 / 蓝客观）"}
           </span>
           {showPreOverlay && hasPreOverlay && (
             <span className="inline-flex items-center gap-1.5">
-              <span className={`inline-block h-0.5 w-3.5 border-t-2 border-dashed ${isCeladon ? "border-[#b88a44]" : "border-slate-400"}`} />
+              <span
+                className={`inline-block h-0.5 w-3.5 border-t-2 border-dashed ${
+                  isCeladon ? "border-[#b88a44]" : isWhale ? "border-[#c5a059]" : "border-slate-400"
+                }`}
+              />
               规则初筛对照
             </span>
           )}

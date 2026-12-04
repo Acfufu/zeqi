@@ -2,6 +2,7 @@
 import { ReactNode } from 'react'
 import { motion } from 'framer-motion'
 import { InfoTip } from '@/components/ui/tooltip'
+import { WhaleBannerArt } from '@/app/components/WhaleThemeArt'
 
 export default function PageHeader({
   icon,
@@ -58,6 +59,9 @@ export default function PageHeader({
             />
           </div>
         )}
+        <div className="whale-only pointer-events-none select-none absolute inset-0 overflow-hidden rounded-2xl" aria-hidden="true">
+          <WhaleBannerArt className="hidden md:block absolute right-6 bottom-0 h-[76px] w-auto max-w-[260px] opacity-65 [mask-image:linear-gradient(to_right,transparent_0%,black_25%,black_90%,transparent_100%)]" />
+        </div>
         {rawIcon ? (
           <div className="relative z-10 shrink-0">{icon}</div>
         ) : (

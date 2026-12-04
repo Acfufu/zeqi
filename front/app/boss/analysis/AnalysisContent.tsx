@@ -2551,7 +2551,7 @@ const AnalysisContent = memo(function AnalysisContent({
                         className="px-4 py-14 text-center text-muted-foreground"
                       >
                         <div className="flex flex-col items-center gap-2.5">
-                          <BiBriefcase className="celadon-hide text-4xl text-slate-300 dark:text-slate-600" />
+                          <BiBriefcase className="celadon-hide whale-hide text-4xl text-slate-300 dark:text-slate-600" />
                           <div className="celadon-only pointer-events-none select-none" aria-hidden="true">
                             <img
                               src="/celadon-empty-boat.png"
@@ -2559,8 +2559,17 @@ const AnalysisContent = memo(function AnalysisContent({
                               className="mx-auto h-32 w-auto object-contain opacity-95"
                             />
                           </div>
+                          <div className="whale-only pointer-events-none select-none" aria-hidden="true">
+                            <img
+                              src="/whale-empty-sleep.webp"
+                              alt=""
+                              draggable={false}
+                              className="mx-auto h-32 w-auto object-contain opacity-95"
+                            />
+                          </div>
                           <p className="celadon-serif text-sm font-medium text-foreground/85">当前筛选条件下暂无匹配岗位</p>
                           <p className="celadon-only text-xs text-muted-foreground">风平水阔，可放宽筛选或点右上角「增量快扫」寻觅新岗</p>
+                          <p className="whale-only text-xs text-muted-foreground">大肥鱼抱着鲸鱼抱枕小憩中，放宽筛选或点右上角「增量快扫」随时叫醒我~</p>
                         </div>
                       </td>
                     </tr>

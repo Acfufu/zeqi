@@ -1474,12 +1474,19 @@ export default function AiAdvisorPanel({
       {/* 2. 主副双栏工作台（左决策清单 + 右全宽攻防作战档案） */}
       {loadingPool && items.length === 0 && inactiveItems.length === 0 ? (
         <div className="rounded-2xl border border-[#d7e0ec] dark:border-white/[0.11] bg-white dark:bg-[#171d29] py-20 flex flex-col items-center justify-center gap-2 text-xs text-muted-foreground">
-          <Loader2 className="h-5 w-5 animate-spin text-violet-500" />
+          <img
+            src="/whale-running.webp"
+            alt=""
+            draggable={false}
+            aria-hidden="true"
+            className="whale-only h-16 w-auto object-contain mb-1"
+          />
+          <Loader2 className="whale-hide h-5 w-5 animate-spin text-violet-500" />
           <span>加载 AI 参谋决策池...</span>
         </div>
       ) : items.length === 0 && verdictFilter !== "INACTIVE" ? (
         <div className="rounded-2xl border border-dashed border-violet-400/50 bg-white dark:bg-[#171d29] p-10 text-center space-y-4">
-          <div className="celadon-hide mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-violet-600/12 text-violet-600 dark:text-violet-400">
+          <div className="celadon-hide whale-hide mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-violet-600/12 text-violet-600 dark:text-violet-400">
             <Brain className="h-6 w-6" />
           </div>
           <div className="celadon-only pointer-events-none select-none" aria-hidden="true">
@@ -1487,6 +1494,14 @@ export default function AiAdvisorPanel({
               src="/celadon-empty-scroll.png"
               alt=""
               className="mx-auto h-36 w-auto object-contain opacity-95"
+            />
+          </div>
+          <div className="whale-only pointer-events-none select-none" aria-hidden="true">
+            <img
+              src="/whale-empty-note.webp"
+              alt=""
+              draggable={false}
+              className="mx-auto h-32 w-auto object-contain opacity-95"
             />
           </div>
           <div className="space-y-1.5 max-w-xl mx-auto">
@@ -1782,7 +1797,16 @@ export default function AiAdvisorPanel({
                     className="mx-auto h-32 w-auto object-contain opacity-95"
                   />
                 </div>
+                <div className="whale-only pointer-events-none select-none" aria-hidden="true">
+                  <img
+                    src="/whale-empty-note.webp"
+                    alt=""
+                    draggable={false}
+                    className="mx-auto h-28 w-auto object-contain opacity-95"
+                  />
+                </div>
                 <p className="celadon-serif text-sm font-medium text-foreground/85">请从左侧选择一个岗位查看 AI 参谋作战档案</p>
+                <p className="whale-only text-xs text-muted-foreground">小本本已摊开，点选任意岗位让大肥鱼为你深挖底细~</p>
               </div>
             ) : (
               <>

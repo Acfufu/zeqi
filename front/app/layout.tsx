@@ -4,6 +4,7 @@ import "./globals.css";
 import Sidebar from "./components/Sidebar";
 import ContentArea from "./components/ContentArea";
 import DesktopThemeSync from "./components/DesktopThemeSync";
+import { WhaleEasterEggLayer } from "./components/WhaleThemeArt";
 import { PrivacyProvider } from "./components/PrivacyProvider";
 import { ThemeProvider } from "next-themes";
 import { MotionConfig } from "framer-motion";
@@ -45,12 +46,13 @@ export default function RootLayout({
       <body suppressHydrationWarning className="bg-background text-foreground">
         <ThemeProvider
           attribute="class"
-          themes={["celadon", "light", "dark"]}
+          themes={["celadon", "whale", "light", "dark"]}
           defaultTheme="celadon"
           storageKey="zeqi-theme-v1"
           enableSystem={false}
         >
           <DesktopThemeSync />
+          <WhaleEasterEggLayer />
           <MotionConfig reducedMotion="user">
             <PrivacyProvider>
               <div className="flex min-h-screen">

@@ -26,6 +26,7 @@ import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import BrandLogo from '@/app/components/BrandLogo'
 import ChangelogModal from '@/app/components/ChangelogModal'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
+import { ApronWhaleIcon } from '@/app/components/WhaleThemeArt'
 import { Tooltip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
 import {
@@ -52,6 +53,14 @@ const THEME_OPTIONS = [
     desc: '汝窑青白 · 朱砂点睛',
     dotClass: 'bg-[#196b67]',
     badge: '默认',
+  },
+  {
+    id: 'whale',
+    name: '大肥鱼',
+    short: '肥鱼',
+    desc: '蓝鲸女仆 · 摸鱼干饭',
+    dotClass: 'bg-[#3262ae]',
+    badge: '',
   },
   {
     id: 'light',
@@ -460,7 +469,7 @@ export default function Sidebar({
         )}
       </div>
 
-      {/* 2. 中部主导航区：底层铺展宋瓷天青「瑞鹤祥云」水墨底背景，前景为导航层（重叠处以磨砂宣纸渐隐柔和过渡） */}
+      {/* 2. 中部主导航区：底层铺展主题专属水墨/立绘底背景，前景为导航层（重叠处以磨砂渐隐柔和过渡） */}
       <div className="relative flex-1 min-h-0 overflow-hidden">
         {!collapsed && (
           <div
@@ -476,10 +485,27 @@ export default function Sidebar({
           </div>
         )}
 
+        {!collapsed && (
+          <div
+            aria-hidden="true"
+            className="whale-only-flex pointer-events-none select-none absolute inset-x-0 bottom-0 z-0 items-end justify-center overflow-hidden"
+          >
+            <img
+              src="/whale-maid.webp"
+              alt=""
+              draggable={false}
+              className="w-[198px] max-w-none object-contain object-bottom pb-1 opacity-[0.9]"
+            />
+          </div>
+        )}
+
         <nav className="relative z-10 h-full overflow-y-auto">
           <div className={`relative ${collapsed ? 'px-2 py-2.5' : 'px-3 pt-2.5 pb-6'}`}>
             {!collapsed && (
-              <div aria-hidden="true" className="celadon-only sidebar-nav-backdrop" />
+              <>
+                <div aria-hidden="true" className="celadon-only sidebar-nav-backdrop" />
+                <div aria-hidden="true" className="whale-only sidebar-whale-backdrop" />
+              </>
             )}
             <div className="relative z-10 space-y-3">
         {/* 总览主页、市场行情（查）与面试 Offer 决策（研） */}
@@ -744,7 +770,11 @@ export default function Sidebar({
           <Tooltip
             side="right"
             asBlock
-            content={`AI 深度分析队列进行中（${aiQueue.activeTotal} 项）${aiQueue.runningLabel ? `：${aiQueue.runningLabel}` : ''}`}
+            content={
+              mounted && theme === 'whale'
+                ? `大肥鱼正在边炫大白饭边深度研判（${aiQueue.activeTotal} 项）${aiQueue.runningLabel ? `：${aiQueue.runningLabel}` : ''}`
+                : `AI 深度分析队列进行中（${aiQueue.activeTotal} 项）${aiQueue.runningLabel ? `：${aiQueue.runningLabel}` : ''}`
+            }
           >
             <Link
               href="/boss?tab=jobs"
@@ -753,12 +783,21 @@ export default function Sidebar({
                 collapsed ? 'justify-center h-9 w-full' : 'gap-2 px-2.5 py-2'
               }`}
             >
-              <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0 text-violet-600 dark:text-violet-400" />
+              <Loader2 className="whale-hide h-3.5 w-3.5 animate-spin shrink-0 text-violet-600 dark:text-violet-400" />
+              <img
+                src="/whale-running.webp"
+                alt=""
+                draggable={false}
+                aria-hidden="true"
+                className="whale-only h-6 w-auto shrink-0 object-contain"
+              />
               {!collapsed && (
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between text-[11px] font-semibold leading-tight">
                     <span className="inline-flex items-center gap-1">
-                      <Sparkles className="h-3 w-3" /> AI 分析中
+                      <Sparkles className="h-3 w-3" />
+                      <span className="whale-hide">AI 分析中</span>
+                      <span className="whale-only">大肥鱼炫饭研判中</span>
                     </span>
                     <span className="tabular-nums">{aiQueue.activeTotal} 项</span>
                   </div>
@@ -898,6 +937,8 @@ export default function Sidebar({
                       <Sun className="h-3.5 w-3.5 text-amber-400" />
                     ) : currentTheme.id === 'light' ? (
                       <Moon className="h-3.5 w-3.5 text-indigo-500" />
+                    ) : currentTheme.id === 'whale' ? (
+                      <ApronWhaleIcon className="h-3.5 w-3.5 text-[#3262ae]" />
                     ) : (
                       <span className={`h-2.5 w-2.5 rounded-full ${currentTheme.dotClass} ring-2 ring-[#196b67]/20`} />
                     )}

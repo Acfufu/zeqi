@@ -17,6 +17,11 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Switch } from '@/components/ui/switch'
 import ChangelogModal from '@/app/components/ChangelogModal'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
+import {
+  SteamingRiceBowlIcon,
+  triggerWhaleRiceFeast,
+  useWhaleRiceCounter,
+} from '@/app/components/WhaleThemeArt'
 import { API_BASE } from '@/lib/api'
 import { createTimeoutSignal } from '@/lib/utils'
 import { BRAND, CHANGELOG, formatVersionTag } from '@/lib/brand'
@@ -31,6 +36,16 @@ const THEME_CARDS = [
     previewCard: 'bg-[#fdfdfb] border-[#d2ddd5]',
     previewAccent: 'bg-[#196b67]',
     previewSubAccent: 'bg-[#c84b37]',
+  },
+  {
+    id: 'whale',
+    name: '大肥鱼',
+    badge: '蓝鲸女仆',
+    desc: '海雾浅蓝与深海藏蓝鎏金配色，侧栏立绘伴读，陪你轻松挑好岗。',
+    previewBg: 'bg-[#ebf2fa]',
+    previewCard: 'bg-[#fdfeff] border-[#cadaf0]',
+    previewAccent: 'bg-[#3262ae]',
+    previewSubAccent: 'bg-[#c5a059]',
   },
   {
     id: 'light',
@@ -59,6 +74,7 @@ const emptySubscribe = () => () => {}
 export default function AppearancePrivacyPanel() {
   const { theme, setTheme } = useTheme()
   const { privacyMode, setPrivacyMode } = usePrivacy()
+  const { count: whaleRiceCount, feedRice, rankLabel } = useWhaleRiceCounter()
   const mounted = useSyncExternalStore(emptySubscribe, () => true, () => false)
   const [changelogOpen, setChangelogOpen] = useState(false)
   const [health, setHealth] = useState<'up' | 'degraded' | 'down' | 'unknown'>('unknown')
@@ -109,10 +125,11 @@ export default function AppearancePrivacyPanel() {
             <span className="text-xs font-normal text-muted-foreground">与左下角快捷切换实时同步</span>
           </CardTitle>
         </CardHeader>
-        <CardContent>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <CardContent className="space-y-3.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
             {THEME_CARDS.map((opt) => {
               const active = currentTheme === opt.id
+              const isWhaleCard = opt.id === 'whale'
               return (
                 <button
                   key={opt.id}
@@ -125,33 +142,52 @@ export default function AppearancePrivacyPanel() {
                   }`}
                 >
                   {/* 迷你界面色板预览 */}
-                  <div className={`h-20 rounded-xl p-2.5 flex gap-2 border border-black/5 ${opt.previewBg}`}>
-                    <div className={`w-1/4 rounded-lg border ${opt.previewCard} p-1.5 flex flex-col justify-between`}>
+                  <div className={`relative h-20 rounded-xl p-2.5 flex gap-2 border border-black/5 overflow-hidden ${opt.previewBg}`}>
+                    <div
+                      className={`w-1/4 rounded-lg border ${opt.previewCard} p-1.5 flex flex-col justify-between`}
+                      style={
+                        isWhaleCard
+                          ? {
+                              backgroundImage:
+                                'repeating-linear-gradient(90deg, rgba(80,114,167,0.08) 0px, rgba(80,114,167,0.08) 1px, transparent 1px, transparent 5px)',
+                            }
+                          : undefined
+                      }
+                    >
                       <div className={`h-1.5 w-full rounded-full ${opt.previewAccent}`} />
-                      <div className={`h-1.5 w-2/3 rounded-full opacity-70 ${opt.previewSubAccent}`} />
+                      <div className={`h-1.5 w-2/3 rounded-full opacity-80 ${opt.previewSubAccent}`} />
                     </div>
-                    <div className={`flex-1 rounded-lg border ${opt.previewCard} p-2 flex flex-col justify-between`}>
+                    <div className={`relative flex-1 rounded-lg border ${opt.previewCard} p-2 flex flex-col justify-between`}>
                       <div className="flex items-center gap-1.5">
                         <span className={`h-2 w-8 rounded-full ${opt.previewAccent}`} />
-                        <span className="h-2 w-12 rounded-full bg-slate-300/60 dark:bg-white/15" />
+                        <span className="h-2 w-10 rounded-full bg-slate-300/60 dark:bg-white/15" />
                       </div>
                       <div className="grid grid-cols-2 gap-1.5">
-                        <div className="h-5 rounded bg-slate-200/60 dark:bg-white/10" />
-                        <div className="h-5 rounded bg-slate-200/60 dark:bg-white/10" />
+                        <div className={`h-5 rounded ${isWhaleCard ? 'bg-[#232949]/90' : 'bg-slate-200/60 dark:bg-white/10'}`} />
+                        <div className={`h-5 rounded ${isWhaleCard ? 'bg-[#e6effa]' : 'bg-slate-200/60 dark:bg-white/10'}`} />
                       </div>
+                      {isWhaleCard && (
+                        <img
+                          src="/whale-hehe.webp"
+                          alt=""
+                          draggable={false}
+                          aria-hidden="true"
+                          className="pointer-events-none select-none absolute right-1 bottom-0.5 h-10 w-auto object-contain opacity-95"
+                        />
+                      )}
                     </div>
                   </div>
 
                   <div className="space-y-1">
                     <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-sm font-semibold text-foreground">{opt.name}</span>
-                        <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-sm font-semibold text-foreground truncate">{opt.name}</span>
+                        <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground shrink-0">
                           {opt.badge}
                         </span>
                       </div>
                       {active && (
-                        <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-primary text-primary-foreground">
+                        <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground">
                           <Check className="h-3 w-3 stroke-[3]" />
                         </span>
                       )}
@@ -162,6 +198,47 @@ export default function AppearancePrivacyPanel() {
               )
             })}
           </div>
+
+          {/* 仅在大肥鱼皮肤激活时露面的大白饭补给条 */}
+          {currentTheme === 'whale' && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#c5a059]/45 bg-[#fbf6ea] px-3.5 py-2.5 text-xs">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <img
+                  src="/whale-tea.webp"
+                  alt=""
+                  draggable={false}
+                  aria-hidden="true"
+                  className="pointer-events-none select-none h-11 w-auto shrink-0 object-contain"
+                />
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5 font-semibold text-[#1e2543]">
+                    <span>大肥鱼值班中 · 大白饭补给</span>
+                    <span className="rounded-full bg-[#232949] px-2 py-0.5 text-[10px] font-medium text-[#f7e4ba] tabular-nums">
+                      {rankLabel} · 已投喂 {whaleRiceCount} 碗
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[#57492e]">
+                    在任意页面空白处键入{' '}
+                    <code className="rounded bg-white/80 px-1 py-0.5 font-mono text-[10.5px] text-[#3262ae]">dabaifan</code>{' '}
+                    或点击右侧按钮，就能给大肥鱼端上一份热乎乎的大白饭。
+                  </p>
+                </div>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  const { next } = feedRice(1)
+                  triggerWhaleRiceFeast(`热乎乎的大白饭上桌啦！已累计投喂大肥鱼 ${next} 碗，干饭看岗两不误~`)
+                }}
+                className="h-8 rounded-xl border-[#c5a059]/60 bg-[#232949] text-[#f7e4ba] hover:bg-[#2e3761] hover:text-[#fff1cf] text-xs shrink-0"
+              >
+                <SteamingRiceBowlIcon className="mr-1.5 h-3.5 w-3.5" />
+                投喂一碗大白饭
+              </Button>
+            </div>
+          )}
         </CardContent>
       </Card>
 

@@ -12,6 +12,7 @@ import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import OnboardingWizardCard from '@/app/components/OnboardingWizardCard'
 import TrackFilterBar from '@/app/components/TrackFilterBar'
+import { WhaleBannerArt } from '@/app/components/WhaleThemeArt'
 import { getTrackColorStyle, type JobTrack } from '@/app/preferences/components/job-track-types'
 import BossGreetingConfirmModal, {
   type GreetingDeliveryOptions,
@@ -922,7 +923,7 @@ export default function HomeOverviewPage() {
 
   return (
     <div className="space-y-4">
-      {/* 1. 极简顶部欢迎条（宋瓷天青下点缀淡墨青绿远山飞燕水墨画，留白处自然晕染） */}
+      {/* 1. 极简顶部欢迎条（宋瓷天青下点缀淡墨青绿远山飞燕水墨画，大肥鱼下点缀海浪小鲸鱼与大白饭彩蛋） */}
       <div className="relative rounded-2xl border border-[#d7e0ec] dark:border-white/[0.11] bg-white dark:bg-[#171d29] px-5 py-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.06),0_4px_12px_rgba(15,23,42,0.03)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)]">
         <div className="celadon-only pointer-events-none select-none absolute inset-0 overflow-hidden rounded-2xl" aria-hidden="true">
           <img
@@ -930,6 +931,9 @@ export default function HomeOverviewPage() {
             alt=""
             className="hidden md:block absolute right-40 bottom-0 h-full w-auto max-w-[280px] object-contain object-bottom opacity-90 [mask-image:linear-gradient(to_right,transparent_0%,black_14%,black_90%,transparent_100%)]"
           />
+        </div>
+        <div className="whale-only pointer-events-none select-none absolute inset-0 overflow-hidden rounded-2xl" aria-hidden="true">
+          <WhaleBannerArt className="hidden md:block absolute right-36 bottom-0 h-full w-auto max-w-[300px] opacity-95 [mask-image:linear-gradient(to_right,transparent_0%,black_14%,black_92%,transparent_100%)]" />
         </div>
         <div className="relative z-10 flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0 flex flex-wrap items-center gap-x-3 gap-y-1.5">
@@ -1364,7 +1368,7 @@ export default function HomeOverviewPage() {
               <div className="py-14 text-center text-xs text-muted-foreground">正在汇总高优岗位...</div>
             ) : visiblePriorityItems.length === 0 ? (
               <div className="rounded-xl border border-dashed border-slate-200 dark:border-white/15 py-10 px-6 text-center space-y-2">
-                <Briefcase className="celadon-hide mx-auto h-7 w-7 text-slate-300 dark:text-slate-600" />
+                <Briefcase className="celadon-hide whale-hide mx-auto h-7 w-7 text-slate-300 dark:text-slate-600" />
                 <div className="celadon-only pointer-events-none select-none" aria-hidden="true">
                   <img
                     src="/celadon-empty-boat.png"
@@ -1372,7 +1376,16 @@ export default function HomeOverviewPage() {
                     className="mx-auto h-32 w-auto object-contain opacity-95"
                   />
                 </div>
-                <p className="celadon-serif text-sm font-semibold text-foreground">风平水阔，静候良木</p>
+                <div className="whale-only pointer-events-none select-none" aria-hidden="true">
+                  <img
+                    src="/whale-empty-sleep.webp"
+                    alt=""
+                    draggable={false}
+                    className="mx-auto h-32 w-auto object-contain opacity-95"
+                  />
+                </div>
+                <p className="celadon-serif whale-hide text-sm font-semibold text-foreground">风平水阔，静候良木</p>
+                <p className="whale-only text-sm font-semibold text-foreground">暂无待处理高优岗，大肥鱼抱着鲸鱼先眯一会儿</p>
                 <p className="text-xs text-muted-foreground">从右侧任一平台执行快扫或增量巡航后，高分未投递岗位会自动汇集到这里。</p>
               </div>
             ) : (

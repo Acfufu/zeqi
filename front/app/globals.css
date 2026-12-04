@@ -107,6 +107,41 @@
     --color-zumthor: #edf6f5;
     --color-socialicon: #c4d3ca;
   }
+
+  .whale {
+    color-scheme: light;
+    accent-color: #3262ae;
+    /* 大肥鱼（蓝鲸女仆主题）：海雾浅蓝画布 #EBF2FA → 细条纹珍珠侧边栏 #F6FAFF → 珍珠白围裙卡 #FDFEFF */
+    --background: 213 55% 95%;
+    --foreground: 230 38% 19%;
+    --card: 214 60% 99.6%;
+    --card-foreground: 230 38% 19%;
+    --popover: 214 60% 99.6%;
+    --popover-foreground: 230 38% 19%;
+    --primary: 217 55% 44%;
+    --primary-foreground: 214 100% 98.5%;
+    --secondary: 213 44% 92.5%;
+    --secondary-foreground: 230 38% 21%;
+    --muted: 213 40% 93.5%;
+    --muted-foreground: 220 26% 41%;
+    --accent: 211 52% 91%;
+    --accent-foreground: 222 50% 28%;
+    --destructive: 349 62% 50%;
+    --destructive-foreground: 350 100% 98%;
+    --border: 213 42% 85.5%;
+    --input: 214 36% 81%;
+    --ring: 217 55% 44%;
+
+    --color-stroke: #cadaf0;
+    --color-primary: #3262ae;
+    --color-primaryho: #275194;
+    --color-meta: #3988c2;
+    --color-waterloo: #4d6084;
+    --color-manatee: #7388ac;
+    --color-alabaster: #f6faff;
+    --color-zumthor: #eaf3fd;
+    --color-socialicon: #bdd0e8;
+  }
 }
 
 @layer base {
@@ -145,6 +180,13 @@
     box-shadow: 0 12px 32px rgba(24, 52, 46, 0.12);
   }
 
+  .whale .dropdown-panel {
+    border-color: #cadaf0;
+    background-color: #fdfeff;
+    color: #1e2543;
+    box-shadow: 0 12px 32px rgba(30, 42, 82, 0.13);
+  }
+
   /* 仅在宋瓷天青主题下显露的元素（纯 CSS 控制，无水合闪烁） */
   .celadon-only {
     display: none;
@@ -159,6 +201,29 @@
     display: flex;
   }
   .celadon .celadon-hide {
+    display: none;
+  }
+
+  /* 仅在大肥鱼主题下显露的元素（纯 CSS 控制，无水合闪烁） */
+  .whale-only {
+    display: none;
+  }
+  .whale .whale-only {
+    display: block;
+  }
+  .whale-only-flex {
+    display: none;
+  }
+  .whale .whale-only-flex {
+    display: flex;
+  }
+  .whale-only-inline-flex {
+    display: none;
+  }
+  .whale .whale-only-inline-flex {
+    display: inline-flex;
+  }
+  .whale .whale-hide {
     display: none;
   }
 
@@ -503,6 +568,363 @@ html.celadon input:-webkit-autofill:focus,
 html.celadon input:-webkit-autofill:active {
   -webkit-box-shadow: 0 0 0 1000px #f6f9f6 inset !important;
   -webkit-text-fill-color: #1d2926 !important;
+}
+
+/* ============================================================================
+   大肥鱼（html.whale）蓝鲸女仆主题换肤与细节精雕
+   严格限定在 html.whale 作用域内，宋瓷天青 / 经典冷灰 / 深邃冷炭 100% 保持原样
+   ============================================================================ */
+html.whale ::selection {
+  background-color: rgba(50, 98, 174, 0.2);
+  color: #1b2442;
+}
+
+html.whale {
+  --scrollbar-thumb: #607da8;
+  --scrollbar-thumb-hover: #3262ae;
+  --scrollbar-track: transparent;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: thin;
+}
+
+html.whale :where(*:not(.no-scrollbar)) {
+  scrollbar-width: thin;
+}
+
+@media (prefers-contrast: more) {
+  html.whale {
+    --scrollbar-thumb: #1e2543;
+    --scrollbar-track: #ebf2fa;
+  }
+}
+
+@supports not (scrollbar-color: auto) {
+  html.whale,
+  html.whale :where(*:not(.no-scrollbar)) {
+    scrollbar-width: auto;
+  }
+
+  html.whale :not(.no-scrollbar)::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  html.whale :not(.no-scrollbar)::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+
+  html.whale :not(.no-scrollbar)::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 9999px;
+  }
+
+  html.whale :not(.no-scrollbar)::-webkit-scrollbar-thumb:hover {
+    background: var(--scrollbar-thumb-hover);
+  }
+}
+
+/* 大肥鱼侧边栏：珍珠白围裙底 + 极淡蓝白细竖条纹（呼应裙摆暗纹）+ 鎏金激活细线 */
+html.whale aside.zeqi-sidebar {
+  background-color: rgba(247, 250, 255, 0.96);
+  background-image: repeating-linear-gradient(
+    90deg,
+    rgba(80, 114, 167, 0.036) 0px,
+    rgba(80, 114, 167, 0.036) 1px,
+    transparent 1px,
+    transparent 13px
+  );
+  border-right-color: #cbdcef;
+}
+
+html.whale .celadon-nav-bar {
+  background: linear-gradient(180deg, #c9a660 0%, #3262ae 100%) !important;
+}
+
+html.whale .sidebar-whale-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    rgba(247, 250, 255, 0.86) 0%,
+    rgba(247, 250, 255, 0.78) calc(100% - 56px),
+    rgba(247, 250, 255, 0.34) calc(100% - 22px),
+    rgba(247, 250, 255, 0) 100%
+  );
+  -webkit-backdrop-filter: blur(5px) saturate(1.06);
+  backdrop-filter: blur(5px) saturate(1.06);
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    #000 0%,
+    #000 calc(100% - 48px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    #000 0%,
+    #000 calc(100% - 48px),
+    transparent 100%
+  );
+}
+
+/* 大肥鱼版「鎏金对角折线」（呼应深蓝女仆裙摆的金线刺绣） */
+html.whale .celadon-corners {
+  position: relative;
+}
+html.whale .celadon-corners::before,
+html.whale .celadon-corners::after {
+  content: "";
+  position: absolute;
+  width: 11px;
+  height: 11px;
+  pointer-events: none;
+  opacity: 0.56;
+  z-index: 1;
+}
+html.whale .celadon-corners::before {
+  top: 7px;
+  left: 7px;
+  border-top: 1.5px solid #c5a059;
+  border-left: 1.5px solid #c5a059;
+  border-top-left-radius: 4px;
+}
+html.whale .celadon-corners::after {
+  bottom: 7px;
+  right: 7px;
+  border-bottom: 1.5px solid #c5a059;
+  border-right: 1.5px solid #c5a059;
+  border-bottom-right-radius: 4px;
+}
+
+/* 大肥鱼版五档评级徽章（深海藏蓝鎏金 S / 鲸蓝 A / 晴空 B / 暖米饭香 C / 海雾灰蓝 D） */
+html.whale .celadon-seal-s {
+  background-color: #232949 !important;
+  color: #f7e4ba !important;
+  box-shadow: inset 0 0 0 1px rgba(201, 169, 106, 0.65);
+}
+html.whale .celadon-seal-a {
+  background-color: #3262ae !important;
+  color: #f7fbff !important;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.24);
+}
+html.whale .celadon-seal-b {
+  background-color: #3a89c4 !important;
+  color: #f6fcff !important;
+}
+html.whale .celadon-seal-c {
+  background-color: #fbf3e2 !important;
+  color: #856125 !important;
+  border: 1px solid #d4b67c;
+}
+html.whale .celadon-seal-d {
+  background-color: #e7eff8 !important;
+  color: #4d6084 !important;
+  border: 1px solid #c1d3e8;
+}
+
+/* 大肥鱼版「深海藏蓝磨砂 Tooltip」 */
+html.whale [role="tooltip"] {
+  background-color: rgba(29, 36, 66, 0.96) !important;
+  border-color: rgba(131, 189, 230, 0.34) !important;
+  color: #eef5ff !important;
+  box-shadow: 0 10px 28px rgba(24, 33, 66, 0.28) !important;
+}
+
+/* 岗位聚类地图 → 清澈晴海蓝调滤镜 */
+html.whale .leaflet-tile-pane {
+  filter: saturate(0.88) hue-rotate(8deg) contrast(0.98);
+}
+
+/* 卡片、细边、浅底与按钮的蓝鲸女仆统一调和 */
+html.whale .bg-white {
+  background-color: #fdfeff;
+}
+html.whale .bg-white\/90 {
+  background-color: rgba(253, 254, 255, 0.92);
+}
+html.whale .bg-white\/95 {
+  background-color: rgba(253, 254, 255, 0.95);
+}
+html.whale .bg-white\/80 {
+  background-color: rgba(253, 254, 255, 0.85);
+}
+html.whale .bg-slate-50 {
+  background-color: #f2f7fd;
+}
+html.whale .bg-slate-50\/80,
+html.whale .bg-slate-50\/90 {
+  background-color: rgba(242, 247, 253, 0.88);
+}
+html.whale .bg-slate-100 {
+  background-color: #e6effa;
+}
+html.whale .bg-slate-100\/80,
+html.whale .bg-slate-100\/90 {
+  background-color: rgba(230, 239, 250, 0.88);
+}
+html.whale .border-\[\#d7e0ec\] {
+  border-color: #cadaf0;
+}
+html.whale .border-slate-200 {
+  border-color: #cddcf0;
+}
+html.whale .border-slate-200\/80,
+html.whale .border-slate-200\/75 {
+  border-color: rgba(202, 218, 240, 0.86);
+}
+html.whale .divide-slate-100 > :not([hidden]) ~ :not([hidden]) {
+  border-color: #e3edf9;
+}
+html.whale .text-slate-900 {
+  color: #1e2543;
+}
+html.whale .text-slate-600 {
+  color: #415478;
+}
+html.whale .text-slate-500 {
+  color: #4d6084;
+}
+html.whale .text-blue-600,
+html.whale .text-blue-700 {
+  color: #29559b;
+}
+html.whale .bg-blue-600 {
+  background-color: #3262ae;
+}
+html.whale .hover\:bg-blue-700:hover {
+  background-color: #275194;
+}
+html.whale .bg-blue-500\/12,
+html.whale .bg-blue-500\/10,
+html.whale .bg-blue-50\/70 {
+  background-color: rgba(50, 98, 174, 0.11);
+}
+html.whale .border-blue-500\/30,
+html.whale .border-blue-500\/25 {
+  border-color: rgba(50, 98, 174, 0.3);
+}
+html.whale .text-violet-600,
+html.whale .text-violet-700,
+html.whale .text-indigo-600,
+html.whale .text-indigo-700 {
+  color: #2b4e8f;
+}
+html.whale .bg-violet-600,
+html.whale .bg-indigo-600 {
+  background-color: #2b4e8f;
+}
+html.whale .hover\:bg-violet-700:hover,
+html.whale .hover\:bg-indigo-700:hover {
+  background-color: #223f76;
+}
+html.whale .bg-violet-500\/10,
+html.whale .bg-violet-500\/12,
+html.whale .bg-violet-500\/15,
+html.whale .bg-indigo-500\/10,
+html.whale .bg-indigo-500\/12 {
+  background-color: rgba(43, 78, 143, 0.1);
+}
+html.whale .border-violet-500\/30,
+html.whale .border-violet-500\/40,
+html.whale .border-violet-400\/40,
+html.whale .border-indigo-500\/30 {
+  border-color: rgba(43, 78, 143, 0.28);
+}
+html.whale .from-violet-600.to-indigo-600,
+html.whale .from-violet-600.to-teal-600,
+html.whale .from-emerald-500.to-teal-600,
+html.whale .from-\[\#00BEBD\].to-teal-600 {
+  background-image: linear-gradient(135deg, #274c8e 0%, #3a7dc2 100%);
+}
+html.whale input:-webkit-autofill,
+html.whale input:-webkit-autofill:hover,
+html.whale input:-webkit-autofill:focus,
+html.whale input:-webkit-autofill:active {
+  -webkit-box-shadow: 0 0 0 1000px #f2f7fd inset !important;
+  -webkit-text-fill-color: #1e2543 !important;
+}
+
+/* 大肥鱼皮肤下给 API 输入框上方留出柔和呼吸空间，让双爪趴边大肥鱼自然贴齐输入框上沿且不碰标题栏 */
+@media (min-width: 1024px) {
+  html.whale .whale-api-grid {
+    padding-top: 14px;
+  }
+}
+
+/* 大肥鱼 × 大白饭彩蛋柔和微动效（严格遵守 prefers-reduced-motion） */
+@media (prefers-reduced-motion: no-preference) {
+  .whale-rice-pop {
+    animation: whaleRicePop 1.15s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }
+
+  .whale-rain-drop {
+    animation: whaleRainFall var(--whale-fall-duration, 3.2s) cubic-bezier(0.25, 0.46, 0.45, 0.94) var(--whale-fall-delay, 0s) forwards;
+  }
+
+  .whale-steam-wisp {
+    animation: whaleSteamRise 2.6s ease-in-out infinite;
+  }
+}
+
+@keyframes whaleRicePop {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 6px) scale(0.86);
+  }
+  22% {
+    opacity: 1;
+    transform: translate(-50%, -8px) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -28px) scale(0.96);
+  }
+}
+
+@keyframes whaleRainFall {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -12vh, 0) rotate(0deg);
+  }
+  12% {
+    opacity: 0.95;
+  }
+  85% {
+    opacity: 0.9;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(var(--whale-fall-drift, 18px), 104vh, 0) rotate(var(--whale-fall-rot, 16deg));
+  }
+}
+
+@keyframes whaleSteamRise {
+  0%, 100% {
+    opacity: 0.45;
+    transform: translateY(0px);
+  }
+  50% {
+    opacity: 0.95;
+    transform: translateY(-2px);
+  }
+}
+
+/* 强制高对比度模式（Windows Forced Colors）兜底，不靠背景图/阴影传达边界 */
+@media (forced-colors: active) {
+  html.whale .celadon-corners::before,
+  html.whale .celadon-corners::after {
+    border-color: CanvasText;
+    opacity: 1;
+  }
+
+  html.whale .celadon-seal-s,
+  html.whale .celadon-seal-a,
+  html.whale .celadon-seal-b,
+  html.whale .celadon-seal-c,
+  html.whale .celadon-seal-d {
+    border: 1px solid ButtonText;
+  }
 }
 
 /* ============================================================================
