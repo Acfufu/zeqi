@@ -405,7 +405,7 @@ $ghArgs = @(
     'release', 'create', $TagName,
     '--repo', $Repo,
     '--verify-tag',
-    '--title', "择栖 ZeQi $TagName",
+    '--title', $TagName,
     '--notes-file', $NotesPath
 )
 if (-not $Publish) {
