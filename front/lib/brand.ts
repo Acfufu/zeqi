@@ -11,7 +11,7 @@ export const BRAND = {
   englishName: process.env.APP_ENGLISH_NAME || 'ZeQi',
   slogan: process.env.APP_SLOGAN || '良禽择善木而栖',
   subtitle: 'AI 求职决策工作台',
-  version: process.env.APP_VERSION || '1.1.4',
+  version: process.env.APP_VERSION || '1.1.5',
 } as const
 
 export const SEEN_CHANGELOG_VERSION_KEY = 'zeqi_seen_changelog_version_v1'
@@ -59,6 +59,40 @@ export const CHANGELOG_CATEGORY_META: Record<
 }
 
 export const CHANGELOG: ChangelogRelease[] = [
+  {
+    version: '1.1.5',
+    date: '2026-12-05',
+    title: '简历发送前脱敏核对、平台动态视觉升级与桌面关闭询问',
+    summary:
+      '新增本地简历上传发送前脱敏核对弹窗、桌面端关闭窗口轻量询问与外观设置，升级「面试与 Offer」四平台 Logo 辨识度，默认开启低频后台定时沟通拉取并修复顶栏标签切换跳动。',
+    highlight: true,
+    items: [
+      {
+        category: 'feat',
+        text: '本地上传简历改为先在本机提取，支持在「发送前核对弹窗」逐字检查、删改脱敏正文后再确认交由 AI 整理；完整保留长简历原文、避免误带已删旧项目块，并防旧预览覆盖新版编辑',
+      },
+      {
+        category: 'feat',
+        text: '新增桌面端关闭窗口轻量询问弹窗（可选择最小化到托盘或直接退出，并记住偏好），支持在「设置 → 外观与隐私」随时修改',
+      },
+      {
+        category: 'ui',
+        text: '「面试与 Offer」平台动态接入四平台独立 Logo 与左侧品牌色条，收口顶部平台筛选与同步卡片（移除重复筛选条），按真实时间戳计算消息新鲜度',
+      },
+      {
+        category: 'improve',
+        text: '优化新手向导第 3 步异步简历同步与多方向 AI 填充体验：默认聚焦前 3 个方向、重试兜底方向支持覆盖前确认与按方向合并结果，离开向导仍可在后台继续',
+      },
+      {
+        category: 'improve',
+        text: '沟通进展自动拉取默认开启低频后台定时更新（默认 60 分钟间隔，活跃时段 08:00-23:00，仅巡检已在线会话、绝不唤醒休眠平台），已手动保存过配置的老用户不受影响',
+      },
+      {
+        category: 'fix',
+        text: '加固猎聘与 51job 扫码登录稳定性及单平台退出时的 Cookie 精准隔离；修复默认窗口宽度下「简历中心」「面试与 Offer」切换顶栏标签时的水平跳动并精简重复按钮',
+      },
+    ],
+  },
   {
     version: '1.1.4',
     date: '2026-12-05',

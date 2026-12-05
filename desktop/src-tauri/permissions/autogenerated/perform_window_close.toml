@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-perform-window-close"
+description = "Enables the perform_window_close command without any pre-configured scope."
+commands.allow = ["perform_window_close"]
+
+[[permission]]
+identifier = "deny-perform-window-close"
+description = "Denies the perform_window_close command without any pre-configured scope."
+commands.deny = ["perform_window_close"]

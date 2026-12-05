@@ -177,6 +177,12 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the get_close_behavior command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-close-behavior",
+          "markdownDescription": "Enables the get_close_behavior command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_startup_state command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-startup-state",
@@ -189,16 +195,34 @@
           "markdownDescription": "Enables the open_logs_dir command without any pre-configured scope."
         },
         {
+          "description": "Enables the perform_window_close command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-perform-window-close",
+          "markdownDescription": "Enables the perform_window_close command without any pre-configured scope."
+        },
+        {
           "description": "Enables the retry_backend command without any pre-configured scope.",
           "type": "string",
           "const": "allow-retry-backend",
           "markdownDescription": "Enables the retry_backend command without any pre-configured scope."
         },
         {
+          "description": "Enables the set_close_behavior command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-close-behavior",
+          "markdownDescription": "Enables the set_close_behavior command without any pre-configured scope."
+        },
+        {
           "description": "Enables the set_window_theme command without any pre-configured scope.",
           "type": "string",
           "const": "allow-set-window-theme",
           "markdownDescription": "Enables the set_window_theme command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_close_behavior command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-close-behavior",
+          "markdownDescription": "Denies the get_close_behavior command without any pre-configured scope."
         },
         {
           "description": "Denies the get_startup_state command without any pre-configured scope.",
@@ -213,10 +237,22 @@
           "markdownDescription": "Denies the open_logs_dir command without any pre-configured scope."
         },
         {
+          "description": "Denies the perform_window_close command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-perform-window-close",
+          "markdownDescription": "Denies the perform_window_close command without any pre-configured scope."
+        },
+        {
           "description": "Denies the retry_backend command without any pre-configured scope.",
           "type": "string",
           "const": "deny-retry-backend",
           "markdownDescription": "Denies the retry_backend command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_close_behavior command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-close-behavior",
+          "markdownDescription": "Denies the set_close_behavior command without any pre-configured scope."
         },
         {
           "description": "Denies the set_window_theme command without any pre-configured scope.",
