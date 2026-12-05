@@ -7,9 +7,11 @@ import com.zeqi.application.entity.Job51OptionEntity;
 import com.zeqi.application.scoring.dto.PlatformExpectationModels.ExpectationSyncCompleted;
 import com.zeqi.application.scoring.dto.PlatformExpectationModels.ExpectationSyncStateChanged;
 import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.service.JobTrackService;
+import com.zeqi.application.scoring.service.JobTrackService.TrackIdScope;
 import com.zeqi.application.scoring.service.PlatformExpectationService;
+import com.zeqi.application.scoring.service.PlatformSalaryFilters;
 import com.zeqi.application.scoring.service.PreferenceProfileService;
-import com.zeqi.application.service.BossService;
 import com.zeqi.application.service.CookieService;
 import com.zeqi.application.service.Job51Service;
 import com.zeqi.application.util.UserFriendlyErrorTranslator;
@@ -424,20 +426,9 @@ public class JobController {
 
             Integer minK = profile.getExpectedSalaryMinK();
             Integer maxK = profile.getExpectedSalaryMaxK();
-            List<String> matchedSalaryNames = new ArrayList<>();
-            if (minK != null && minK > 0) {
-                int effMax = (maxK != null && maxK >= minK) ? maxK : (minK + 15);
-                for (Job51OptionEntity opt : job51Service.getOptionsByType("salary")) {
-                    if (opt.getName() == null) continue;
-                    BossService.SalaryInfo parsed = BossService.parseSalary(opt.getName());
-                    if (parsed != null && parsed.minK != null && parsed.maxK != null) {
-                        if (parsed.maxK >= minK && parsed.minK <= effMax) {
-                            matchedSalaryNames.add(opt.getName());
-                            if (matchedSalaryNames.size() >= 5) break;
-                        }
-                    }
-                }
-            }
+            List<String> matchedSalaryNames = PlatformSalaryFilters.matchingBuckets(
+                            minK, maxK, job51Service.getOptionsByType("salary"), Job51OptionEntity::getName)
+                    .stream().map(Job51OptionEntity::getName).distinct().toList();
             out.put("matchedSalaryNames", matchedSalaryNames);
             out.put("expectedSalaryMinK", minK);
             out.put("expectedSalaryMaxK", maxK);
@@ -649,18 +640,19 @@ public class JobController {
 
     @PostMapping("/51job/monitor/scan-now")
     public ResponseEntity<Map<String, Object>> scanNow51job(
-            @RequestParam(value = "trackId", required = false) Long trackIdParam,
+            @RequestParam(value = "trackId", required = false) String trackIdParam,
             @RequestBody(required = false) Map<String, Object> body
     ) {
+        TrackIdScope scope = JobTrackService.parseRequestedTrackIds(body, trackIdParam);
+        if (scope.isInvalid()) {
+            return ResponseEntity.badRequest().body(Map.of("success", false,
+                    "message", "请选择有效的求职方向（trackId 须为正整数，trackIds 须为非空正整数数组）"));
+        }
+        List<Long> requestedTrackIds = scope.ids();
         if (job51MonitorScheduler == null) {
             return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "51job 监控调度器未初始化"));
         }
         Boolean requestedAutoDeliver = parseOptionalBoolean(body != null ? body.get("autoDeliver") : null);
-        Long requestedTrackId = trackIdParam != null && trackIdParam > 0
-                ? trackIdParam
-                : parseOptionalLong(body != null ? body.get("trackId") : null);
-        java.util.List<Long> requestedTrackIds = com.zeqi.application.scoring.service.JobTrackService
-                .parseRequestedTrackIds(body != null ? body.get("trackIds") : null, requestedTrackId);
         Map<String, Object> result = requestedTrackIds.size() > 1
                 ? job51MonitorScheduler.triggerScanNowForTracks(pm -> {
                     sendJob51Progress(pm);

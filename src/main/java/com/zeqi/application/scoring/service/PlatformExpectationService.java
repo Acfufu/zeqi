@@ -681,9 +681,6 @@ public class PlatformExpectationService {
                 }
                 if (salaryMinK != null && salaryMinK > 0) {
                     profile.setExpectedSalaryMinK(salaryMinK);
-                    if (profile.getHardFloorSalaryK() == null || profile.getHardFloorSalaryK() > salaryMinK) {
-                        profile.setHardFloorSalaryK(Math.max(1, (int) Math.floor(salaryMinK * 0.85)));
-                    }
                     changed = true;
                 }
                 if (salaryMaxK != null && salaryMaxK > 0) {
@@ -729,9 +726,6 @@ public class PlatformExpectationService {
 
         if (incomingMin) {
             profile.setExpectedSalaryMinK(salaryMinK);
-            if (profile.getHardFloorSalaryK() == null || profile.getHardFloorSalaryK() > salaryMinK) {
-                profile.setHardFloorSalaryK(Math.max(1, (int) Math.floor(salaryMinK * 0.85)));
-            }
         }
         if (incomingMax) {
             int maxK = incomingMin ? Math.max(salaryMinK, salaryMaxK) : salaryMaxK;

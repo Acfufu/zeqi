@@ -26,6 +26,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.sqlite.SQLiteDataSource;
 import org.springframework.context.ApplicationEventPublisher;
@@ -731,8 +733,10 @@ class PlatformExpectationP2ATest {
         verify(profiles, times(cityChanged ? 1 : 0)).saveProfileById(eq(7L), eq(createdProfile), eq(false));
     }
 
-    @Test
-    void reconcileBackfillsBlankSalaryOnExistingBoundTrackWithoutOverwritingConfiguredTrack() {
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(ints = 20)
+    void reconcileBackfillsBlankSalaryOnExistingBoundTrackWithoutOverwritingConfiguredTrack(Integer hardFloor) {
         InMemoryExpectationStore store = new InMemoryExpectationStore();
         PlatformExpectationService service = new PlatformExpectationService(store.bindingMapper, store.syncStateMapper);
         JobTrackService tracks = mock(JobTrackService.class);
@@ -751,7 +755,7 @@ class PlatformExpectationP2ATest {
                 .homeCity("南宁")
                 .expectedSalaryMinK(null)
                 .expectedSalaryMaxK(null)
-                .hardFloorSalaryK(null)
+                .hardFloorSalaryK(hardFloor)
                 .build();
         var configuredProfile = ScoringModels.PreferenceProfileDto.builder()
                 .id(110L)
@@ -786,7 +790,7 @@ class PlatformExpectationP2ATest {
 
         assertEquals(6, blankProfile.getExpectedSalaryMinK());
         assertEquals(8, blankProfile.getExpectedSalaryMaxK());
-        assertEquals(5, blankProfile.getHardFloorSalaryK());
+        assertEquals(hardFloor, blankProfile.getHardFloorSalaryK());
         verify(profiles, times(1)).saveProfileById(eq(100L), eq(blankProfile), eq(false));
 
         assertEquals(12, configuredProfile.getExpectedSalaryMinK(), "已有薪资的方向绝不能被二次同步覆盖");

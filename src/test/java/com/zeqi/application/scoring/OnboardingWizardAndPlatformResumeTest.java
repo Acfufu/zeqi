@@ -31,12 +31,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mybatis.spring.SqlSessionTemplate;
 import org.mybatis.spring.transaction.SpringManagedTransactionFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.sqlite.SQLiteDataSource;
 
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
@@ -66,7 +68,8 @@ class OnboardingWizardAndPlatformResumeTest {
             PreferenceProfileService profileService,
             UserResumeMapper resumeMapper,
             JobEvaluationMapper evaluationMapper,
-            JobTrackMapper trackMapper
+            JobTrackMapper trackMapper,
+            JdbcTemplate jdbc
     ) {}
 
     private Env createEnv(String dbName) {
@@ -127,7 +130,7 @@ class OnboardingWizardAndPlatformResumeTest {
 
         ReflectionTestUtils.setField(resumeService, "preScreenScoringService", preScreenService);
 
-        return new Env(resumeService, trackService, profileService, resumeMapper, evaluationMapper, trackMapper);
+        return new Env(resumeService, trackService, profileService, resumeMapper, evaluationMapper, trackMapper, new JdbcTemplate(ds));
     }
 
     @Test
@@ -302,12 +305,11 @@ class OnboardingWizardAndPlatformResumeTest {
     void onboardingCityChangePreservesUnselectedCityAndRescoresUnselectedTrackThatWasBlank() {
         Env env = createEnv("onboarding_city_propagation.db");
         var defaultTrack = env.trackService.ensureDefaultTrackExists();
-        var defaultProf = env.trackService.getProfileForTrack(defaultTrack.getId());
-        defaultProf.setHomeCity("上海");
-        env.profileService.saveProfileById(defaultTrack.getProfileId(), defaultProf, true);
-
         var selectedTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
                 .name("国内电商运营").platforms(List.of("boss")).searchKeywords(List.of("国内电商运营")).build());
+        var defaultProf = env.trackService.getProfileForTrack(selectedTrack.getId());
+        defaultProf.setHomeCity("上海");
+        env.profileService.saveProfileById(selectedTrack.getProfileId(), defaultProf, true);
         var blankCityTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
                 .name("电商运营").platforms(List.of("liepin")).inheritBaseline(false).build());
         var shanghaiTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
@@ -371,10 +373,6 @@ class OnboardingWizardAndPlatformResumeTest {
     void onboardingPrefilledBlankDefaultCityBackfillsUnselectedBlankTracksWithoutOverwritingExistingCities() {
         Env env = createEnv("onboarding_city_blank_default.db");
         var defaultTrack = env.trackService.ensureDefaultTrackExists();
-        var defaultProfile = env.trackService.getProfileForTrack(defaultTrack.getId());
-        defaultProfile.setHomeCity("");
-        defaultProfile.setPreferredDistricts(List.of());
-        env.profileService.saveProfileById(defaultTrack.getProfileId(), defaultProfile, true);
 
         var selectedTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
                 .name("国内电商运营").platforms(List.of("boss")).inheritBaseline(false).build());
@@ -483,10 +481,20 @@ class OnboardingWizardAndPlatformResumeTest {
     void startupCleanupRetiresLegacyGhostBaselineWith20To50KWhenRealTracksExist() {
         Env env = createEnv("legacy_ghost_cleanup.db");
         var ghost = env.trackService.ensureDefaultTrackExists();
-        var ghostProf = env.trackService.getProfileForTrack(ghost.getId());
-        ghostProf.setExpectedSalaryMinK(20);
-        ghostProf.setExpectedSalaryMaxK(50);
-        env.profileService.saveProfileById(ghost.getProfileId(), ghostProf, true);
+        env.jdbc.update("""
+                UPDATE user_preference_profile
+                SET expected_salary_min_k = 20, expected_salary_max_k = 50, hard_floor_salary_k = 17
+                WHERE id = ?
+                """, ghost.getProfileId());
+        var beforeCleanup = env.profileService.getProfileById(ghost.getProfileId());
+        assertEquals(1L, beforeCleanup.getScoringRevision());
+        assertTrue(env.trackService.clearLegacyFactorySalaryOnBlankBaseline());
+        var afterCleanup = env.profileService.getProfileById(ghost.getProfileId());
+        assertNull(afterCleanup.getExpectedSalaryMinK());
+        assertNull(afterCleanup.getExpectedSalaryMaxK());
+        assertNull(afterCleanup.getHardFloorSalaryK());
+        assertEquals(beforeCleanup.getScoringRevision(), afterCleanup.getScoringRevision());
+        assertFalse(env.trackService.clearLegacyFactorySalaryOnBlankBaseline());
 
         // 模拟老库中已存在真实方向但幽灵默认基线仍残留在表里
         var realProf = env.profileService.createProfile(PreferenceProfileDto.builder()
@@ -515,6 +523,34 @@ class OnboardingWizardAndPlatformResumeTest {
         var active = env.profileService.getOrCreateActiveProfile();
         assertEquals(6, active.getExpectedSalaryMinK());
         assertEquals(9, active.getExpectedSalaryMaxK());
+    }
+
+    @Test
+    void editedBaselineSurvivesRealTrackCreationAndStartupCleanup() {
+        Env env = createEnv("edited_baseline.db");
+        var baseline = env.trackService.ensureDefaultTrackExists();
+        var profile = env.profileService.getProfileById(baseline.getProfileId());
+        profile.setHomeCity("深圳");
+        profile.setUserDegree("本科");
+        profile.setExcludeKeywords(List.of("单休"));
+        profile.setExpectedSalaryMinK(20);
+        profile.setExpectedSalaryMaxK(50);
+        profile.setHardFloorSalaryK(17);
+        env.profileService.saveProfileById(baseline.getProfileId(), profile, false);
+
+        env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("运营").platforms(List.of("boss")).inheritBaseline(false).build());
+        assertFalse(env.trackService.clearLegacyFactorySalaryOnBlankBaseline());
+        assertFalse(env.trackService.retireBlankBaselineIfRealTrackExists());
+
+        assertEquals(baseline.getId(), env.trackService.resolveTrackIdOrDefault(null));
+        var preserved = env.profileService.getProfileById(baseline.getProfileId());
+        assertEquals("深圳", preserved.getHomeCity());
+        assertEquals("本科", preserved.getUserDegree());
+        assertEquals(List.of("单休"), preserved.getExcludeKeywords());
+        assertEquals(20, preserved.getExpectedSalaryMinK());
+        assertEquals(50, preserved.getExpectedSalaryMaxK());
+        assertEquals(17, preserved.getHardFloorSalaryK());
     }
 
     @Test
@@ -781,6 +817,54 @@ class OnboardingWizardAndPlatformResumeTest {
         assertEquals(12, saved.getHardFloorSalaryK());
         assertFalse(saved.getHardVetoRules().isVetoBlacklist());
         assertTrue(saved.getHardVetoRules().isVetoOutsource());
+    }
+
+    @Test
+    void questionnaireClearsExpectedRangeIndependentlyOfTheHardFloor() {
+        Env env = createEnv("questionnaire_salary.db");
+        var track = env.trackService.createTrack(CreateJobTrackRequest.builder().name("运营").build());
+        var original = env.trackService.getProfileForTrack(track.getId());
+        original.setExpectedSalaryMinK(18);
+        original.setExpectedSalaryMaxK(30);
+        original.setHardFloorSalaryK(20);
+        env.profileService.saveProfileById(track.getProfileId(), original, false);
+
+        env.trackService.applyOnboardingPreferences(ApplyOnboardingPreferencesRequest.builder()
+                .trackIds(List.of(track.getId())).expectedSalaryMinK(8).expectedSalaryMaxK(14)
+                .overwriteTrackSalary(true).build());
+        var lowered = env.trackService.getProfileForTrack(track.getId());
+        assertEquals(8, lowered.getExpectedSalaryMinK());
+        assertEquals(14, lowered.getExpectedSalaryMaxK());
+        assertEquals(20, lowered.getHardFloorSalaryK());
+
+        env.trackService.applyOnboardingPreferences(ApplyOnboardingPreferencesRequest.builder()
+                .trackIds(List.of(track.getId())).overwriteTrackSalary(true).build());
+        var cleared = env.trackService.getProfileForTrack(track.getId());
+        assertNull(cleared.getExpectedSalaryMinK());
+        assertNull(cleared.getExpectedSalaryMaxK());
+        assertEquals(20, cleared.getHardFloorSalaryK());
+
+        env.trackService.applyOnboardingPreferences(ApplyOnboardingPreferencesRequest.builder()
+                .trackIds(List.of(track.getId())).hardFloorSalaryK(12).build());
+        var floorOnly = env.trackService.getProfileForTrack(track.getId());
+        assertNull(floorOnly.getExpectedSalaryMinK());
+        assertNull(floorOnly.getExpectedSalaryMaxK());
+        assertEquals(12, floorOnly.getHardFloorSalaryK());
+    }
+
+    @Test
+    void questionnaireCityEditOnNonDefaultTrackLeavesUnselectedCitiesBlank() {
+        Env env = createEnv("questionnaire_city.db");
+        var defaultTrack = env.trackService.createTrack(CreateJobTrackRequest.builder().name("运营").build());
+        var selected = env.trackService.createTrack(CreateJobTrackRequest.builder().name("编辑").build());
+        var unselected = env.trackService.createTrack(CreateJobTrackRequest.builder().name("策划").build());
+
+        env.trackService.applyOnboardingPreferences(ApplyOnboardingPreferencesRequest.builder()
+                .trackIds(List.of(selected.getId())).homeCity("上海").build());
+        assertEquals("上海", env.trackService.getProfileForTrack(selected.getId()).getHomeCity());
+        assertEquals("", env.trackService.getProfileForTrack(defaultTrack.getId()).getHomeCity());
+        assertEquals("", env.trackService.getProfileForTrack(unselected.getId()).getHomeCity());
+
     }
 
     @Test
@@ -1126,11 +1210,12 @@ class OnboardingWizardAndPlatformResumeTest {
                 .searchKeywords(List.of("拼多多运营"))
                 .build());
 
-        List<Long> parsed = JobTrackService.parseRequestedTrackIds(
-                List.of(ecomTrack.getId(), String.valueOf(pddTrack.getId()), ecomTrack.getId(), "bad", -1),
-                null
-        );
-        assertEquals(List.of(ecomTrack.getId(), pddTrack.getId()), parsed, "trackIds 解析应去重保序并过滤非法值");
+        var scope = JobTrackService.parseRequestedTrackIds(Map.of(
+                "trackIds", List.of(ecomTrack.getId(), String.valueOf(pddTrack.getId()), ecomTrack.getId())), null);
+        assertEquals(JobTrackService.TrackIdScope.State.VALID, scope.state());
+        assertEquals(List.of(ecomTrack.getId(), pddTrack.getId()), scope.ids());
+        assertTrue(JobTrackService.parseRequestedTrackIds(Map.of(
+                "trackIds", List.of(ecomTrack.getId(), "bad")), String.valueOf(pddTrack.getId())).isInvalid());
 
         var singleSubset = env.trackService.resolveExecutionTracksForIds("boss", List.of(ecomTrack.getId()));
         assertEquals(List.of(ecomTrack.getId()), singleSubset.stream().map(JobTrackEntity::getId).toList(),

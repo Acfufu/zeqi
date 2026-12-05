@@ -379,6 +379,31 @@ class ScoringPhase1ATest {
     }
 
     @Test
+    void upperOnlySalaryScoresWithoutAnInferredMinimumAndHonorsExplicitFloor() {
+        var profile = ScoringModels.PreferenceProfileDto.builder().expectedSalaryMaxK(20).build();
+        var job = new BossJobDataEntity();
+        job.setSalary("10-12K");
+        var scorer = new PreScreenScoringService(null, null);
+
+        var evaluation = scorer.evaluateSingleBossJob(job, profile, Set.of(), Set.of(), Set.of(), null, LocalDateTime.now());
+        var salary = PreScreenScoringService.parseDimensions(evaluation.getDimensionScoresJson()).get(ScoringModels.DIM_SALARY_FIT);
+        assertEquals(81.0, salary.getScore());
+        assertTrue(salary.getReason().contains("位于期望上限内"));
+
+        job.setSalary("19-21K");
+        evaluation = scorer.evaluateSingleBossJob(job, profile, Set.of(), Set.of(), Set.of(), null, LocalDateTime.now());
+        salary = PreScreenScoringService.parseDimensions(evaluation.getDimensionScoresJson()).get(ScoringModels.DIM_SALARY_FIT);
+        assertEquals(90.0, salary.getScore());
+
+        job.setSalary("20-22K");
+        profile.setHardFloorSalaryK(25);
+        evaluation = scorer.evaluateSingleBossJob(job, profile, Set.of(), Set.of(), Set.of(), null, LocalDateTime.now());
+        salary = PreScreenScoringService.parseDimensions(evaluation.getDimensionScoresJson()).get(ScoringModels.DIM_SALARY_FIT);
+        assertTrue(salary.getScore() < 43.0);
+        assertTrue(salary.getReason().contains("低于底薪预期"));
+    }
+
+    @Test
     void bossConfigSyncParsesSalaryRangesMultiLevelsAndStarWeights() {
         BossConfigEntity bossCfg = new BossConfigEntity();
         bossCfg.setSalary("[3-5K, 5-10K, 10-20K]");

@@ -5,6 +5,9 @@ import com.zeqi.application.entity.CookieEntity;
 import com.zeqi.application.entity.LiepinConfigEntity;
 import com.zeqi.application.entity.LiepinOptionEntity;
 import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.service.JobTrackService;
+import com.zeqi.application.scoring.service.JobTrackService.TrackIdScope;
+import com.zeqi.application.scoring.service.PlatformSalaryFilters;
 import com.zeqi.application.scoring.service.PreferenceProfileService;
 import com.zeqi.application.service.CookieService;
 import com.zeqi.application.service.LiepinService;
@@ -308,15 +311,16 @@ public class LiepinController {
 
     @PostMapping("/monitor/scan-now")
     public ResponseEntity<Map<String, Object>> scanNow(
-            @RequestParam(value = "trackId", required = false) Long trackIdParam,
+            @RequestParam(value = "trackId", required = false) String trackIdParam,
             @RequestBody(required = false) Map<String, Object> body
     ) {
+        TrackIdScope scope = JobTrackService.parseRequestedTrackIds(body, trackIdParam);
+        if (scope.isInvalid()) {
+            return ResponseEntity.badRequest().body(Map.of("success", false,
+                    "message", "请选择有效的求职方向（trackId 须为正整数，trackIds 须为非空正整数数组）"));
+        }
+        List<Long> requestedTrackIds = scope.ids();
         Boolean requestedAutoDeliver = parseOptionalBoolean(body != null ? body.get("autoDeliver") : null);
-        Long requestedTrackId = trackIdParam != null && trackIdParam > 0
-                ? trackIdParam
-                : parseOptionalLong(body != null ? body.get("trackId") : null);
-        java.util.List<Long> requestedTrackIds = com.zeqi.application.scoring.service.JobTrackService
-                .parseRequestedTrackIds(body != null ? body.get("trackIds") : null, requestedTrackId);
         Map<String, Object> result = requestedTrackIds.size() > 1
                 ? liepinMonitorScheduler.triggerScanNowForTracks(pm -> {
                     sendProgress(pm);
@@ -475,13 +479,7 @@ public class LiepinController {
 
             Integer minK = profile.getExpectedSalaryMinK();
             Integer maxK = profile.getExpectedSalaryMaxK();
-            String salaryCode = "";
-            if (minK != null && minK > 0 && maxK != null && maxK >= minK) {
-                salaryCode = minK + "$" + maxK;
-            } else if (minK != null && minK > 0) {
-                salaryCode = minK + "$" + (minK + 15);
-            }
-            out.put("salaryCode", salaryCode);
+            out.put("salaryCode", PlatformSalaryFilters.liepinCode(minK, maxK));
             out.put("expectedSalaryMinK", minK);
             out.put("expectedSalaryMaxK", maxK);
         } catch (Exception e) {

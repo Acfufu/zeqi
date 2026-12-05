@@ -3,6 +3,7 @@ package com.zeqi.application.init;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zeqi.application.scoring.service.JobTrackService;
+import com.zeqi.application.scoring.service.ScoringWriteLock;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.CommandLineRunner;
@@ -11,8 +12,9 @@ import org.springframework.core.annotation.Order;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
 
+import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -35,16 +37,32 @@ public class DefaultPageConfigInitializer implements CommandLineRunner {
     private final JdbcTemplate jdbc;
     private final ObjectMapper objectMapper;
     private final JobTrackService jobTrackService;
+    private final PlatformTransactionManager transactionManager;
 
     @Override
-    @Transactional
-    public void run(String... args) throws Exception {
+    public void run(String... args) {
+        boolean clearLegacySalary = ScoringWriteLock.executeInWriteTransaction(
+                transactionManager, null, this::initializePageSettings);
+        if (jobTrackService == null) return;
+        if (clearLegacySalary) {
+            try {
+                jobTrackService.clearLegacyFactorySalaryOnBlankBaseline();
+            } catch (Exception e) {
+                log.warn("清理空白默认基线残留高薪默认值失败: {}", e.getMessage());
+            }
+        }
+        try {
+            jobTrackService.retireBlankBaselineIfRealTrackExists();
+        } catch (Exception e) {
+            log.warn("启动清理空白默认基线轨道时跳过: {}", e.getMessage());
+        }
+    }
+
+    private boolean initializePageSettings() {
         jdbc.execute("CREATE TABLE IF NOT EXISTS default_page_config_seed (id INTEGER PRIMARY KEY)");
         if (jdbc.queryForObject("SELECT COUNT(*) FROM default_page_config_seed WHERE id = 1", Integer.class) > 0) {
             retireLegacyDemoOnce();
-            retireLegacySalaryDefaultsOnce();
-            retireBlankBaselineTracksSafely();
-            return;
+            return retireLegacySalaryDefaultsOnce();
         }
         boolean fresh = true;
         for (String table : TABLES) {
@@ -56,6 +74,8 @@ public class DefaultPageConfigInitializer implements CommandLineRunner {
             Map<String, List<Map<String, Object>>> defaults;
             try (var input = new ClassPathResource("defaults/page-config.json").getInputStream()) {
                 defaults = objectMapper.readValue(input, new TypeReference<>() {});
+            } catch (IOException e) {
+                throw new IllegalStateException("读取出厂页面配置失败", e);
             }
             if (!defaults.keySet().equals(Set.copyOf(TABLES))) {
                 throw new IllegalStateException("默认页面配置的表范围不正确");
@@ -79,20 +99,11 @@ public class DefaultPageConfigInitializer implements CommandLineRunner {
         }
         // Remember even skipped installations, so a deliberately cleared blacklist stays empty.
         jdbc.update("INSERT INTO default_page_config_seed (id) VALUES (1), (2), (3)");
-        retireBlankBaselineTracksSafely();
+        return false;
     }
 
-    private void retireBlankBaselineTracksSafely() {
-        if (jobTrackService == null) return;
-        try {
-            jobTrackService.retireBlankBaselineIfRealTrackExists();
-        } catch (Exception e) {
-            log.warn("启动清理空白默认基线轨道时跳过: {}", e.getMessage());
-        }
-    }
-
-    private void retireLegacySalaryDefaultsOnce() {
-        if (jdbc.update("INSERT OR IGNORE INTO default_page_config_seed (id) VALUES (3)") != 1) return;
+    private boolean retireLegacySalaryDefaultsOnce() {
+        if (jdbc.update("INSERT OR IGNORE INTO default_page_config_seed (id) VALUES (3)") != 1) return false;
         Set<String> bossCols = columnsOf("boss_config");
         if (bossCols.containsAll(Set.of("salary", "expected_salary_min", "expected_salary_max", "created_at", "updated_at"))) {
             jdbc.update("""
@@ -128,13 +139,7 @@ public class DefaultPageConfigInitializer implements CommandLineRunner {
         if (zhilianCols.containsAll(Set.of("salary", "created_at", "updated_at"))) {
             jdbc.update("UPDATE zhilian_config SET salary = '' WHERE salary = '20000,40000' AND created_at = updated_at");
         }
-        if (jobTrackService != null) {
-            try {
-                jobTrackService.clearLegacyFactorySalaryOnBlankBaseline();
-            } catch (Exception e) {
-                log.warn("清理空白默认基线残留高薪默认值失败: {}", e.getMessage());
-            }
-        }
+        return true;
     }
 
     private void retireLegacyDemoOnce() {
@@ -145,7 +150,7 @@ public class DefaultPageConfigInitializer implements CommandLineRunner {
         int matchingBossConfigs = jdbc.queryForObject("""
                 SELECT COUNT(*) FROM boss_config WHERE keywords = ? AND created_at = updated_at
                 """, Integer.class, OLD_BOSS_DEMO);
-        if (matchingBossConfigs != 1 || !jobTrackService.retireUnusedDefaultDemo(OLD_BOSS_DEMO_ROLES)) return;
+        if (matchingBossConfigs != 1 || jobTrackService == null || !jobTrackService.retireUnusedDefaultDemo(OLD_BOSS_DEMO_ROLES)) return;
         for (Map.Entry<String, String> entry : OLD_DEMO_KEYWORDS.entrySet()) {
             if (!columnsOf(entry.getKey()).containsAll(demoColumns)) continue;
             jdbc.update("UPDATE " + entry.getKey() + " SET keywords = '[]' WHERE keywords = ? AND created_at = updated_at",

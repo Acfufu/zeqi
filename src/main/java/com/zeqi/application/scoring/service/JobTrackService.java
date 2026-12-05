@@ -40,6 +40,7 @@ import org.springframework.context.annotation.DependsOn;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 
+import java.math.BigInteger;
 import java.time.LocalDateTime;
 import java.util.*;
 import java.util.regex.Pattern;
@@ -912,28 +913,50 @@ public class JobTrackService {
         return !resolveExecutionTracksForIds(platform, explicitTrackIds).isEmpty();
     }
 
-    /**
-     * 解析监控快扫接口传入的可选 trackIds 数组（兼容单个 trackId）。
-     */
-    public static List<Long> parseRequestedTrackIds(Object rawTrackIds, Long fallbackTrackId) {
-        LinkedHashSet<Long> ids = new LinkedHashSet<>();
-        if (rawTrackIds instanceof Collection<?> col) {
-            for (Object item : col) {
-                if (item instanceof Number n) {
-                    long v = n.longValue();
-                    if (v > 0) ids.add(v);
-                } else if (item != null) {
-                    try {
-                        long v = Long.parseLong(String.valueOf(item).trim());
-                        if (v > 0) ids.add(v);
-                    } catch (NumberFormatException ignored) {}
-                }
+    public record TrackIdScope(State state, List<Long> ids) {
+        public enum State { OMITTED, VALID, INVALID }
+
+        public boolean isInvalid() {
+            return state == State.INVALID;
+        }
+    }
+
+    /** 仅允许未提供方向参数的请求使用平台默认快扫范围。 */
+    public static TrackIdScope parseRequestedTrackIds(Map<String, Object> body, String queryTrackId) {
+        TrackIdScope invalid = new TrackIdScope(TrackIdScope.State.INVALID, List.of());
+        Long queryId = parsePositiveTrackId(queryTrackId);
+        if (queryTrackId != null && queryId == null) return invalid;
+
+        Long bodyId = body != null ? parsePositiveTrackId(body.get("trackId")) : null;
+        if (body != null && body.containsKey("trackId") && bodyId == null) return invalid;
+
+        if (body != null && body.containsKey("trackIds")) {
+            if (!(body.get("trackIds") instanceof List<?> items) || items.isEmpty()) return invalid;
+            LinkedHashSet<Long> ids = new LinkedHashSet<>();
+            for (Object item : items) {
+                Long id = parsePositiveTrackId(item);
+                if (id == null) return invalid;
+                ids.add(id);
             }
+            return new TrackIdScope(TrackIdScope.State.VALID, List.copyOf(ids));
         }
-        if (ids.isEmpty() && fallbackTrackId != null && fallbackTrackId > 0) {
-            ids.add(fallbackTrackId);
+
+        Long singleId = queryId != null ? queryId : bodyId;
+        return singleId != null
+                ? new TrackIdScope(TrackIdScope.State.VALID, List.of(singleId))
+                : new TrackIdScope(TrackIdScope.State.OMITTED, List.of());
+    }
+
+    private static Long parsePositiveTrackId(Object raw) {
+        if (!(raw instanceof String || raw instanceof Integer || raw instanceof Long || raw instanceof BigInteger)) {
+            return null;
         }
-        return new ArrayList<>(ids);
+        try {
+            long id = Long.parseLong(raw.toString().trim());
+            return id > 0 ? id : null;
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     /**
@@ -1001,9 +1024,9 @@ public class JobTrackService {
         }
         copy.setCustomCityCode(base.getCustomCityCode());
 
-        // 2. 薪资档位（按岗位 expectedSalaryMinK~MaxK 映射 Boss 薪资字典编码；未配置或未命中保留基础配置）
-        List<String> mappedBossSalaries = resolveBossSalaryCodes(profile);
-        copy.setSalary(!mappedBossSalaries.isEmpty() ? mappedBossSalaries : base.getSalary());
+        // 2. 薪资档位（无方向期望时继承平台设置）
+        boolean hasTrackSalary = hasSalaryPreference(profile);
+        copy.setSalary(hasTrackSalary ? resolveBossSalaryCodes(profile) : base.getSalary());
 
         // 3. 行业 / 经验 / 学历 / 规模 / 融资 / 职位类型（统一转为 Boss 编码）
         List<String> indCodes = resolveBossOptionCodes("industry", profile != null ? profile.getPreferredIndustries() : null);
@@ -1027,8 +1050,9 @@ public class JobTrackService {
         copy.setEnableAI(base.getEnableAI());
         copy.setFilterDeadHR(profile != null ? Boolean.valueOf(profile.isFilterDeadHr()) : base.getFilterDeadHR());
         copy.setSendImgResume(base.getSendImgResume());
-        copy.setExpectedSalary(profile != null && profile.getExpectedSalaryMinK() != null && profile.getExpectedSalaryMaxK() != null
-                ? List.of(profile.getExpectedSalaryMinK(), profile.getExpectedSalaryMaxK())
+        copy.setExpectedSalary(hasTrackSalary
+                ? List.of(Objects.requireNonNullElse(profile.getExpectedSalaryMinK(), 0),
+                          Objects.requireNonNullElse(profile.getExpectedSalaryMaxK(), 0))
                 : base.getExpectedSalary());
         copy.setWaitTime(base.getWaitTime());
         copy.setDeadStatus(base.getDeadStatus());
@@ -1073,9 +1097,10 @@ public class JobTrackService {
             copy.setCityCode(base.getCityCode());
         }
 
-        // 薪资码（格式 minK$maxK，例如 15$25）
-        String lpSalary = resolveLiepinSalaryCode(profile);
-        copy.setSalary(lpSalary != null ? lpSalary : base.getSalary());
+        // 猎聘仅发送双边区间，单边期望交给本地规则处理。
+        copy.setSalary(hasSalaryPreference(profile)
+                ? PlatformSalaryFilters.liepinCode(profile.getExpectedSalaryMinK(), profile.getExpectedSalaryMaxK())
+                : base.getSalary());
 
         copy.setAutoDeliver(unresolvedCity ? Boolean.FALSE : base.getAutoDeliver());
         copy.setMonitorEnabled(base.getMonitorEnabled());
@@ -1114,9 +1139,10 @@ public class JobTrackService {
             copy.setCityCode(base.getCityCode());
         }
 
-        // 薪资范围（月薪元逗号分隔，例如 15000,25000）
-        String zlSalary = resolveZhilianSalaryRange(profile);
-        copy.setSalary(zlSalary != null ? zlSalary : base.getSalary());
+        // 智联仅发送双边区间，单边期望交给本地规则处理。
+        copy.setSalary(hasSalaryPreference(profile)
+                ? PlatformSalaryFilters.zhilianRange(profile.getExpectedSalaryMinK(), profile.getExpectedSalaryMaxK())
+                : base.getSalary());
 
         copy.setAutoDeliver(unresolvedCity ? Boolean.FALSE : base.getAutoDeliver());
         copy.setMonitorEnabled(base.getMonitorEnabled());
@@ -1155,9 +1181,8 @@ public class JobTrackService {
             copy.setJobArea(base.getJobArea());
         }
 
-        // 薪资档位编码列表（按期望区间重叠筛选最多 5 档编码）
-        List<String> j51Salaries = resolveJob51SalaryCodes(profile);
-        copy.setSalary(!j51Salaries.isEmpty() ? j51Salaries : base.getSalary());
+        // 薪资档位编码列表（按期望区间重叠筛选）
+        copy.setSalary(hasSalaryPreference(profile) ? resolveJob51SalaryCodes(profile) : base.getSalary());
 
         copy.setAutoDeliver(unresolvedCity ? Boolean.FALSE : base.getAutoDeliver());
         copy.setMonitorEnabled(base.getMonitorEnabled());
@@ -1196,20 +1221,21 @@ public class JobTrackService {
         return null;
     }
 
+    private static boolean hasSalaryPreference(PreferenceProfileDto profile) {
+        return profile != null && PlatformSalaryFilters.hasBounds(profile.getExpectedSalaryMinK(), profile.getExpectedSalaryMaxK());
+    }
+
     private List<String> resolveBossSalaryCodes(PreferenceProfileDto profile) {
-        if (profile == null || bossService == null) return Collections.emptyList();
-        Integer minK = profile.getExpectedSalaryMinK();
-        Integer maxK = profile.getExpectedSalaryMaxK();
-        if ((minK == null || minK <= 0) && (maxK == null || maxK <= 0)) {
-            return Collections.emptyList();
-        }
+        if (bossService == null) return Collections.emptyList();
         List<BossOptionEntity> opts = bossService.getOptionsByType("salary");
         if (opts == null || opts.isEmpty()) return Collections.emptyList();
         List<String> optionNames = opts.stream()
+                .filter(Objects::nonNull)
                 .map(BossOptionEntity::getName)
                 .filter(n -> n != null && !n.isBlank())
                 .toList();
-        List<String> labels = PreferenceProfileService.mapSalaryRangeToBossLabels(minK, maxK, optionNames);
+        List<String> labels = PreferenceProfileService.mapSalaryRangeToBossLabels(
+                profile.getExpectedSalaryMinK(), profile.getExpectedSalaryMaxK(), optionNames);
         return resolveBossOptionCodes("salary", labels);
     }
 
@@ -1261,17 +1287,6 @@ public class JobTrackService {
         return (code != null && !code.isBlank()) ? code.trim() : null;
     }
 
-    private static String resolveLiepinSalaryCode(PreferenceProfileDto profile) {
-        if (profile == null) return null;
-        Integer minK = profile.getExpectedSalaryMinK();
-        Integer maxK = profile.getExpectedSalaryMaxK();
-        if (minK != null && minK > 0) {
-            int effMax = (maxK != null && maxK >= minK) ? maxK : (minK + 15);
-            return minK + "$" + effMax;
-        }
-        return null;
-    }
-
     private String resolveZhilianCityCode(String rawCity) {
         if (rawCity == null || rawCity.isBlank()) return null;
         String trimmed = rawCity.trim();
@@ -1283,17 +1298,6 @@ public class JobTrackService {
             code = zhilianService.getCodeByTypeAndName("city", trimmed.substring(0, trimmed.length() - 1));
         }
         return (code != null && !code.isBlank()) ? code.trim() : null;
-    }
-
-    private static String resolveZhilianSalaryRange(PreferenceProfileDto profile) {
-        if (profile == null) return null;
-        Integer minK = profile.getExpectedSalaryMinK();
-        Integer maxK = profile.getExpectedSalaryMaxK();
-        if (minK != null && minK > 0) {
-            int effMax = (maxK != null && maxK >= minK) ? maxK : (minK + 10);
-            return (minK * 1000) + "," + (effMax * 1000);
-        }
-        return null;
     }
 
     private List<String> resolveJob51AreaCodes(String rawCity) {
@@ -1323,25 +1327,11 @@ public class JobTrackService {
     }
 
     private List<String> resolveJob51SalaryCodes(PreferenceProfileDto profile) {
-        if (profile == null || job51Service == null) return Collections.emptyList();
-        Integer minK = profile.getExpectedSalaryMinK();
-        Integer maxK = profile.getExpectedSalaryMaxK();
-        if (minK == null || minK <= 0) return Collections.emptyList();
-        int effMax = (maxK != null && maxK >= minK) ? maxK : (minK + 15);
-        List<Job51OptionEntity> opts = job51Service.getOptionsByType("salary");
-        if (opts == null || opts.isEmpty()) return Collections.emptyList();
-        LinkedHashSet<String> codes = new LinkedHashSet<>();
-        for (Job51OptionEntity opt : opts) {
-            if (opt == null || opt.getName() == null || opt.getCode() == null || opt.getCode().isBlank()) continue;
-            BossService.SalaryInfo parsed = BossService.parseSalary(opt.getName());
-            if (parsed != null && parsed.minK != null && parsed.maxK != null) {
-                if (parsed.maxK >= minK && parsed.minK <= effMax) {
-                    codes.add(opt.getCode().trim());
-                    if (codes.size() >= 5) break;
-                }
-            }
-        }
-        return new ArrayList<>(codes);
+        if (job51Service == null) return Collections.emptyList();
+        return PlatformSalaryFilters.matchingBuckets(profile.getExpectedSalaryMinK(), profile.getExpectedSalaryMaxK(),
+                        job51Service.getOptionsByType("salary"), Job51OptionEntity::getName)
+                .stream().map(Job51OptionEntity::getCode).filter(Objects::nonNull)
+                .map(String::trim).filter(code -> !code.isEmpty()).distinct().toList();
     }
 
     public static List<String> resolveTrackKeywords(JobTrackEntity track, PreferenceProfileDto profile) {
@@ -1564,11 +1554,18 @@ public class JobTrackService {
     }
 
     private boolean isRetirableBlankBaseline(JobTrackEntity track) {
-        if (track == null || track.getId() == null) return false;
-        if (track.getLastRunAt() != null) return false;
+        if (track == null || track.getId() == null || track.getProfileId() == null) return false;
+        return isRetirableBlankBaseline(track, preferenceProfileService.getProfileById(track.getProfileId()));
+    }
+
+    private boolean isRetirableBlankBaseline(JobTrackEntity track, PreferenceProfileDto profile) {
+        if (track.getLastRunAt() != null || track.getResumeId() != null
+                || (track.getSayHiOverride() != null && !track.getSayHiOverride().isBlank())
+                || Integer.valueOf(1).equals(track.getAutoGreet())
+                || !isFactoryBaselineProfile(profile)) {
+            return false;
+        }
         List<String> platforms = resolveStoredPlatforms(track.getPlatformsJson());
-        PreferenceProfileDto profile = track.getProfileId() != null
-                ? preferenceProfileService.getProfileById(track.getProfileId()) : null;
         List<String> keywords = resolveTrackKeywords(track, profile);
         if (!isBaselineOnly(track, platforms, keywords)) return false;
         if (evaluationMapper != null
@@ -1586,6 +1583,53 @@ public class JobTrackService {
             return false;
         }
         return true;
+    }
+
+    private static boolean isFactoryBaselineProfile(PreferenceProfileDto profile) {
+        if (profile == null || (profile.getScoringRevision() != null && profile.getScoringRevision() > 1L)
+                || profile.getActiveResumeId() != null || !profile.getHomeCity().isBlank()
+                || !profile.getUserDegree().isBlank() || !profile.getGreetingIntroduce().isBlank()
+                || !PreferenceProfileService.isBootstrapResumePlaceholder(profile.getResumeText())) {
+            return false;
+        }
+        var defaults = ScoringModels.defaultPresets().getFirst();
+        boolean defaultScoring = defaults.getCode().equals(profile.getPresetMode())
+                && defaults.getStars().equals(profile.getDimensionStars())
+                && defaults.getWeights().equals(profile.getWeights())
+                && new HardVetoRules().equals(profile.getHardVetoRules());
+        boolean defaultSettings = "ANY".equals(profile.getRemotePreference())
+                && ("全职".equals(profile.getJobType()) || "不限".equals(profile.getJobType()))
+                && Integer.valueOf(7).equals(profile.getUnseenWarnDays())
+                && Integer.valueOf(14).equals(profile.getUnseenDemoteDays())
+                && profile.isFilterDeadHr() && profile.isSyncWithBossConfig();
+        boolean noPersonalFilters = profile.getPreferredDistricts().isEmpty() && profile.getCoreSkills().isEmpty()
+                && profile.getBonusSkills().isEmpty() && profile.getExcludeKeywords().isEmpty()
+                && profile.getPreferredDegrees().isEmpty() && profile.getPreferredStages().isEmpty();
+        // 兼容旧版从出厂 Boss 配置引导生成的偏好档案。
+        boolean factoryOptions = (profile.getTargetLevels().isEmpty()
+                || profile.getTargetLevels().equals(List.of("SENIOR"))
+                || profile.getTargetLevels().equals(List.of("MID", "SENIOR")))
+                && isFactoryList(profile.getPreferredIndustries(), List.of("互联网", "互联网/AI", "电子商务", "计算机软件"))
+                && isFactoryList(profile.getPreferredExperiences(), List.of("3-5年", "5-10年"))
+                && isFactoryList(profile.getPreferredScales(), List.of("20-99人", "100-499人", "500-999人", "1000-9999人", "10000人以上"));
+        boolean noSalary = profile.getExpectedSalaryMinK() == null && profile.getExpectedSalaryMaxK() == null
+                && profile.getHardFloorSalaryK() == null;
+        return defaultScoring && defaultSettings && noPersonalFilters && factoryOptions
+                && (noSalary || hasLegacyFactorySalary(profile));
+    }
+
+    private static boolean isFactoryList(List<String> values, List<String> legacy) {
+        return values.isEmpty() || values.equals(legacy);
+    }
+
+    private static boolean hasLegacyFactorySalary(PreferenceProfileDto profile) {
+        Integer min = profile.getExpectedSalaryMinK();
+        Integer max = profile.getExpectedSalaryMaxK();
+        Integer floor = profile.getHardFloorSalaryK();
+        return (Integer.valueOf(20).equals(min) && Integer.valueOf(50).equals(max)
+                && (floor == null || floor == 17))
+                || (Integer.valueOf(15).equals(min) && Integer.valueOf(30).equals(max)
+                && (floor == null || floor == 12));
     }
 
     /**
@@ -1610,22 +1654,12 @@ public class JobTrackService {
                 () -> {
                     boolean cleared = false;
                     for (JobTrackEntity track : listTrackEntitiesRaw()) {
-                        if (!isRetirableBlankBaseline(track) || track.getProfileId() == null) continue;
                         PreferenceProfileDto prof = preferenceProfileService.getProfileById(track.getProfileId());
-                        if (prof == null) continue;
-                        Long rev = prof.getScoringRevision();
-                        if (rev != null && rev > 1L) continue;
-                        Integer minK = prof.getExpectedSalaryMinK();
-                        Integer maxK = prof.getExpectedSalaryMaxK();
-                        boolean legacyBossDefault = Integer.valueOf(20).equals(minK) && Integer.valueOf(50).equals(maxK);
-                        boolean legacyProfileDefault = Integer.valueOf(15).equals(minK) && Integer.valueOf(30).equals(maxK);
-                        if (!legacyBossDefault && !legacyProfileDefault) continue;
-                        prof.setExpectedSalaryMinK(0);
-                        prof.setExpectedSalaryMaxK(0);
-                        prof.setHardFloorSalaryK(0);
-                        preferenceProfileService.saveProfileById(track.getProfileId(), prof, false);
-                        cleared = true;
-                        log.info("已清理空白默认基线档案(profileId={})残留的出厂高薪默认值 {}-{}K", track.getProfileId(), minK, maxK);
+                        if (isRetirableBlankBaseline(track, prof) && hasLegacyFactorySalary(prof)
+                                && preferenceProfileService.clearLegacySalaryWithoutChangingRevision(prof)) {
+                            cleared = true;
+                            log.info("已清理空白默认基线档案(profileId={})残留的出厂薪资", track.getProfileId());
+                        }
                     }
                     return cleared;
                 }
@@ -2311,7 +2345,9 @@ public class JobTrackService {
                     && !cleanCity.equals(priorCity)) {
                 prof.setHomeCity(cleanCity);
                 prof.setPreferredDistricts(new ArrayList<>());
-                defaultCityChanged = true;
+                if (Integer.valueOf(1).equals(track.getIsDefault())) {
+                    defaultCityChanged = true;
+                }
             }
             if (cleanDistricts != null && !cleanCity.isBlank() && cleanCity.equals(prof.getHomeCity())) {
                 prof.setPreferredDistricts(new ArrayList<>(cleanDistricts));
@@ -2353,7 +2389,7 @@ public class JobTrackService {
                 reqMinK = reqMaxK;
                 reqMaxK = tmp;
             }
-            if (reqMinK != null || reqMaxK != null) {
+            if (req.isOverwriteTrackSalary() || reqMinK != null || reqMaxK != null) {
                 boolean hasSalary = (prof.getExpectedSalaryMinK() != null && prof.getExpectedSalaryMinK() > 0)
                         || (prof.getExpectedSalaryMaxK() != null && prof.getExpectedSalaryMaxK() > 0);
                 if (req.isOverwriteTrackSalary() || !hasSalary) {
@@ -2372,23 +2408,10 @@ public class JobTrackService {
                             && prof.getExpectedSalaryMaxK() < prof.getExpectedSalaryMinK()) {
                         prof.setExpectedSalaryMaxK(prof.getExpectedSalaryMinK());
                     }
-                    if ((req.getHardFloorSalaryK() == null || req.getHardFloorSalaryK() <= 0)
-                            && prof.getHardFloorSalaryK() != null && prof.getExpectedSalaryMinK() != null
-                            && prof.getExpectedSalaryMinK() > 0 && prof.getHardFloorSalaryK() > prof.getExpectedSalaryMinK()) {
-                        prof.setHardFloorSalaryK(Math.max(1, (int) Math.floor(prof.getExpectedSalaryMinK() * 0.85)));
-                    }
                 }
             }
             if (req.getHardFloorSalaryK() != null && req.getHardFloorSalaryK() > 0) {
-                int floor = req.getHardFloorSalaryK();
-                prof.setHardFloorSalaryK(floor);
-                if (prof.getExpectedSalaryMinK() == null || prof.getExpectedSalaryMinK() <= 0) {
-                    prof.setExpectedSalaryMinK(floor);
-                }
-                if (prof.getExpectedSalaryMaxK() != null && prof.getExpectedSalaryMaxK() > 0
-                        && prof.getExpectedSalaryMaxK() < prof.getExpectedSalaryMinK()) {
-                    prof.setExpectedSalaryMaxK(prof.getExpectedSalaryMinK());
-                }
+                prof.setHardFloorSalaryK(req.getHardFloorSalaryK());
             }
             if ("FRESH_GRAD".equalsIgnoreCase(preset.getCode())
                     && (prof.getTargetLevels() == null || prof.getTargetLevels().isEmpty() || List.of("MID").equals(prof.getTargetLevels()))) {
@@ -2396,7 +2419,8 @@ public class JobTrackService {
                 prof.setTargetLevel("JUNIOR");
             }
 
-            var outcome = preferenceProfileService.saveProfileById(track.getProfileId(), prof, false);
+            boolean syncDefaultSalary = req.isOverwriteTrackSalary() && Integer.valueOf(1).equals(track.getIsDefault());
+            var outcome = preferenceProfileService.saveProfileById(track.getProfileId(), prof, syncDefaultSalary);
             if (outcome.weightsOnlyChanged()) weightsOnlyTrackIds.add(track.getId());
             updatedIds.add(track.getId());
         }

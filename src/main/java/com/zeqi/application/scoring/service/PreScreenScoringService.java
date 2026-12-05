@@ -1181,34 +1181,37 @@ public class PreScreenScoringService {
         if (!hasMin && !hasMax) {
             return unknownDimension(ScoringModels.DIM_SALARY_FIT, "尚未设置期望月薪区间，暂不评价薪资匹配度");
         }
-        double minExp = hasMin ? rawMin : rawMax;
+        double minExp = hasMin ? rawMin : 0;
         double maxExp = hasMax ? Math.max(minExp, rawMax) : Math.max(minExp + 5.0, minExp * 1.4);
-        double floor = (profile.getHardFloorSalaryK() != null && profile.getHardFloorSalaryK() > 0)
-                ? profile.getHardFloorSalaryK() : Math.max(1.0, minExp * 0.8);
+        Integer hardFloor = profile.getHardFloorSalaryK();
+        double floor = hardFloor != null && hardFloor > 0 ? hardFloor : (hasMin ? Math.max(1.0, minExp * 0.8) : 0);
 
         // 折算月均（把 14/15/16 薪折入等价月薪 K）
         double effectiveMonthlyK = info.medianK * (info.months != null ? info.months : 12) / 12.0;
         double score;
         String bandNote;
 
-        if (effectiveMonthlyK >= maxExp) {
+        if (effectiveMonthlyK < floor) {
+            score = 15.0 + (effectiveMonthlyK / floor) * 28.0;
+            bandNote = "低于底薪预期";
+        } else if (effectiveMonthlyK >= maxExp) {
             double excessRatio = Math.min(1.0, (effectiveMonthlyK - maxExp) / Math.max(5.0, maxExp * 0.4));
             score = 90.0 + excessRatio * 10.0;
-            bandNote = "高于期望上限";
-            topReasons.add("薪资超期望(" + job.getSalary() + ")");
+            bandNote = effectiveMonthlyK == maxExp ? "达到期望上限" : "高于期望上限";
+            topReasons.add((effectiveMonthlyK == maxExp ? "薪资达标(" : "薪资超期望(") + job.getSalary() + ")");
+        } else if (!hasMin) {
+            score = 70.0 + 20.0 * (effectiveMonthlyK / maxExp);
+            bandNote = "位于期望上限内";
+            topReasons.add("薪资达标(" + job.getSalary() + ")");
         } else if (effectiveMonthlyK >= minExp) {
             double pos = maxExp > minExp ? (effectiveMonthlyK - minExp) / (maxExp - minExp) : 0.5;
             score = 74.0 + pos * 16.0;
             bandNote = "落入期望区间";
             topReasons.add("薪资达标(" + job.getSalary() + ")");
-        } else if (effectiveMonthlyK >= floor) {
+        } else {
             double pos = minExp > floor ? (effectiveMonthlyK - floor) / (minExp - floor) : 0.5;
             score = 46.0 + pos * 26.0;
             bandNote = "略低于期望下限";
-        } else {
-            double ratio = floor > 0 ? effectiveMonthlyK / floor : 0.0;
-            score = 15.0 + Math.min(1.0, ratio) * 28.0;
-            bandNote = "低于底薪预期";
         }
 
         // 宽薪资跨度只在本维度内部折价，绝不在 riskPenalty 重复扣分

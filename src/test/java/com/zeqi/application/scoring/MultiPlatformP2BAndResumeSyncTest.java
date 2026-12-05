@@ -3,12 +3,15 @@ package com.zeqi.application.scoring;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
 import com.zeqi.application.config.ZeQiRuntimeProperties;
+import com.zeqi.application.entity.BossConfigEntity;
 import com.zeqi.application.entity.Job51ConfigEntity;
 import com.zeqi.application.entity.Job51Entity;
 import com.zeqi.application.entity.LiepinConfigEntity;
 import com.zeqi.application.entity.LiepinEntity;
 import com.zeqi.application.entity.ZhilianConfigEntity;
 import com.zeqi.application.entity.ZhilianJobDataEntity;
+import com.zeqi.application.mapper.BossConfigMapper;
+import com.zeqi.application.mapper.BossOptionMapper;
 import com.zeqi.application.mapper.Job51ConfigMapper;
 import com.zeqi.application.mapper.Job51Mapper;
 import com.zeqi.application.mapper.Job51OptionMapper;
@@ -18,10 +21,13 @@ import com.zeqi.application.mapper.LiepinOptionMapper;
 import com.zeqi.application.mapper.ZhilianConfigMapper;
 import com.zeqi.application.mapper.ZhilianJobDataMapper;
 import com.zeqi.application.mapper.ZhilianOptionMapper;
+import com.zeqi.application.scoring.dto.JobTrackModels.ApplyOnboardingPreferencesRequest;
 import com.zeqi.application.scoring.dto.PlatformExpectationModels.*;
 import com.zeqi.application.scoring.dto.PlatformResumeModels;
 import com.zeqi.application.scoring.dto.PlatformResumeModels.PlatformResumeFetchResult;
 import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.dto.ScoringModels.PreferenceProfileDto;
+import com.zeqi.application.scoring.entity.JobTrackEntity;
 import com.zeqi.application.scoring.mapper.JobEvaluationMapper;
 import com.zeqi.application.scoring.mapper.JobTrackMapper;
 import com.zeqi.application.scoring.mapper.PlatformExpectationBindingMapper;
@@ -44,19 +50,24 @@ import com.zeqi.application.service.Job51Service;
 import com.zeqi.application.service.LiepinService;
 import com.zeqi.application.service.ZhilianService;
 import com.zeqi.worker.comm.PlaywrightPlatformCommFetcher;
+import com.zeqi.worker.job51.Job51Config;
 import com.zeqi.worker.job51.Job51PlatformFeedProvider;
 import com.zeqi.worker.job51.Job51PlatformResumeProvider;
 import com.zeqi.worker.liepin.LiepinPlatformFeedProvider;
 import com.zeqi.worker.liepin.LiepinPlatformResumeProvider;
+import com.zeqi.worker.liepin.LiepinConfig;
+import com.zeqi.worker.utils.JobUtils;
 import com.zeqi.worker.utils.PlatformWebReadUtils;
 import com.zeqi.worker.zhilian.ZhilianPlatformFeedProvider;
 import com.zeqi.worker.zhilian.ZhilianPlatformResumeProvider;
+import com.zeqi.worker.zhilian.ZhilianConfig;
 import org.apache.ibatis.mapping.Environment;
 import org.apache.ibatis.session.SqlSessionFactory;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mybatis.spring.SqlSessionTemplate;
 import org.mybatis.spring.transaction.SpringManagedTransactionFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.sqlite.SQLiteDataSource;
@@ -94,7 +105,10 @@ class MultiPlatformP2BAndResumeSyncTest {
             UserResumeService resumeService,
             ZhilianJobDataMapper zhilianMapper,
             LiepinMapper liepinMapper,
-            Job51Mapper job51Mapper
+            Job51Mapper job51Mapper,
+            BossService bossService,
+            PreferenceProfileService profileService,
+            JdbcTemplate jdbc
     ) {}
 
     private Env createEnv(String dbName) throws Exception {
@@ -103,6 +117,25 @@ class MultiPlatformP2BAndResumeSyncTest {
         ds.setUrl("jdbc:sqlite:" + dbFile);
 
         try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement()) {
+            stmt.execute("""
+                    CREATE TABLE boss_config (
+                        id INTEGER PRIMARY KEY, debugger INTEGER, wait_time INTEGER,
+                        keywords TEXT, city_code TEXT, industry TEXT, job_type TEXT, experience TEXT, degree TEXT,
+                        salary TEXT, scale TEXT, stage TEXT, say_hi TEXT, expected_salary_min INTEGER, expected_salary_max INTEGER,
+                        enable_ai INTEGER, send_img_resume INTEGER, default_resume_id INTEGER, allow_repeat_chat INTEGER,
+                        repeat_chat_messages TEXT, filter_dead_hr INTEGER, dead_status TEXT, auto_greet INTEGER,
+                        monitor_enabled INTEGER, monitor_interval_minutes INTEGER, monitor_active_hours TEXT,
+                        monitor_max_scan INTEGER, full_max_scan INTEGER, monitor_detail_click_limit INTEGER,
+                        full_detail_click_limit INTEGER, full_refresh_existing INTEGER, monitor_daily_detail_limit INTEGER,
+                        monitor_detail_cooldown_hours INTEGER, monitor_rescan_grades TEXT, monitor_prefer_latest_sort INTEGER,
+                        daily_greet_limit INTEGER, enable_expect_feed INTEGER, enable_keyword_search INTEGER,
+                        created_at TEXT, updated_at TEXT
+                    )
+                    """);
+            for (String table : List.of("boss_option", "job51_option")) {
+                stmt.execute("CREATE TABLE " + table + " (id INTEGER PRIMARY KEY, type TEXT, name TEXT, code TEXT, "
+                        + "sort_order INTEGER, created_at TEXT, updated_at TEXT)");
+            }
             stmt.execute("""
                     CREATE TABLE IF NOT EXISTS zhilian_config (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -215,6 +248,8 @@ class MultiPlatformP2BAndResumeSyncTest {
 
         MybatisConfiguration config = new MybatisConfiguration();
         config.setMapUnderscoreToCamelCase(true);
+        config.addMapper(BossConfigMapper.class);
+        config.addMapper(BossOptionMapper.class);
         config.addMapper(ZhilianConfigMapper.class);
         config.addMapper(ZhilianOptionMapper.class);
         config.addMapper(ZhilianJobDataMapper.class);
@@ -259,8 +294,14 @@ class MultiPlatformP2BAndResumeSyncTest {
         JobTrackMapper trackMapper = template.getMapper(JobTrackMapper.class);
         JobEvaluationMapper evalMapper = template.getMapper(JobEvaluationMapper.class);
 
-        PreferenceProfileService profileService = new PreferenceProfileService(profileMapper, null, null);
+        BossService bossService = new BossService(template.getMapper(BossOptionMapper.class), null,
+                template.getMapper(BossConfigMapper.class), null, null, ds);
+        PreferenceProfileService profileService = new PreferenceProfileService(profileMapper, null, bossService);
         DataSourceTransactionManager txManager = new DataSourceTransactionManager(ds);
+        ReflectionTestUtils.setField(profileService, "transactionManager", txManager);
+        ReflectionTestUtils.setField(profileService, "zhilianService", zhilianService);
+        ReflectionTestUtils.setField(profileService, "liepinService", liepinService);
+        ReflectionTestUtils.setField(profileService, "job51Service", job51Service);
         ZeQiRuntimeProperties runtimeProps = new ZeQiRuntimeProperties();
         runtimeProps.setDataDir(tempDir.resolve("data-" + dbName).toString());
         UserResumeService resumeService = new UserResumeService(
@@ -275,6 +316,8 @@ class MultiPlatformP2BAndResumeSyncTest {
         ReflectionTestUtils.setField(trackService, "userResumeService", resumeService);
         ReflectionTestUtils.setField(trackService, "evaluationMapper", evalMapper);
         ReflectionTestUtils.setField(trackService, "transactionManager", txManager);
+        ReflectionTestUtils.setField(trackService, "bossService", bossService);
+        ReflectionTestUtils.setField(trackService, "job51Service", job51Service);
 
         PlatformExpectationService expectationService = new PlatformExpectationService(
                 template.getMapper(PlatformExpectationBindingMapper.class),
@@ -292,8 +335,120 @@ class MultiPlatformP2BAndResumeSyncTest {
                 zhilianService, liepinService, job51Service, trackService, expectationService, resumeService,
                 template.getMapper(ZhilianJobDataMapper.class),
                 template.getMapper(LiepinMapper.class),
-                template.getMapper(Job51Mapper.class)
+                template.getMapper(Job51Mapper.class),
+                bossService, profileService, new JdbcTemplate(ds)
         );
+    }
+
+    @Test
+    void bossInheritedSalaryClearsOnReloadAndKeepsPlatformOverride() throws Exception {
+        Env env = createEnv("boss_salary_clear.db");
+        var defaultTrack = env.trackService.ensureDefaultTrackExists();
+        var request = env.profileService.getOrCreateActiveProfile();
+        request.setExpectedSalaryMinK(10);
+        request.setExpectedSalaryMaxK(20);
+        env.profileService.saveProfile(request);
+        env.profileService.applyProfileToBossConfig();
+        BossConfigEntity before = env.bossService.getFirstConfig();
+        assertEquals("[10-20K]", before.getSalary());
+
+        BossConfigEntity sparse = new BossConfigEntity();
+        sparse.setId(before.getId());
+        sparse.setMonitorEnabled(1);
+        env.bossService.updateConfig(sparse);
+        assertEquals(10, env.bossService.getFirstConfig().getExpectedSalaryMin());
+        assertEquals(20, env.bossService.getFirstConfig().getExpectedSalaryMax());
+
+        env.trackService.applyOnboardingPreferences(ApplyOnboardingPreferencesRequest.builder()
+                .trackIds(List.of(defaultTrack.getId())).overwriteTrackSalary(true).build());
+        BossConfigEntity cleared = env.bossService.getFirstConfig();
+        assertEquals("[不限]", cleared.getSalary());
+        assertNull(cleared.getExpectedSalaryMin());
+        assertNull(cleared.getExpectedSalaryMax());
+        assertTrue(JobUtils.appendListParam("salary", env.bossService.loadBossConfig().getSalary()).isEmpty());
+        assertNull(env.bossService.loadBossConfig().getExpectedSalary());
+        assertEquals(1, cleared.getMonitorEnabled());
+
+        request.setExpectedSalaryMinK(10);
+        request.setExpectedSalaryMaxK(20);
+        env.profileService.saveProfile(request);
+        BossConfigEntity override = new BossConfigEntity();
+        override.setSalary("[20-50K]");
+        override.setExpectedSalaryMin(20);
+        override.setExpectedSalaryMax(50);
+        env.bossService.saveOrUpdateFirstSelective(override);
+        request.setExpectedSalaryMinK(0);
+        request.setExpectedSalaryMaxK(0);
+        assertTrue(env.profileService.saveProfile(request).bossPreservedOverrides().contains("薪资待遇"));
+        BossConfigEntity preserved = env.bossService.getFirstConfig();
+        assertEquals("[20-50K]", preserved.getSalary());
+        assertEquals(20, preserved.getExpectedSalaryMin());
+        assertEquals(50, preserved.getExpectedSalaryMax());
+    }
+
+    @Test
+    void profileMappingUsesAllOverlappingBucketsAndClearsEveryPlatform() throws Exception {
+        Env env = createEnv("platform_salary_clear.db");
+        List<String> labels = List.of("3K以下", "0.3-0.45万", "0.45-0.6万", "0.6-0.8万", "0.8-1万",
+                "1-1.5万", "1.5-2万", "2-3万", "3万以上");
+        for (int i = 0; i < labels.size(); i++) {
+            env.jdbc.update("INSERT INTO job51_option (type, name, code, sort_order) VALUES ('salary', ?, ?, ?)",
+                    labels.get(i), String.valueOf(i + 1), i + 1);
+        }
+        var profile = env.profileService.getOrCreateActiveProfile();
+        profile.setExpectedSalaryMinK(5);
+        profile.setExpectedSalaryMaxK(20);
+        profile.setHardFloorSalaryK(12);
+        env.profileService.saveProfileById(profile.getId(), profile, false);
+        env.profileService.applyProfileToAllPlatforms();
+        assertEquals("5$20", env.liepinService.getFirstConfig().getSalaryCode());
+        assertEquals("5000,20000", env.zhilianService.getFirstConfig().getSalary());
+        assertEquals(List.of("3", "4", "5", "6", "7"), env.job51Service.loadJob51Config().getSalary());
+
+        var track = new JobTrackEntity();
+        var minOnly = PreferenceProfileDto.builder().expectedSalaryMinK(5).build();
+        var maxOnly = PreferenceProfileDto.builder().expectedSalaryMaxK(5).build();
+        assertEquals(List.of("3", "4", "5", "6", "7", "8", "9"),
+                env.trackService.buildRuntimeJob51Config(new Job51Config(), track, minOnly).getSalary());
+        assertEquals(List.of("1", "2", "3"),
+                env.trackService.buildRuntimeJob51Config(new Job51Config(), track, maxOnly).getSalary());
+        assertEquals(List.of("20-50K", "50K以上"), PreferenceProfileService.mapSalaryRangeToBossLabels(30, null, null));
+        assertEquals(List.of("3K以下", "3-5K"), PreferenceProfileService.mapSalaryRangeToBossLabels(null, 5, null));
+
+        var baseLiepin = new LiepinConfig();
+        baseLiepin.setSalary("5$20");
+        var baseZhilian = new ZhilianConfig();
+        baseZhilian.setSalary("5000,20000");
+        for (var oneSided : List.of(minOnly, maxOnly)) {
+            assertEquals("", env.trackService.buildRuntimeLiepinConfig(baseLiepin, track, oneSided).getSalary());
+            assertEquals("", env.trackService.buildRuntimeZhilianConfig(baseZhilian, track, oneSided).getSalary());
+        }
+        assertEquals("5$20", env.trackService.buildRuntimeLiepinConfig(baseLiepin, track, null).getSalary());
+        assertEquals("5000,20000", env.trackService.buildRuntimeZhilianConfig(baseZhilian, track, null).getSalary());
+
+        profile.setExpectedSalaryMinK(0);
+        profile.setExpectedSalaryMaxK(0);
+        env.profileService.saveProfileById(profile.getId(), profile, false);
+        env.profileService.applyProfileToAllPlatforms();
+        assertEquals("", env.liepinService.loadLiepinConfig().getSalary());
+        assertEquals("0", env.zhilianService.loadZhilianConfig().getSalary());
+        assertTrue(env.job51Service.loadJob51Config().getSalary().isEmpty());
+        assertNull(PreferenceProfileService.resolveBossSalaryBand(env.bossService.getFirstConfig()));
+
+        profile.setExpectedSalaryMaxK(4);
+        env.profileService.saveProfileById(profile.getId(), profile, false);
+        env.profileService.applyProfileToAllPlatforms();
+        assertEquals(List.of("1", "2"), env.job51Service.loadJob51Config().getSalary());
+        assertEquals(new PreferenceProfileService.SalaryBand(null, 4),
+                PreferenceProfileService.resolveBossSalaryBand(env.bossService.getFirstConfig()));
+
+        profile.setExpectedSalaryMinK(8);
+        profile.setExpectedSalaryMaxK(14);
+        env.profileService.saveProfileById(profile.getId(), profile, false);
+        var imported = env.profileService.syncFromBossConfig(true).profile();
+        assertNull(imported.getExpectedSalaryMinK());
+        assertEquals(4, imported.getExpectedSalaryMaxK());
+        assertEquals(12, imported.getHardFloorSalaryK());
     }
 
     @Test

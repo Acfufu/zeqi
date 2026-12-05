@@ -34,7 +34,7 @@ import AiAdvisorPolicyCard from './components/AiAdvisorPolicyCard'
 import GlobalBlacklistPanel from './components/GlobalBlacklistPanel'
 import AppearancePrivacyPanel from './components/AppearancePrivacyPanel'
 import { API_BASE } from '@/lib/api'
-import { gatewayOrigin, needsGatewayKeyConfirmation } from '@/lib/llm-gateway'
+import { gatewayOrigin, needsGatewayKeyConfirmation, resolveDraftKeySourceOrigin } from '@/lib/llm-gateway'
 
 type EnvTab = 'ai' | 'ai-policy' | 'blacklist' | 'services' | 'appearance'
 
@@ -89,7 +89,9 @@ export default function EnvConfig() {
   const [envConfig, setEnvConfig] = useState(initialEnvConfig)
   const [savedEnv, setSavedEnv] = useState<Record<string, string> | null>(null)
   const [webSearchConfig, setWebSearchConfig] = useState({ provider: 'NONE', hasLegacyKey: false })
+  const [keySourceOrigin, setKeySourceOrigin] = useState<string | null>(null)
   const [confirmedKeyOrigin, setConfirmedKeyOrigin] = useState<string | null>(null)
+  const connectionEditVersion = useRef(0)
 
   // 原「AI配置」页内容：自动打招呼 AI 开关（boss_config.enable_ai）+ 技能介绍 + 提示词模板（ai 表）
   const [aiGreetingConfig, setAiGreetingConfig] = useState({
@@ -233,6 +235,8 @@ export default function EnvConfig() {
         }
         setEnvConfig(loaded)
         setSavedEnv(envPayload(loaded))
+        setKeySourceOrigin(loaded.apiKey.trim() ? gatewayOrigin(loaded.baseUrl) : null)
+        setConfirmedKeyOrigin(null)
         setWebSearchConfig({
           provider: String(envJson.data.WEB_SEARCH_PROVIDER || 'NONE').trim().toUpperCase(),
           hasLegacyKey: Boolean(String(envJson.data.WEB_SEARCH_API_KEY ?? '').trim()),
@@ -293,6 +297,7 @@ export default function EnvConfig() {
     draftApiKey: envDraft.API_KEY,
     savedBaseUrl: savedEnv?.BASE_URL ?? '',
     savedApiKey: savedEnv?.API_KEY ?? '',
+    keySourceOrigin,
     confirmedKeyOrigin,
   })
   const canUseGateway = Boolean(draftGatewayOrigin && envDraft.API_KEY) && !needsKeyConfirmation
@@ -300,6 +305,9 @@ export default function EnvConfig() {
 
   const handlePreviewGreeting = async (invokeLlm: boolean) => {
     if (invokeLlm && !llmConfigured) return
+    if (invokeLlm && draftGatewayOrigin) {
+      setKeySourceOrigin((prev) => prev ?? draftGatewayOrigin)
+    }
     try {
       if (invokeLlm) {
         setDryRunningGreeting(true)
@@ -368,6 +376,7 @@ export default function EnvConfig() {
 
   const handleSave = async () => {
     if (loading || saving || !hasChanges || needsKeyConfirmation) return
+    const submittedVersion = connectionEditVersion.current
     try {
       setSaving(true)
       const writes: Promise<void>[] = []
@@ -378,7 +387,10 @@ export default function EnvConfig() {
         writes.push(
           saveConfig('/api/config', envChanges).then(() => {
             setSavedEnv(envDraft)
-            setConfirmedKeyOrigin(null)
+            if (connectionEditVersion.current === submittedVersion) {
+              setKeySourceOrigin(envDraft.API_KEY ? draftGatewayOrigin : null)
+              setConfirmedKeyOrigin(null)
+            }
           })
         )
       }
@@ -452,6 +464,12 @@ export default function EnvConfig() {
   }
 
   const updateModelConnection = (patch: Partial<Pick<typeof initialEnvConfig, 'baseUrl' | 'apiKey' | 'aiProxy'>>) => {
+    if (patch.baseUrl !== undefined || patch.apiKey !== undefined) {
+      connectionEditVersion.current += 1
+      setKeySourceOrigin((source) =>
+        resolveDraftKeySourceOrigin(patch.baseUrl ?? envConfig.baseUrl, envConfig.apiKey, patch.apiKey ?? envConfig.apiKey, source)
+      )
+    }
     modelRequest.current++
     setFetchingModels(false)
     setAvailableModels([])
@@ -463,6 +481,9 @@ export default function EnvConfig() {
 
   const handleFetchModels = async () => {
     if (!canUseGateway) return
+    if (draftGatewayOrigin) {
+      setKeySourceOrigin((prev) => prev ?? draftGatewayOrigin)
+    }
     const request = ++modelRequest.current
     try {
       setFetchingModels(true)
@@ -507,6 +528,9 @@ export default function EnvConfig() {
 
   const handleTestAiConnection = async () => {
     if (!llmConfigured) return
+    if (draftGatewayOrigin) {
+      setKeySourceOrigin((prev) => prev ?? draftGatewayOrigin)
+    }
     try {
       setTestingAi(true)
       const response = await fetch(`${API_BASE}/api/config/ai/test`, {
@@ -562,6 +586,9 @@ export default function EnvConfig() {
 
   const handleTestWebSearch = async () => {
     if (!llmConfigured) return
+    if (draftGatewayOrigin) {
+      setKeySourceOrigin((prev) => prev ?? draftGatewayOrigin)
+    }
     try {
       setTestingSearch(true)
       const response = await fetch(`${API_BASE}/api/scoring/search/test`, {

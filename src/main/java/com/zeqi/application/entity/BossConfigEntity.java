@@ -1,6 +1,8 @@
 package com.zeqi.application.entity;
 
+import com.baomidou.mybatisplus.annotation.FieldStrategy;
 import com.baomidou.mybatisplus.annotation.IdType;
+import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
 import lombok.Data;
@@ -38,8 +40,10 @@ public class BossConfigEntity {
     /** 默认打招呼语（当AI返回为空时使用） */
     private String sayHi;
     /** 期望薪资下限（单位：元/日或元/月，按平台规则解析） */
+    @TableField(updateStrategy = FieldStrategy.ALWAYS)
     private Integer expectedSalaryMin;
     /** 期望薪资上限（单位：元/日或元/月，按平台规则解析） */
+    @TableField(updateStrategy = FieldStrategy.ALWAYS)
     private Integer expectedSalaryMax;
     /** 是否启用AI生成打招呼（1=启用，0=关闭） */
     private Integer enableAi;

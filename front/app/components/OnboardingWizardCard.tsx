@@ -14,7 +14,7 @@ import {
 } from '@/app/components/CityDistrictPicker'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { API_BASE } from '@/lib/api'
-import { gatewayOrigin, needsGatewayKeyConfirmation } from '@/lib/llm-gateway'
+import { gatewayOrigin, needsGatewayKeyConfirmation, resolveDraftKeySourceOrigin } from '@/lib/llm-gateway'
 import { isImeSafeEnter } from '@/lib/utils'
 import {
   type JobTrack,
@@ -161,8 +161,10 @@ export default function OnboardingWizardCard({
   const [aiConfigured, setAiConfigured] = useState(false)
   const [aiSkipped, setAiSkipped] = useState(false)
   const effectiveUseAi = aiConfigured && !aiSkipped
+  const [keySourceOrigin, setKeySourceOrigin] = useState<string | null>(null)
   const [confirmedKeyOrigin, setConfirmedKeyOrigin] = useState<string | null>(null)
   const aiDraftTouched = useRef(false)
+  const connectionEditVersion = useRef(0)
   const modelRequest = useRef(0)
   const [savingAi, setSavingAi] = useState(false)
   const [testingAi, setTestingAi] = useState(false)
@@ -277,6 +279,7 @@ export default function OnboardingWizardCard({
           setBaseUrl(b)
           setApiKey(k)
           setModel(m)
+          setKeySourceOrigin(k ? gatewayOrigin(b) : null)
           setConfirmedKeyOrigin(null)
         }
         setAiConfigured(Boolean(b && k && m))
@@ -358,12 +361,17 @@ export default function OnboardingWizardCard({
     draftApiKey: apiKey,
     savedBaseUrl: savedAiSnapshot.baseUrl,
     savedApiKey: savedAiSnapshot.apiKey,
+    keySourceOrigin,
     confirmedKeyOrigin,
   })
 
   const updateAiConnection = (patch: { baseUrl?: string; apiKey?: string; model?: string }) => {
     aiDraftTouched.current = true
     if (patch.baseUrl !== undefined || patch.apiKey !== undefined) {
+      connectionEditVersion.current += 1
+      setKeySourceOrigin((source) =>
+        resolveDraftKeySourceOrigin(patch.baseUrl ?? baseUrl, apiKey, patch.apiKey ?? apiKey, source)
+      )
       modelRequest.current += 1
       setFetchingModels(false)
       setAvailableModels([])
@@ -390,6 +398,7 @@ export default function OnboardingWizardCard({
       setStep1Notice({ ok: false, text: `网关已改为 ${draftGatewayOrigin}，请填写新的 API Key，或先确认在此地址使用当前 Key` })
       return
     }
+    setKeySourceOrigin((prev) => prev ?? draftGatewayOrigin)
     const request = ++modelRequest.current
     setFetchingModels(true)
     setStep1Notice(null)
@@ -433,6 +442,7 @@ export default function OnboardingWizardCard({
       setStep1Notice({ ok: false, text: `网关已改为 ${draftGatewayOrigin}，请填写新的 API Key，或先确认在此地址使用当前 Key` })
       return
     }
+    setKeySourceOrigin((prev) => prev ?? draftGatewayOrigin)
     setTestingAi(true)
     setStep1Notice(null)
     try {
@@ -466,6 +476,7 @@ export default function OnboardingWizardCard({
       setStep1Notice({ ok: false, text: `网关已改为 ${draftGatewayOrigin}，请填写新的 API Key，或先确认在此地址使用当前 Key` })
       return
     }
+    const submittedVersion = connectionEditVersion.current
     setSavingAi(true)
     setStep1Notice(null)
     try {
@@ -480,7 +491,10 @@ export default function OnboardingWizardCard({
         const k = apiKey.trim()
         const m = model.trim()
         setSavedAiSnapshot({ baseUrl: b, apiKey: k, model: m })
-        setConfirmedKeyOrigin(null)
+        if (connectionEditVersion.current === submittedVersion) {
+          setKeySourceOrigin(gatewayOrigin(b))
+          setConfirmedKeyOrigin(null)
+        }
         setAiConfigured(true)
         setAiSkipped(false)
         setStep1Notice(null)

@@ -3,11 +3,14 @@ package com.zeqi.application.init;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zeqi.application.scoring.service.JobTrackService;
+import com.zeqi.application.scoring.service.ScoringWriteLock;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.sqlite.SQLiteDataSource;
 
 import java.nio.file.Path;
@@ -42,7 +45,7 @@ class DefaultPageConfigInitializerTest {
         jdbc.execute("CREATE TABLE cookie (value TEXT)");
         jdbc.update("INSERT INTO cookie VALUES ('existing-session')");
         tracks = mock(JobTrackService.class);
-        initializer = new DefaultPageConfigInitializer(jdbc, mapper, tracks);
+        initializer = new DefaultPageConfigInitializer(jdbc, mapper, tracks, new DataSourceTransactionManager(source));
     }
 
     @Test
@@ -103,6 +106,17 @@ class DefaultPageConfigInitializerTest {
                 "VALUES ('[]', '[20-50K]', 15, 30, '[互联网,互联网/AI,电子商务,计算机软件]', '[3-5年,5-10年]', '[20-99人,100-499人,500-999人,1000-9999人,10000人以上]')");
         jdbc.update("INSERT INTO liepin_config (keywords, salary_code, updated_at) VALUES ('[]', '15$30', 'later edit')");
         jdbc.update("INSERT INTO zhilian_config (keywords, salary) VALUES ('[]', '20000,40000')");
+        when(tracks.clearLegacyFactorySalaryOnBlankBaseline()).thenAnswer(invocation -> {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+            assertFalse(ScoringWriteLock.LOCK.isHeldByCurrentThread());
+            assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM default_page_config_seed WHERE id = 3", Integer.class));
+            assertEquals("[不限]", jdbc.queryForObject("SELECT salary FROM boss_config", String.class));
+            return true;
+        });
+        when(tracks.retireBlankBaselineIfRealTrackExists()).thenAnswer(invocation -> {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+            return false;
+        });
 
         initializer.run();
         initializer.run();

@@ -1,6 +1,8 @@
 package com.zeqi.application.controller;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.zeqi.application.scoring.service.JobTrackService;
+import com.zeqi.application.scoring.service.JobTrackService.TrackIdScope;
 import com.zeqi.application.scoring.service.ResumeResolutionService.PreviewSelection;
 import com.zeqi.application.service.CookieService;
 import com.zeqi.application.util.UserFriendlyErrorTranslator;
@@ -234,14 +236,15 @@ public class BossController {
     /** POST - 手动立即触发一次增量监控扫描（可选 trackId 定向单岗快扫） */
     @PostMapping("/monitor/scan-now")
     public ResponseEntity<Map<String, Object>> scanNow(
-            @RequestParam(value = "trackId", required = false) Long trackIdParam,
+            @RequestParam(value = "trackId", required = false) String trackIdParam,
             @RequestBody(required = false) Map<String, Object> body
     ) {
-        Long requestedTrackId = trackIdParam != null && trackIdParam > 0
-                ? trackIdParam
-                : parseOptionalLong(body != null ? body.get("trackId") : null);
-        java.util.List<Long> requestedTrackIds = com.zeqi.application.scoring.service.JobTrackService
-                .parseRequestedTrackIds(body != null ? body.get("trackIds") : null, requestedTrackId);
+        TrackIdScope scope = JobTrackService.parseRequestedTrackIds(body, trackIdParam);
+        if (scope.isInvalid()) {
+            return ResponseEntity.badRequest().body(Map.of("success", false,
+                    "message", "请选择有效的求职方向（trackId 须为正整数，trackIds 须为非空正整数数组）"));
+        }
+        List<Long> requestedTrackIds = scope.ids();
         Boolean expectedAutoGreet = parseOptionalBoolean(body != null ? body.get("expectedAutoGreet") : null);
         boolean forcePureCollect = body != null && Boolean.TRUE.equals(body.get("forcePureCollect"));
         Map<String, Object> result = requestedTrackIds.size() > 1

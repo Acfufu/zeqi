@@ -131,7 +131,7 @@ public class PreferenceProfileService {
             List<String> preservedOverrides
     ) {}
 
-    public record SalaryBand(int minK, int maxK) {}
+    public record SalaryBand(Integer minK, Integer maxK) {}
 
     /**
      * 获取当前活跃偏好档案；首次使用时从现有 Boss 配置与 ai.introduce 自动引导生成。
@@ -156,6 +156,19 @@ public class PreferenceProfileService {
                     return toDto(createBootstrapProfile());
                 }
         );
+    }
+
+    /** 由出厂基线迁移在同一个写事务内调用，保留档案的编辑标记。 */
+    boolean clearLegacySalaryWithoutChangingRevision(PreferenceProfileDto profile) {
+        profile.setExpectedSalaryMinK(null);
+        profile.setExpectedSalaryMaxK(null);
+        profile.setHardFloorSalaryK(null);
+        return profileMapper.update(null, new UpdateWrapper<UserPreferenceProfileEntity>()
+                .eq("id", profile.getId())
+                .set("expected_salary_min_k", null)
+                .set("expected_salary_max_k", null)
+                .set("hard_floor_salary_k", null)
+                .set("profile_input_hash", computeInputHash(profile))) > 0;
     }
 
     /**
@@ -565,13 +578,10 @@ public class PreferenceProfileService {
                         }
                     }
 
-                    SalaryBand band = resolveBossSalaryBand(bossCfg);
+                    SalaryBand band = resolveBossSalaryBand(bossCfg, getOptionNames("salary"));
                     if (band != null) {
-                        current.setExpectedSalaryMinK(band.minK());
-                        current.setExpectedSalaryMaxK(band.maxK());
-                        if (current.getHardFloorSalaryK() == null || current.getHardFloorSalaryK() > band.minK()) {
-                            current.setHardFloorSalaryK(Math.max(1, (int) Math.floor(band.minK() * 0.85)));
-                        }
+                        current.setExpectedSalaryMinK(band.minK() != null ? band.minK() : 0);
+                        current.setExpectedSalaryMaxK(band.maxK() != null ? band.maxK() : 0);
                     }
 
                     List<String> mappedLevels = inferTargetLevels(bossCfg.getExperience());
@@ -605,7 +615,7 @@ public class PreferenceProfileService {
             BossConfigEntity cfg = bossService.getFirstConfig();
             if (cfg == null) return ref;
             String city = bossService.normalizeCityToName(cfg.getCityCode());
-            SalaryBand band = resolveBossSalaryBand(cfg);
+            SalaryBand band = resolveBossSalaryBand(cfg, getOptionNames("salary"));
             ref.put("keywords", parseFlexibleList(cfg.getKeywords()));
             ref.put("city", city);
             ref.put("salaryLabels", filterUnlimited(parseFlexibleList(cfg.getSalary())));
@@ -678,15 +688,7 @@ public class PreferenceProfileService {
                 profile.getExpectedSalaryMaxK(),
                 bossSalaryOptions
         );
-        if (!mappedSalaries.isEmpty()) {
-            patch.setSalary(bossService.toBracketListString(mappedSalaries));
-        }
-        if (profile.getExpectedSalaryMinK() != null) {
-            patch.setExpectedSalaryMin(profile.getExpectedSalaryMinK());
-        }
-        if (profile.getExpectedSalaryMaxK() != null) {
-            patch.setExpectedSalaryMax(profile.getExpectedSalaryMaxK());
-        }
+        patchBossSalary(patch, profile, mappedSalaries);
 
         // 4. 工作经验：忠实遵守界面承诺「留空 = 不限」，不再用期望职级悄悄推导硬筛选
         List<String> explicitExps = filterUnlimited(profile.getPreferredExperiences());
@@ -797,15 +799,8 @@ public class PreferenceProfileService {
                     allWarnings.add("智联招聘：" + warn);
                 }
             }
-            String salaryText = null;
-            if (minK != null && minK > 0 && maxK != null && maxK >= minK) {
-                salaryText = (minK * 1000) + "," + (maxK * 1000);
-            } else if (minK != null && minK > 0) {
-                salaryText = (minK * 1000) + "," + ((minK + 10) * 1000);
-            }
-            if (salaryText != null) {
-                patch.setSalary(salaryText);
-            }
+            String salaryText = PlatformSalaryFilters.zhilianRange(minK, maxK);
+            patch.setSalary(salaryText);
             zhilianService.saveOrUpdateFirstSelective(patch);
             zlSummary.put("synced", true);
             zlSummary.put("platformLabel", "智联招聘");
@@ -844,15 +839,8 @@ public class PreferenceProfileService {
                     allWarnings.add("猎聘：" + warn);
                 }
             }
-            String salaryCode = null;
-            if (minK != null && minK > 0 && maxK != null && maxK >= minK) {
-                salaryCode = minK + "$" + maxK;
-            } else if (minK != null && minK > 0) {
-                salaryCode = minK + "$" + (minK + 15);
-            }
-            if (salaryCode != null) {
-                patch.setSalaryCode(salaryCode);
-            }
+            String salaryCode = PlatformSalaryFilters.liepinCode(minK, maxK);
+            patch.setSalaryCode(salaryCode);
             liepinService.saveOrUpdateFirstSelective(patch);
             lpSummary.put("synced", true);
             lpSummary.put("platformLabel", "猎聘");
@@ -891,26 +879,10 @@ public class PreferenceProfileService {
                     allWarnings.add("51job：" + warn);
                 }
             }
-            List<String> matchedSalaryNames = new ArrayList<>();
-            if (minK != null && minK > 0) {
-                int effMax = (maxK != null && maxK >= minK) ? maxK : (minK + 15);
-                List<Job51OptionEntity> salOptions = job51Service.getOptionsByType("salary");
-                if (salOptions != null) {
-                    for (Job51OptionEntity opt : salOptions) {
-                        if (opt == null || opt.getName() == null) continue;
-                        BossService.SalaryInfo parsed = BossService.parseSalary(opt.getName());
-                        if (parsed != null && parsed.minK != null && parsed.maxK != null) {
-                            if (parsed.maxK >= minK && parsed.minK <= effMax) {
-                                matchedSalaryNames.add(opt.getName());
-                                if (matchedSalaryNames.size() >= 5) break;
-                            }
-                        }
-                    }
-                }
-                if (!matchedSalaryNames.isEmpty()) {
-                    patch.setSalary(toJson(matchedSalaryNames));
-                }
-            }
+            List<String> matchedSalaryNames = PlatformSalaryFilters.matchingBuckets(
+                            minK, maxK, job51Service.getOptionsByType("salary"), Job51OptionEntity::getName)
+                    .stream().map(Job51OptionEntity::getName).distinct().toList();
+            patch.setSalary(toJson(matchedSalaryNames));
             job51Service.saveOrUpdateFirstSelective(patch);
             j51Summary.put("synced", true);
             j51Summary.put("platformLabel", "51job");
@@ -1105,15 +1077,7 @@ public class PreferenceProfileService {
                 || !oldSalSet.equals(newSalSet);
         if (salaryRangeChanged) {
             if (bossSalSet.equals(oldSalSet)) {
-                if (!newSalaries.isEmpty()) {
-                    patch.setSalary(bossService.toBracketListString(newSalaries));
-                }
-                if (updated.getExpectedSalaryMinK() != null) {
-                    patch.setExpectedSalaryMin(updated.getExpectedSalaryMinK());
-                }
-                if (updated.getExpectedSalaryMaxK() != null) {
-                    patch.setExpectedSalaryMax(updated.getExpectedSalaryMaxK());
-                }
+                patchBossSalary(patch, updated, newSalaries);
                 syncedFields.add("薪资待遇");
             } else if (!bossSalSet.equals(newSalSet)) {
                 preservedOverrides.add("薪资待遇");
@@ -1156,6 +1120,12 @@ public class PreferenceProfileService {
                     syncedFields.size(), syncedFields, preservedOverrides.size(), preservedOverrides);
         }
         return new BossCascadeResult(syncedFields, preservedOverrides);
+    }
+
+    private void patchBossSalary(BossConfigEntity patch, PreferenceProfileDto profile, List<String> labels) {
+        patch.setSalary(bossService.toBracketListString(labels.isEmpty() ? List.of("不限") : labels));
+        patch.setExpectedSalaryMin(profile.getExpectedSalaryMinK() != null ? profile.getExpectedSalaryMinK() : 0);
+        patch.setExpectedSalaryMax(profile.getExpectedSalaryMaxK() != null ? profile.getExpectedSalaryMaxK() : 0);
     }
 
     private void cascadeMultiOptionField(
@@ -1243,45 +1213,11 @@ public class PreferenceProfileService {
      * 将连续月薪区间 [minK, maxK] 映射为所有与之重叠的 Boss 薪资字典档位（如 3..20K -> [3-5K, 5-10K, 10-20K]）
      */
     public static List<String> mapSalaryRangeToBossLabels(Integer minK, Integer maxK, List<String> availableLabels) {
-        if (minK == null && maxK == null) return Collections.emptyList();
-        int lo = minK != null && minK > 0 ? minK : 1;
-        int hi = maxK != null && maxK >= lo ? maxK : lo + 10;
-
         List<String> candidates = (availableLabels != null && !availableLabels.isEmpty())
                 ? availableLabels
                 : List.of("3K以下", "3-5K", "5-10K", "10-20K", "20-50K", "50K以上");
-
-        Pattern rangePat = Pattern.compile("(\\d+)\\s*[-~—]\\s*(\\d+)\\s*[Kk]");
-        Pattern underPat = Pattern.compile("(\\d+)\\s*[Kk]\\s*以下");
-        Pattern abovePat = Pattern.compile("(\\d+)\\s*[Kk]\\s*以上");
-
-        List<String> matched = new ArrayList<>();
-        for (String label : candidates) {
-            if (label == null || label.isBlank() || "不限".equals(label.trim())) continue;
-            int bandLo = -1, bandHi = -1;
-            Matcher mr = rangePat.matcher(label);
-            Matcher mu = underPat.matcher(label);
-            Matcher ma = abovePat.matcher(label);
-            if (mr.find()) {
-                bandLo = Integer.parseInt(mr.group(1));
-                bandHi = Integer.parseInt(mr.group(2));
-            } else if (mu.find()) {
-                bandLo = 0;
-                bandHi = Integer.parseInt(mu.group(1));
-            } else if (ma.find()) {
-                bandLo = Integer.parseInt(ma.group(1));
-                bandHi = 999;
-            }
-            if (bandLo >= 0) {
-                boolean overlaps = (lo == hi)
-                        ? (bandLo <= lo && lo <= bandHi)
-                        : (bandHi > lo && bandLo < hi);
-                if (overlaps) {
-                    matched.add(label.trim());
-                }
-            }
-        }
-        return matched;
+        return PlatformSalaryFilters.matchingBuckets(minK, maxK, candidates, label -> label)
+                .stream().map(String::trim).distinct().toList();
     }
 
     /**
@@ -1519,7 +1455,7 @@ public class PreferenceProfileService {
                 if ("不限".equals(homeCity) || "全国".equals(homeCity)) {
                     homeCity = "";
                 }
-                SalaryBand band = resolveBossSalaryBand(bossCfg);
+                SalaryBand band = resolveBossSalaryBand(bossCfg, getOptionNames("salary"));
                 if (band != null) {
                     minK = band.minK();
                     maxK = band.maxK();
@@ -1595,56 +1531,39 @@ public class PreferenceProfileService {
     }
 
     /**
-     * 优先解析 Boss 平台界面实际勾选的薪资字典区间（如 [3-5K, 5-10K, 10-20K] -> 3..20K）；
-     * 仅当未选或全为“不限”时才回退旧字段 expected_salary_min/max。
+     * 保留与下发档位匹配的精确薪资边界。独立选择的档位按其实际范围导入。
      */
     public static SalaryBand resolveBossSalaryBand(BossConfigEntity bossCfg) {
+        return resolveBossSalaryBand(bossCfg, null);
+    }
+
+    private static SalaryBand resolveBossSalaryBand(BossConfigEntity bossCfg, List<String> availableLabels) {
         if (bossCfg == null) return null;
         List<String> salaryLabels = filterUnlimited(parseFlexibleList(bossCfg.getSalary()));
-        Integer minK = null;
-        Integer maxK = null;
+        Integer exactMin = normalizeToK(bossCfg.getExpectedSalaryMin());
+        Integer exactMax = normalizeToK(bossCfg.getExpectedSalaryMax());
+        if (exactMin != null && exactMax != null && exactMax < exactMin) exactMax = exactMin;
+        SalaryBand exactBand = PlatformSalaryFilters.hasBounds(exactMin, exactMax)
+                ? new SalaryBand(exactMin, exactMax) : null;
+        if (salaryLabels.isEmpty()) return exactBand;
+        if (exactBand != null && toLowerSet(salaryLabels).equals(toLowerSet(
+                mapSalaryRangeToBossLabels(exactBand.minK(), exactBand.maxK(), availableLabels)))) {
+            return exactBand;
+        }
 
-        Pattern rangePat = Pattern.compile("(\\d+)\\s*[-~—]\\s*(\\d+)\\s*[Kk]");
-        Pattern underPat = Pattern.compile("(\\d+)\\s*[Kk]\\s*以下");
-        Pattern abovePat = Pattern.compile("(\\d+)\\s*[Kk]\\s*以上");
-
+        double lower = Double.POSITIVE_INFINITY;
+        double upper = 0;
         for (String label : salaryLabels) {
-            Matcher mr = rangePat.matcher(label);
-            if (mr.find()) {
-                int lo = Integer.parseInt(mr.group(1));
-                int hi = Integer.parseInt(mr.group(2));
-                minK = minK == null ? lo : Math.min(minK, lo);
-                maxK = maxK == null ? hi : Math.max(maxK, hi);
-                continue;
-            }
-            Matcher mu = underPat.matcher(label);
-            if (mu.find()) {
-                int hi = Integer.parseInt(mu.group(1));
-                minK = minK == null ? 1 : Math.min(minK, 1);
-                maxK = maxK == null ? hi : Math.max(maxK, hi);
-                continue;
-            }
-            Matcher ma = abovePat.matcher(label);
-            if (ma.find()) {
-                int lo = Integer.parseInt(ma.group(1));
-                int hi = lo + 30;
-                minK = minK == null ? lo : Math.min(minK, lo);
-                maxK = maxK == null ? hi : Math.max(maxK, hi);
+            PlatformSalaryFilters.SalaryBucket bucket = PlatformSalaryFilters.parseBucket(label);
+            if (bucket != null) {
+                lower = Math.min(lower, bucket.lower());
+                upper = Math.max(upper, bucket.upper());
             }
         }
-
-        if (minK != null && maxK != null) {
-            return new SalaryBand(minK, Math.max(minK, maxK));
-        }
-
-        if (bossCfg.getExpectedSalaryMin() != null && bossCfg.getExpectedSalaryMin() > 0) {
-            int lo = normalizeToK(bossCfg.getExpectedSalaryMin());
-            int hi = (bossCfg.getExpectedSalaryMax() != null && bossCfg.getExpectedSalaryMax() > 0)
-                    ? Math.max(lo, normalizeToK(bossCfg.getExpectedSalaryMax()))
-                    : lo + 10;
-            return new SalaryBand(lo, hi);
-        }
-        return null;
+        if (!Double.isFinite(lower)) return exactBand;
+        return new SalaryBand(
+                lower > 0 ? Math.max(1, (int) Math.round(lower)) : null,
+                Double.isFinite(upper) ? Math.max(1, (int) Math.round(upper)) : null);
     }
 
     /**
@@ -2034,8 +1953,9 @@ public class PreferenceProfileService {
         return res;
     }
 
-    private static int normalizeToK(int val) {
-        return val >= 1000 ? Math.max(1, val / 1000) : val;
+    private static Integer normalizeToK(Integer val) {
+        if (val == null || val <= 0) return null;
+        return val >= 1000 ? val / 1000 : val;
     }
 
     private static List<String> cleanStringList(List<String> list) {

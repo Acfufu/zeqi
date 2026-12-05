@@ -321,7 +321,9 @@ public class BossService {
         if (clearDefaultResume) {
             config.setDefaultResumeId(null);
         }
-        sanitizeBossCollectionLimits(config, getFirstConfig());
+        BossConfigEntity stored = config.getId() != null ? bossConfigMapper.selectById(config.getId()) : null;
+        mergeExpectedSalary(config, config, stored);
+        sanitizeBossCollectionLimits(config, stored != null ? stored : getFirstConfig());
         config.setUpdatedAt(LocalDateTime.now());
         bossConfigMapper.updateById(config);
         if (clearDefaultResume && config.getId() != null) {
@@ -343,6 +345,7 @@ public class BossService {
 
         if (existing == null) {
             // 表为空，插入新记录并补齐硬上限安全默认值
+            mergeExpectedSalary(partial, partial, null);
             sanitizeBossCollectionLimits(partial, null);
             partial.setCreatedAt(now);
             partial.setUpdatedAt(now);
@@ -373,8 +376,7 @@ public class BossService {
         if (partial.getScale() != null) existing.setScale(partial.getScale());
         if (partial.getStage() != null) existing.setStage(partial.getStage());
 
-        if (partial.getExpectedSalaryMin() != null) existing.setExpectedSalaryMin(partial.getExpectedSalaryMin());
-        if (partial.getExpectedSalaryMax() != null) existing.setExpectedSalaryMax(partial.getExpectedSalaryMax());
+        mergeExpectedSalary(existing, partial, existing);
 
         if (partial.getDeadStatus() != null) existing.setDeadStatus(partial.getDeadStatus());
         if (partial.getAutoGreet() != null) existing.setAutoGreet(partial.getAutoGreet());
@@ -408,6 +410,18 @@ public class BossService {
         existing.setUpdatedAt(now);
         bossConfigMapper.updateById(existing);
         return existing;
+    }
+
+    private static void mergeExpectedSalary(BossConfigEntity target, BossConfigEntity incoming, BossConfigEntity stored) {
+        target.setExpectedSalaryMin(salaryBoundForUpdate(incoming.getExpectedSalaryMin(),
+                stored != null ? stored.getExpectedSalaryMin() : null));
+        target.setExpectedSalaryMax(salaryBoundForUpdate(incoming.getExpectedSalaryMax(),
+                stored != null ? stored.getExpectedSalaryMax() : null));
+    }
+
+    private static Integer salaryBoundForUpdate(Integer incoming, Integer stored) {
+        if (incoming == null) return stored;
+        return incoming > 0 ? incoming : null;
     }
 
     /**
@@ -1844,6 +1858,24 @@ public class BossService {
      *  - 面议 / 按天按小时实习薪资（返回 null，不污染月薪统计）
      */
     public static SalaryInfo parseSalary(String salary) {
+        MonthlySalaryRange range = parseMonthlySalaryRange(salary);
+        if (range == null) return null;
+        int minK = Math.max(1, (int) Math.round(range.minK()));
+        int maxK = Math.max(minK, (int) Math.round(range.maxK()));
+
+        SalaryInfo info = new SalaryInfo();
+        info.minK = minK;
+        info.maxK = maxK;
+        info.months = range.months();
+        info.medianK = (minK + maxK) / 2.0;
+        info.annualTotal = Math.round(info.medianK * 1000 * info.months);
+        return info;
+    }
+
+    public record MonthlySalaryRange(double minK, double maxK, int months) {}
+
+    /** 保留小数档位边界，供平台采集筛选使用。 */
+    public static MonthlySalaryRange parseMonthlySalaryRange(String salary) {
         if (salary == null) return null;
         String s = salary.trim();
         if (s.isEmpty()) return null;
@@ -1855,7 +1887,7 @@ public class BossService {
                 .replace("—", "-").replace("–", "-").replace("－", "-")
                 .replace("至", "-");
 
-        Integer months = 12;
+        int months = 12;
         // 提取 months=xx（兼容 ·16薪 / 14薪 / 15个月 / ·14月，不误伤 8000元/月 或 每月）
         Matcher mMonths = Pattern.compile("[·\\.\\-×xX*]?([0-9]{1,2})(?:薪|个月|月薪)|[·\\.\\-×xX*]([0-9]{1,2})月(?!薪)").matcher(s);
         if (mMonths.find()) {
@@ -1932,16 +1964,7 @@ public class BossService {
             maxValK = tmp;
         }
 
-        int minK = Math.max(1, (int) Math.round(minValK));
-        int maxK = Math.max(minK, (int) Math.round(maxValK));
-
-        SalaryInfo info = new SalaryInfo();
-        info.minK = minK;
-        info.maxK = maxK;
-        info.months = months != null ? months : 12;
-        info.medianK = (minK + maxK) / 2.0;
-        info.annualTotal = Math.round(info.medianK * 1000 * info.months);
-        return info;
+        return new MonthlySalaryRange(minValK, maxValK, months);
     }
 
     private static Double toMonthlyK(double value, String unit, boolean isAnnual) {
