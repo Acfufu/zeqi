@@ -1,7 +1,6 @@
 use std::fs;
-use std::path::PathBuf;
 
-use crate::platform::fallback_logs_dir;
+use crate::close_behavior::desktop_pref_file;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DesktopTheme {
@@ -71,19 +70,8 @@ const fn rgb_to_colorref(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-fn theme_pref_file() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            if exe_dir.join("app").join("zeqi.jar").is_file() {
-                return exe_dir.join("data").join("window-theme.txt");
-            }
-        }
-    }
-    fallback_logs_dir()
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("window-theme.txt")
+fn theme_pref_file() -> std::path::PathBuf {
+    desktop_pref_file("window-theme.txt")
 }
 
 pub(crate) fn load_preferred_window_theme() -> DesktopTheme {

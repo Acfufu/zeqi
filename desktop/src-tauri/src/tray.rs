@@ -18,6 +18,18 @@ pub(crate) fn show_and_focus_main(app: &AppHandle) {
     }
 }
 
+/// 幂等发起应用优雅退出（供系统托盘菜单、直接退出模式与关闭确认弹窗共用）。
+pub(crate) fn initiate_app_exit(app: &AppHandle) {
+    if app.state::<AppState>().quitting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        stop_backend_gracefully(&handle, true);
+        handle.exit(0);
+    });
+}
+
 pub(crate) fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let open_item = MenuItem::with_id(app, "open", "打开择栖工作台", true, None::<&str>)?;
     let logs_item = MenuItem::with_id(app, "logs", "打开日志目录", true, None::<&str>)?;
@@ -54,12 +66,7 @@ pub(crate) fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 let _ = open_path_in_os(&dir);
             }
             "quit" => {
-                app.state::<AppState>().quitting.store(true, Ordering::SeqCst);
-                let handle = app.clone();
-                std::thread::spawn(move || {
-                    stop_backend_gracefully(&handle, true);
-                    handle.exit(0);
-                });
+                initiate_app_exit(app);
             }
             _ => {}
         })

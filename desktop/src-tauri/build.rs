@@ -6,6 +6,9 @@ fn main() {
                 "open_logs_dir",
                 "retry_backend",
                 "set_window_theme",
+                "get_close_behavior",
+                "set_close_behavior",
+                "perform_window_close",
             ]),
         ),
     )

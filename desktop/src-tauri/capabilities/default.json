@@ -9,6 +9,9 @@
     "allow-get-startup-state",
     "allow-open-logs-dir",
     "allow-retry-backend",
-    "allow-set-window-theme"
+    "allow-set-window-theme",
+    "allow-get-close-behavior",
+    "allow-set-close-behavior",
+    "allow-perform-window-close"
   ]
 }

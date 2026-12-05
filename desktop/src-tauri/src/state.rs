@@ -1,10 +1,12 @@
 use std::path::PathBuf;
 use std::process::Child;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, Url};
+
+use crate::close_behavior::{load_preferred_close_behavior, CloseBehavior};
 
 #[cfg(windows)]
 use crate::platform::WinJobGuard;
@@ -48,6 +50,9 @@ pub(crate) struct AppState {
     pub(crate) startup: Mutex<StartupState>,
     pub(crate) splash_url: Mutex<Option<Url>>,
     pub(crate) quitting: Arc<AtomicBool>,
+    pub(crate) close_behavior: AtomicU8,
+    pub(crate) close_prompt_ready: AtomicBool,
+    pub(crate) pending_close_prompt: AtomicBool,
 }
 
 impl AppState {
@@ -64,7 +69,18 @@ impl AppState {
             }),
             splash_url: Mutex::new(None),
             quitting: Arc::new(AtomicBool::new(false)),
+            close_behavior: AtomicU8::new(load_preferred_close_behavior().as_u8()),
+            close_prompt_ready: AtomicBool::new(false),
+            pending_close_prompt: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn get_close_behavior(&self) -> CloseBehavior {
+        CloseBehavior::from_u8(self.close_behavior.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn set_close_behavior(&self, behavior: CloseBehavior) {
+        self.close_behavior.store(behavior.as_u8(), Ordering::SeqCst);
     }
 }
 

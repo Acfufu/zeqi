@@ -1,4 +1,5 @@
 mod backend;
+mod close_behavior;
 mod commands;
 mod platform;
 mod state;
@@ -8,13 +9,23 @@ mod updater;
 
 use std::sync::atomic::Ordering;
 
+use tauri::webview::PageLoadEvent;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 use backend::{spawn_backend_worker, stop_backend_gracefully};
+use close_behavior::{is_loopback_workbench_url, CloseBehavior};
 use platform::open_external_url;
 use state::AppState;
 use theme::{apply_window_theme, load_preferred_window_theme};
-use tray::{setup_tray, show_and_focus_main};
+use tray::{initiate_app_exit, setup_tray, show_and_focus_main};
+
+const DISPATCH_CLOSE_PROMPT_JS: &str = r#"(() => {
+  if (typeof window.__zeqiRequestClosePrompt === 'function') {
+    window.__zeqiRequestClosePrompt();
+  } else {
+    window.__zeqiPendingClosePrompt = true;
+  }
+})();"#;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -39,6 +50,11 @@ pub fn run() {
             .center()
             .resizable(true)
             .on_page_load(|window, event| {
+                if matches!(event.event(), PageLoadEvent::Started) {
+                    let st = window.state::<AppState>();
+                    st.close_prompt_ready.store(false, Ordering::SeqCst);
+                    st.pending_close_prompt.store(false, Ordering::SeqCst);
+                }
                 let url = event.url();
                 if (url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost"))
                     && (url.path() == "/" || url.path() == "/index.html")
@@ -79,15 +95,41 @@ pub fn run() {
             let handle_for_close = app.handle().clone();
             main_win.on_window_event(move |event| {
                 if let WindowEvent::CloseRequested { api, .. } = event {
-                    if !handle_for_close
-                        .state::<AppState>()
-                        .quitting
-                        .load(Ordering::SeqCst)
-                    {
-                        // 点击主窗口关闭按钮默认最小化到系统托盘，避免后台抓岗或 AI 分析队列中断
-                        api.prevent_close();
-                        if let Some(w) = handle_for_close.get_webview_window("main") {
-                            let _ = w.hide();
+                    let state = handle_for_close.state::<AppState>();
+                    if state.quitting.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    api.prevent_close();
+                    match state.get_close_behavior() {
+                        CloseBehavior::Tray => {
+                            if let Some(w) = handle_for_close.get_webview_window("main") {
+                                let _ = w.hide();
+                            }
+                        }
+                        CloseBehavior::Exit => {
+                            initiate_app_exit(&handle_for_close);
+                        }
+                        CloseBehavior::Ask => {
+                            if let Some(w) = handle_for_close.get_webview_window("main") {
+                                let on_workbench = w
+                                    .url()
+                                    .ok()
+                                    .is_some_and(|u| is_loopback_workbench_url(&u));
+                                if on_workbench {
+                                    if state.close_prompt_ready.load(Ordering::SeqCst) {
+                                        show_and_focus_main(&handle_for_close);
+                                        state.pending_close_prompt.store(true, Ordering::SeqCst);
+                                        if w.eval(DISPATCH_CLOSE_PROMPT_JS).is_ok() {
+                                            return;
+                                        }
+                                    }
+                                    state.pending_close_prompt.store(false, Ordering::SeqCst);
+                                    let _ = w.hide();
+                                    return;
+                                }
+                            }
+                            // 启动页或错误页可以直接退出。
+                            initiate_app_exit(&handle_for_close);
                         }
                     }
                 }
@@ -122,7 +164,7 @@ mod tests {
         let external_url = tauri::Url::parse("https://example.com/").expect("parse external url");
         let external_origin = Origin::Remote { url: external_url };
 
-        // 工作台回环 HTTP（根路径 / 子路由 / query / localhost）仅允许调用 set_window_theme
+        // 工作台回环 HTTP（根路径 / 子路由 / query / localhost）仅允许调用主题与关闭行为命令
         for allowed_url in [
             "http://127.0.0.1:9527/",
             "http://127.0.0.1:9527/boss?tab=config",
@@ -131,12 +173,19 @@ mod tests {
             let origin = Origin::Remote {
                 url: tauri::Url::parse(allowed_url).expect("parse allowed loopback url"),
             };
-            assert!(
-                authority
-                    .resolve_access("set_window_theme", "main", "main", &origin)
-                    .is_some(),
-                "loopback workbench origin {allowed_url} should be allowed to call set_window_theme"
-            );
+            for cmd in [
+                "set_window_theme",
+                "get_close_behavior",
+                "set_close_behavior",
+                "perform_window_close",
+            ] {
+                assert!(
+                    authority
+                        .resolve_access(cmd, "main", "main", &origin)
+                        .is_some(),
+                    "loopback workbench origin {allowed_url} should be allowed to call {cmd}"
+                );
+            }
         }
         assert!(
             authority
@@ -151,14 +200,29 @@ mod tests {
             "loopback workbench origin must NOT be allowed to call retry_backend"
         );
         // 任意第三方远端域名一律拒绝
-        assert!(
-            authority
-                .resolve_access("set_window_theme", "main", "main", &external_origin)
-                .is_none(),
-            "external remote origin must NOT be allowed to call set_window_theme"
-        );
-        // 本地启动页允许调用全部启动/主题命令
-        for cmd in ["get_startup_state", "open_logs_dir", "retry_backend", "set_window_theme"] {
+        for cmd in [
+            "set_window_theme",
+            "get_close_behavior",
+            "set_close_behavior",
+            "perform_window_close",
+        ] {
+            assert!(
+                authority
+                    .resolve_access(cmd, "main", "main", &external_origin)
+                    .is_none(),
+                "external remote origin must NOT be allowed to call {cmd}"
+            );
+        }
+        // 本地启动页允许调用全部启动/主题/关闭行为命令
+        for cmd in [
+            "get_startup_state",
+            "open_logs_dir",
+            "retry_backend",
+            "set_window_theme",
+            "get_close_behavior",
+            "set_close_behavior",
+            "perform_window_close",
+        ] {
             assert!(
                 authority
                     .resolve_access(cmd, "main", "main", &Origin::Local)

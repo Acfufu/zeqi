@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useTheme } from 'next-themes'
 import {
   Check,
@@ -8,7 +8,11 @@ import {
   Eye,
   EyeOff,
   History,
+  Loader2,
+  Minimize2,
+  Monitor,
   Palette,
+  Power,
   Server,
   ShieldCheck,
 } from 'lucide-react'
@@ -23,6 +27,13 @@ import {
   useWhaleRiceCounter,
 } from '@/app/components/WhaleThemeArt'
 import { API_BASE } from '@/lib/api'
+import {
+  CLOSE_BEHAVIOR_CHANGED_EVENT,
+  type DesktopCloseBehavior,
+  getDesktopCloseBehavior,
+  isTauriDesktop,
+  setDesktopCloseBehavior,
+} from '@/lib/desktop-bridge'
 import { createTimeoutSignal } from '@/lib/utils'
 import { BRAND, CHANGELOG, formatVersionTag } from '@/lib/brand'
 
@@ -69,6 +80,35 @@ const THEME_CARDS = [
   },
 ] as const
 
+const CLOSE_BEHAVIOR_OPTIONS: ReadonlyArray<{
+  id: DesktopCloseBehavior
+  title: string
+  badge?: string
+  desc: string
+  icon: 'ask' | 'tray' | 'exit'
+}> = [
+  {
+    id: 'ask',
+    title: '每次询问',
+    badge: '默认',
+    desc: '点击关闭按钮时弹窗确认，可临时选择收起到托盘或直接退出，也可顺手勾选记住选择。',
+    icon: 'ask',
+  },
+  {
+    id: 'tray',
+    title: '最小化到托盘',
+    badge: '后台运行',
+    desc: '直接隐藏到右下角系统托盘小图标，继续保持扫岗监控、自动拉取与 AI 分析运行。',
+    icon: 'tray',
+  },
+  {
+    id: 'exit',
+    title: '直接退出',
+    desc: '立即优雅停止本地服务并关闭择栖，已保存的岗位、简历与设置数据不受影响。',
+    icon: 'exit',
+  },
+]
+
 const emptySubscribe = () => () => {}
 
 export default function AppearancePrivacyPanel() {
@@ -80,6 +120,76 @@ export default function AppearancePrivacyPanel() {
   const [health, setHealth] = useState<'up' | 'degraded' | 'down' | 'unknown'>('unknown')
   const [backendVersion, setBackendVersion] = useState<string | null>(null)
   const [backendBuildTime, setBackendBuildTime] = useState<string | null>(null)
+  const [inDesktopApp, setInDesktopApp] = useState(false)
+  const [closeBehavior, setCloseBehaviorState] = useState<DesktopCloseBehavior>('ask')
+  const [closeBehaviorReady, setCloseBehaviorReady] = useState(false)
+  const [savingCloseBehavior, setSavingCloseBehavior] = useState(false)
+  const [closeBehaviorSavedTip, setCloseBehaviorSavedTip] = useState(false)
+  const [closeBehaviorError, setCloseBehaviorError] = useState<string | null>(null)
+  const savedTipTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (savedTipTimerRef.current !== null) {
+        window.clearTimeout(savedTipTimerRef.current)
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!isTauriDesktop()) {
+      setInDesktopApp(false)
+      return
+    }
+    setInDesktopApp(true)
+    let active = true
+    void getDesktopCloseBehavior()
+      .then((val) => {
+        if (active && val) {
+          setCloseBehaviorState(val)
+          setCloseBehaviorReady(true)
+        }
+      })
+      .catch(() => {
+        if (active) setCloseBehaviorError('读取桌面端关闭行为设置失败')
+      })
+
+    const onChanged = (event: Event) => {
+      const next = (event as CustomEvent<DesktopCloseBehavior>).detail
+      if (next === 'ask' || next === 'tray' || next === 'exit') {
+        setCloseBehaviorState(next)
+        setCloseBehaviorReady(true)
+      }
+    }
+    window.addEventListener(CLOSE_BEHAVIOR_CHANGED_EVENT, onChanged)
+    return () => {
+      active = false
+      window.removeEventListener(CLOSE_BEHAVIOR_CHANGED_EVENT, onChanged)
+    }
+  }, [])
+
+  const handleSelectCloseBehavior = async (next: DesktopCloseBehavior) => {
+    if (!inDesktopApp || savingCloseBehavior || !closeBehaviorReady || next === closeBehavior) return
+    setSavingCloseBehavior(true)
+    setCloseBehaviorError(null)
+    setCloseBehaviorSavedTip(false)
+    try {
+      const saved = await setDesktopCloseBehavior(next)
+      setCloseBehaviorState(saved)
+      setCloseBehaviorSavedTip(true)
+      if (savedTipTimerRef.current !== null) {
+        window.clearTimeout(savedTipTimerRef.current)
+      }
+      savedTipTimerRef.current = window.setTimeout(() => {
+        savedTipTimerRef.current = null
+        setCloseBehaviorSavedTip(false)
+      }, 1800)
+    } catch (err) {
+      setCloseBehaviorError(err instanceof Error ? err.message : '保存关闭行为设置失败')
+    } finally {
+      setSavingCloseBehavior(false)
+    }
+  }
 
   useEffect(() => {
     const controller = new AbortController()
@@ -303,7 +413,99 @@ export default function AppearancePrivacyPanel() {
         </CardContent>
       </Card>
 
-      {/* 3. 本机运行状态与版本信息 */}
+      {/* 3. 桌面窗口关闭行为 */}
+      <Card>
+        <CardHeader className="pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle className="flex items-center gap-2 text-base">
+              <Monitor className="h-4 w-4 text-primary" />
+              <span>窗口关闭行为</span>
+              <span className="text-xs font-normal text-muted-foreground">点击右上角 × 时执行的操作</span>
+            </CardTitle>
+            {inDesktopApp ? (
+              <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+                {savingCloseBehavior ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
+                    <span>保存中…</span>
+                  </>
+                ) : closeBehaviorSavedTip ? (
+                  <span className="rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 px-2.5 py-0.5 text-[11px] font-medium">
+                    已实时保存
+                  </span>
+                ) : (
+                  <span className="text-[11px]">即改即存</span>
+                )}
+              </span>
+            ) : (
+              <span className="rounded-full bg-slate-200/75 dark:bg-white/10 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                仅桌面客户端生效
+              </span>
+            )}
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3" role="radiogroup" aria-label="窗口关闭行为">
+            {CLOSE_BEHAVIOR_OPTIONS.map((opt) => {
+              const active = closeBehavior === opt.id
+              const disabled = !inDesktopApp || !closeBehaviorReady || savingCloseBehavior
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  disabled={disabled}
+                  onClick={() => void handleSelectCloseBehavior(opt.id)}
+                  className={`text-left rounded-xl border p-3.5 transition-all space-y-1.5 ${
+                    disabled ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+                  } ${
+                    active && inDesktopApp
+                      ? 'border-primary ring-2 ring-primary/15 bg-primary/[0.04]'
+                      : 'border-slate-200/80 dark:border-white/10 bg-white/60 dark:bg-white/[0.02] hover:border-primary/40'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      {opt.icon === 'tray' ? (
+                        <Minimize2 className="h-3.5 w-3.5 text-primary shrink-0" />
+                      ) : opt.icon === 'exit' ? (
+                        <Power className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                      ) : (
+                        <Monitor className="h-3.5 w-3.5 text-primary shrink-0" />
+                      )}
+                      <span className="text-sm font-semibold text-foreground truncate">{opt.title}</span>
+                      {opt.badge && (
+                        <span className="rounded-full bg-muted px-2 py-0 text-[10px] font-medium text-muted-foreground shrink-0">
+                          {opt.badge}
+                        </span>
+                      )}
+                    </div>
+                    {active && inDesktopApp && (
+                      <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground">
+                        <Check className="h-2.5 w-2.5 stroke-[3]" />
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs leading-5 text-muted-foreground">{opt.desc}</p>
+                </button>
+              )
+            })}
+          </div>
+          {!inDesktopApp && (
+            <p className="text-[11.5px] text-muted-foreground">
+              当前在浏览器标签页中打开，窗口关闭由浏览器控制；使用择栖 Windows 桌面客户端时可在此随时切换。右键右下角系统托盘图标可始终直接退出。
+            </p>
+          )}
+          {closeBehaviorError && (
+            <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">
+              {closeBehaviorError}
+            </p>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* 4. 本机运行状态与版本信息 */}
       <Card>
         <CardHeader className="pb-3">
           <div className="flex flex-wrap items-center justify-between gap-2">

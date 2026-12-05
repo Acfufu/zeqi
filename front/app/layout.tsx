@@ -4,6 +4,7 @@ import "./globals.css";
 import Sidebar from "./components/Sidebar";
 import ContentArea from "./components/ContentArea";
 import DesktopThemeSync from "./components/DesktopThemeSync";
+import DesktopCloseGuard from "./components/DesktopCloseGuard";
 import { WhaleEasterEggLayer } from "./components/WhaleThemeArt";
 import { PrivacyProvider } from "./components/PrivacyProvider";
 import { ThemeProvider } from "next-themes";
@@ -52,6 +53,7 @@ export default function RootLayout({
           enableSystem={false}
         >
           <DesktopThemeSync />
+          <DesktopCloseGuard />
           <WhaleEasterEggLayer />
           <MotionConfig reducedMotion="user">
             <PrivacyProvider>
