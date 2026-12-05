@@ -17,12 +17,6 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/banbanzhige/zeqi/releases"><img src="https://img.shields.io/github/v/release/banbanzhige/zeqi?style=flat&label=Release&color=196B67&labelColor=2C3E3B" alt="Release" /></a>
-  <a href="https://github.com/banbanzhige/zeqi/stargazers"><img src="https://img.shields.io/github/stars/banbanzhige/zeqi?style=flat&label=Stars&color=C84B37&labelColor=2C3E3B" alt="Stars" /></a>
-  <a href="https://github.com/banbanzhige/zeqi/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/banbanzhige/zeqi/ci.yml?style=flat&label=CI&color=0F766E&labelColor=2C3E3B" alt="CI" /></a>
-</p>
-
-<p align="center">
   <a href="#who">适用人群</a> &nbsp;·&nbsp;
   <a href="#values">五大核心价值</a> &nbsp;·&nbsp;
   <a href="#compare">模式对比</a> &nbsp;·&nbsp;
