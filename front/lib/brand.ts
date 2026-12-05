@@ -11,7 +11,7 @@ export const BRAND = {
   englishName: process.env.APP_ENGLISH_NAME || 'ZeQi',
   slogan: process.env.APP_SLOGAN || '良禽择善木而栖',
   subtitle: 'AI 求职决策工作台',
-  version: process.env.APP_VERSION || '1.1.3',
+  version: process.env.APP_VERSION || '1.1.4',
 } as const
 
 export const SEEN_CHANGELOG_VERSION_KEY = 'zeqi_seen_changelog_version_v1'
@@ -59,6 +59,36 @@ export const CHANGELOG_CATEGORY_META: Record<
 }
 
 export const CHANGELOG: ChangelogRelease[] = [
+  {
+    version: '1.1.4',
+    date: '2026-12-05',
+    title: '新手向导、薪资设置与桌面主题优化',
+    summary:
+      '新增「大肥鱼」主题，改善初次启动、平台同步和求职方向的薪资设置，修复新手向导中 API Key 保存问题。',
+    highlight: true,
+    items: [
+      {
+        category: 'feat',
+        text: '新增「大肥鱼」主题，桌面标题栏随主题同步切换',
+      },
+      {
+        category: 'fix',
+        text: '修复新手向导先填写 API Key 再修改接口地址时，密钥可能丢失的问题。切换到其他服务商时会提示确认',
+      },
+      {
+        category: 'improve',
+        text: '新手向导按所选方向快速扫描。同步平台期望时保护已设置的底薪，支持只设薪资上限或下限的筛选与评分',
+      },
+      {
+        category: 'fix',
+        text: '修复首次启动时的设置异常、切换页面后同步提示卡住，以及未保存的设置被同步覆盖的问题',
+      },
+      {
+        category: 'improve',
+        text: '受控浏览器打开职位原页失败时提供回退。遇到弹窗拦截，可按提示手动打开',
+      },
+    ],
+  },
   {
     version: '1.1.3',
     date: '2026-12-04',
