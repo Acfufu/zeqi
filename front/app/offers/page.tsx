@@ -442,8 +442,8 @@ function OffersWorkbenchInner() {
   const [autoSyncConfig, setAutoSyncConfig] = useState<CommAutoSyncConfig>({
     syncAfterScan: true,
     syncOnPageOpen: true,
-    periodicEnabled: false,
-    intervalMinutes: 30,
+    periodicEnabled: true,
+    intervalMinutes: 60,
     activeHours: '08:00-23:00',
     lastAutoSyncAt: null,
     lastAutoSyncMessage: null,

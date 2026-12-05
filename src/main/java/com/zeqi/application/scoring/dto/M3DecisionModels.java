@@ -545,12 +545,12 @@ public final class M3DecisionModels {
         /** 打开「面试与 Offer」页时对已在线平台静默补拉（默认开启） */
         @Builder.Default
         private boolean syncOnPageOpen = true;
-        /** 后台低频定时静默拉取（默认关闭；仅检查已在线平台，不唤醒待命平台） */
+        /** 后台低频定时静默拉取（默认开启；仅检查已在线平台，不唤醒待命平台） */
         @Builder.Default
-        private boolean periodicEnabled = false;
-        /** 自动拉取最小间隔（分钟，15~240，默认 30） */
+        private boolean periodicEnabled = true;
+        /** 自动拉取最小间隔（分钟，15~240，默认 60） */
         @Builder.Default
-        private int intervalMinutes = 30;
+        private int intervalMinutes = 60;
         /** 自动定时拉取活跃时段（默认 08:00-23:00，避开深夜） */
         @Builder.Default
         private String activeHours = "08:00-23:00";

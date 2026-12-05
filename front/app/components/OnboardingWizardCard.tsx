@@ -325,8 +325,8 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
   const [autoSyncConfig, setAutoSyncConfig] = useState<CommAutoSyncConfig>({
     syncAfterScan: true,
     syncOnPageOpen: true,
-    periodicEnabled: false,
-    intervalMinutes: 30,
+    periodicEnabled: true,
+    intervalMinutes: 60,
     activeHours: '08:00-23:00',
   })
   const [autoSyncReady, setAutoSyncReady] = useState(false)
@@ -2639,8 +2639,8 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
             const isDefaultAuto =
               autoSyncConfig.syncAfterScan &&
               autoSyncConfig.syncOnPageOpen &&
-              !autoSyncConfig.periodicEnabled &&
-              autoSyncConfig.intervalMinutes === 30 &&
+              autoSyncConfig.periodicEnabled &&
+              autoSyncConfig.intervalMinutes === 60 &&
               (autoSyncConfig.activeHours || '08:00-23:00') === '08:00-23:00'
             return (
               <div className="rounded-xl border border-slate-200/85 dark:border-white/12 bg-slate-50/55 dark:bg-white/[0.02] p-3.5 space-y-2.5 text-xs">

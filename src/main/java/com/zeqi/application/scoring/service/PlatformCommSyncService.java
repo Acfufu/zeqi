@@ -200,8 +200,8 @@ public class PlatformCommSyncService {
         }
         boolean afterScan = parseBoolConfig(configService.getConfigValue(CFG_AUTO_SYNC_AFTER_SCAN), true);
         boolean onOpen = parseBoolConfig(configService.getConfigValue(CFG_AUTO_SYNC_ON_PAGE_OPEN), true);
-        boolean periodic = parseBoolConfig(configService.getConfigValue(CFG_AUTO_SYNC_PERIODIC), false);
-        int intervalMin = clampIntervalMinutes(parseIntConfig(configService.getConfigValue(CFG_AUTO_SYNC_INTERVAL_MIN), 30));
+        boolean periodic = parseBoolConfig(configService.getConfigValue(CFG_AUTO_SYNC_PERIODIC), true);
+        int intervalMin = clampIntervalMinutes(parseIntConfig(configService.getConfigValue(CFG_AUTO_SYNC_INTERVAL_MIN), 60));
         String activeHours = firstNonBlank(configService.getConfigValue(CFG_AUTO_SYNC_ACTIVE_HOURS), "08:00-23:00");
         return CommAutoSyncConfigDto.builder()
                 .syncAfterScan(afterScan)
@@ -360,7 +360,7 @@ public class PlatformCommSyncService {
     }
 
     private static int clampIntervalMinutes(int raw) {
-        if (raw <= 0) return 30;
+        if (raw <= 0) return 60;
         return Math.max(15, Math.min(240, raw));
     }
 

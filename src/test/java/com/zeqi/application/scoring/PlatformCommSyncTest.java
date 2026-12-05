@@ -1163,11 +1163,19 @@ class PlatformCommSyncTest {
     @Test
     void changingAnAutoIntervalPreservesTheSavedFlags(@TempDir Path tempDir) {
         var h = createHarness(tempDir);
+        var defaults = h.syncService.loadAutoSyncConfig();
+        assertTrue(defaults.isSyncAfterScan());
+        assertTrue(defaults.isSyncOnPageOpen());
+        assertTrue(defaults.isPeriodicEnabled());
+        assertEquals(60, defaults.getIntervalMinutes());
+        assertEquals("08:00-23:00", defaults.getActiveHours());
+
         h.syncService.patchAutoSyncConfig(new CommAutoSyncConfigPatch(false, false, null, null, null));
-        var saved = h.syncService.patchAutoSyncConfig(new CommAutoSyncConfigPatch(null, null, null, 60, null));
-        assertEquals(60, saved.getIntervalMinutes());
+        var saved = h.syncService.patchAutoSyncConfig(new CommAutoSyncConfigPatch(null, null, null, 120, null));
+        assertEquals(120, saved.getIntervalMinutes());
         assertFalse(saved.isSyncAfterScan());
         assertFalse(saved.isSyncOnPageOpen());
+        assertTrue(saved.isPeriodicEnabled());
     }
 
     @Test

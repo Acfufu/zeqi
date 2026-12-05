@@ -1769,7 +1769,7 @@ export default function ResumesCenterPage() {
                     : '当前仅使用本机规则提取基础信息（0 Token 消耗；开启后启用 AI 深度提取）'
                 }
               >
-                <label className="inline-flex h-9 items-center gap-2 rounded-full border border-[#d7e0ec]/90 dark:border-white/[0.12] bg-white/90 dark:bg-[#1a2232]/90 shadow-xs px-3 text-xs font-medium text-foreground/85 cursor-pointer select-none whitespace-nowrap">
+                <label className="inline-flex h-9 items-center gap-1.5 2xl:gap-2 rounded-full border border-[#d7e0ec]/90 dark:border-white/[0.12] bg-white/90 dark:bg-[#1a2232]/90 shadow-xs px-2.5 2xl:px-3 text-xs font-medium text-foreground/85 cursor-pointer select-none whitespace-nowrap">
                   <Sparkles className={`h-3.5 w-3.5 shrink-0 transition-colors ${useAi ? 'text-primary' : 'text-muted-foreground/55'}`} />
                   <span>AI 识别</span>
                   <Switch
@@ -1791,13 +1791,15 @@ export default function ResumesCenterPage() {
                     variant="outline"
                     disabled={Boolean(busyStage)}
                     onClick={() => void handleSyncPlatformResume(resumeSyncSupportedPlatforms[0])}
-                    className={`h-9 px-3 text-xs gap-1.5 ${FLOATING_SECONDARY_BTN_CLASS}`}
+                    className={`h-9 px-2.5 2xl:px-3 text-xs gap-1 2xl:gap-1.5 ${FLOATING_SECONDARY_BTN_CLASS}`}
                   >
                     <PlatformBrandLogo
                       platform={resumeSyncSupportedPlatforms[0]}
                       className="h-3.5 w-3.5 rounded-[3px] shrink-0"
                     />
-                    <span>同步在线简历</span>
+                    <span>
+                      同步在线<span className="hidden 2xl:inline">简历</span>
+                    </span>
                   </Button>
                 </Tooltip>
               ) : resumeSyncSupportedPlatforms.length > 1 ? (
@@ -1822,10 +1824,12 @@ export default function ResumesCenterPage() {
                       aria-expanded={syncMenuOpen}
                       aria-haspopup="menu"
                       onClick={() => setSyncMenuOpen((v) => !v)}
-                      className={`h-9 px-3 text-xs gap-1.5 ${FLOATING_SECONDARY_BTN_CLASS}`}
+                      className={`h-9 px-2.5 2xl:px-3 text-xs gap-1 2xl:gap-1.5 ${FLOATING_SECONDARY_BTN_CLASS}`}
                     >
                       <RefreshCw className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
-                      <span>同步在线简历</span>
+                      <span>
+                        同步在线<span className="hidden 2xl:inline">简历</span>
+                      </span>
                       <ChevronDown className={`h-3.5 w-3.5 transition-transform ${syncMenuOpen ? 'rotate-180' : ''}`} />
                     </Button>
                   </Tooltip>
@@ -1864,27 +1868,14 @@ export default function ResumesCenterPage() {
               <Button
                 type="button"
                 size="sm"
-                variant="outline"
-                disabled={Boolean(busyStage)}
-                onClick={() => {
-                  setNewBlankTitle('')
-                  setCreateModalOpen(true)
-                }}
-                className={`h-9 px-3 text-xs ${FLOATING_SECONDARY_BTN_CLASS}`}
-              >
-                <FilePlus2 className="mr-1 h-3.5 w-3.5" />
-                新建空白
-              </Button>
-
-              <Button
-                type="button"
-                size="sm"
                 disabled={Boolean(busyStage)}
                 onClick={() => fileInputRef.current?.click()}
-                className="h-9 rounded-full bg-primary hover:bg-primary/90 text-primary-foreground px-3.5 text-xs font-medium shadow-sm"
+                className="h-9 rounded-full bg-primary hover:bg-primary/90 text-primary-foreground px-3 2xl:px-3.5 text-xs font-medium shadow-sm whitespace-nowrap"
               >
-                <Upload className="mr-1.5 h-3.5 w-3.5" />
-                导入简历
+                <Upload className="mr-1 2xl:mr-1.5 h-3.5 w-3.5 shrink-0" />
+                <span>
+                  导入<span className="hidden min-[1360px]:inline">简历</span>
+                </span>
               </Button>
             </>
           ) : tailoredResumes.length > 0 && masterResumes.length > 0 ? (
