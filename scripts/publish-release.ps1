@@ -13,7 +13,7 @@
     本地全量预检，包括 Release Notes 内容生成。
 .EXAMPLE
     .\scripts\publish-release.ps1
-    推送 main 与 vX.Y.Z Tag，并在 GitHub 创建 Draft 草稿 Release 上传全部 9 个标准资产。
+    推送 main 与 vX.Y.Z Tag，并在 GitHub 创建 Draft 草稿 Release 上传全部 4 个标准资产（主包 .zip、单包热更新 .zip、update-manifest.json 与 .sig）。
 .EXAMPLE
     .\scripts\publish-release.ps1 -Publish
     直接创建正式（非草稿）GitHub Release（会立即触发桌面端在线自更新检查）。
@@ -137,8 +137,11 @@ function Extract-ChangelogSection([string]$ExpectedVersion) {
         throw "doc/更新日志.md 中未找到 ## v$ExpectedVersion 章节，请先补齐更新日志"
     }
     $headerLine = ($m.Value -split "`r?`n")[0].Trim()
-    $body = $m.Groups['body'].Value.Trim() -replace '(\r?\n---\s*)+$', ''
-    return @{ Header = $headerLine; Body = $body.Trim() }
+    $body = ($m.Groups['body'].Value.Trim() -replace '(\r?\n---\s*)+$', '').Trim()
+    $after = $raw.Substring($m.Index + $m.Length)
+    $prevMatch = [regex]::Match($after, '(?m)^##\s+v(?<ver>\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)')
+    $prevVersion = if ($prevMatch.Success) { $prevMatch.Groups['ver'].Value.Trim() } else { $null }
+    return @{ Header = $headerLine; Body = $body; PrevVersion = $prevVersion }
 }
 
 function Assert-OriginRepo([string]$ExpectedRepo) {
@@ -258,40 +261,43 @@ if (-not [Uri]::TryCreate([string]$manifest.fullPackageUrl, [UriKind]::Absolute,
 
 $UploadAssets = New-Object System.Collections.Generic.List[string]
 $UploadAssets.Add($FullZipPath)
-$UploadAssets.Add($ChecksumPath)
-$requiredComponents = @('app', 'template', 'legal', 'patchright', 'shell')
-if (@($manifest.components.PSObject.Properties).Count -ne $requiredComponents.Count) {
-    throw '签名清单缺少标准组件或包含额外组件'
+$expectedBundleName = "zeqi-update-$TagName.zip"
+$expectedBundleEntries = @(
+    'app/zeqi.jar',
+    'app/template/zeqi.db',
+    'LICENSE',
+    'NOTICE',
+    'THIRD_PARTY_NOTICES.md',
+    'runtime/patchright-driver'
+)
+$compProps = @($manifest.components.PSObject.Properties)
+if ($compProps.Count -ne 1 -or $compProps[0].Name -cne 'bundle') {
+    throw '签名清单应仅包含单一 bundle 热更新组件（请使用新版 package-desktop.ps1 重新打包）'
 }
-$assetNames = @{}
-foreach ($compName in $requiredComponents) {
-    $comp = $manifest.components.$compName
-    if (-not $comp -or $comp.asset -cnotmatch '^[0-9A-Za-z][0-9A-Za-z._+-]*$' -or
-        $comp.sha256 -cnotmatch '^[0-9a-f]{64}$' -or $assetNames.ContainsKey($comp.asset)) {
-        throw "签名组件 $compName 的文件名或哈希无效"
-    }
-    $assetNames[$comp.asset] = $true
-    $assetFile = Resolve-PackageOutputPath (Join-Path $AssetsDir $comp.asset) $DistRoot
-    if (-not (Test-Path -LiteralPath $assetFile -PathType Leaf)) { throw "缺少签名组件 $assetFile" }
-    $actualSha = (Get-FileHash -LiteralPath $assetFile -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ((Get-Item -LiteralPath $assetFile).Length -ne [long]$comp.size -or $actualSha -cne $comp.sha256) {
-        throw "组件 $compName ($($comp.asset)) 大小或 SHA256 与清单不符"
-    }
-    if ($compName -ceq 'template') {
-        if ($comp.asset -cne $TemplateName -or $comp.target -cne 'app/template/zeqi.db' -or
-            (Get-FileHash -LiteralPath $TemplatePath -Algorithm SHA256).Hash -ine $actualSha) {
-            throw '已签名的模板库与发布目录根模板不一致'
-        }
-    }
-    $UploadAssets.Add($assetFile)
+$bundle = $manifest.components.bundle
+if (-not $bundle -or $bundle.kind -cne 'zip-bundle' -or $bundle.target -cne '.' -or
+    $bundle.asset -cne $expectedBundleName -or $bundle.sha256 -cnotmatch '^[0-9a-f]{64}$') {
+    throw '签名清单中的 bundle 组件元数据无效'
 }
+$actualEntries = @($bundle.allowedEntries)
+if (($actualEntries -join '|') -cne ($expectedBundleEntries -join '|')) {
+    throw "bundle allowedEntries 与标准白名单不符：$($actualEntries -join ', ')"
+}
+$BundleAssetPath = Resolve-PackageOutputPath (Join-Path $AssetsDir $bundle.asset) $DistRoot
+if (-not (Test-Path -LiteralPath $BundleAssetPath -PathType Leaf)) { throw "缺少热更新单包 $BundleAssetPath" }
+$actualBundleSha = (Get-FileHash -LiteralPath $BundleAssetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+if ((Get-Item -LiteralPath $BundleAssetPath).Length -ne [long]$bundle.size -or $actualBundleSha -cne $bundle.sha256) {
+    throw "热更新单包 ($($bundle.asset)) 大小或 SHA256 与清单不符"
+}
+$UploadAssets.Add($BundleAssetPath)
 $UploadAssets.Add($ManifestPath)
 $UploadAssets.Add($ManifestSigPath)
 
-# 校验 SHA256SUMS 内容严格等于本次主包 + 模板库，且无旧 Lite 脏条目
+# 校验本地 SHA256SUMS 内容严格等于本次主包 + 热更新单包 + 模板库（不上传杂项文件，保持 GitHub 附件精简为 4 个）
 $ExpectedSums = [ordered]@{
-    $TemplateName = (Get-FileHash -LiteralPath $TemplatePath -Algorithm SHA256).Hash.ToLowerInvariant()
-    $FullZipName  = (Get-FileHash -LiteralPath $FullZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $TemplateName       = (Get-FileHash -LiteralPath $TemplatePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $FullZipName        = (Get-FileHash -LiteralPath $FullZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $expectedBundleName = $actualBundleSha
 }
 if ($manifest.fullPackageSha256 -cne $ExpectedSums[$FullZipName]) {
     throw '全内置压缩包与签名清单的 SHA256 不一致'
@@ -321,20 +327,24 @@ foreach ($f in $UploadAssets) {
     Write-Host ("    - {0,-44} ({1,7:N2} MB)" -f (Split-Path -Leaf $f), $mb) -ForegroundColor DarkGray
 }
 
-# 4. 生成标准化 Release Notes（极简用户视角：置顶直链 + 简洁更新亮点，零系统 Emoji）
+# 4. 生成标准化 Release Notes（极简用户视角：置顶直链 + 分组更新日志 + 版本差异链接，零系统 Emoji）
 Write-Host "`n[4/5] 生成标准化 Release Notes..." -ForegroundColor Yellow
 $FullZipMB = [math]::Round(((Get-Item -LiteralPath $FullZipPath).Length / 1MB), 1)
 $NotesPath = Resolve-PackageOutputPath (Join-Path $DistRoot "release-notes-$TagName.md") $DistRoot
+$compareBlock = ''
+if ($Changelog.PrevVersion -and ($Changelog.Body -notmatch '/compare/')) {
+    $compareBlock = "`n`n[完整版本差异](https://github.com/$Repo/compare/v$($Changelog.PrevVersion)...$TagName)"
+}
 $NotesContent = @"
 **[下载 Windows 便携版：$FullZipName（约 $FullZipMB MB）](https://github.com/$Repo/releases/download/$TagName/$FullZipName)**
 
 解压到不含中文和空格的目录后双击 ``ZeQi.exe`` 即可使用；老用户可直接在软件左下角版本号处一键在线更新。
 
-## 更新亮点
+## 更新内容
 
-$($Changelog.Body)
+$($Changelog.Body)$compareBlock
 
-> 其余附件供应用内在线更新与校验使用，普通用户无需手动下载。
+> 其余 3 个附件（热更新包与签名清单）供应用内一键在线更新使用，普通用户无需手动下载。
 "@
 if ([string]::IsNullOrWhiteSpace($NotesContent)) { throw '生成的 Release Notes 为空' }
 Write-Host '  Release Notes 内容和目标路径校验通过' -ForegroundColor Green

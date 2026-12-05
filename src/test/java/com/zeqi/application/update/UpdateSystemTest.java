@@ -511,6 +511,155 @@ class UpdateSystemTest {
         }
     }
 
+    @Test
+    void zipBundleWhitelistAndEndToEndFlow(@TempDir Path tempDir) throws Exception {
+        List<String> standardEntries = List.of(
+                "app/zeqi.jar",
+                "app/template/zeqi.db",
+                "LICENSE",
+                "NOTICE",
+                "THIRD_PARTY_NOTICES.md",
+                "runtime/patchright-driver"
+        );
+        ManifestComponent valid = ManifestComponent.builder()
+                .version("1.5.0")
+                .kind("zip-bundle")
+                .target(".")
+                .asset("zeqi-update-v1.5.0.zip")
+                .allowedEntries(standardEntries)
+                .sha256("a".repeat(64))
+                .size(1024)
+                .build();
+        assertDoesNotThrow(() -> UpdateService.validateTargetWhitelist("bundle", valid));
+
+        // 非根目录 / 空列表 / 非法条目 / 重复目标 / 跨组件目标冲突均必须拒绝
+        assertThrows(IOException.class, () -> UpdateService.validateTargetWhitelist("bundle", ManifestComponent.builder()
+                .kind("zip-bundle").target("app").allowedEntries(List.of("app/zeqi.jar")).sha256("a".repeat(64)).size(10).build()));
+        assertThrows(IOException.class, () -> UpdateService.validateTargetWhitelist("bundle", ManifestComponent.builder()
+                .kind("zip-bundle").target(".").allowedEntries(List.of()).sha256("a".repeat(64)).size(10).build()));
+        assertThrows(IOException.class, () -> UpdateService.validateTargetWhitelist("bundle", ManifestComponent.builder()
+                .kind("zip-bundle").target(".").allowedEntries(List.of("data/zeqi.db")).sha256("a".repeat(64)).size(10).build()));
+        assertThrows(IOException.class, () -> UpdateService.validateTargetWhitelist("bundle", ManifestComponent.builder()
+                .kind("zip-bundle").target(".").allowedEntries(List.of("ZeQi.exe")).sha256("a".repeat(64)).size(10).build()));
+
+        UpdateManifest dupManifest = UpdateManifest.builder()
+                .schemaVersion(1).version("1.5.0")
+                .components(Map.of("bundle", ManifestComponent.builder()
+                        .version("1.5.0").kind("zip-bundle").target(".").asset("zeqi-update-v1.5.0.zip")
+                        .allowedEntries(List.of("app/zeqi.jar", "app/zeqi.jar")).sha256("a".repeat(64)).size(10).build()))
+                .build();
+        assertThrows(IOException.class, () -> UpdateService.validateManifest(dupManifest));
+
+        Map<String, ManifestComponent> colliding = new LinkedHashMap<>();
+        colliding.put("bundle", valid);
+        colliding.put("app", ManifestComponent.builder()
+                .version("1.5.0").kind("file").target("app/zeqi.jar").asset("zeqi-app-v1.5.0.jar")
+                .sha256("b".repeat(64)).size(10).build());
+        UpdateManifest collisionManifest = UpdateManifest.builder()
+                .schemaVersion(1).version("1.5.0").components(colliding).build();
+        assertThrows(IOException.class, () -> UpdateService.validateManifest(collisionManifest));
+
+        // 完整 check -> download -> READY_TO_APPLY -> pending-update.json 交接
+        Path workDir = tempDir.resolve("ZeQi-Bundle");
+        Path dataDir = workDir.resolve("data");
+        Files.createDirectories(workDir.resolve("app/template"));
+        Files.createDirectories(workDir.resolve("runtime/patchright-driver/package"));
+        Files.createDirectories(dataDir.resolve("db"));
+        Files.writeString(workDir.resolve("app/zeqi.jar"), "OLD-JAR", StandardCharsets.UTF_8);
+        Files.writeString(workDir.resolve("app/template/zeqi.db"), "OLD-TPL", StandardCharsets.UTF_8);
+        Files.writeString(workDir.resolve("LICENSE"), "OLD-LIC", StandardCharsets.UTF_8);
+        Files.writeString(workDir.resolve("NOTICE"), "OLD-NOT", StandardCharsets.UTF_8);
+        Files.writeString(workDir.resolve("THIRD_PARTY_NOTICES.md"), "OLD-TPN", StandardCharsets.UTF_8);
+        Files.writeString(workDir.resolve("runtime/patchright-driver/package/cli.js"), "old-cli", StandardCharsets.UTF_8);
+        Path dbFile = dataDir.resolve("db/zeqi.db");
+        try (Connection c = DriverManager.getConnection("jdbc:sqlite:" + dbFile.toString().replace('\\', '/'));
+             Statement s = c.createStatement()) {
+            s.execute("CREATE TABLE t (id INT)");
+        }
+
+        byte[] bundleBytes = ("BUNDLE-150-" + "Z".repeat(4096)).getBytes(StandardCharsets.UTF_8);
+        String bundleSha = UpdateTrustAnchor.sha256Hex(bundleBytes);
+        KeyPair kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+        UpdateManifest manifest = UpdateManifest.builder()
+                .schemaVersion(1)
+                .version("1.5.0")
+                .publishedAt("2026-12-05T00:00:00Z")
+                .minShellVersion("1.1.0")
+                .releasePageUrl("https://github.com/banbanzhige/zeqi/releases/tag/v1.5.0")
+                .fullPackageUrl("https://github.com/banbanzhige/zeqi/releases/download/v1.5.0/full.zip")
+                .highlights(List.of("单包热更新"))
+                .mirrors(List.of(baseUrl + "/{tag}/{asset}"))
+                .components(Map.of("bundle", ManifestComponent.builder()
+                        .version("1.5.0")
+                        .kind("zip-bundle")
+                        .target(".")
+                        .asset("zeqi-update-v1.5.0.zip")
+                        .allowedEntries(standardEntries)
+                        .size(bundleBytes.length)
+                        .sha256(bundleSha)
+                        .build()))
+                .build();
+        byte[] manifestBytes = MAPPER.writeValueAsBytes(manifest);
+        String sigBase64 = signBase64(kp.getPrivate(), manifestBytes);
+        server.createContext("/manifest.json", ex -> {
+            ex.sendResponseHeaders(200, manifestBytes.length);
+            try (OutputStream os = ex.getResponseBody()) { os.write(manifestBytes); }
+        });
+        server.createContext("/manifest.json.sig", ex -> {
+            byte[] b = sigBase64.getBytes(StandardCharsets.UTF_8);
+            ex.sendResponseHeaders(200, b.length);
+            try (OutputStream os = ex.getResponseBody()) { os.write(b); }
+        });
+        server.createContext("/v1.5.0/zeqi-update-v1.5.0.zip", ex -> {
+            ex.sendResponseHeaders(200, bundleBytes.length);
+            try (OutputStream os = ex.getResponseBody()) { os.write(bundleBytes); }
+        });
+        server.start();
+        try {
+            ZeQiRuntimeProperties props = new ZeQiRuntimeProperties();
+            props.setRunMode("desktop");
+            props.setDataDir(dataDir.toString());
+            props.getUpdate().setManifestUrl(baseUrl + "/manifest.json");
+            props.getUpdate().setManifestSigUrl(baseUrl + "/manifest.json.sig");
+            props.getUpdate().setShellVersion("1.1.5");
+            props.getUpdate().setUpdaterProtocol(1);
+
+            AtomicInteger exitCode = new AtomicInteger(-1);
+            UpdateService service = new UpdateService(
+                    props, workDir, "1.1.5", kp.getPublic(),
+                    new UpdateMirrorDownloader(true), exitCode::set, () -> null
+            );
+            UpdateStatusDto checked = service.checkForUpdates(true);
+            assertEquals("AVAILABLE", checked.getState());
+            assertEquals(1, checked.getChangedComponents().size());
+            assertEquals("bundle", checked.getChangedComponents().get(0).getId());
+            assertEquals("应用增量更新包（程序、模板与驱动）", checked.getChangedComponents().get(0).getLabel());
+            assertEquals(bundleBytes.length, checked.getTotalDownloadBytes());
+
+            service.startDownload();
+            long deadline = System.currentTimeMillis() + 10_000;
+            UpdateStatusDto status = service.getStatus();
+            while (System.currentTimeMillis() < deadline && !"READY_TO_APPLY".equals(status.getState())) {
+                assertNotEquals("ERROR", status.getState(), status.getErrorMessage());
+                Thread.sleep(40);
+                status = service.getStatus();
+            }
+            assertEquals("READY_TO_APPLY", status.getState());
+
+            service.applyUpdate("NOW");
+            assertEquals(UpdateTrustAnchor.EXIT_CODE_APPLY_UPDATE, exitCode.get());
+            PendingUpdateDescriptor pending = MAPPER.readValue(
+                    dataDir.resolve(".updater/pending-update.json").toFile(), PendingUpdateDescriptor.class);
+            assertEquals(1, pending.getComponents().size());
+            assertEquals("zip-bundle", pending.getComponents().get(0).getKind());
+            assertEquals(standardEntries, pending.getComponents().get(0).getAllowedEntries());
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private static String signBase64(PrivateKey privateKey, byte[] payload) throws Exception {
         Signature sig = Signature.getInstance("Ed25519");
         sig.initSign(privateKey);

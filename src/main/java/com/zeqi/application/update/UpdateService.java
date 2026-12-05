@@ -793,7 +793,7 @@ public class UpdateService {
                 throw new IOException("组件体积非法: " + id);
             }
             validateTargetWhitelist(id, comp);
-            List<String> componentTargets = "zip-files".equals(comp.getKind())
+            List<String> componentTargets = ("zip-files".equals(comp.getKind()) || "zip-bundle".equals(comp.getKind()))
                     ? comp.getAllowedEntries() : List.of(comp.getTarget());
             for (String target : componentTargets) {
                 if (!targets.add(target.toLowerCase(Locale.ROOT))) throw new IOException("更新清单含重复安装目标");
@@ -834,6 +834,19 @@ public class UpdateService {
                 for (String entryName : comp.getAllowedEntries()) {
                     if (!ALLOWED_LEGAL_ENTRIES.contains(entryName)) {
                         throw new IOException("zip-files 条目不在白名单内: " + entryName);
+                    }
+                }
+            }
+            case "zip-bundle" -> {
+                if (!".".equals(target)) {
+                    throw new IOException("zip-bundle 组件仅允许根目录白名单释放: " + target);
+                }
+                if (comp.getAllowedEntries() == null || comp.getAllowedEntries().isEmpty()) {
+                    throw new IOException("zip-bundle 组件必须声明 allowedEntries 白名单: " + id);
+                }
+                for (String entryName : comp.getAllowedEntries()) {
+                    if (entryName == null || !isAllowedBundleEntry(entryName)) {
+                        throw new IOException("zip-bundle 条目不在白名单内: " + entryName);
                     }
                 }
             }
@@ -882,11 +895,29 @@ public class UpdateService {
                     yield hasDigest ? !matches : comp.getVersion() == null || !UpdateModels.isValidVersion(comp.getVersion())
                             || UpdateModels.compareVersions(comp.getVersion(), currentAppVersion) > 0;
                 }
+                case "zip-bundle" -> {
+                    for (String entryName : comp.getAllowedEntries()) {
+                        Path entryPath = UpdatePaths.inside(workDir, workDir.resolve(entryName));
+                        if (ALLOWED_DIR_TARGETS.contains(entryName)) {
+                            if (!isCompleteRuntime(entryPath, entryName)) yield true;
+                        } else if (!Files.isRegularFile(entryPath)) {
+                            yield true;
+                        }
+                    }
+                    yield hasDigest ? !matches : comp.getVersion() == null || !UpdateModels.isValidVersion(comp.getVersion())
+                            || UpdateModels.compareVersions(comp.getVersion(), currentAppVersion) > 0;
+                }
                 default -> true;
             };
         } catch (IOException e) {
             return true;
         }
+    }
+
+    private static boolean isAllowedBundleEntry(String entryName) {
+        return ALLOWED_FILE_TARGETS.contains(entryName)
+                || ALLOWED_LEGAL_ENTRIES.contains(entryName)
+                || ALLOWED_DIR_TARGETS.contains(entryName);
     }
 
     private static boolean isCompleteRuntime(Path dir, String target) throws IOException {

@@ -598,52 +598,60 @@ if ($IsFull) {
 $ReleaseUpdateDir = $null
 $SignedUpdateAssets = $false
 if ($EmitUpdateArtifacts) {
-    Write-Host "`n正在生成自更新器分组件资产与签名清单 (v$AppVersion)..." -ForegroundColor Yellow
+    Write-Host "`n正在生成自更新器单包资产与签名清单 (v$AppVersion)..." -ForegroundColor Yellow
     $StagedUpdateDir = Join-Path $StageRoot $ReleaseAssetsLeaf
     New-Item -ItemType Directory -Path $StagedUpdateDir -Force | Out-Null
 
-    $AppAssetName = "zeqi-app-v$AppVersion.jar"
-    $AppAssetPath = Join-Path $StagedUpdateDir $AppAssetName
-    Copy-Item -LiteralPath (Join-Path $AppDir 'zeqi.jar') -Destination $AppAssetPath -Force
-
-    $TplAssetPath = Join-Path $StagedUpdateDir $TemplateName
-    Copy-Item -LiteralPath $StagedTemplate -Destination $TplAssetPath -Force
-
-    $LegalAssetName = "zeqi-legal-v$AppVersion.zip"
-    $LegalAssetPath = Join-Path $StagedUpdateDir $LegalAssetName
-    $legalZip = [IO.Compression.ZipFile]::Open($LegalAssetPath, [IO.Compression.ZipArchiveMode]::Create)
+    Assert-NoReparsePoint $DriverDir -Tree
+    $BundleAssetName = "zeqi-update-v$AppVersion.zip"
+    $BundleAssetPath = Join-Path $StagedUpdateDir $BundleAssetName
+    $BundleAllowedEntries = @(
+        'app/zeqi.jar',
+        'app/template/zeqi.db',
+        'LICENSE',
+        'NOTICE',
+        'THIRD_PARTY_NOTICES.md',
+        'runtime/patchright-driver'
+    )
+    $bundleZip = [IO.Compression.ZipFile]::Open($BundleAssetPath, [IO.Compression.ZipArchiveMode]::Create)
     try {
+        # JAR 本身已是 ZIP 压缩包，使用 NoCompression 避免重复压缩耗时
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+            $bundleZip,
+            (Join-Path $AppDir 'zeqi.jar'),
+            'app/zeqi.jar',
+            [IO.Compression.CompressionLevel]::NoCompression
+        ) | Out-Null
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+            $bundleZip,
+            $StagedTemplate,
+            'app/template/zeqi.db',
+            [IO.Compression.CompressionLevel]::Optimal
+        ) | Out-Null
         foreach ($legalName in @('LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md')) {
             [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                $legalZip,
+                $bundleZip,
                 (Join-Path $OutDir $legalName),
                 $legalName,
                 [IO.Compression.CompressionLevel]::Optimal
             ) | Out-Null
         }
+        $driverRootFull = [IO.Path]::GetFullPath($DriverDir).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+        foreach ($driverFile in (Get-ChildItem -LiteralPath $DriverDir -Recurse -File -Force)) {
+            $rel = $driverFile.FullName.Substring($driverRootFull.Length).Replace('\', '/')
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $bundleZip,
+                $driverFile.FullName,
+                "runtime/patchright-driver/$rel",
+                [IO.Compression.CompressionLevel]::Optimal
+            ) | Out-Null
+        }
     } finally {
-        $legalZip.Dispose()
+        $bundleZip.Dispose()
     }
-
-    $PatchrightVer = '1.62.1'
-    $PatchrightVerFile = Join-Path $DriverDir '.version'
-    if (Test-Path -LiteralPath $PatchrightVerFile) {
-        $vRaw = (Get-Content -LiteralPath $PatchrightVerFile -Raw -Encoding UTF8).Trim()
-        if ($vRaw) { $PatchrightVer = $vRaw }
-    }
-    Assert-SemVer $PatchrightVer
-    $PatchrightAssetName = "zeqi-patchright-v$PatchrightVer.zip"
-    $PatchrightAssetPath = Join-Path $StagedUpdateDir $PatchrightAssetName
-    [IO.Compression.ZipFile]::CreateFromDirectory(
-        $DriverDir,
-        $PatchrightAssetPath,
-        [IO.Compression.CompressionLevel]::Optimal,
-        $false
-    )
-
-    $ShellAssetName = "zeqi-shell-v$AppVersion-win-x64.exe"
-    $ShellAssetPath = Join-Path $StagedUpdateDir $ShellAssetName
-    Copy-Item -LiteralPath (Join-Path $OutDir 'ZeQi.exe') -Destination $ShellAssetPath -Force
+    $BundleSha256 = (Get-FileHash -LiteralPath $BundleAssetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $BundleSize = (Get-Item -LiteralPath $BundleAssetPath).Length
+    $Hashes[$BundleAssetName] = $BundleSha256
 
     $MirrorList = New-Object System.Collections.Generic.List[string]
     foreach ($m in $MirrorBaseUrls) {
@@ -691,46 +699,14 @@ if ($EmitUpdateArtifacts) {
         highlights      = @($HighlightList)
         mirrors         = @($MirrorList)
         components      = [ordered]@{
-            app = [ordered]@{
-                version = $AppVersion
-                kind    = 'file'
-                target  = 'app/zeqi.jar'
-                asset   = $AppAssetName
-                size    = (Get-Item -LiteralPath $AppAssetPath).Length
-                sha256  = (Get-FileHash -LiteralPath $AppAssetPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            }
-            template = [ordered]@{
-                version = $AppVersion
-                kind    = 'file'
-                target  = 'app/template/zeqi.db'
-                asset   = $TemplateName
-                size    = (Get-Item -LiteralPath $TplAssetPath).Length
-                sha256  = (Get-FileHash -LiteralPath $TplAssetPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            }
-            legal = [ordered]@{
+            bundle = [ordered]@{
                 version        = $AppVersion
-                kind           = 'zip-files'
+                kind           = 'zip-bundle'
                 target         = '.'
-                allowedEntries = @('LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md')
-                asset          = $LegalAssetName
-                size           = (Get-Item -LiteralPath $LegalAssetPath).Length
-                sha256         = (Get-FileHash -LiteralPath $LegalAssetPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            }
-            patchright = [ordered]@{
-                version = $PatchrightVer
-                kind    = 'zip-dir'
-                target  = 'runtime/patchright-driver'
-                asset   = $PatchrightAssetName
-                size    = (Get-Item -LiteralPath $PatchrightAssetPath).Length
-                sha256  = (Get-FileHash -LiteralPath $PatchrightAssetPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            }
-            shell = [ordered]@{
-                version = $AppVersion
-                kind    = 'shell-exe'
-                target  = 'ZeQi.exe'
-                asset   = $ShellAssetName
-                size    = (Get-Item -LiteralPath $ShellAssetPath).Length
-                sha256  = (Get-FileHash -LiteralPath $ShellAssetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                allowedEntries = @($BundleAllowedEntries)
+                asset          = $BundleAssetName
+                size           = $BundleSize
+                sha256         = $BundleSha256
             }
         }
     }

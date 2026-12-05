@@ -61,7 +61,7 @@ public final class UpdateModels {
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static class ManifestComponent {
         private String version;
-        /** file | zip-dir | zip-files | shell-exe */
+        /** file | zip-dir | zip-files | zip-bundle | shell-exe */
         private String kind;
         /** 相对便携根目录的安全白名单路径 */
         private String target;
@@ -69,7 +69,7 @@ public final class UpdateModels {
         private String asset;
         /** 可选显式完整 URL（未变动组件可指向历史 Release 资产，避免重复上传） */
         private String url;
-        /** 仅 kind=zip-files 时生效：允许解压的文件白名单 */
+        /** kind=zip-files 或 zip-bundle 时生效：允许解压的白名单目标 */
         @Builder.Default
         private List<String> allowedEntries = new ArrayList<>();
         private long size;
@@ -284,6 +284,7 @@ public final class UpdateModels {
     public static String componentDisplayLabel(String id) {
         if (id == null) return "系统组件";
         return switch (id.toLowerCase(Locale.ROOT)) {
+            case "bundle" -> "应用增量更新包（程序、模板与驱动）";
             case "app" -> "核心应用（前端与后端）";
             case "template" -> "空白模板数据库";
             case "legal" -> "许可与合规声明";

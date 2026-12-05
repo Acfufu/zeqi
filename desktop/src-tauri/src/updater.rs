@@ -22,8 +22,9 @@ use fs_guard::{
 };
 pub use model::*;
 use verify::{
-    extract_zip_safely, prepare_verified_file, sha256_eq, validate_component_whitelist,
-    ALLOWED_DIR_TARGETS, ALLOWED_FILE_TARGETS, ALLOWED_LEGAL_ENTRIES,
+    extract_bundle_safely, extract_zip_safely, prepare_verified_file, sha256_eq,
+    validate_component_whitelist, verify_bundle_dir_complete, ALLOWED_DIR_TARGETS,
+    ALLOWED_FILE_TARGETS, ALLOWED_LEGAL_ENTRIES,
 };
 pub use verify::{sha256_file_hex, verify_ed25519};
 use version::{now_epoch_string, valid_version};
@@ -292,6 +293,33 @@ fn apply_pending_inner(
                             .map_err(|e| format!("整理更新文件 {name} 失败: {e}"))?;
                     }
                 }
+                "zip-bundle" => {
+                    let unpacked = scratch.join(format!("unpack-{idx}"));
+                    let archive = scratch.join(format!("verified-{idx}.zip"));
+                    prepare_verified_file(&staged, &archive, comp)?;
+                    extract_bundle_safely(&archive, &unpacked, &comp.allowed_entries)?;
+                    remove_file_if_present(&archive)?;
+                    for entry_name in &comp.allowed_entries {
+                        let src = unpacked.join(entry_name);
+                        let is_dir = ALLOWED_DIR_TARGETS.contains(&entry_name.as_str());
+                        if is_dir {
+                            verify_bundle_dir_complete(&src, entry_name)?;
+                            assert_plain_tree(&src)?;
+                        } else {
+                            let meta = fs::metadata(&src)
+                                .map_err(|_| format!("更新包缺少目标文件: {entry_name}"))?;
+                            if !meta.is_file() || meta.len() == 0 {
+                                return Err(format!("更新包目标文件无效或为空: {entry_name}"));
+                            }
+                            assert_plain_path(&src)?;
+                        }
+                        let prepared =
+                            plan_entry(work, &scratch, &mut journal, entry_name, is_dir)?;
+                        rename_with_retry(&src, &prepared)
+                            .map_err(|e| format!("整理更新条目 {entry_name} 失败: {e}"))?;
+                    }
+                    let _ = remove_tree_if_present(&unpacked);
+                }
                 _ => unreachable!("validated component"),
             }
             applied_ids.push(sc.id.clone());
@@ -395,7 +423,11 @@ fn plan_entry(
     target: &str,
     is_dir: bool,
 ) -> Result<PathBuf, String> {
-    if journal.entries.iter().any(|entry| entry.target == target) {
+    if journal
+        .entries
+        .iter()
+        .any(|entry| entry.target.eq_ignore_ascii_case(target))
+    {
         return Err(format!("更新目标重复: {target}"));
     }
     let path = work.join(target);

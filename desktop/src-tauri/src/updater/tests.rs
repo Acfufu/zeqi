@@ -642,6 +642,235 @@ fn benign_windows_reparse_tags_allow_cloud_and_wof_but_reject_redirects() {
     assert!(!is_benign_windows_reparse_tag(0));
 }
 
+#[test]
+fn zip_bundle_applies_rolls_back_commits_and_rejects_unlisted_or_incomplete_entries() {
+    let allowed = vec![
+        "app/zeqi.jar".to_string(),
+        "app/template/zeqi.db".to_string(),
+        "LICENSE".to_string(),
+        "NOTICE".to_string(),
+        "THIRD_PARTY_NOTICES.md".to_string(),
+        "runtime/patchright-driver".to_string(),
+    ];
+
+    // 1. 白名单校验：非法目标、重复条目、非根目录均拒绝
+    assert!(validate_component_whitelist(
+        "bundle",
+        &ManifestComponent {
+            version: Some("1.4.1".into()),
+            kind: "zip-bundle".into(),
+            target: ".".into(),
+            asset: Some("zeqi-update-v1.4.1.zip".into()),
+            allowed_entries: allowed.clone(),
+            size: 100,
+            sha256: "a".repeat(64),
+        }
+    )
+    .is_ok());
+    assert!(validate_component_whitelist(
+        "bundle",
+        &ManifestComponent {
+            version: Some("1.4.1".into()),
+            kind: "zip-bundle".into(),
+            target: ".".into(),
+            asset: Some("zeqi-update-v1.4.1.zip".into()),
+            allowed_entries: vec!["data/zeqi.db".into()],
+            size: 100,
+            sha256: "a".repeat(64),
+        }
+    )
+    .is_err());
+    assert!(validate_component_whitelist(
+        "bundle",
+        &ManifestComponent {
+            version: Some("1.4.1".into()),
+            kind: "zip-bundle".into(),
+            target: ".".into(),
+            asset: Some("zeqi-update-v1.4.1.zip".into()),
+            allowed_entries: vec!["LICENSE".into(), "LICENSE".into()],
+            size: 100,
+            sha256: "a".repeat(64),
+        }
+    )
+    .is_err());
+
+    // 2. 构造完整合法单包，先演练回滚，再演练提交
+    let (sk, pk) = make_keypair();
+    let (work, data) = setup_portable_env("zip-bundle");
+    fs::create_dir_all(work.join("app/template")).unwrap();
+    fs::create_dir_all(work.join("runtime/patchright-driver/package")).unwrap();
+    fs::write(work.join("app/template/zeqi.db"), b"OLD-TPL").unwrap();
+    fs::write(work.join("LICENSE"), b"OLD-LIC").unwrap();
+    fs::write(work.join("NOTICE"), b"OLD-NOT").unwrap();
+    fs::write(work.join("THIRD_PARTY_NOTICES.md"), b"OLD-TPN").unwrap();
+    fs::write(work.join("runtime/patchright-driver/.version"), b"1.62.0").unwrap();
+    fs::write(
+        work.join("runtime/patchright-driver/package/cli.js"),
+        b"old-cli",
+    )
+    .unwrap();
+    fs::write(data.join("user-secret.txt"), b"KEEP-ME").unwrap();
+
+    let new_jar_tmp = data.join("tmp-new.jar");
+    write_zip(
+        &new_jar_tmp,
+        &[(
+            "BOOT-INF/classes/META-INF/build-info.properties",
+            b"build.version=1.4.1\n",
+        )],
+    );
+    let new_jar_bytes = fs::read(&new_jar_tmp).unwrap();
+    fs::remove_file(&new_jar_tmp).unwrap();
+
+    let bundle_path = data.join(".updater/staging/1.4.1/zeqi-update-v1.4.1.zip");
+    write_zip(
+        &bundle_path,
+        &[
+            ("app/zeqi.jar", &new_jar_bytes),
+            ("app/template/zeqi.db", b"NEW-TPL"),
+            ("LICENSE", b"NEW-LIC"),
+            ("NOTICE", b"NEW-NOT"),
+            ("THIRD_PARTY_NOTICES.md", b"NEW-TPN"),
+            ("runtime/patchright-driver/.version", b"1.62.1"),
+            ("runtime/patchright-driver/package/cli.js", b"new-cli"),
+        ],
+    );
+    let write_pending_for = |zip_file: &Path| {
+        let sha = sha256_file_hex(zip_file).unwrap();
+        let size = fs::metadata(zip_file).unwrap().len();
+        let manifest = ManifestPayload {
+            schema_version: 1,
+            version: "1.4.1".into(),
+            min_shell_version: Some("1.1.0".into()),
+            components: BTreeMap::from([(
+                "bundle".into(),
+                ManifestComponent {
+                    version: Some("1.4.1".into()),
+                    kind: "zip-bundle".into(),
+                    target: ".".into(),
+                    asset: Some("zeqi-update-v1.4.1.zip".into()),
+                    allowed_entries: allowed.clone(),
+                    size,
+                    sha256: sha.clone(),
+                },
+            )]),
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let sig_b64 = BASE64.encode(sk.sign(&manifest_bytes).to_bytes());
+        let pending = PendingUpdateDescriptor {
+            schema_version: 1,
+            from_version: "1.4.0".into(),
+            target_version: "1.4.1".into(),
+            created_at: Some("2026-12-05T00:00:00Z".into()),
+            mode: Some("NOW".into()),
+            manifest_base64: BASE64.encode(&manifest_bytes),
+            signature_base64: sig_b64,
+            db_backup_path: None,
+            database_path: None,
+            components: vec![StagedComponent {
+                id: "bundle".into(),
+                kind: "zip-bundle".into(),
+                target: ".".into(),
+                staged_relative_path: ".updater/staging/1.4.1/zeqi-update-v1.4.1.zip".into(),
+                allowed_entries: allowed.clone(),
+                sha256: sha,
+                size,
+                version: Some("1.4.1".into()),
+            }],
+        };
+        fs::write(
+            pending_update_path(&data),
+            serde_json::to_vec(&pending).unwrap(),
+        )
+        .unwrap();
+    };
+
+    // 应用后回滚：全部文件与目录恢复旧版，data 不受影响
+    write_pending_for(&bundle_path);
+    let tx = apply_pending_update(&work, &data, "1.1.5", &pk)
+        .expect("apply bundle")
+        .expect("has tx");
+    assert_eq!(read_app_version(&work.join("app/zeqi.jar")).unwrap(), "1.4.1");
+    assert_eq!(fs::read(work.join("app/template/zeqi.db")).unwrap(), b"NEW-TPL");
+    assert_eq!(fs::read(work.join("LICENSE")).unwrap(), b"NEW-LIC");
+    assert_eq!(
+        fs::read(work.join("runtime/patchright-driver/package/cli.js")).unwrap(),
+        b"new-cli"
+    );
+    tx.rollback().expect("rollback bundle");
+    assert_eq!(read_app_version(&work.join("app/zeqi.jar")).unwrap(), "1.4.0");
+    assert_eq!(fs::read(work.join("app/template/zeqi.db")).unwrap(), b"OLD-TPL");
+    assert_eq!(fs::read(work.join("LICENSE")).unwrap(), b"OLD-LIC");
+    assert_eq!(
+        fs::read(work.join("runtime/patchright-driver/package/cli.js")).unwrap(),
+        b"old-cli"
+    );
+    assert_eq!(fs::read(data.join("user-secret.txt")).unwrap(), b"KEEP-ME");
+
+    // 3. 拒绝夹带白名单外文件的单包（且不触碰原文件）
+    let evil_zip = data.join(".updater/staging/1.4.1/zeqi-update-v1.4.1.zip");
+    write_zip(
+        &evil_zip,
+        &[
+            ("app/zeqi.jar", &new_jar_bytes),
+            ("app/template/zeqi.db", b"NEW-TPL"),
+            ("LICENSE", b"NEW-LIC"),
+            ("NOTICE", b"NEW-NOT"),
+            ("THIRD_PARTY_NOTICES.md", b"NEW-TPN"),
+            ("runtime/patchright-driver/package/cli.js", b"new-cli"),
+            ("evil.exe", b"nope"),
+        ],
+    );
+    write_pending_for(&evil_zip);
+    assert!(apply_pending_update(&work, &data, "1.1.5", &pk).is_err());
+    assert_eq!(read_app_version(&work.join("app/zeqi.jar")).unwrap(), "1.4.0");
+
+    // 4. 拒绝缺少 patchright 关键入口 cli.js 的残缺单包
+    write_zip(
+        &evil_zip,
+        &[
+            ("app/zeqi.jar", &new_jar_bytes),
+            ("app/template/zeqi.db", b"NEW-TPL"),
+            ("LICENSE", b"NEW-LIC"),
+            ("NOTICE", b"NEW-NOT"),
+            ("THIRD_PARTY_NOTICES.md", b"NEW-TPN"),
+            ("runtime/patchright-driver/.version", b"1.62.1"),
+        ],
+    );
+    write_pending_for(&evil_zip);
+    assert!(apply_pending_update(&work, &data, "1.1.5", &pk).is_err());
+    assert_eq!(
+        fs::read(work.join("runtime/patchright-driver/package/cli.js")).unwrap(),
+        b"old-cli"
+    );
+
+    // 5. 正常提交：落盘 installed-manifest.json 并清理暂存单包
+    write_zip(
+        &bundle_path,
+        &[
+            ("app/zeqi.jar", &new_jar_bytes),
+            ("app/template/zeqi.db", b"NEW-TPL"),
+            ("LICENSE", b"NEW-LIC"),
+            ("NOTICE", b"NEW-NOT"),
+            ("THIRD_PARTY_NOTICES.md", b"NEW-TPN"),
+            ("runtime/patchright-driver/.version", b"1.62.1"),
+            ("runtime/patchright-driver/package/cli.js", b"new-cli"),
+        ],
+    );
+    write_pending_for(&bundle_path);
+    let tx2 = apply_pending_update(&work, &data, "1.1.5", &pk)
+        .expect("apply bundle 2")
+        .expect("has tx2");
+    tx2.commit().expect("commit bundle");
+    assert_eq!(read_app_version(&work.join("app/zeqi.jar")).unwrap(), "1.4.1");
+    assert!(!bundle_path.exists());
+    let installed_raw = fs::read_to_string(data.join(UPDATER_DIR).join(INSTALLED_FILE)).unwrap();
+    assert!(installed_raw.contains("\"bundle\""));
+    assert_eq!(fs::read(data.join("user-secret.txt")).unwrap(), b"KEEP-ME");
+
+    let _ = fs::remove_dir_all(&work);
+}
+
 #[cfg(windows)]
 #[test]
 fn rejects_ntfs_junctions_in_plain_path_and_tree() {

@@ -67,15 +67,104 @@ pub(super) fn validate_component_whitelist(id: &str, comp: &ManifestComponent) -
                 }
             }
         }
+        "zip-bundle" => {
+            if target != "." {
+                return Err(format!("zip-bundle 仅允许根目录白名单释放 ({id}): {target}"));
+            }
+            if comp.allowed_entries.is_empty() {
+                return Err(format!("zip-bundle 缺少 allowedEntries ({id})"));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for entry in &comp.allowed_entries {
+                let s = entry.as_str();
+                if !is_bundle_file_target(s) && !ALLOWED_DIR_TARGETS.contains(&s) {
+                    return Err(format!("zip-bundle 条目不在白名单内: {entry}"));
+                }
+                if !seen.insert(s.to_ascii_lowercase()) {
+                    return Err(format!("zip-bundle 存在重复目标: {entry}"));
+                }
+            }
+        }
         other => return Err(format!("不支持自动替换的组件类型 ({id}): {other}")),
     }
     Ok(())
+}
+
+fn is_bundle_file_target(entry: &str) -> bool {
+    ALLOWED_FILE_TARGETS.contains(&entry) || ALLOWED_LEGAL_ENTRIES.contains(&entry)
+}
+
+pub(super) fn verify_bundle_dir_complete(dir: &Path, target: &str) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!("更新包缺少目标目录: {target}"));
+    }
+    let marker = match target {
+        "runtime/patchright-driver" => "package/cli.js",
+        "runtime/jre" => "bin/java.exe",
+        "runtime/node" => "node.exe",
+        _ => return Err(format!("未知运行时目录目标: {target}")),
+    };
+    let marker_path = dir.join(marker);
+    let meta = fs::metadata(&marker_path)
+        .map_err(|_| format!("更新包目录 {target} 缺少关键文件 {marker}"))?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(format!("更新包目录 {target} 关键文件 {marker} 无效"));
+    }
+    Ok(())
+}
+
+enum ZipEntryPolicy<'a> {
+    Any,
+    FlatFiles(&'a [String]),
+    Bundle(&'a [String]),
 }
 
 pub(super) fn extract_zip_safely(
     zip_path: &Path,
     dest_dir: &Path,
     allowed_flat_entries: Option<&[String]>,
+) -> Result<(), String> {
+    let policy = match allowed_flat_entries {
+        Some(allowed) => ZipEntryPolicy::FlatFiles(allowed),
+        None => ZipEntryPolicy::Any,
+    };
+    extract_zip_with_policy(zip_path, dest_dir, policy)
+}
+
+pub(super) fn extract_bundle_safely(
+    zip_path: &Path,
+    dest_dir: &Path,
+    allowed_entries: &[String],
+) -> Result<(), String> {
+    extract_zip_with_policy(zip_path, dest_dir, ZipEntryPolicy::Bundle(allowed_entries))
+}
+
+fn is_allowed_bundle_dir(norm: &str, allowed: &[String]) -> bool {
+    allowed.iter().any(|entry| {
+        let e = entry.as_str();
+        if ALLOWED_DIR_TARGETS.contains(&e) {
+            norm == e || norm.starts_with(&format!("{e}/")) || e.starts_with(&format!("{norm}/"))
+        } else {
+            e.starts_with(&format!("{norm}/"))
+        }
+    })
+}
+
+fn is_allowed_bundle_file(norm: &str, allowed: &[String]) -> bool {
+    allowed.iter().any(|entry| {
+        let e = entry.as_str();
+        if ALLOWED_DIR_TARGETS.contains(&e) {
+            norm.starts_with(&format!("{e}/"))
+        } else {
+            norm == e
+        }
+    })
+}
+
+fn extract_zip_with_policy(
+    zip_path: &Path,
+    dest_dir: &Path,
+    policy: ZipEntryPolicy<'_>,
 ) -> Result<(), String> {
     assert_plain_path(dest_dir)?;
     fs::create_dir(dest_dir).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
@@ -96,13 +185,33 @@ pub(super) fn extract_zip_safely(
             return Err(format!("检测到非法 ZIP 路径（Zip-Slip）: {}", entry.name()));
         };
 
-        if let Some(allowed) = allowed_flat_entries {
-            if entry.is_dir() {
-                continue;
+        match policy {
+            ZipEntryPolicy::Any => {}
+            ZipEntryPolicy::FlatFiles(allowed) => {
+                if entry.is_dir() {
+                    continue;
+                }
+                let flat_name = rel_path.to_string_lossy().replace('\\', "/");
+                if !allowed.iter().any(|a| a == &flat_name) {
+                    return Err(format!("压缩包包含白名单外条目: {flat_name}"));
+                }
             }
-            let flat_name = rel_path.to_string_lossy().replace('\\', "/");
-            if !allowed.iter().any(|a| a == &flat_name) {
-                return Err(format!("压缩包包含白名单外条目: {flat_name}"));
+            ZipEntryPolicy::Bundle(allowed) => {
+                let norm = rel_path.to_string_lossy().replace('\\', "/");
+                let norm = norm.trim_end_matches('/');
+                if norm.is_empty() {
+                    if entry.is_dir() {
+                        continue;
+                    }
+                    return Err("压缩包包含空路径条目".into());
+                }
+                if entry.is_dir() {
+                    if !is_allowed_bundle_dir(norm, allowed) {
+                        return Err(format!("压缩包包含白名单外目录: {norm}"));
+                    }
+                } else if !is_allowed_bundle_file(norm, allowed) {
+                    return Err(format!("压缩包包含白名单外条目: {norm}"));
+                }
             }
         }
 
