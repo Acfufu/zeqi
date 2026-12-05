@@ -1261,7 +1261,7 @@ public class PlatformCommSyncService {
         return list;
     }
 
-    private record TrackKeywordGroup(String trackName, List<String> keywords) {}
+    private record TrackKeywordGroup(String trackName, String colorTag, List<String> keywords) {}
     private record TriageContext(List<TrackKeywordGroup> tracks, List<String> excludeKeywords) {}
 
     private TriageContext loadTriageContext() {
@@ -1278,7 +1278,11 @@ public class PlatformCommSyncService {
                         if (!isBlank(t.getName())) kws.add(t.getName().trim());
                         kws.addAll(JobTrackService.parseStringList(t.getSearchKeywordsJson()));
                         if (!kws.isEmpty()) {
-                            trackGroups.add(new TrackKeywordGroup(firstNonBlank(t.getName(), kws.iterator().next()), new ArrayList<>(kws)));
+                            trackGroups.add(new TrackKeywordGroup(
+                                    firstNonBlank(t.getName(), kws.iterator().next()),
+                                    t.getColorTag(),
+                                    new ArrayList<>(kws)
+                            ));
                         }
                     }
                 }
@@ -1317,6 +1321,7 @@ public class PlatformCommSyncService {
                 if (matchesKeywordSmart(combined, kw)) {
                     dto.setMatchesTrackKeyword(true);
                     dto.setMatchedTrackName(group.trackName());
+                    dto.setMatchedTrackColor(group.colorTag());
                     break;
                 }
             }

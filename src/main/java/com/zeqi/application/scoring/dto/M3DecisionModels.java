@@ -491,6 +491,8 @@ public final class M3DecisionModels {
         private boolean matchesTrackKeyword;
         /** 命中的求职方向名（便于高亮置顶） */
         private String matchedTrackName;
+        /** 命中的求职方向颜色标识（与总览方向胶囊保持一致） */
+        private String matchedTrackColor;
     }
 
     /**

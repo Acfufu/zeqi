@@ -10,6 +10,8 @@ import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Input } from '@/components/ui/input'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { FloatingTabBar, FloatingTopBar, floatingTabButtonClass } from '@/app/components/FloatingTopBar'
+import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
+import { getTrackColorStyle } from '@/app/preferences/components/job-track-types'
 import { API_BASE } from '@/lib/api'
 import { handleControlledJobLinkClick } from '@/lib/controlled-browser'
 import { isImeSafeEnter } from '@/lib/utils'
@@ -85,6 +87,7 @@ type PlatformCommSnapshot = {
   noiseReason?: string | null
   matchesTrackKeyword?: boolean
   matchedTrackName?: string | null
+  matchedTrackColor?: string | null
 }
 
 type PlatformCommSyncState = {
@@ -273,14 +276,6 @@ const COMM_CLAIM_FILTERS: { key: CommClaimFilter; label: string }[] = [
   { key: 'ALL', label: '全部' },
 ]
 
-const COMM_PLATFORM_FILTERS: { key: 'ALL' | PlatformId; label: string }[] = [
-  { key: 'ALL', label: '全部平台' },
-  { key: 'boss', label: 'Boss直聘' },
-  { key: 'zhilian', label: '智联招聘' },
-  { key: 'liepin', label: '猎聘' },
-  { key: 'job51', label: '51job' },
-]
-
 const COMPARE_COLORS = ['#196b67', '#2563eb', '#d97706', '#7c3aed', '#e11d48']
 
 function compositeKey(platform: string, jobId: number) {
@@ -300,18 +295,71 @@ function safeHttpUrl(url?: string | null): string | null {
 function commStatusChipCls(status: string) {
   switch (status) {
     case 'INTERVIEW_INVITED':
-      return 'border-violet-500/35 bg-violet-500/12 text-violet-700 dark:text-violet-300'
-    case 'REPLIED':
-      return 'border-sky-500/35 bg-sky-500/12 text-sky-700 dark:text-sky-300'
+      return 'border-violet-500/45 bg-violet-500/16 text-violet-800 dark:text-violet-200 font-semibold'
     case 'INTERESTED':
-      return 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+      return 'border-emerald-500/40 bg-emerald-500/14 text-emerald-800 dark:text-emerald-200 font-medium'
+    case 'REPLIED':
+      return 'border-sky-500/40 bg-sky-500/12 text-sky-800 dark:text-sky-200 font-medium'
     case 'VIEWED':
-      return 'border-amber-500/35 bg-amber-500/12 text-amber-700 dark:text-amber-300'
+      return 'border-slate-300/80 dark:border-white/15 bg-slate-100/85 dark:bg-white/[0.06] text-foreground/75 font-normal'
     case 'REJECTED':
-      return 'border-slate-300 dark:border-white/15 bg-slate-100 dark:bg-white/10 text-muted-foreground'
+      return 'border-slate-200/90 dark:border-white/12 bg-slate-100/70 dark:bg-white/[0.04] text-muted-foreground/80 font-normal'
     default:
-      return 'border-teal-500/30 bg-teal-500/10 text-teal-700 dark:text-teal-300'
+      return 'border-slate-200/90 dark:border-white/12 bg-slate-100/75 dark:bg-white/[0.05] text-muted-foreground font-normal'
   }
+}
+
+function resolveActivityFreshness(
+  lastActivityAt?: string | null,
+  lastActivityLabel?: string | null
+): { text: string; cls: string } | null {
+  const rawLabel = (lastActivityLabel || '').trim()
+  const rawAt = (lastActivityAt || '').trim()
+  if (!rawLabel && !rawAt) return null
+
+  const now = new Date()
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+  let parsedDate: Date | null = null
+
+  if (rawAt) {
+    const normalized = rawAt.includes('T') ? rawAt : rawAt.replace(' ', 'T')
+    const d = new Date(normalized)
+    if (!Number.isNaN(d.getTime())) {
+      parsedDate = d
+    }
+  }
+  if (parsedDate) {
+    const targetStart = new Date(parsedDate.getFullYear(), parsedDate.getMonth(), parsedDate.getDate()).getTime()
+    const daysAgo = Math.round((todayStart - targetStart) / 86_400_000)
+    const dateLabel = `${parsedDate.getMonth() + 1}月${parsedDate.getDate()}日`
+    if (daysAgo === 0) {
+      const hour = String(parsedDate.getHours()).padStart(2, '0')
+      const minute = String(parsedDate.getMinutes()).padStart(2, '0')
+      const text = /[T ]\d{1,2}:\d{2}/.test(rawAt) ? `今天 ${hour}:${minute}` : '今天'
+      return { text, cls: 'font-medium text-emerald-700 dark:text-emerald-300' }
+    }
+    if (daysAgo === 1) {
+      return { text: '昨天', cls: 'font-medium text-teal-700 dark:text-teal-300' }
+    }
+    if (daysAgo >= 2 && daysAgo <= 7) {
+      return { text: `${daysAgo}天前 · ${dateLabel}`, cls: 'text-foreground/75' }
+    }
+    if (daysAgo <= 14) {
+      return { text: dateLabel, cls: 'text-muted-foreground' }
+    }
+    return {
+      text: `${dateLabel}（${daysAgo}天前）`,
+      cls: 'text-muted-foreground/55',
+    }
+  }
+
+  if (/^(刚刚|今天(?:\s*\d{1,2}:\d{2})?|\d+分钟前|\d+小时前)$/.test(rawLabel)) {
+    return { text: rawLabel, cls: 'font-medium text-emerald-700 dark:text-emerald-300' }
+  }
+  if (rawLabel.includes('昨天')) {
+    return { text: rawLabel, cls: 'font-medium text-teal-700 dark:text-teal-300' }
+  }
+  return { text: rawLabel, cls: 'text-muted-foreground/80' }
 }
 
 function comparisonKey(refs: OfferRef[], mode: FocusMode) {
@@ -1522,11 +1570,16 @@ function OffersWorkbenchInner() {
                                 </span>
                               )}
                             </div>
-                            <div className="text-[11.5px] text-muted-foreground truncate mt-0.5">
-                              {item.companyName}
-                              <span className="mx-1 opacity-40">·</span>
-                              {item.platformLabel}
-                              {item.location ? ` · ${item.location}` : ''}
+                            <div className="flex items-center gap-1 text-[11.5px] text-muted-foreground truncate mt-0.5">
+                              <PlatformBrandLogo
+                                platform={item.platform}
+                                description={item.platformLabel}
+                                className="h-3.5 w-3.5 rounded-[3px] shrink-0"
+                              />
+                              <span className="truncate">{item.companyName}</span>
+                              <span className="opacity-40 shrink-0">·</span>
+                              <span className="shrink-0">{item.platformLabel}</span>
+                              {item.location ? <span className="truncate">· {item.location}</span> : null}
                             </div>
                           </div>
 
@@ -1662,7 +1715,14 @@ function OffersWorkbenchInner() {
                           <div className="text-xs text-muted-foreground mt-0.5 flex flex-wrap items-center gap-2">
                             <span>{selectedItem.companyName}</span>
                             <span>·</span>
-                            <span>{selectedItem.platformLabel}</span>
+                            <span className="inline-flex items-center gap-1">
+                              <PlatformBrandLogo
+                                platform={selectedItem.platform}
+                                description={selectedItem.platformLabel}
+                                className="h-3.5 w-3.5 rounded-[3px] shrink-0"
+                              />
+                              <span>{selectedItem.platformLabel}</span>
+                            </span>
                             {selectedItem.listedSalary && (
                               <>
                                 <span>·</span>
@@ -1711,8 +1771,13 @@ function OffersWorkbenchInner() {
                         <div className="rounded-xl border border-sky-500/25 bg-sky-500/[0.045] dark:bg-sky-500/[0.08] px-3.5 py-2.5 text-xs space-y-1.5">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <span className={`rounded-full border px-2 py-0.2 text-[10.5px] font-medium ${commStatusChipCls(selectedItem.latestComm.commStatus)}`}>
-                                {selectedItem.latestComm.platformLabel} · {selectedItem.latestComm.commStatusLabel}
+                              <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.2 text-[10.5px] ${commStatusChipCls(selectedItem.latestComm.commStatus)}`}>
+                                <PlatformBrandLogo
+                                  platform={selectedItem.latestComm.platform}
+                                  description={selectedItem.latestComm.platformLabel}
+                                  className="h-3 w-3 rounded-[2px] shrink-0"
+                                />
+                                <span>{selectedItem.latestComm.platformLabel} · {selectedItem.latestComm.commStatusLabel}</span>
                               </span>
                               {selectedItem.latestComm.unreadCount > 0 && (
                                 <span className="rounded-full bg-rose-500/15 px-1.5 py-0.2 text-[10.5px] font-semibold text-rose-600 dark:text-rose-400 tabular-nums">
@@ -1991,35 +2056,70 @@ function OffersWorkbenchInner() {
               const cooling = st.cooldownRemainingSeconds > 0
               const isThisSyncing = syncingComm && (syncingTarget === st.platform || syncingTarget === 'ALL')
               const hasWarn = st.lastStatus === 'ERROR' || st.lastStatus === 'RISK_PAUSED' || st.lastStatus === 'SKIPPED_NOT_LOGGED_IN'
+              const isPlatformFiltered = commPlatformFilter === st.platform
+              const isEmptyPlatform = st.fetchedCount === 0 && st.pendingInboxCount === 0 && st.unreadTotal === 0
+              const descriptor = getPlatformDescriptor(st.platform)
+              const statusText = st.loggedIn ? '在线' : st.savedSession ? '待命（已存会话）' : '未登录'
               return (
                 <Card
                   key={st.platform}
-                  className={`p-3.5 space-y-2 transition-colors ${
-                    st.unreadTotal > 0
-                      ? 'border-sky-500/35 bg-sky-500/[0.03]'
+                  style={
+                    isPlatformFiltered || st.pendingInboxCount > 0 || st.unreadTotal > 0
+                      ? { borderTopColor: descriptor.accentHex }
+                      : undefined
+                  }
+                  className={`relative p-3.5 space-y-2 transition-all select-none ${
+                    isPlatformFiltered
+                      ? 'border-t-2 ring-1 ring-primary/35 border-primary/45 bg-primary/[0.04]'
+                      : commPlatformFilter !== 'ALL'
+                      ? 'opacity-55 hover:opacity-100 hover:border-slate-300 dark:hover:border-white/20'
+                      : st.unreadTotal > 0
+                      ? 'border-t-2 border-sky-500/35 bg-sky-500/[0.03] hover:border-primary/40'
+                      : st.pendingInboxCount > 0
+                      ? 'border-t-2 hover:border-primary/35'
                       : hasWarn
                       ? 'border-amber-500/35'
-                      : ''
+                      : isEmptyPlatform
+                      ? 'opacity-75 hover:opacity-100 hover:border-slate-300 dark:hover:border-white/20'
+                      : 'hover:border-slate-300 dark:hover:border-white/20'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span
-                        className={`h-2 w-2 rounded-full shrink-0 ${
-                          st.loggedIn
-                            ? 'bg-emerald-500'
-                            : st.savedSession
-                            ? 'bg-sky-500'
-                            : 'bg-slate-300 dark:bg-slate-600'
-                        }`}
-                      />
+                    <button
+                      type="button"
+                      aria-pressed={isPlatformFiltered}
+                      aria-label={isPlatformFiltered ? `取消筛选 ${st.platformLabel} 动态` : `仅查看 ${st.platformLabel} 动态`}
+                      onClick={() => selectCommPlatformFilter(isPlatformFiltered ? 'ALL' : st.platform)}
+                      className="flex items-center gap-2 min-w-0 text-left cursor-pointer before:absolute before:inset-0 before:rounded-2xl focus-visible:outline-none focus-visible:before:ring-2 focus-visible:before:ring-primary"
+                    >
+                      <span className="relative inline-flex shrink-0" title={`${st.platformLabel} · ${statusText}`}>
+                        <PlatformBrandLogo
+                          platform={st.platform}
+                          description={st.platformLabel}
+                          className="h-5 w-5 rounded-[5px]"
+                        />
+                        <span
+                          className={`absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full ring-[1.5px] ring-white dark:ring-[#171d29] ${
+                            st.loggedIn
+                              ? 'bg-emerald-500'
+                              : st.savedSession
+                              ? 'bg-sky-500'
+                              : 'bg-slate-300 dark:bg-slate-600'
+                          }`}
+                        />
+                      </span>
                       <span className="text-xs font-semibold text-foreground truncate">{st.platformLabel}</span>
+                      {isPlatformFiltered && (
+                        <span className="rounded-full bg-primary/12 px-1.5 py-0 text-[9.5px] font-medium text-primary shrink-0">
+                          筛选中
+                        </span>
+                      )}
                       {st.unreadTotal > 0 && (
                         <span className="rounded-full bg-rose-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-rose-600 dark:text-rose-400 tabular-nums">
                           未读 {st.unreadTotal}
                         </span>
                       )}
-                    </div>
+                    </button>
                     <button
                       type="button"
                       disabled={syncingComm || !ready || cooling}
@@ -2031,7 +2131,7 @@ function OffersWorkbenchInner() {
                           ? `防风控冷却中，约 ${st.cooldownRemainingSeconds} 秒后可再次同步`
                           : `仅同步 ${st.platformLabel} 只读进展`
                       }
-                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] px-2 py-0.5 text-[11px] font-medium text-foreground/85 hover:border-primary/40 hover:text-primary disabled:opacity-50 disabled:cursor-not-allowed transition-colors shrink-0"
+                      className="relative z-10 inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] px-2 py-0.5 text-[11px] font-medium text-foreground/85 hover:border-primary/40 hover:text-primary disabled:opacity-50 disabled:cursor-not-allowed transition-colors shrink-0"
                     >
                       {isThisSyncing ? (
                         <Loader2 className="h-3 w-3 animate-spin" />
@@ -2050,7 +2150,10 @@ function OffersWorkbenchInner() {
 
                   <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-white/[0.06] text-[10.5px] text-muted-foreground/85 tabular-nums">
                     <span>
-                      已读 {st.fetchedCount} 条 · 待认领 {st.pendingInboxCount}
+                      已读 {st.fetchedCount} 条 ·{' '}
+                      <span className={st.pendingInboxCount > 0 ? 'font-semibold text-foreground' : ''}>
+                        待认领 {st.pendingInboxCount}
+                      </span>
                     </span>
                     <span>{st.lastSyncedAt ? st.lastSyncedAt.slice(5) : '尚未同步'}</span>
                   </div>
@@ -2059,7 +2162,7 @@ function OffersWorkbenchInner() {
             })}
           </div>
 
-          {/* 2. 状态分类 + 平台筛选控制条（只读提示收纳到右侧小图标降噪） */}
+          {/* 2. 状态分类控制条（平台筛选统一由上方 4 张平台概览卡承载，避免重复排列 Logo） */}
           <div className="flex flex-wrap items-center justify-between gap-2.5 px-0.5">
             <div className="flex flex-wrap items-center gap-1.5">
               {COMM_CLAIM_FILTERS.map((f) => {
@@ -2070,7 +2173,7 @@ function OffersWorkbenchInner() {
                     key={f.key}
                     type="button"
                     onClick={() => selectCommClaimFilter(f.key)}
-                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer ${
                       active
                         ? 'border-primary/45 bg-primary/12 text-primary font-semibold'
                         : 'border-slate-200/90 dark:border-white/12 bg-white dark:bg-[#171d29] text-muted-foreground hover:text-foreground'
@@ -2085,30 +2188,33 @@ function OffersWorkbenchInner() {
                   </button>
                 )
               })}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5">
-              {COMM_PLATFORM_FILTERS.map((pf) => {
-                const active = commPlatformFilter === pf.key
-                const pCount = pf.key === 'ALL' ? undefined : commFeed?.platformCounts?.[pf.key]
+              {commPlatformFilter !== 'ALL' && (() => {
+                const activeDesc = getPlatformDescriptor(commPlatformFilter)
                 return (
                   <button
-                    key={pf.key}
                     type="button"
-                    onClick={() => selectCommPlatformFilter(pf.key)}
-                    className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11.5px] transition-colors ${
-                      active
-                        ? 'border-primary/40 bg-primary/10 text-primary font-medium'
-                        : 'border-slate-200/80 dark:border-white/10 bg-white dark:bg-[#171d29] text-muted-foreground hover:text-foreground'
-                    }`}
+                    onClick={() => selectCommPlatformFilter('ALL')}
+                    title="点击显示全部平台动态"
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition-colors cursor-pointer hover:opacity-85 ${activeDesc.badgeClassName}`}
                   >
-                    <span>{pf.label}</span>
-                    {pCount !== undefined && pCount > 0 && (
-                      <span className="text-[10px] opacity-75 tabular-nums">{pCount}</span>
-                    )}
+                    <PlatformBrandLogo
+                      platform={commPlatformFilter}
+                      description={activeDesc.displayName}
+                      className="h-3.5 w-3.5 rounded-[3px] shrink-0"
+                    />
+                    <span>仅看：{activeDesc.displayName}</span>
+                    <X className="h-3 w-3 opacity-75" />
                   </button>
                 )
-              })}
+              })()}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {commPlatformFilter === 'ALL' && (
+                <span className="hidden md:inline text-[11px] text-muted-foreground/60 pr-1 select-none">
+                  点击上方平台卡可筛选
+                </span>
+              )}
               <span
                 title="纯只读同步：仅读取列表与投递反馈，绝不代发消息、不点进会话（不消手机未读红点）；单平台 3 分钟冷却，聊天摘要仅存本机。"
                 className="inline-flex items-center justify-center rounded-lg p-1.5 text-muted-foreground/70 hover:text-primary cursor-help transition-colors"
@@ -2197,6 +2303,16 @@ function OffersWorkbenchInner() {
               const isDismissed = snap.claimStatus === 'DISMISSED'
               const isPendingRow = snap.claimStatus === 'PENDING' && !isLinked
               const isChecked = selectedPendingIds.includes(snap.id)
+              const descriptor = getPlatformDescriptor(snap.platform)
+              const isHighPriority = !snap.suspectedNoise && !isDismissed && (snap.unreadCount > 0 || snap.commStatus === 'INTERVIEW_INVITED')
+              const trackColor = snap.matchesTrackKeyword && snap.matchedTrackName ? getTrackColorStyle(snap.matchedTrackColor) : null
+              const freshness = resolveActivityFreshness(snap.lastActivityAt, snap.lastActivityLabel)
+              const timeTooltip = [
+                snap.lastActivityAt ? `最后活跃：${snap.lastActivityAt}` : snap.lastActivityLabel ? `最后活跃：${snap.lastActivityLabel}` : null,
+                snap.lastSyncedAt ? `同步于：${snap.lastSyncedAt}` : null,
+              ]
+                .filter(Boolean)
+                .join(' · ')
               return (
                 <div
                   key={snap.id}
@@ -2209,9 +2325,14 @@ function OffersWorkbenchInner() {
                       void openCommSnapshotDrawer(snap)
                     }
                   }}
-                  className={`group flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-5 px-4 sm:px-5 py-3.5 text-xs cursor-pointer transition-colors ${
+                  style={{
+                    borderLeftColor: snap.suspectedNoise || isDismissed ? 'transparent' : descriptor.accentHex,
+                  }}
+                  className={`group flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-5 border-l-[3px] pl-3.5 pr-4 sm:pl-4 sm:pr-5 py-3.5 text-xs cursor-pointer transition-colors ${
                     commDrawerSnapId === snap.id
                       ? 'bg-primary/[0.06] dark:bg-primary/[0.12]'
+                      : isHighPriority
+                      ? 'bg-violet-500/[0.03] dark:bg-violet-500/[0.07] hover:bg-violet-500/[0.06] dark:hover:bg-violet-500/[0.11]'
                       : snap.suspectedNoise
                       ? 'bg-slate-50/45 dark:bg-white/[0.01] hover:bg-slate-50/90 dark:hover:bg-white/[0.025]'
                       : 'hover:bg-slate-50/80 dark:hover:bg-white/[0.025]'
@@ -2228,7 +2349,7 @@ function OffersWorkbenchInner() {
                           e.stopPropagation()
                           toggleSelectOne(snap.id)
                         }}
-                        className={`mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors cursor-pointer ${
+                        className={`mt-1.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors cursor-pointer ${
                           isChecked
                             ? 'border-primary bg-primary text-primary-foreground'
                             : 'border-slate-300 dark:border-white/25 bg-white dark:bg-transparent hover:border-primary/60'
@@ -2238,12 +2359,35 @@ function OffersWorkbenchInner() {
                       </button>
                     )}
 
+                    {/* 方案 A：独立圆角平台 Logo 头像锚点 */}
+                    <span
+                      title={snap.platformLabel}
+                      aria-label={snap.platformLabel}
+                      className={`mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-slate-200/85 dark:border-white/12 bg-white dark:bg-[#171d29] p-1 shadow-2xs ${
+                        snap.suspectedNoise || isDismissed ? 'opacity-65' : ''
+                      }`}
+                    >
+                      <PlatformBrandLogo
+                        platform={snap.platform}
+                        description={snap.platformLabel}
+                        className="h-full w-full rounded-[3px]"
+                      />
+                    </span>
+
                     <div className={`min-w-0 flex-1 max-w-full space-y-1.5 ${snap.suspectedNoise ? 'opacity-80' : ''}`}>
-                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                        <span className="rounded bg-slate-100 dark:bg-white/10 px-1.5 py-0.5 text-[10.5px] font-medium text-muted-foreground">
-                          {snap.platformLabel}
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
+                        <span className="text-[13.5px] font-semibold text-foreground group-hover:text-primary transition-colors truncate max-w-full">
+                          {snap.jobName || snap.companyName || '平台沟通岗位'}
                         </span>
-                        <span className={`rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${commStatusChipCls(snap.commStatus)}`}>
+                        {snap.jobName && snap.companyName && (
+                          <span className="text-[12px] text-foreground/75 truncate max-w-full">· {snap.companyName}</span>
+                        )}
+                        {snap.salaryText && (
+                          <span className="text-[12px] font-medium text-amber-700 dark:text-amber-300 tabular-nums privacy-mask-strong">
+                            · {snap.salaryText}
+                          </span>
+                        )}
+                        <span className={`rounded-full border px-2 py-0.5 text-[10.5px] ${commStatusChipCls(snap.commStatus)}`}>
                           {snap.commStatusLabel}
                         </span>
                         {snap.unreadCount > 0 && (
@@ -2251,32 +2395,21 @@ function OffersWorkbenchInner() {
                             未读 {snap.unreadCount}
                           </span>
                         )}
-                        {snap.matchesTrackKeyword && snap.matchedTrackName && (
-                          <span className="rounded-full border border-teal-500/30 bg-teal-500/10 px-2 py-0.2 text-[10px] font-medium text-teal-800 dark:text-teal-300">
-                            匹配 · {snap.matchedTrackName}
+                        {snap.matchesTrackKeyword && snap.matchedTrackName && trackColor ? (
+                          <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.2 text-[10px] font-medium ${trackColor.badge}`}>
+                            <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${trackColor.dot}`} />
+                            <span>匹配 · {snap.matchedTrackName}</span>
                           </span>
+                        ) : (
+                          !snap.suspectedNoise && !isDismissed && !isLinked && isPendingTab && (
+                            <span className="rounded-full border border-dashed border-slate-300/80 dark:border-white/15 px-2 py-0.2 text-[10px] text-muted-foreground/70">
+                              未匹配方向
+                            </span>
+                          )
                         )}
                         {snap.suspectedNoise && (
                           <span className="rounded-full border border-slate-300/80 dark:border-white/15 bg-slate-100/90 dark:bg-white/[0.06] px-2 py-0.2 text-[10px] text-muted-foreground">
                             {snap.noiseReason || '疑似群发'}
-                          </span>
-                        )}
-                        <span className="text-[13px] font-semibold text-foreground group-hover:text-primary transition-colors truncate max-w-full">
-                          {snap.jobName || snap.companyName || '平台沟通岗位'}
-                        </span>
-                        {snap.jobName && snap.companyName && (
-                          <span className="text-muted-foreground truncate max-w-full">· {snap.companyName}</span>
-                        )}
-                        {snap.salaryText && (
-                          <span className="text-muted-foreground tabular-nums privacy-mask-strong">· {snap.salaryText}</span>
-                        )}
-                        {snap.matchedLocalJob ? (
-                          <span className="rounded bg-primary/10 px-1.5 py-0.2 text-[10px] font-medium text-primary">
-                            含本地 JD
-                          </span>
-                        ) : (
-                          <span className="rounded border border-slate-200 dark:border-white/12 px-1.5 py-0.2 text-[10px] text-muted-foreground">
-                            手机/库外
                           </span>
                         )}
                         {isLinked && (
@@ -2298,11 +2431,25 @@ function OffersWorkbenchInner() {
                             {snap.hrName}{snap.hrTitle ? ` · ${snap.hrTitle}` : ''}
                           </span>
                         )}
-                        {snap.lastActivityLabel && (
-                          <span className="tabular-nums opacity-85">{snap.lastActivityLabel}</span>
+                        {freshness && (
+                          <span className={`tabular-nums ${freshness.cls}`} title={timeTooltip || undefined}>
+                            {freshness.text}
+                          </span>
+                        )}
+                        {snap.matchedLocalJob ? (
+                          <span className="text-[10.5px] font-medium text-primary/85">含本地 JD</span>
+                        ) : (
+                          <span
+                            title="暂未与本地岗位库中的某条 JD 自动关联（可能来自手机端沟通、历史投递，或存在多个同名候选）"
+                            className="text-[10.5px] text-muted-foreground/65"
+                          >
+                            未匹配本地 JD
+                          </span>
                         )}
                         {snap.lastSyncedAt && (
-                          <span className="tabular-nums opacity-65">同步于 {snap.lastSyncedAt}</span>
+                          <span className="hidden lg:inline text-[10.5px] tabular-nums text-muted-foreground/45 opacity-0 group-hover:opacity-100 transition-opacity">
+                            同步于 {snap.lastSyncedAt}
+                          </span>
                         )}
                         <span className="text-primary/80 opacity-0 group-hover:opacity-100 transition-opacity inline-flex items-center gap-0.5">
                           <FileText className="h-3 w-3" />
@@ -2493,6 +2640,11 @@ function OffersWorkbenchInner() {
                         className="h-2 w-2 rounded-full shrink-0"
                         style={{ backgroundColor: COMPARE_COLORS[idx % COMPARE_COLORS.length] }}
                       />
+                      <PlatformBrandLogo
+                        platform={ref.platform}
+                        description={info?.platformLabel}
+                        className="h-3.5 w-3.5 rounded-[3px] shrink-0"
+                      />
                       <span className="max-w-[160px] truncate font-medium">
                         {info ? `${info.companyName} · ${info.jobName}` : key}
                       </span>
@@ -2571,14 +2723,21 @@ function OffersWorkbenchInner() {
                       key={key}
                       type="button"
                       onClick={() => toggleCompareItem({ platform: it.platform, jobId: it.jobId, jobKey: it.jobKey, trackId: it.trackId })}
-                      className={`rounded-full border px-2.5 py-0.5 text-[11.5px] transition-colors ${
+                      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11.5px] transition-colors ${
                         selected
                           ? 'border-primary bg-primary/12 text-primary font-medium'
                           : 'border-slate-200 dark:border-white/12 text-muted-foreground hover:text-foreground'
                       }`}
                     >
-                      {selected ? '✓ ' : '+ '}
-                      {it.companyName} · {it.jobName}
+                      <PlatformBrandLogo
+                        platform={it.platform}
+                        description={it.platformLabel}
+                        className="h-3 w-3 rounded-[2px] shrink-0"
+                      />
+                      <span>
+                        {selected ? '✓ ' : '+ '}
+                        {it.companyName} · {it.jobName}
+                      </span>
                     </button>
                   )
                 })}
@@ -2768,6 +2927,11 @@ function OffersWorkbenchInner() {
                               <span
                                 className="h-2.5 w-2.5 rounded-full shrink-0"
                                 style={{ backgroundColor: COMPARE_COLORS[idx % COMPARE_COLORS.length] }}
+                              />
+                              <PlatformBrandLogo
+                                platform={it.platform}
+                                description={it.platformLabel}
+                                className="h-4 w-4 rounded-[3px] shrink-0"
                               />
                               <span className="truncate">{it.companyName}</span>
                             </div>
@@ -3016,11 +3180,18 @@ function OffersWorkbenchInner() {
                               </span>
                             )}
                           </div>
-                          <div className="text-[11px] text-muted-foreground truncate mt-0.5">
-                            {c.companyName} · {c.platformLabel}
-                            {c.salary ? ` · ${privacyMode ? '***' : c.salary}` : ''}
-                            {c.location ? ` · ${c.location}` : ''}
-                            {pickerFilter === 'removed' && c.removedAt ? ` · ${c.removedAt} 移出` : ''}
+                          <div className="flex items-center gap-1 text-[11px] text-muted-foreground truncate mt-0.5">
+                            <PlatformBrandLogo
+                              platform={c.platform}
+                              description={c.platformLabel}
+                              className="h-3.5 w-3.5 rounded-[3px] shrink-0"
+                            />
+                            <span className="truncate">
+                              {c.companyName} · {c.platformLabel}
+                              {c.salary ? ` · ${privacyMode ? '***' : c.salary}` : ''}
+                              {c.location ? ` · ${c.location}` : ''}
+                              {pickerFilter === 'removed' && c.removedAt ? ` · ${c.removedAt} 移出` : ''}
+                            </span>
                           </div>
                         </div>
                         <Button
@@ -3141,8 +3312,15 @@ function OffersWorkbenchInner() {
             <div className="flex-1 overflow-y-auto p-5 space-y-4">
               <div className="space-y-1.5">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="rounded bg-slate-100 dark:bg-white/10 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                    {commDrawerSnap.platformLabel}
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-medium ${getPlatformDescriptor(commDrawerSnap.platform).badgeClassName}`}
+                  >
+                    <PlatformBrandLogo
+                      platform={commDrawerSnap.platform}
+                      description={commDrawerSnap.platformLabel}
+                      className="h-3.5 w-3.5 rounded-[3px] shrink-0"
+                    />
+                    <span>{commDrawerSnap.platformLabel}</span>
                   </span>
                   <span className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${commStatusChipCls(commDrawerSnap.commStatus)}`}>
                     {commDrawerSnap.commStatusLabel}
