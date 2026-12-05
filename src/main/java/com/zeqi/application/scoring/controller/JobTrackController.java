@@ -6,6 +6,7 @@ import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.dto.ScoringModels.PreferenceProfileDto;
 import com.zeqi.application.scoring.entity.JobTrackEntity;
 import com.zeqi.application.scoring.service.JobTrackService;
+import com.zeqi.application.scoring.service.OnboardingTaskService;
 import com.zeqi.application.scoring.service.PreScreenScoringService;
 import com.zeqi.application.scoring.service.PreferenceProfileService;
 import com.zeqi.application.scoring.service.UserResumeService;
@@ -14,6 +15,7 @@ import com.zeqi.worker.scheduler.PlatformMonitorCoordinator;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -42,6 +44,9 @@ public class JobTrackController {
 
     @Autowired(required = false)
     private PlatformMonitorCoordinator monitorCoordinator;
+
+    @Autowired(required = false)
+    private OnboardingTaskService onboardingTaskService;
 
     /**
      * 获取全部求职岗位清单 + 行业/人群快捷预设 + 简历中心母版摘要。
@@ -371,10 +376,41 @@ public class JobTrackController {
     public ResponseEntity<Map<String, Object>> smartFillTracksFromResume(
             @RequestBody(required = false) SmartFillTracksFromResumeRequest req
     ) {
+        SmartFillTracksFromResumeRequest safeReq = req != null ? req : SmartFillTracksFromResumeRequest.builder().build();
         try {
-            SmartFillTracksFromResumeResponse res = jobTrackService.smartFillTracksFromResume(
-                    req != null ? req : SmartFillTracksFromResumeRequest.builder().build()
-            );
+            if (onboardingTaskService != null) {
+                if (safeReq.isAsync()) {
+                    var launched = onboardingTaskService.startSmartFillAsync(safeReq);
+                    Map<String, Object> body = new LinkedHashMap<>();
+                    body.put("success", true);
+                    body.put("accepted", launched.accepted());
+                    body.put("alreadyRunning", launched.alreadyRunning());
+                    body.put("task", launched.task());
+                    body.put("snapshot", onboardingTaskService.getSnapshot());
+                    body.put("message", launched.message());
+                    return ResponseEntity.status(HttpStatus.ACCEPTED).body(body);
+                }
+                var outcome = onboardingTaskService.runSmartFillBlocking(safeReq);
+                if (outcome.alreadyRunning()) {
+                    Map<String, Object> body = new LinkedHashMap<>();
+                    body.put("success", false);
+                    body.put("alreadyRunning", true);
+                    body.put("task", outcome.task());
+                    body.put("message", outcome.task() != null && outcome.task().message() != null
+                            ? outcome.task().message()
+                            : "正在分析简历并填充方向，请稍候");
+                    return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
+                }
+                Map<String, Object> body = new LinkedHashMap<>();
+                body.put("success", true);
+                body.put("result", outcome.result());
+                body.put("tracks", jobTrackService.listTracks(null));
+                body.put("recalculatedCount", outcome.recalculatedCount());
+                body.put("task", outcome.task());
+                body.put("message", outcome.result().getMessage());
+                return ResponseEntity.ok(body);
+            }
+            SmartFillTracksFromResumeResponse res = jobTrackService.smartFillTracksFromResume(safeReq);
             int totalRescored = 0;
             for (Long tid : res.getUpdatedTrackIds()) {
                 PreferenceProfileDto prof = jobTrackService.getProfileForTrack(tid);

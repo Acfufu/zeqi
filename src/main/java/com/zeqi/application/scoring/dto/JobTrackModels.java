@@ -187,6 +187,9 @@ public final class JobTrackModels {
         /** 是否覆盖已有非空核心技能与经历（默认 false：仅补齐空白方向，不破坏用户已精调内容） */
         @Builder.Default
         private boolean overwriteExisting = false;
+        /** 是否转入后台异步执行并通过 SSE 推送进度与结果（默认 false：保持兼容同步返回） */
+        @Builder.Default
+        private boolean async = false;
     }
 
     @Data

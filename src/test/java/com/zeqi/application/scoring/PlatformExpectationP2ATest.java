@@ -9,6 +9,7 @@ import com.zeqi.application.entity.Job51OptionEntity;
 import com.zeqi.application.entity.LiepinOptionEntity;
 import com.zeqi.application.mapper.BossJobDataMapper;
 import com.zeqi.application.scoring.dto.MarketInsightModels;
+import com.zeqi.application.scoring.dto.PlatformExpectationModels;
 import com.zeqi.application.scoring.dto.PlatformExpectationModels.*;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.entity.JobTrackEntity;
@@ -264,6 +265,23 @@ class PlatformExpectationP2ATest {
 
         recent.setLastSyncedAt(LocalDateTime.now().minusHours(7));
         assertTrue(service.shouldAutoSyncOnLogin("boss"), "超过 6 小时后应再次允许自动同步");
+
+        // 失败短冷却：首次失败后 4 分钟内不得反复触发自动同步，超过 4 分钟允许重试
+        PlatformExpectationSyncStateEntity failed = new PlatformExpectationSyncStateEntity();
+        failed.setPlatform("boss");
+        failed.setLastStatus(PlatformExpectationModels.STATUS_ERROR);
+        failed.setUpdatedAt(LocalDateTime.now().minusMinutes(1));
+        store.syncStates.put("boss", failed);
+        assertFalse(service.shouldAutoSyncOnLogin("boss"), "失败后 4 分钟短冷却期内应跳过自动同步");
+
+        failed.setUpdatedAt(LocalDateTime.now().minusMinutes(5));
+        assertTrue(service.shouldAutoSyncOnLogin("boss"), "超过失败短冷却期后应允许再次自动同步");
+
+        failed.setLastStatus(PlatformExpectationModels.STATUS_NOT_LOGGED_IN);
+        failed.setUpdatedAt(LocalDateTime.now().minusMinutes(1));
+        assertTrue(service.shouldAutoSyncOnLogin("boss"), "会话过期后重新登录应立即允许同步");
+        failed.setLastSyncedAt(LocalDateTime.now().minusHours(2));
+        assertFalse(service.shouldAutoSyncOnLogin("boss"), "重新登录仍遵守成功同步的 6 小时冷却");
     }
 
     @Test

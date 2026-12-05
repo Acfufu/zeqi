@@ -237,7 +237,10 @@ class PlaywrightManagerZhilianLoginTest {
         BrowserContext ctx = mock(BrowserContext.class);
         long future = (System.currentTimeMillis() / 1000L) + 3600L;
         when(ctx.cookies()).thenReturn(List.of(cookie("at", "old-fixture", ".zhaopin.com", future)));
-        if (clearFails) doThrow(new PlaywrightException("mock clear failure")).when(ctx).clearCookies();
+        if (clearFails) {
+            doThrow(new PlaywrightException("mock clear failure"))
+                    .when(ctx).clearCookies(any(BrowserContext.ClearCookiesOptions.class));
+        }
         Page primary = mock(Page.class);
         when(primary.url()).thenReturn("https://passport.zhaopin.com/login");
         Page center = mock(Page.class);

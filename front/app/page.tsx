@@ -10,7 +10,7 @@ import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from '@/l
 import { createSSEWithBackoff } from '@/lib/sse'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
-import OnboardingWizardCard from '@/app/components/OnboardingWizardCard'
+import OnboardingWizardCard, { type WizardStepRequest } from '@/app/components/OnboardingWizardCard'
 import TrackFilterBar from '@/app/components/TrackFilterBar'
 import { WhaleBannerArt } from '@/app/components/WhaleThemeArt'
 import { getTrackColorStyle, type JobTrack } from '@/app/preferences/components/job-track-types'
@@ -29,6 +29,14 @@ import BossJobDetailDrawer, {
 } from '@/app/boss/analysis/BossJobDetailDrawer'
 import type { AnalysisTask } from '@/app/boss/analysis/AiDeepReportPanel'
 import { enqueueAnalysisGroups, isActiveAnalysisTask, jobTrackKey, mergeAnalysisTasks } from '@/lib/analysis-tasks'
+import {
+  type OnboardingTasksSnapshot,
+  type OnboardingTasksUpdate,
+  formatResumeSyncStageShort,
+  getPendingSmartFillTrackIds,
+  getRunningResumeSyncTasks,
+  mergeOnboardingTasksSnapshot,
+} from '@/lib/onboarding-tasks'
 import {
   AlertTriangle,
   ArrowRight,
@@ -298,6 +306,18 @@ export default function HomeOverviewPage() {
   >({})
   const [syncingPlatforms, setSyncingPlatforms] = useState<PlatformId[]>([])
   const [expectationSyncSeq, setExpectationSyncSeq] = useState(0)
+  const [onboardingTasks, setOnboardingTasks] = useState<OnboardingTasksSnapshot>({
+    resumeSyncs: {},
+    latestResumeSync: null,
+    smartFill: null,
+  })
+  const [wizardStep, setWizardStep] = useState<number>(1)
+  const [wizardStepRequest, setWizardStepRequest] = useState<WizardStepRequest | null>(null)
+  const [hiddenSmartFillBanner, setHiddenSmartFillBanner] = useState<string | null>(null)
+  const lastOnboardingRefreshSig = useRef<string>('')
+  const applyOnboardingTasks = useCallback((incoming: OnboardingTasksUpdate) => {
+    setOnboardingTasks((previous) => mergeOnboardingTasksSnapshot(previous, incoming))
+  }, [])
 
   // 原地复用右侧滑出 JD 核对抽屉（按 platform + jobId 联合定位，杜绝跨平台自增 ID 碰撞）
   const [drawerTarget, setDrawerTarget] = useState<{ platform: PlatformId; jobId: number } | null>(null)
@@ -363,6 +383,19 @@ export default function HomeOverviewPage() {
     fetchOverview(false)
   }, [fetchOverview])
 
+  useEffect(() => {
+    const controller = new AbortController()
+    fetch(`${API_BASE}/api/resumes/onboarding-tasks`, { cache: 'no-store', signal: controller.signal })
+      .then((response) => response.ok ? response.json() : null)
+      .then((body) => {
+        if (!controller.signal.aborted && body?.success && body.snapshot) {
+          applyOnboardingTasks(body.snapshot as OnboardingTasksSnapshot)
+        }
+      })
+      .catch(() => {})
+    return () => controller.abort()
+  }, [applyOnboardingTasks])
+
   // 订阅后端登录状态 SSE 流：应用启动后浏览器完成 Cookie 校验、或用户扫码登录后实时刷新首页状态与同步方向
   useEffect(() => {
     if (typeof window === 'undefined' || typeof EventSource === 'undefined') return
@@ -383,6 +416,9 @@ export default function HomeOverviewPage() {
                 setSyncingPlatforms(
                   Array.from(new Set(payload.syncingPlatforms.map((p: unknown) => normalizePlatformId(String(p)))))
                 )
+              }
+              if (payload.onboardingTasks && typeof payload.onboardingTasks === 'object') {
+                applyOnboardingTasks(payload.onboardingTasks as OnboardingTasksSnapshot)
               }
               setLiveLoginState({
                 boss: {
@@ -459,13 +495,35 @@ export default function HomeOverviewPage() {
             } catch {}
           },
         },
+        {
+          name: 'onboarding-task-update',
+          handler: (event) => {
+            try {
+              const snap = JSON.parse(event.data) as OnboardingTasksSnapshot
+              if (!snap || typeof snap !== 'object') return
+              applyOnboardingTasks(snap)
+            } catch {}
+          },
+        },
         { name: 'ping', handler: () => {} },
       ],
     })
     return () => {
       client.close()
     }
-  }, [])
+  }, [applyOnboardingTasks])
+
+  useEffect(() => {
+    const latest = onboardingTasks.latestResumeSync
+    const smartFill = onboardingTasks.smartFill
+    const sig = `${latest?.taskId ?? ''}:${latest?.stage ?? ''}|${smartFill?.taskId ?? ''}:${smartFill?.stage ?? ''}`
+    if (sig === lastOnboardingRefreshSig.current) return
+    lastOnboardingRefreshSig.current = sig
+    if (latest?.stage === 'SAVED_LOCAL' || latest?.stage === 'DONE' || smartFill?.stage === 'DONE') {
+      void fetchOverviewRef.current(true)
+      setExpectationSyncSeq((n) => n + 1)
+    }
+  }, [onboardingTasks])
 
   const runningPlatforms = useMemo(
     () => (data?.platforms || []).filter((p) => p.isRunning),
@@ -933,10 +991,49 @@ export default function HomeOverviewPage() {
     const next = !showOnboardingWizard
     setWizardOpenOverride(next)
     if (!next) {
+      setWizardStepRequest(null)
       setWizardDismissedInSession(true)
       try {
         window.sessionStorage.setItem('zeqi_onboarding_wizard_dismissed', '1')
       } catch {}
+    }
+  }
+
+  const handleOpenWizardAtStep = (request: WizardStepRequest) => {
+    setWizardStep(request.step)
+    setWizardStepRequest(request)
+    setWizardOpenOverride(true)
+  }
+
+  const runningResumeSyncs = useMemo(
+    () => getRunningResumeSyncTasks(onboardingTasks),
+    [onboardingTasks]
+  )
+  const smartFillTask = onboardingTasks.smartFill
+  const latestResumeSync = onboardingTasks.latestResumeSync
+  const pendingSmartFillTrackIds = getPendingSmartFillTrackIds(smartFillTask?.result)
+  const pendingSmartFillConfirmCount = pendingSmartFillTrackIds.length
+  const smartFillBannerKey = smartFillTask
+    ? `${smartFillTask.taskId}:${smartFillTask.version ?? smartFillTask.updatedAt}`
+    : null
+
+  const handleDismissOnboardingBanner = async (kind: 'resume' | 'smartFill', platform?: string) => {
+    if (kind === 'smartFill' && pendingSmartFillConfirmCount > 0) {
+      setHiddenSmartFillBanner(smartFillBannerKey)
+      return
+    }
+    try {
+      const res = await fetch(`${API_BASE}/api/resumes/onboarding-tasks/dismiss`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind, platform }),
+      })
+      const body = await res.json().catch(() => ({}))
+      if (res.ok && body.success && body.snapshot) {
+        applyOnboardingTasks(body.snapshot as OnboardingTasksSnapshot)
+      }
+    } catch {
+      // ignore
     }
   }
 
@@ -1053,6 +1150,118 @@ export default function HomeOverviewPage() {
           </div>
         )}
 
+        {/* 收起向导后仍在后台运行的简历同步 / AI 方向分析进度条 */}
+        {!showOnboardingWizard && (runningResumeSyncs.length > 0 || smartFillTask?.running) && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#00BEBD]/40 bg-[#00BEBD]/[0.08] px-3 py-1.5 text-xs text-teal-900 dark:text-teal-200"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600 dark:text-teal-400 shrink-0" />
+              <span className="truncate privacy-mask-strong">
+                {runningResumeSyncs.length > 0
+                  ? `${getPlatformDescriptor(normalizePlatformId(runningResumeSyncs[0].platform)).displayName}在线简历 · ${formatResumeSyncStageShort(runningResumeSyncs[0].stage)} ${runningResumeSyncs[0].message}`
+                  : smartFillTask?.message || '正在后台分析简历并填充求职方向…'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleOpenWizardAtStep({ step: 3 })}
+              className="font-semibold text-teal-700 dark:text-teal-300 hover:underline shrink-0 cursor-pointer"
+            >
+              查看进度 →
+            </button>
+          </div>
+        )}
+
+        {/* 收起向导后保留的简历分析完成 / 待确认结果入口 */}
+        {!showOnboardingWizard && smartFillTask && !smartFillTask.running && smartFillBannerKey !== hiddenSmartFillBanner && (
+          <div
+            role="status"
+            className={`mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-xs ${
+              smartFillTask.stage === 'FAILED'
+                ? 'border-amber-500/35 bg-amber-500/10 text-amber-900 dark:text-amber-200'
+                : pendingSmartFillConfirmCount > 0
+                ? 'border-amber-400/40 bg-amber-500/10 text-amber-900 dark:text-amber-200'
+                : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+            }`}
+          >
+            <span className="inline-flex items-center gap-1.5 min-w-0">
+              <Sparkles className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate privacy-mask-strong">
+                {smartFillTask.message}
+                {smartFillTask.recalculatedCount && smartFillTask.recalculatedCount > 0
+                  ? `（已重算 ${smartFillTask.recalculatedCount} 条岗位初筛分）`
+                  : ''}
+              </span>
+            </span>
+            <div className="flex items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleOpenWizardAtStep({
+                  step: 3,
+                  resumeId: smartFillTask.result?.resumeId ?? smartFillTask.resumeId,
+                  restoreTrackIds: pendingSmartFillTrackIds,
+                })}
+                className="font-semibold hover:underline cursor-pointer"
+              >
+                {pendingSmartFillConfirmCount > 0
+                  ? `处理 ${pendingSmartFillConfirmCount} 个待确认 →`
+                  : '查看结果 →'}
+              </button>
+              <button
+                type="button"
+                aria-label={pendingSmartFillConfirmCount > 0 ? '稍后处理，先收起提示' : '关闭简历分析结果提示'}
+                onClick={() => void handleDismissOnboardingBanner('smartFill')}
+                className="opacity-65 hover:opacity-100 cursor-pointer"
+              >
+                ×
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!showOnboardingWizard &&
+          runningResumeSyncs.length === 0 &&
+          !smartFillTask?.running &&
+          latestResumeSync &&
+          !latestResumeSync.running &&
+          !(smartFillTask?.stage === 'DONE' && smartFillTask.resumeId && smartFillTask.resumeId === latestResumeSync.resumeId) && (
+            <div
+              role="status"
+              className={`mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-xs ${
+                latestResumeSync.stage === 'DONE'
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                  : 'border-amber-500/35 bg-amber-500/10 text-amber-900 dark:text-amber-200'
+              }`}
+            >
+              <span className="inline-flex items-center gap-1.5 min-w-0">
+                <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate privacy-mask-strong">
+                  {getPlatformDescriptor(normalizePlatformId(latestResumeSync.platform)).displayName}：{latestResumeSync.message}
+                </span>
+              </span>
+              <div className="flex items-center gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => handleOpenWizardAtStep({ step: 3, resumeId: latestResumeSync.resumeId })}
+                  className="font-semibold hover:underline cursor-pointer"
+                >
+                  {latestResumeSync.stage === 'DONE' ? '查看结果 / 填充方向 →' : '回向导重试 →'}
+                </button>
+                <button
+                  type="button"
+                  aria-label="关闭简历同步结果提示"
+                  onClick={() => void handleDismissOnboardingBanner('resume', latestResumeSync.platform)}
+                  className="opacity-65 hover:opacity-100 cursor-pointer"
+                >
+                  ×
+                </button>
+              </div>
+            </div>
+          )}
+
         {/* 仅当真正缺失核心配置或触发风控时显示精简 1 行提示，平时零占位 */}
         {alerts.length > 0 && (
           <div className="mt-2.5 space-y-1.5">
@@ -1115,6 +1324,11 @@ export default function HomeOverviewPage() {
           busyPlatform={busyPlatform}
           syncingPlatforms={syncingPlatforms}
           syncCompletedSeq={expectationSyncSeq}
+          initialStep={wizardStep}
+          stepRequest={wizardStepRequest}
+          onStepChange={setWizardStep}
+          onboardingTasks={onboardingTasks}
+          onOnboardingTasksChange={applyOnboardingTasks}
           defaultHomeCity={profile?.homeCity}
           defaultSalaryMinK={profile?.expectedSalaryMinK}
           onLoginPlatform={async (code) => {

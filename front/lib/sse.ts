@@ -43,7 +43,8 @@ type SharedSSEChannel = {
 };
 
 const INITIAL_REPLAY_EVENTS = new Set(['connected', 'snapshot']);
-const STATEFUL_REPLAY_EVENTS = new Set(['login-status', 'task-update']);
+const ONBOARDING_TASK_UPDATE = 'onboarding-task-update';
+const STATEFUL_REPLAY_EVENTS = new Set(['login-status', 'task-update', ONBOARDING_TASK_UPDATE]);
 const EXPECTATIONS_SYNCING = 'expectations-syncing';
 const EXPECTATIONS_SYNCED = 'expectations-synced';
 const sharedChannels = new Map<string, SharedSSEChannel>();
@@ -85,7 +86,10 @@ function bindEventName(ch: SharedSSEChannel, eventName: string) {
     if (INITIAL_REPLAY_EVENTS.has(eventName)) {
       ch.lastInitialEvents.set(eventName, msgEvent);
       // 收到新的服务端完整快照（如重连后的 connected / snapshot）时，清空旧的增量状态缓存
+      const onboardingUpdate = ch.lastStateEvents.get(ONBOARDING_TASK_UPDATE);
       ch.lastStateEvents.clear();
+      // 同一条连接的任务更新可能先于 connected 到达，回放时由任务快照版本决定新旧。
+      if (onboardingUpdate) ch.lastStateEvents.set(ONBOARDING_TASK_UPDATE, onboardingUpdate);
     } else if (eventName === EXPECTATIONS_SYNCING || eventName === EXPECTATIONS_SYNCED) {
       try {
         const { platform, syncing } = JSON.parse(msgEvent.data);
@@ -142,10 +146,11 @@ function connectChannel(ch: SharedSSEChannel) {
     const es = new EventSource(ch.url);
     ch.es = es;
     ch.boundEventNames.clear();
-    // 登录流只剩常驻侧栏订阅时，也要保留平台同步状态供下一页使用。
+    // 登录流只剩常驻侧栏订阅时，也要保留平台同步和向导任务状态。
     if (ch.url.endsWith('/api/jobs/login-status/stream')) {
       bindEventName(ch, EXPECTATIONS_SYNCING);
       bindEventName(ch, EXPECTATIONS_SYNCED);
+      bindEventName(ch, ONBOARDING_TASK_UPDATE);
     }
     bindAllSubscriberEvents(ch);
 

@@ -1,9 +1,14 @@
 package com.zeqi.worker.manager;
 
+import com.microsoft.playwright.BrowserContext;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.test.util.ReflectionTestUtils;
+
+import java.util.List;
+import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -122,5 +127,93 @@ class PlaywrightManagerLiepinLoginTest {
         when(page.evaluate("() => window.location.href")).thenThrow(new RuntimeException("Execution context was destroyed"));
         ReflectionTestUtils.invokeMethod(mgr, "checkLiepinLoginStatus", page);
         assertTrue(mgr.isLoggedIn("liepin"), "导航中求值失败应判 UNKNOWN 并保留已登录状态");
+    }
+
+    @Test
+    void hiddenUserInfoDoesNotReportSignedInAndHiddenLoginNodeDoesNotMaskVisibleLogin() {
+        PlaywrightManager mgr = new PlaywrightManager();
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.url()).thenReturn("https://www.liepin.com/");
+        when(page.locator(anyString())).thenReturn(empty);
+
+        Locator hiddenUser = mock(Locator.class);
+        when(hiddenUser.first()).thenReturn(hiddenUser);
+        when(hiddenUser.count()).thenReturn(1);
+        when(hiddenUser.isVisible(any())).thenReturn(false);
+        when(page.locator("#header-quick-menu-user-info")).thenReturn(hiddenUser);
+        mgr.setLiepinPageForTest(page);
+
+        assertFalse(mgr.checkIfLiepinLoggedIn(), "隐藏的用户信息占位节点绝不能误判为已登录");
+
+        // 第 1 个登录入口隐藏、第 2 个登录入口可见 -> 应判为未登录
+        Locator hiddenLogin = mock(Locator.class);
+        when(hiddenLogin.isVisible(any())).thenReturn(false);
+        Locator visibleLogin = mock(Locator.class);
+        when(visibleLogin.isVisible(any())).thenReturn(true);
+        Locator dualLogin = mock(Locator.class);
+        when(dualLogin.count()).thenReturn(2);
+        when(dualLogin.first()).thenReturn(hiddenLogin);
+        when(dualLogin.nth(1)).thenReturn(visibleLogin);
+        when(page.locator(argThat(s -> s != null && s.contains("#header-quick-menu-login")))).thenReturn(dualLogin);
+        Locator visibleUser = visibleLocator();
+        when(page.locator("#header-quick-menu-user-info")).thenReturn(visibleUser);
+
+        assertFalse(mgr.checkIfLiepinLoggedIn(), "存在可见登录按钮时即使前部有隐藏节点也应判未登录");
+
+        // 第三方微信扫码页不属于猎聘业务域 -> 保持 UNKNOWN，不误报已登录
+        when(page.url()).thenReturn("https://open.weixin.qq.com/connect/qrconnect?appid=wx123");
+        when(page.locator(anyString())).thenReturn(empty);
+        assertFalse(mgr.checkIfLiepinLoggedIn());
+    }
+
+    @Test
+    void triggerLoginOnPassportOrOAuthOnlyBringsToFrontWithoutNavigatingOrRetogglingQr() {
+        PlaywrightManager mgr = new PlaywrightManager();
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        Locator qrToggle = visibleLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.locator(".switch-type-mask-img-box")).thenReturn(qrToggle);
+        mgr.setLiepinPageForTest(page);
+
+        // 已经在 passport.liepin.com（路径不含 /login） -> 仅置前，不重复导航也不重复点击切换键
+        when(page.url()).thenReturn("https://passport.liepin.com/account/v1/eaccount");
+        assertFalse(mgr.triggerLiepinLoginOnPage(page));
+        verify(page, atLeastOnce()).bringToFront();
+        verify(page, never()).navigate(anyString(), any());
+        verify(qrToggle, never()).click(any());
+
+        // 已经在第三方微信扫码页 -> 同样仅置前不拉回
+        when(page.url()).thenReturn("https://open.weixin.qq.com/connect/qrconnect?appid=wx123");
+        assertFalse(mgr.triggerLiepinLoginOnPage(page));
+        verify(page, never()).navigate(anyString(), any());
+    }
+
+    @Test
+    void clearLiepinCookiesOnlyTargetsLiepinDomain() {
+        PlaywrightManager pm = spy(new PlaywrightManager());
+        doReturn(true).when(pm).isInitialized();
+        doAnswer(inv -> {
+            inv.<Runnable>getArgument(0).run();
+            return null;
+        }).when(pm).runOnPlaywright(any());
+
+        BrowserContext ctx = mock(BrowserContext.class);
+        pm.setContextForTest(ctx);
+        pm.clearLiepinCookies();
+
+        ArgumentCaptor<BrowserContext.ClearCookiesOptions> captor =
+                ArgumentCaptor.forClass(BrowserContext.ClearCookiesOptions.class);
+        verify(ctx).clearCookies(captor.capture());
+        verify(ctx, never()).clearCookies();
+        Pattern pattern = (Pattern) captor.getValue().domain;
+        assertNotNull(pattern);
+        assertTrue(pattern.matcher("liepin.com").find());
+        assertTrue(pattern.matcher(".liepin.com").find());
+        assertTrue(pattern.matcher("c.liepin.com").find());
+        assertFalse(pattern.matcher("zhipin.com").find());
+        assertFalse(pattern.matcher("51job.com").find());
+        assertFalse(pattern.matcher("evilliepin.com").find());
     }
 }

@@ -40,6 +40,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 /**
  * Playwright管理器
@@ -90,6 +91,10 @@ public class PlaywrightManager {
     private final Set<String> explicitlyLoggedOutPlatforms = ConcurrentHashMap.newKeySet();
     private volatile boolean zhilianLogoutInProgress;
     private volatile Set<Integer> zhilianAuthAtLogout = Set.of();
+
+    // 正在扫码/验证登录中的平台交互窗口截止时间戳（用于后台自动同步顺延避让，避免 newPage() 抢走登录页焦点）
+    private static final long LOGIN_INTERACTION_WINDOW_MS = 90_000L;
+    private final Map<String, Long> loginWindowUntilMs = new ConcurrentHashMap<>();
 
     // 持久化上下文启动时自带的空白页：创建第一个业务页后立即关闭，避免空白页长期挂起 CDP
     private final List<Page> startupBlankPages = new ArrayList<>();
@@ -144,7 +149,9 @@ public class PlaywrightManager {
     // 岗位列表页在同一个浏览器里秒开，用它作为落地页。
     private static final String BOSS_ENTRY_URL = "https://www.zhipin.com/web/geek/jobs";
     private static final String LIEPIN_URL = "https://www.liepin.com";
-  private static final String JOB51_URL = "https://www.51job.com";
+    private static final String LIEPIN_LOGIN_URL = "https://www.liepin.com/login";
+    private static final String JOB51_URL = "https://www.51job.com";
+    private static final String JOB51_LOGIN_URL = "https://login.51job.com/login.php";
     private static final String ZHILIAN_URL = "https://www.zhaopin.com";
     private static final String ZHILIAN_LOGIN_URL = "https://passport.zhaopin.com/login";
     // 严格限定智联 Passport 登录面板/扫码登录组件，绝不匹配页面常驻的 APP/小程序下载二维码（div[class*='qrcode'] / img[src*='qrcode']）
@@ -394,7 +401,70 @@ public class PlaywrightManager {
         if (isPlatformReady(key)) {
             return;
         }
-        runOnPlaywright(() -> ensurePlatformReadyInternal(key));
+        runOnPlaywright(() -> ensurePlatformReadyInternal(key, false));
+    }
+
+    /**
+     * 为主动登录准备平台标签页：若本地无有效已存凭证，猎聘与 51job 直接打开官方登录页，
+     * 避免冷启动时「先加载首页停留数秒 → 再强跳登录页」的两段式跳页。
+     *
+     * @return 是否刚执行了冷启动直达登录页
+     */
+    private synchronized boolean ensurePlatformReadyForLogin(String platform) {
+        String key = normalizePlatform(platform);
+        if (isPlatformReady(key)) {
+            return false;
+        }
+        boolean directToLogin = ("liepin".equals(key) || "51job".equals(key)) && !hasSavedSession(key);
+        runOnPlaywright(() -> ensurePlatformReadyInternal(key, directToLogin));
+        return directToLogin;
+    }
+
+    /**
+     * 当前是否有任意平台正处于用户主动触发的扫码/验证登录窗口期内（供后台自动同步顺延避让，避免弹出临时标签页抢焦点）。
+     */
+    public boolean isAnyPlatformLoggingIn() {
+        if (loginWindowUntilMs.isEmpty()) {
+            return false;
+        }
+        long now = System.currentTimeMillis();
+        boolean anyActive = false;
+        for (Map.Entry<String, Long> entry : new ArrayList<>(loginWindowUntilMs.entrySet())) {
+            String key = entry.getKey();
+            Long until = entry.getValue();
+            if (until == null || until <= now || isLoggedIn(key)) {
+                loginWindowUntilMs.remove(key, until);
+                continue;
+            }
+            if (isPlatformReady(key) || initializingPlatforms.contains(key)) {
+                anyActive = true;
+            } else {
+                loginWindowUntilMs.remove(key, until);
+            }
+        }
+        return anyActive;
+    }
+
+    void markLoginInteractionActive(String platform) {
+        if (platform == null || platform.isBlank()) return;
+        try {
+            String key = normalizePlatform(platform);
+            loginWindowUntilMs.put(key, System.currentTimeMillis() + LOGIN_INTERACTION_WINDOW_MS);
+        } catch (IllegalArgumentException ignored) {
+        }
+    }
+
+    void clearLoginInteraction(String platform) {
+        if (platform == null || platform.isBlank()) return;
+        try {
+            loginWindowUntilMs.remove(normalizePlatform(platform));
+        } catch (IllegalArgumentException ignored) {
+        }
+    }
+
+    private void bringPageToFront(Page page) {
+        if (page == null) return;
+        page.bringToFront();
     }
 
     public boolean isPlatformReady(String platform) {
@@ -477,6 +547,7 @@ public class PlaywrightManager {
                 initializedPlatforms.clear();
                 initializingPlatforms.clear();
                 startupBlankPages.clear();
+                loginWindowUntilMs.clear();
                 lastZhilianDiagKey = "";
                 log.warn("检测到抓岗浏览器已关闭，下次操作会自动按需重新初始化");
                 for (Map.Entry<String, Boolean> entry : new ArrayList<>(loginStatus.entrySet())) {
@@ -503,7 +574,7 @@ public class PlaywrightManager {
         }
     }
 
-    private void ensurePlatformReadyInternal(String key) {
+    private void ensurePlatformReadyInternal(String key, boolean directToLogin) {
         ensureBrowserContextReadyInternal();
         if (isPlatformReady(key)) {
             return;
@@ -517,13 +588,13 @@ public class PlaywrightManager {
 
             switch (key) {
                 case "boss" -> setupBossPlatform();
-                case "liepin" -> setupLiepinPlatform();
-                case "51job" -> setup51jobPlatform();
+                case "liepin" -> setupLiepinPlatform(directToLogin);
+                case "51job" -> setup51jobPlatform(directToLogin);
                 case "zhilian" -> setupZhilianPlatform();
                 default -> throw new IllegalArgumentException("Unsupported platform: " + key);
             }
             initializedPlatforms.add(key);
-            log.info("✓ 平台 [{}] 已按需初始化完成", key);
+            log.info("✓ 平台 [{}] 已按需初始化完成{}", key, directToLogin ? "（直达登录页）" : "");
         } finally {
             initializingPlatforms.remove(key);
         }
@@ -570,6 +641,7 @@ public class PlaywrightManager {
         job51Page = null;
         zhilianPage = null;
         startupBlankPages.clear();
+        loginWindowUntilMs.clear();
         initializedPlatforms.clear();
         initializingPlatforms.clear();
         activeBrowser = null;
@@ -825,8 +897,8 @@ public class PlaywrightManager {
     /**
      * 设置猎聘平台（加载Cookie、导航、监控）
      */
-    private void setupLiepinPlatform() {
-        log.info("开始初始化猎聘平台...");
+    private void setupLiepinPlatform(boolean directToLogin) {
+        log.info("开始初始化猎聘平台{}...", directToLogin ? "（直达登录页）" : "");
 
         // 尝试从数据库加载猎聘平台Cookie到上下文
         try {
@@ -848,12 +920,13 @@ public class PlaywrightManager {
             log.warn("从数据库加载猎聘Cookie失败: {}", e.getMessage());
         }
 
-        // 导航到猎聘首页（带重试机制）
+        String entryUrl = directToLogin ? LIEPIN_LOGIN_URL : LIEPIN_URL;
+        // 导航到猎聘落地页（带重试机制）
         int maxRetries = 3;
         boolean navigateSuccess = false;
         for (int attempt = 1; attempt <= maxRetries; attempt++) {
             try {
-                liepinPage.navigate(LIEPIN_URL, new Page.NavigateOptions()
+                liepinPage.navigate(entryUrl, new Page.NavigateOptions()
                         .setTimeout(60000)
                         .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
                 navigateSuccess = true;
@@ -884,6 +957,17 @@ public class PlaywrightManager {
 
         if (!navigateSuccess) {
             log.warn("猎聘页面导航失败");
+        }
+
+        if (directToLogin) {
+            try {
+                liepinPage.waitForTimeout(600);
+            } catch (Exception ignored) {
+            }
+            LiepinLoginState initialState = observeLiepinLogin(liepinPage);
+            setLoginStatus("liepin", initialState == LiepinLoginState.SIGNED_IN);
+            setupLiepinLoginMonitoring(liepinPage);
+            return;
         }
 
         // 等待页面网络空闲，确保头部导航渲染完成
@@ -922,13 +1006,61 @@ public class PlaywrightManager {
                 || lower.contains("/signin");
     }
 
+    private static boolean isOAuthOrThirdPartyLoginUrl(String url) {
+        if (url == null || url.isBlank()) {
+            return false;
+        }
+        String lower = url.split("[?#]", 2)[0].toLowerCase(Locale.ROOT);
+        return lower.contains("open.weixin.qq.com")
+                || lower.contains("graph.qq.com")
+                || lower.contains("openauth.alipay.com");
+    }
+
+    private static boolean isHostMatchingDomain(String url, String rootDomain) {
+        if (url == null || url.isBlank()) return false;
+        try {
+            String hostAndPath = url.split("[?#]", 2)[0].trim();
+            URI uri = URI.create(hostAndPath);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (host == null || (!"https".equalsIgnoreCase(scheme) && !"http".equalsIgnoreCase(scheme))) {
+                return false;
+            }
+            return matchesDomain(host.toLowerCase(Locale.ROOT), rootDomain);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    private boolean hasActivePlatformAuthCookie(String key, String domainSuffix) {
+        if (context == null || browserClosed) {
+            return false;
+        }
+        try {
+            long nowEpochSec = System.currentTimeMillis() / 1000L;
+            List<Cookie> cookies = filterCookiesByDomain(context.cookies(), domainSuffix);
+            for (Cookie cookie : cookies) {
+                if (cookie == null || cookie.name == null || cookie.value == null || cookie.value.isBlank()) {
+                    continue;
+                }
+                boolean notExpired = cookie.expires == null || cookie.expires <= 0 || cookie.expires > nowEpochSec;
+                if (notExpired && isPlatformAuthCookie(key, cookie.name, cookie.value)) {
+                    return true;
+                }
+            }
+        } catch (Exception e) {
+            log.debug("读取 {} 登录态 Cookie 失败: {}", key, e.getMessage());
+        }
+        return false;
+    }
+
     void setLiepinPageForTest(Page page) {
         this.liepinPage = page;
     }
 
     /**
      * 检查猎聘是否已登录（纯只读探测，绝不在后台轮询中触发跳转/点击副作用，且对登录页/空白页保守返回未登录）。
-     * 已登录：处于猎聘业务域，无登录入口/扫码面板，且检测到用户信息容器/头像或个人中心域。
+     * 已登录：处于猎聘业务域，无可见登录入口/扫码面板，且检测到有效 auth Cookie、可见用户信息容器/头像或个人中心域。
      */
     boolean checkIfLiepinLoggedIn() {
         return observeLiepinLogin(liepinPage) == LiepinLoginState.SIGNED_IN;
@@ -945,42 +1077,59 @@ public class PlaywrightManager {
             }
             if (isLiepinLoginUrl(currentUrl)) return LiepinLoginState.SIGNED_OUT;
 
-            // 明确未登录特征：顶部「登录/注册」入口或扫码登录面板可见
+            // 非猎聘业务域（如第三方微信扫码页 open.weixin.qq.com / 跳转中间页）保持 UNKNOWN，避免抖动误判
+            if (!isHostMatchingDomain(currentUrl, LIEPIN_DOMAIN)) {
+                return LiepinLoginState.UNKNOWN;
+            }
+
+            // 明确未登录特征：遍历前若干个节点，跳过隐藏占位节点，防止 .first() 漏掉真实可见的登录按钮
             try {
-                Locator loginEntry = page.locator(
+                Locator loginEntry = findFirstVisibleMatch(page.locator(
                         "#header-quick-menu-login, a[data-key='login'], button[data-key='login'], " +
                         "a[href*='passport.liepin.com'], a[href*='/login'], " +
                         ".switch-type-mask-img-box, img[src*='qrcode-btn']"
-                ).first();
-                if (loginEntry.count() > 0 && isVisibleQuick(loginEntry)) {
+                ), 8);
+                if (loginEntry != null) {
                     return LiepinLoginState.SIGNED_OUT;
                 }
             } catch (Exception ignored) {}
 
-            // 明确已登录特征：进入 c.liepin.com 个人中心域，或顶部出现用户信息容器/头像
+            boolean hasAuthCookie = hasActivePlatformAuthCookie("liepin", LIEPIN_DOMAIN);
+            if (explicitlyLoggedOutPlatforms.contains("liepin") && context != null && !hasAuthCookie) {
+                return LiepinLoginState.SIGNED_OUT;
+            }
+
+            // 明确已登录特征：进入 c.liepin.com 个人中心域、存在有效 auth Cookie，或顶部出现可见的用户信息容器/头像
             String lowerUrl = currentUrl.split("[?#]", 2)[0].toLowerCase(Locale.ROOT);
             if (lowerUrl.contains("c.liepin.com")) {
                 log.debug("猎聘登录检测：当前处于个人中心域，判定已登录");
                 return LiepinLoginState.SIGNED_IN;
             }
+            if (hasAuthCookie) {
+                log.debug("猎聘登录检测：检测到有效猎聘登录态 Cookie，判定已登录");
+                return LiepinLoginState.SIGNED_IN;
+            }
             try {
-                if (page.locator("#header-quick-menu-user-info").count() > 0) {
-                    log.debug("猎聘登录检测：存在用户信息容器，判定已登录");
+                if (findFirstVisibleMatch(page.locator("#header-quick-menu-user-info"), 6) != null) {
+                    log.debug("猎聘登录检测：存在可见用户信息容器，判定已登录");
                     return LiepinLoginState.SIGNED_IN;
                 }
             } catch (Exception ignored) {}
             try {
-                if (page.locator("img.header-quick-menu-user-photo, .header-quick-menu-user-photo").count() > 0) {
-                    log.debug("猎聘登录检测：存在用户头像元素，判定已登录");
+                if (findFirstVisibleMatch(page.locator("img.header-quick-menu-user-photo, .header-quick-menu-user-photo"), 6) != null) {
+                    log.debug("猎聘登录检测：存在可见用户头像元素，判定已登录");
                     return LiepinLoginState.SIGNED_IN;
                 }
             } catch (Exception ignored) {}
-            try {
-                if (page.locator("a[href*='c.liepin.com/resume'], a[href*='c.liepin.com/my']").count() > 0) {
-                    log.debug("猎聘登录检测：存在个人中心简历入口，判定已登录");
-                    return LiepinLoginState.SIGNED_IN;
-                }
-            } catch (Exception ignored) {}
+            // 仅在无真实浏览器上下文（如纯 DOM 兜底单测）时允许通过简历导航链接判定，避免未登录首页导航项误报
+            if (context == null) {
+                try {
+                    if (findFirstVisibleMatch(page.locator("a[href*='c.liepin.com/resume'], a[href*='c.liepin.com/my']"), 6) != null) {
+                        log.debug("猎聘登录检测：存在可见个人中心简历入口，判定已登录");
+                        return LiepinLoginState.SIGNED_IN;
+                    }
+                } catch (Exception ignored) {}
+            }
 
             // 导航刚开始时页面可能还没有登录控件，等待下一次检测再更新已有状态。
             return LiepinLoginState.UNKNOWN;
@@ -1012,8 +1161,8 @@ public class PlaywrightManager {
     /**
      * 设置51job平台（加载Cookie、导航、监控）
      */
-    private void setup51jobPlatform() {
-        log.info("开始初始化51job平台...");
+    private void setup51jobPlatform(boolean directToLogin) {
+        log.info("开始初始化51job平台{}...", directToLogin ? "（直达登录页）" : "");
 
         // 尝试从数据库加载51job平台Cookie到上下文
         try {
@@ -1035,12 +1184,13 @@ public class PlaywrightManager {
             log.warn("从数据库加载51job Cookie失败: {}", e.getMessage());
         }
 
-        // 导航到51job首页（带重试机制）
+        String entryUrl = directToLogin ? JOB51_LOGIN_URL : JOB51_URL;
+        // 导航到51job落地页（带重试机制）
         int maxRetries = 3;
         boolean navigateSuccess = false;
         for (int attempt = 1; attempt <= maxRetries; attempt++) {
             try {
-                job51Page.navigate(JOB51_URL, new Page.NavigateOptions()
+                job51Page.navigate(entryUrl, new Page.NavigateOptions()
                         .setTimeout(60000)
                         .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
                 navigateSuccess = true;
@@ -1089,7 +1239,7 @@ public class PlaywrightManager {
         if (url == null || url.isBlank()) {
             return true;
         }
-        String lower = url.toLowerCase(Locale.ROOT);
+        String lower = url.split("[?#]", 2)[0].toLowerCase(Locale.ROOT);
         return lower.startsWith("about:")
                 || lower.contains("login.51job.com")
                 || lower.contains("passport.51job.com")
@@ -1141,6 +1291,10 @@ public class PlaywrightManager {
             if (is51jobLoginUrl(currentUrl)) {
                 return Job51LoginState.SIGNED_OUT;
             }
+            // 非 51job 业务域（如微信扫码授权页 open.weixin.qq.com）保持 UNKNOWN，避免抖动误判
+            if (!isHostMatchingDomain(currentUrl, JOB51_DOMAIN)) {
+                return Job51LoginState.UNKNOWN;
+            }
 
             // 明确未登录特征：顶部「登录/注册」按钮或登录入口可见（跳过隐藏的 IE 兼容占位节点）
             try {
@@ -1152,9 +1306,17 @@ public class PlaywrightManager {
                 }
             } catch (Exception ignored) {}
 
-            // 明确已登录特征：进入个人中心/简历中心域，或顶部显示可见的用户名 / 我的 51job / 在线简历入口
-            String lowerUrl = currentUrl.toLowerCase(Locale.ROOT);
+            boolean hasAuthCookie = hasActivePlatformAuthCookie("51job", JOB51_DOMAIN);
+            if (explicitlyLoggedOutPlatforms.contains("51job") && context != null && !hasAuthCookie) {
+                return Job51LoginState.SIGNED_OUT;
+            }
+
+            // 明确已登录特征：进入个人中心/简历中心域、存在有效 auth Cookie，或顶部显示可见的用户名入口
+            String lowerUrl = currentUrl.split("[?#]", 2)[0].toLowerCase(Locale.ROOT);
             if (lowerUrl.contains("i.51job.com") || lowerUrl.contains("/pc/my/") || lowerUrl.contains("/resume/center")) {
+                return Job51LoginState.SIGNED_IN;
+            }
+            if (hasAuthCookie) {
                 return Job51LoginState.SIGNED_IN;
             }
             try {
@@ -1167,13 +1329,15 @@ public class PlaywrightManager {
                     return Job51LoginState.SIGNED_OUT;
                 }
             } catch (Exception ignored) {}
-            try {
-                Locator myJobLink = findFirstVisibleMatch(
-                        page.locator("a[href*='/pc/my/myjob'], a[href*='www.51job.com/resume/center']"), 8);
-                if (myJobLink != null) {
-                    return Job51LoginState.SIGNED_IN;
-                }
-            } catch (Exception ignored) {}
+            if (context == null) {
+                try {
+                    Locator myJobLink = findFirstVisibleMatch(
+                            page.locator("a[href*='/pc/my/myjob'], a[href*='www.51job.com/resume/center']"), 8);
+                    if (myJobLink != null) {
+                        return Job51LoginState.SIGNED_IN;
+                    }
+                } catch (Exception ignored) {}
+            }
             try {
                 Locator userInfo = findFirstVisibleMatch(page.locator(".user-info, .username"), 8);
                 if (userInfo != null) {
@@ -1332,11 +1496,12 @@ public class PlaywrightManager {
     }
 
     /**
-     * 清理51job上下文中的Cookie
+     * 清理51job上下文中的Cookie（按域精准清理，不影响其他已登录平台）
      */
     public void clear51jobCookies() {
         explicitlyLoggedOutPlatforms.add("51job");
-        clearContextCookiesSafely();
+        clearLoginInteraction("51job");
+        clearPlatformCookiesSafely("51job", JOB51_DOMAIN);
     }
 
     /**
@@ -1356,10 +1521,11 @@ public class PlaywrightManager {
     }
 
     /**
-     * 触发 51job 登录流程：按需拉起浏览器与 51job 标签页，未登录时一次性打开官方登录页并尝试切微信扫码
+     * 触发 51job 登录流程：无已存凭证时冷启动直达官方登录页；已在登录/扫码界面时仅置前不重跳；
+     * 不再自动点击微信扫码按钮，避免强跳第三方 open.weixin.qq.com 造成连续跳页。
      */
     public boolean trigger51jobLogin() {
-        ensurePlatformReady("51job");
+        ensurePlatformReadyForLogin("51job");
         return callOnPlaywright(() -> trigger51jobLoginOnPage(job51Page));
     }
 
@@ -1367,7 +1533,7 @@ public class PlaywrightManager {
         if (targetPage == null) {
             throw new RuntimeException("51job 页面未初始化");
         }
-        targetPage.bringToFront();
+        bringPageToFront(targetPage);
 
         if (observe51jobLogin(targetPage) == Job51LoginState.SIGNED_IN) {
             on51jobLoginSuccess();
@@ -1375,51 +1541,50 @@ public class PlaywrightManager {
             return true;
         }
 
-        String loginUrl = "https://login.51job.com/login.php";
-        String currentUrl = null;
-        try { currentUrl = targetPage.url(); } catch (Exception ignored) {}
-        if (currentUrl == null || !is51jobLoginPageUrl(currentUrl)) {
-            try {
-                targetPage.navigate(loginUrl, new Page.NavigateOptions()
-                        .setTimeout(60_000)
-                        .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-            } catch (Exception navEx) {
-                if (observe51jobLogin(targetPage) == Job51LoginState.SIGNED_IN) {
-                    on51jobLoginSuccess();
-                    return true;
-                }
-                if (!isOn51jobLoginUi(targetPage)) {
-                    throw new RuntimeException("打开 51job 登录页失败: " + navEx.getMessage(), navEx);
-                }
-                log.debug("51job 登录页导航出现非致命异常但已到达登录界面: {}", navEx.getMessage());
+        String currentUrl = readLivePageUrl(targetPage);
+        if (currentUrl == null || currentUrl.isBlank()) {
+            currentUrl = safePageUrl(targetPage);
+        }
+        boolean alreadyOnLogin = is51jobLoginPageUrl(currentUrl)
+                || isOAuthOrThirdPartyLoginUrl(currentUrl)
+                || isOn51jobLoginUi(targetPage);
+        if (alreadyOnLogin) {
+            markLoginInteractionActive("51job");
+            log.info("51job 已处于登录或扫码界面，仅置前当前标签页（不重复导航）");
+            return false;
+        }
+
+        try {
+            targetPage.navigate(JOB51_LOGIN_URL, new Page.NavigateOptions()
+                    .setTimeout(60_000)
+                    .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+        } catch (Exception navEx) {
+            if (observe51jobLogin(targetPage) == Job51LoginState.SIGNED_IN) {
+                on51jobLoginSuccess();
+                return true;
             }
+            String afterErrUrl = readLivePageUrl(targetPage);
+            if (!isOn51jobLoginUi(targetPage) && !isOAuthOrThirdPartyLoginUrl(afterErrUrl)) {
+                throw new RuntimeException("打开 51job 登录页失败: " + navEx.getMessage(), navEx);
+            }
+            log.debug("51job 登录页导航出现非致命异常但已到达登录界面: {}", navEx.getMessage());
         }
 
         if (observe51jobLogin(targetPage) == Job51LoginState.SIGNED_IN) {
             on51jobLoginSuccess();
             return true;
         }
-        if (!isOn51jobLoginUi(targetPage)) {
+        String afterUrl = readLivePageUrl(targetPage);
+        if (afterUrl == null || afterUrl.isBlank()) {
+            afterUrl = safePageUrl(targetPage);
+        }
+        if (!isOn51jobLoginUi(targetPage) && !isOAuthOrThirdPartyLoginUrl(afterUrl)) {
             throw new RuntimeException("未能到达 51job 登录页，当前页面: " + safePageUrl(targetPage));
         }
 
-        try {
-            targetPage.bringToFront();
-            Locator wechatScanBtn = targetPage.locator(
-                    "i.passIcon.custom-cursor-on-hover[data-sensor-id='sensor_login_wechatScan'], " +
-                    "i.passIcon[data-sensor-id='sensor_login_wechatScan'], " +
-                    "[data-sensor-id='sensor_login_wechatScan']"
-            ).first();
-
-            if (wechatScanBtn.count() > 0 && isVisibleQuick(wechatScanBtn)) {
-                wechatScanBtn.click(new Locator.ClickOptions().setTimeout(DEFAULT_TIMEOUT));
-                log.info("已点击51job登录页的微信扫码按钮，等待用户扫码登录...");
-            } else {
-                log.info("已在受控浏览器打开51job登录页，等待用户扫码登录...");
-            }
-        } catch (Exception e) {
-            log.debug("51job 微信扫码按钮切换失败（登录页已打开，可手动选择扫码）: {}", e.getMessage());
-        }
+        bringPageToFront(targetPage);
+        markLoginInteractionActive("51job");
+        log.info("已在受控浏览器打开51job登录页，请在页面内自行选择扫码或账号登录...");
         return false;
     }
 
@@ -1435,18 +1600,21 @@ public class PlaywrightManager {
 
     private boolean isOn51jobLoginUi(Page page) {
         if (page == null) return false;
-        String url = safePageUrl(page);
+        String url = readLivePageUrl(page);
+        if (url == null || url.isBlank()) {
+            url = safePageUrl(page);
+        }
         if (is51jobLoginPageUrl(url)) {
             return true;
         }
         try {
-            Locator loginUi = page.locator(
+            Locator loginUi = findFirstVisibleMatch(page.locator(
                     "[data-sensor-id='sensor_login_wechatScan'], " +
                     "input#loginname, input[name='loginname'], " +
                     ".login-box, .login-container, .login_box, " +
                     "form[action*='login']"
-            ).first();
-            return loginUi.count() > 0 && isVisibleQuick(loginUi);
+            ), 6);
+            return loginUi != null;
         } catch (Exception ignored) {
             return false;
         }
@@ -1945,7 +2113,7 @@ public class PlaywrightManager {
                 log.info("检测到已登录智联招聘，跳过登录触发");
                 return true;
             }
-            targetPage.bringToFront();
+            bringPageToFront(targetPage);
 
             // 未登录时直接导航至官方 Passport 登录页（不再滞留在首页盲找二维码按钮）
             String currentUrl = safePageUrl(targetPage);
@@ -1987,7 +2155,7 @@ public class PlaywrightManager {
 
             if (focusSignedInZhilianPage(targetPage)) return true;
 
-            targetPage.bringToFront();
+            bringPageToFront(targetPage);
             // 若当前处于账号/短信登录视图，尝试切换至二维码扫码视图
             try {
                 Locator qrToggle = targetPage.locator("div.zppp-panel-normal-bar__img").first();
@@ -2003,6 +2171,7 @@ public class PlaywrightManager {
                 }
                 log.debug("智联二维码切换按钮点击失败（登录页已打开，可手动选择扫码）: {}", clickEx.getMessage());
             }
+            markLoginInteractionActive("zhilian");
             return false;
         } catch (RuntimeException e) {
             log.error("触发智联登录流程失败: {}", e.getMessage(), e);
@@ -2022,42 +2191,79 @@ public class PlaywrightManager {
     }
 
     /**
-     * 主动触发猎聘登录：按需拉起浏览器并置前猎聘标签页，未登录时一次性打开二维码登录页并立即返回
+     * 主动触发猎聘登录：无已存凭证时冷启动直达官方登录页；已在登录/passport/扫码页时仅置前不重跳、不重复切换模式。
      */
     public boolean triggerLiepinLogin() {
-        ensurePlatformReady("liepin");
-        return callOnPlaywright(() -> {
-            liepinPage.bringToFront();
-            if (checkIfLiepinLoggedIn()) {
-                onLiepinLoginSuccess();
-                return true;
-            }
-            String currentUrl = null;
-            try { currentUrl = liepinPage.url(); } catch (Exception ignored) {}
-            if (currentUrl == null || !currentUrl.toLowerCase(Locale.ROOT).contains("/login")) {
-                try {
-                    liepinPage.navigate("https://www.liepin.com/login", new Page.NavigateOptions()
-                            .setTimeout(60_000)
-                            .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-                    try { Thread.sleep(800); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
-                } catch (Exception navEx) {
-                    String afterUrl = null;
-                    try { afterUrl = liepinPage.url(); } catch (Exception ignored) {}
-                    if (afterUrl == null || !afterUrl.startsWith("http") || !isLiepinLoginUrl(afterUrl)) {
-                        throw new RuntimeException("打开猎聘登录页失败: " + navEx.getMessage(), navEx);
-                    }
-                    log.debug("猎聘登录导航出现异常，页面已落到登录地址: {}", navEx.getMessage());
-                }
-            }
+        boolean freshColdLogin = ensurePlatformReadyForLogin("liepin");
+        return callOnPlaywright(() -> triggerLiepinLoginOnPage(liepinPage, freshColdLogin));
+    }
+
+    boolean triggerLiepinLoginOnPage(Page targetPage) {
+        return triggerLiepinLoginOnPage(targetPage, false);
+    }
+
+    boolean triggerLiepinLoginOnPage(Page targetPage, boolean freshColdLogin) {
+        if (targetPage == null) {
+            throw new RuntimeException("猎聘页面未初始化");
+        }
+        bringPageToFront(targetPage);
+        if (observeLiepinLogin(targetPage) == LiepinLoginState.SIGNED_IN) {
+            onLiepinLoginSuccess();
+            return true;
+        }
+
+        String currentUrl = readLivePageUrl(targetPage);
+        if (currentUrl == null || currentUrl.isBlank()) {
+            currentUrl = safePageUrl(targetPage);
+        }
+        boolean isBlank = currentUrl == null || currentUrl.isBlank() || currentUrl.toLowerCase(Locale.ROOT).startsWith("about:");
+        boolean alreadyOnLogin = !isBlank && (isLiepinLoginUrl(currentUrl)
+                || isOAuthOrThirdPartyLoginUrl(currentUrl)
+                || isOnLiepinLoginUi(targetPage));
+
+        boolean navigatedNow = false;
+        if (!alreadyOnLogin) {
             try {
-                liepinPage.bringToFront();
-                Locator qrSwitch = liepinPage.locator(".switch-type-mask-img-box").first();
-                if (qrSwitch.count() > 0 && isVisibleQuick(qrSwitch)) {
+                targetPage.navigate(LIEPIN_LOGIN_URL, new Page.NavigateOptions()
+                        .setTimeout(60_000)
+                        .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+                navigatedNow = true;
+                try { Thread.sleep(800); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+            } catch (Exception navEx) {
+                if (observeLiepinLogin(targetPage) == LiepinLoginState.SIGNED_IN) {
+                    onLiepinLoginSuccess();
+                    return true;
+                }
+                String afterUrl = readLivePageUrl(targetPage);
+                if (afterUrl == null || afterUrl.isBlank()) {
+                    afterUrl = safePageUrl(targetPage);
+                }
+                boolean reachedLogin = afterUrl != null && afterUrl.startsWith("http")
+                        && (isLiepinLoginUrl(afterUrl) || isOAuthOrThirdPartyLoginUrl(afterUrl) || isOnLiepinLoginUi(targetPage));
+                if (!reachedLogin) {
+                    throw new RuntimeException("打开猎聘登录页失败: " + navEx.getMessage(), navEx);
+                }
+                navigatedNow = true;
+                log.debug("猎聘登录导航出现异常，页面已落到登录地址: {}", navEx.getMessage());
+            }
+        }
+
+        if (observeLiepinLogin(targetPage) == LiepinLoginState.SIGNED_IN) {
+            onLiepinLoginSuccess();
+            return true;
+        }
+
+        bringPageToFront(targetPage);
+        // 仅在刚打开登录页且尚未展示二维码视图时尝试一次自动切换；重复点登录只置前当前页，避免把扫码切回短信/密码页
+        if ((navigatedNow || freshColdLogin) && !isLiepinQrViewVisible(targetPage)) {
+            try {
+                Locator qrSwitch = findFirstVisibleMatch(targetPage.locator(".switch-type-mask-img-box"), 4);
+                if (qrSwitch != null) {
                     qrSwitch.click(new Locator.ClickOptions().setTimeout(DEFAULT_TIMEOUT));
                     log.info("已切换到猎聘二维码登录页面，等待用户扫码...");
                 } else {
-                    Locator qrImg = liepinPage.locator("img[src*='qrcode-btn']").first();
-                    if (qrImg.count() > 0 && isVisibleQuick(qrImg)) {
+                    Locator qrImg = findFirstVisibleMatch(targetPage.locator("img[src*='qrcode-btn']"), 4);
+                    if (qrImg != null) {
                         try {
                             qrImg.click(new Locator.ClickOptions().setTimeout(DEFAULT_TIMEOUT));
                         } catch (Exception ignored) {
@@ -2076,8 +2282,37 @@ public class PlaywrightManager {
             } catch (Exception e) {
                 log.debug("猎聘二维码按钮自动切换失败（登录页已打开，可手动点二维码登录）: {}", e.getMessage());
             }
+        } else {
+            log.info("猎聘已处于登录或扫码界面，仅置前当前标签页（不重复导航或切换）");
+        }
+        markLoginInteractionActive("liepin");
+        return false;
+    }
+
+    private boolean isOnLiepinLoginUi(Page page) {
+        if (page == null) return false;
+        try {
+            return findFirstVisibleMatch(page.locator(
+                    ".switch-type-mask-img-box, img[src*='qrcode-btn'], " +
+                    "[class*='login-dialog'], [class*='login-modal'], [class*='passport-login'], " +
+                    "[class*='qrcode-login'], [class*='wx-qrcode']"
+            ), 6) != null;
+        } catch (Exception ignored) {
             return false;
-        });
+        }
+    }
+
+    private boolean isLiepinQrViewVisible(Page page) {
+        if (page == null) return false;
+        try {
+            return findFirstVisibleMatch(page.locator(
+                    "[class*='qrcode-login'] img, [class*='qrcode-login'] canvas, " +
+                    "[class*='scan-qrcode'] img, [class*='scan-qrcode'] canvas, " +
+                    "img[src*='weixin.qq.com/cgi-bin/showqrcode'], img[src*='login/qrcode']"
+            ), 4) != null;
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     /**
@@ -2334,18 +2569,19 @@ public class PlaywrightManager {
     }
 
     /**
-     * 清理智联招聘上下文中的Cookie
+     * 清理智联招聘上下文中的Cookie（按域精准清理，不影响其他已登录平台）
      */
     public void clearZhilianCookies() {
         zhilianLogoutInProgress = true;
         explicitlyLoggedOutPlatforms.add("zhilian");
+        clearLoginInteraction("zhilian");
         try {
             if (!isInitialized()) return;
             runOnPlaywright(() -> {
                 zhilianAuthAtLogout = activeZhilianAuthCookies().stream()
                         .map(PlaywrightManager::zhilianAuthFingerprint)
                         .collect(java.util.stream.Collectors.toUnmodifiableSet());
-                clearContextCookiesSafely();
+                clearPlatformCookiesOnPlaywrightThread("zhilian", ZHILIAN_DOMAIN);
             });
         } finally {
             zhilianLogoutInProgress = false;
@@ -2422,11 +2658,12 @@ public class PlaywrightManager {
     }
 
     /**
-     * 清理猎聘上下文中的Cookie
+     * 清理猎聘上下文中的Cookie（按域精准清理，不影响其他已登录平台）
      */
     public void clearLiepinCookies() {
         explicitlyLoggedOutPlatforms.add("liepin");
-        clearContextCookiesSafely();
+        clearLoginInteraction("liepin");
+        clearPlatformCookiesSafely("liepin", LIEPIN_DOMAIN);
     }
 
     /**
@@ -2511,15 +2748,14 @@ public class PlaywrightManager {
     public boolean triggerBossLogin() {
         ensurePlatformReady("boss");
         return callOnPlaywright(() -> {
-            bossPage.bringToFront();
+            bringPageToFront(bossPage);
             if (checkIfLoggedIn()) {
                 onLoginSuccess("boss");
                 return true;
             }
-            String currentUrl = null;
-            try {
-                currentUrl = bossPage.url();
-            } catch (Exception ignored) {
+            String currentUrl = readLivePageUrl(bossPage);
+            if (currentUrl == null || currentUrl.isBlank()) {
+                currentUrl = safePageUrl(bossPage);
             }
             if (currentUrl == null || !currentUrl.contains("/web/user/")) {
                 bossPage.navigate("https://www.zhipin.com/web/user/?ka=header-login",
@@ -2527,7 +2763,7 @@ public class PlaywrightManager {
                                 .setTimeout(60_000)
                                 .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
             }
-            bossPage.bringToFront();
+            bringPageToFront(bossPage);
             // 如果登录框默认在手机号页，尝试切换为 App 扫码登录
             try {
                 Locator qrSwitch = bossPage.locator(".btn-sign-switch.ewm-switch, .btn-sign-switch, .qr-code-switch, .switch-tip").first();
@@ -2535,6 +2771,7 @@ public class PlaywrightManager {
                     qrSwitch.click(new Locator.ClickOptions().setTimeout(3_000));
                 }
             } catch (Exception ignore) {}
+            markLoginInteractionActive("boss");
             log.info("已在受控浏览器中打开 Boss 登录页，等待用户扫码登录...");
             return false;
         });
@@ -2548,12 +2785,12 @@ public class PlaywrightManager {
     }
 
     /**
-     * 清理Boss上下文中的Cookie
-     * 用于退出登录时清除浏览器上下文中的所有Cookie
+     * 清理Boss上下文中的Cookie（按域精准清理，不影响其他已登录平台）
      */
     public void clearBossCookies() {
         explicitlyLoggedOutPlatforms.add("boss");
-        clearContextCookiesSafely();
+        clearLoginInteraction("boss");
+        clearPlatformCookiesSafely("boss", BOSS_DOMAIN);
     }
 
     /**
@@ -2651,22 +2888,31 @@ public class PlaywrightManager {
         };
     }
 
-    private void clearContextCookiesSafely() {
+    private void clearPlatformCookiesSafely(String platform, String domainSuffix) {
         if (!isInitialized()) {
-            log.debug("抓岗浏览器未启动，无需清理上下文 Cookie");
+            log.debug("抓岗浏览器未启动，无需清理 {} Cookie", platform);
             return;
         }
-        runOnPlaywright(() -> {
-            try {
-                if (context != null && !browserClosed) {
-                    context.clearCookies();
-                    log.info("已清理共享上下文中的所有Cookie");
-                }
-            } catch (Exception e) {
-                log.error("清理共享上下文Cookie失败: {}", e.getMessage(), e);
-                throw new RuntimeException("清理共享上下文Cookie失败", e);
+        runOnPlaywright(() -> clearPlatformCookiesOnPlaywrightThread(platform, domainSuffix));
+    }
+
+    private void clearPlatformCookiesOnPlaywrightThread(String platform, String domainSuffix) {
+        try {
+            if (context != null && !browserClosed) {
+                Pattern domainPattern = platformCookieDomainPattern(domainSuffix);
+                context.clearCookies(new BrowserContext.ClearCookiesOptions().setDomain(domainPattern));
+                log.info("已按域名精准清理 {} 上下文 Cookie（{}），其余平台登录态不受影响", platform, domainSuffix);
             }
-        });
+        } catch (Exception e) {
+            log.error("清理 {} 上下文 Cookie 失败: {}", platform, e.getMessage(), e);
+            throw new RuntimeException("清理 " + platform + " 上下文 Cookie 失败", e);
+        }
+    }
+
+    static Pattern platformCookieDomainPattern(String domainSuffix) {
+        // Playwright sends the pattern source to the Node driver, which compiles it as JavaScript.
+        String literal = domainSuffix.replaceAll("[.*+?^${}()|\\[\\]\\\\]", "\\\\$0");
+        return Pattern.compile("(^|\\.)" + literal + "$", Pattern.CASE_INSENSITIVE);
     }
 
     /**
@@ -2830,7 +3076,31 @@ public class PlaywrightManager {
             return action.apply(tempPage);
         } finally {
             closeQuietly(tempPage, key + "只读进展同步临时页");
+            Page loginPage = resolvePreferredForegroundPage();
+            if (loginPage != null) {
+                try {
+                    loginPage.bringToFront();
+                } catch (Exception ignored) {
+                }
+            }
         }
+    }
+
+    private Page resolvePreferredForegroundPage() {
+        long now = System.currentTimeMillis();
+        for (Map.Entry<String, Long> entry : loginWindowUntilMs.entrySet()) {
+            Long until = entry.getValue();
+            if (until != null && until > now && !isLoggedIn(entry.getKey())) {
+                Page loginPage = getPlatformPage(entry.getKey());
+                try {
+                    if (loginPage != null && !loginPage.isClosed()) {
+                        return loginPage;
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -2900,7 +3170,9 @@ public class PlaywrightManager {
     public void setLoginStatus(String platform, boolean isLoggedIn) {
         if (isLoggedIn && platform != null && !platform.isBlank()) {
             try {
-                explicitlyLoggedOutPlatforms.remove(normalizePlatform(platform));
+                String norm = normalizePlatform(platform);
+                explicitlyLoggedOutPlatforms.remove(norm);
+                loginWindowUntilMs.remove(norm);
             } catch (IllegalArgumentException ignored) {
             }
         }

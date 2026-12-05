@@ -1,5 +1,6 @@
 package com.zeqi.worker.manager;
 
+import com.microsoft.playwright.BrowserContext;
 import com.microsoft.playwright.BrowserType;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
@@ -7,10 +8,12 @@ import com.microsoft.playwright.Playwright;
 import com.microsoft.playwright.Route;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.mockito.ArgumentCaptor;
 
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -21,6 +24,22 @@ import static org.mockito.Mockito.*;
  * 51job 3 态只读登录检测与会话过期回写回归测试。
  */
 class PlaywrightManagerJob51LoginTest {
+
+    @Test
+    void cookieDomainPatternWorksInTheNodeDriverAndKeepsUnrelatedDomains() {
+        Pattern pattern = PlaywrightManager.platformCookieDomainPattern("liepin.com");
+        assertEquals("(^|\\.)liepin\\.com$", pattern.pattern());
+        assertEquals(Pattern.CASE_INSENSITIVE, pattern.flags());
+        assertFalse(pattern.pattern().contains("\\Q"));
+        assertFalse(pattern.pattern().contains("\\E"));
+        assertTrue(pattern.matcher("liepin.com").find());
+        assertTrue(pattern.matcher(".liepin.com").find());
+        assertTrue(pattern.matcher("passport.LIEPIN.com").find());
+        assertFalse(pattern.matcher("evil-liepin.com").find());
+        assertFalse(pattern.matcher("liepin.com.example.test").find());
+        assertFalse(pattern.matcher("liepinXcom").find());
+        assertFalse(pattern.matcher("51job.com").find());
+    }
 
     @Test
     @EnabledIfEnvironmentVariable(named = "BOSS_TEST_CHROME", matches = ".+")
@@ -180,5 +199,77 @@ class PlaywrightManagerJob51LoginTest {
         when(page.locator(".user-info, .username")).thenReturn(dualUserInfo);
 
         assertEquals(PlaywrightManager.Job51LoginState.SIGNED_IN, mgr.observe51jobLogin(page));
+    }
+
+    @Test
+    void queryStringContainingLoginDoesNotTriggerSignedOutAndOAuthReturnsUnknown() {
+        PlaywrightManager mgr = new PlaywrightManager();
+        Page page = mockLoginPage();
+        Locator empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+        mgr.setJob51PageForTest(page);
+
+        when(page.url()).thenReturn("https://we.51job.com/pc/my/myjob?from=login.51job.com");
+        assertFalse(PlaywrightManager.is51jobLoginUrl(page.url()));
+        assertEquals(PlaywrightManager.Job51LoginState.SIGNED_IN, mgr.observe51jobLogin(page));
+
+        when(page.url()).thenReturn("https://open.weixin.qq.com/connect/qrconnect?appid=wx51");
+        assertEquals(PlaywrightManager.Job51LoginState.UNKNOWN, mgr.observe51jobLogin(page));
+    }
+
+    @Test
+    void triggerLoginRespectsExistingLoginUiAndDoesNotAutoClickWechatScan() {
+        PlaywrightManager mgr = new PlaywrightManager();
+        Page modalPage = mockLoginPage();
+        Locator empty = emptyLocator();
+        Locator loginForm = visibleLocator("");
+        when(modalPage.url()).thenReturn("https://www.51job.com/");
+        when(modalPage.locator(anyString())).thenReturn(empty);
+        when(modalPage.locator(argThat(s -> s != null && s.contains("input#loginname")))).thenReturn(loginForm);
+
+        assertFalse(mgr.trigger51jobLoginOnPage(modalPage));
+        verify(modalPage, never()).navigate(anyString(), any());
+
+        Page loginPage = mockLoginPage();
+        Locator wechatBtn = visibleLocator("微信扫码");
+        when(loginPage.url()).thenReturn("https://login.51job.com/login.php");
+        when(loginPage.locator(anyString())).thenReturn(empty);
+        when(loginPage.locator(argThat(s -> s != null && s.contains("sensor_login_wechatScan")))).thenReturn(wechatBtn);
+
+        assertFalse(mgr.trigger51jobLoginOnPage(loginPage));
+        verify(loginPage, never()).navigate(anyString(), any());
+        verify(wechatBtn, never()).click(any());
+
+        Page wechatPage = mockLoginPage();
+        when(wechatPage.url()).thenReturn("https://open.weixin.qq.com/connect/qrconnect?appid=wx51");
+        when(wechatPage.locator(anyString())).thenReturn(empty);
+        assertFalse(mgr.trigger51jobLoginOnPage(wechatPage));
+        verify(wechatPage, never()).navigate(anyString(), any());
+    }
+
+    @Test
+    void clear51jobCookiesOnlyTargets51jobDomain() {
+        PlaywrightManager pm = spy(new PlaywrightManager());
+        doReturn(true).when(pm).isInitialized();
+        doAnswer(inv -> {
+            inv.<Runnable>getArgument(0).run();
+            return null;
+        }).when(pm).runOnPlaywright(any());
+
+        BrowserContext ctx = mock(BrowserContext.class);
+        pm.setContextForTest(ctx);
+        pm.clear51jobCookies();
+
+        ArgumentCaptor<BrowserContext.ClearCookiesOptions> captor =
+                ArgumentCaptor.forClass(BrowserContext.ClearCookiesOptions.class);
+        verify(ctx).clearCookies(captor.capture());
+        verify(ctx, never()).clearCookies();
+        Pattern pattern = (Pattern) captor.getValue().domain;
+        assertNotNull(pattern);
+        assertTrue(pattern.matcher("51job.com").find());
+        assertTrue(pattern.matcher(".51job.com").find());
+        assertTrue(pattern.matcher("we.51job.com").find());
+        assertFalse(pattern.matcher("liepin.com").find());
+        assertFalse(pattern.matcher("zhaopin.com").find());
     }
 }

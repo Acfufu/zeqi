@@ -9,6 +9,7 @@ import com.zeqi.application.scoring.dto.PlatformExpectationModels.ExpectationSyn
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.service.JobTrackService;
 import com.zeqi.application.scoring.service.JobTrackService.TrackIdScope;
+import com.zeqi.application.scoring.service.OnboardingTaskService;
 import com.zeqi.application.scoring.service.PlatformExpectationService;
 import com.zeqi.application.scoring.service.PlatformSalaryFilters;
 import com.zeqi.application.scoring.service.PreferenceProfileService;
@@ -75,6 +76,9 @@ public class JobController {
 
     @Autowired(required = false)
     private PlatformExpectationService platformExpectationService;
+
+    @Autowired(required = false)
+    private OnboardingTaskService onboardingTaskService;
 
     @PostConstruct
     void initJob51ProgressBroadcaster() {
@@ -170,6 +174,9 @@ public class JobController {
             connectedPayload.put("browserRunning", playwrightManager.isInitialized());
             connectedPayload.put("syncingPlatforms", platformExpectationService != null
                     ? platformExpectationService.getSyncingPlatforms() : List.of());
+            if (onboardingTaskService != null) {
+                connectedPayload.put("onboardingTasks", onboardingTaskService.getSnapshot());
+            }
 
             emitter.send(SseEmitter.event()
                     .name("connected")
@@ -222,6 +229,13 @@ public class JobController {
     @TransactionalEventListener(fallbackExecution = true)
     public void onExpectationSyncCompleted(ExpectationSyncCompleted event) {
         sendWorkbenchEvent("expectations-synced", event);
+    }
+
+    @EventListener
+    public void onOnboardingTaskUpdated(OnboardingTaskService.OnboardingTaskUpdated event) {
+        if (event != null && event.snapshot() != null) {
+            sendWorkbenchEvent("onboarding-task-update", event.snapshot());
+        }
     }
 
     /** 心跳 - 登录状态 SSE */

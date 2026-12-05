@@ -122,7 +122,7 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
                 .setTimeout(25_000)
                 .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
         PlatformWebReadUtils.waitUntil(page, () -> hasNonEmptyExpectation(capturedPayloads)
-                || isLiepinVerify(page), 7_500);
+                || isLiepinVerify(page) || isLiepinLogin(page), 7_500);
 
         if (isLiepinVerify(page)) {
             recordRisk();
@@ -145,7 +145,7 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
                         .setTimeout(20_000)
                         .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
                 PlatformWebReadUtils.waitUntil(page, () -> hasNonEmptyExpectation(capturedPayloads)
-                        || isLiepinVerify(page), 6_000);
+                        || isLiepinVerify(page) || isLiepinLogin(page), 6_000);
                 if (isLiepinVerify(page)) {
                     recordRisk();
                     return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_LIEPIN, STATUS_RISK_PAUSED,

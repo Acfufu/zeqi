@@ -86,6 +86,7 @@ import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -196,6 +197,17 @@ public class UserResumeService {
             boolean reusedExisting,
             List<String> detectedAttachments,
             int staleAiReportsMarked
+    ) {}
+
+    public record ResumeSyncProgress(
+            String stage,
+            String message,
+            Long resumeId,
+            String resumeTitle,
+            String parseMode,
+            String modelUsed,
+            boolean useAi,
+            boolean reusedExisting
     ) {}
 
     public record ResumeFileInfo(
@@ -811,10 +823,20 @@ public class UserResumeService {
     }
 
     /**
-     * 只读同步招聘平台在线简历 -> 本地脱敏 -> AI/本地双轨结构化解析 -> 幂等落库为本地母版简历。
+     * 只读同步招聘平台在线简历 -> 本地脱敏 ->（若启用 AI 先落库本机脱敏版，再执行 AI 结构化整理回写）-> 幂等落库为本地母版简历。
      */
     public PlatformResumeSyncResult syncPlatformOnlineResume(String rawPlatform, boolean useAi) throws IOException {
+        return syncPlatformOnlineResume(rawPlatform, useAi, null);
+    }
+
+    public PlatformResumeSyncResult syncPlatformOnlineResume(
+            String rawPlatform,
+            boolean useAi,
+            Consumer<ResumeSyncProgress> progressListener
+    ) throws IOException {
         String platform = ScoringModels.normalizePlatform(rawPlatform);
+        boolean wantsAi = useAi && isAiConfigured();
+        String platName = platformLabel(platform);
         PlatformResumeProvider provider = findPlatformResumeProvider(platform);
         if (provider == null) {
             return new PlatformResumeSyncResult(
@@ -823,6 +845,14 @@ public class UserResumeService {
                     null, null, null, null, null, List.of(), false, List.of(), 0
             );
         }
+
+        emitSyncProgress(progressListener, new ResumeSyncProgress(
+                OnboardingTaskService.STAGE_FETCHING,
+                wantsAi
+                        ? "正在读取 " + platName + " 在线简历（随后将本地脱敏并调用 AI 整理，约 20–60 秒）…"
+                        : "正在读取 " + platName + " 在线简历（将仅在本机脱敏整理）…",
+                null, null, null, null, wantsAi, false
+        ));
 
         var fetched = provider.fetchOnlineResume(platform);
         if (fetched == null) {
@@ -843,14 +873,14 @@ public class UserResumeService {
         }
 
         String syncFileName = platform + "-online-resume.md";
-        String cleanTitle = resolveTitle(fetched.title(), platformLabel(platform) + "在线简历");
+        String cleanTitle = resolveTitle(fetched.title(), platName + "在线简历");
         ResumeSanitizer.SanitizeReport sanitizeReport = ResumeSanitizer.sanitizeResumeWithReport(fetched.rawText().trim());
         String sanitizedMd = truncateLen(sanitizeReport.sanitizedText(), ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN);
         byte[] mdBytes = sanitizedMd.getBytes(StandardCharsets.UTF_8);
         String sha256 = computeSha256Bytes(mdBytes);
+        List<String> attachments = fetched.detectedAttachments() != null ? fetched.detectedAttachments() : List.of();
 
         UserResumeEntity existingSynced = findPlatformSyncResume(platform);
-        boolean wantsAi = useAi && isAiConfigured();
         if (canReusePlatformResume(existingSynced, sha256, wantsAi)) {
             ResumeDetailResult detail = buildDetailResult(existingSynced, getCurrentProfileActiveResumeId());
             return new PlatformResumeSyncResult(
@@ -858,11 +888,193 @@ public class UserResumeService {
                     "在线简历无变化，已复用现有简历",
                     detail.resume(), detail.draft(), detail.sanitizedText(), detail.summaryText(),
                     detail.sanitizeSummary(), detail.warnings(), true,
-                    fetched.detectedAttachments() != null ? fetched.detectedAttachments() : List.of(), 0
+                    attachments, 0
+            );
+        }
+
+        Path storageDir = resolveStorageDir();
+        Files.createDirectories(storageDir);
+
+        if (wantsAi) {
+            boolean existedBefore = existingSynced != null;
+            boolean needLocalBaseline = existingSynced == null || !sha256.equals(existingSynced.getFileSha256());
+            UserResumeEntity baselineEntity = existingSynced;
+            int staleAiMarked = 0;
+
+            if (needLocalBaseline) {
+                ResumeParserService.ParseResult localParse = parserService.parse(sanitizedMd, false);
+                PlatformResumeWrite localWrite = persistPlatformOnlineResume(
+                        platform, syncFileName, cleanTitle, sanitizedMd, mdBytes, sha256,
+                        sanitizeReport, localParse, storageDir, false, null
+                );
+                baselineEntity = localWrite.resume();
+                existedBefore = localWrite.existed();
+                if (localWrite.existed() && !localWrite.reused()) {
+                    staleAiMarked = markRelatedAiReportsStaleOnResumeChange(baselineEntity.getId());
+                }
+            }
+
+            PlatformResumeBaseline baseline = PlatformResumeBaseline.capture(baselineEntity);
+            emitSyncProgress(progressListener, new ResumeSyncProgress(
+                    OnboardingTaskService.STAGE_SAVED_LOCAL,
+                    "已保存 " + platName + " 脱敏简历（本机版），准备启动 AI 结构化整理…",
+                    baselineEntity.getId(), baselineEntity.getTitle(),
+                    baselineEntity.getParseMode(), baselineEntity.getModelUsed(), true, false
+            ));
+            emitSyncProgress(progressListener, new ResumeSyncProgress(
+                    OnboardingTaskService.STAGE_AI_PARSING,
+                    "已保存脱敏简历，AI 正在零编造整理结构与亮点摘要（约 20–60 秒）…",
+                    baselineEntity.getId(), baselineEntity.getTitle(),
+                    baselineEntity.getParseMode(), baselineEntity.getModelUsed(), true, false
+            ));
+
+            ResumeParserService.ParseResult aiParse = null;
+            String aiErrorReason = null;
+            try {
+                aiParse = parserService.parse(sanitizedMd, true);
+            } catch (Exception aiEx) {
+                log.warn("平台 {} 在线简历 AI 整理异常，保留已落库的本机脱敏版: {}", platform, aiEx.getMessage());
+                aiErrorReason = aiEx.getMessage();
+            }
+
+            if (aiParse != null && ResumeModels.PARSE_AI_STRUCTURED.equalsIgnoreCase(aiParse.parseMode())) {
+                PlatformResumeWrite aiWrite = persistPlatformOnlineResume(
+                        platform, syncFileName, cleanTitle, sanitizedMd, mdBytes, sha256,
+                        sanitizeReport, aiParse, storageDir, true, baseline
+                );
+                if (aiWrite.baselineChanged()) {
+                    return describeChangedPlatformResume(platform, aiWrite.resume(), attachments, staleAiMarked);
+                }
+                UserResumeEntity saved = aiWrite.resume();
+                if (staleAiMarked == 0 && existedBefore && !aiWrite.reused()) {
+                    staleAiMarked = markRelatedAiReportsStaleOnResumeChange(saved.getId());
+                }
+                ResumeDetailResult detail = buildDetailResult(saved, getCurrentProfileActiveResumeId());
+                String msg = (existedBefore ? "已更新平台在线简历" : "已同步并导入平台在线简历") + "（AI 已结构化提取）";
+                if (staleAiMarked > 0) {
+                    msg += "，并已标记 " + staleAiMarked + " 份旧 AI 研判报告待刷新";
+                }
+                log.info("平台 {} 在线简历两阶段同步完成: resumeId={}, parseMode={}, staleAiMarked={}",
+                        platform, saved.getId(), saved.getParseMode(), staleAiMarked);
+                return new PlatformResumeSyncResult(
+                        true, platform, com.zeqi.application.scoring.dto.PlatformResumeModels.STATUS_SUCCESS,
+                        msg, detail.resume(), detail.draft(), detail.sanitizedText(), detail.summaryText(),
+                        detail.sanitizeSummary(), detail.warnings(), false, attachments, staleAiMarked
+                );
+            }
+
+            // AI 暂不可用或降级：保留阶段一已安全落库的脱敏本机版
+            UserResumeEntity current = userResumeMapper.selectById(baseline.id());
+            if (!baseline.matches(current)) {
+                return describeChangedPlatformResume(platform, current, attachments, staleAiMarked);
+            }
+            ResumeDetailResult fallbackDetail = buildDetailResult(current, getCurrentProfileActiveResumeId());
+            List<String> mergedWarnings = new ArrayList<>(fallbackDetail.warnings());
+            if (aiParse != null && aiParse.warnings() != null) {
+                for (String w : aiParse.warnings()) {
+                    if (w != null && !w.isBlank() && !mergedWarnings.contains(w)) mergedWarnings.add(w);
+                }
+            } else if (aiErrorReason != null && !aiErrorReason.isBlank()) {
+                mergedWarnings.add("AI 整理暂不可用，已保留本机脱敏整理版");
+            }
+            String fallbackMsg = (existedBefore && needLocalBaseline ? "已更新平台在线简历" : "已保存平台在线简历")
+                    + "（AI 暂不可用，已保留本机脱敏整理版）";
+            if (staleAiMarked > 0) {
+                fallbackMsg += "，并已标记 " + staleAiMarked + " 份旧 AI 研判报告待刷新";
+            }
+            log.info("平台 {} 在线简历 AI 整理降级，已保留本机版: resumeId={}, staleAiMarked={}",
+                    platform, baselineEntity.getId(), staleAiMarked);
+            return new PlatformResumeSyncResult(
+                    true, platform, com.zeqi.application.scoring.dto.PlatformResumeModels.STATUS_SUCCESS,
+                    fallbackMsg, fallbackDetail.resume(), fallbackDetail.draft(),
+                    fallbackDetail.sanitizedText(), fallbackDetail.summaryText(),
+                    fallbackDetail.sanitizeSummary(), mergedWarnings, false, attachments, staleAiMarked
             );
         }
 
         ResumeParserService.ParseResult parseResult = parserService.parse(sanitizedMd, useAi);
+        boolean parsedWithAi = ResumeModels.PARSE_AI_STRUCTURED.equalsIgnoreCase(parseResult.parseMode());
+        PlatformResumeWrite write = persistPlatformOnlineResume(
+                platform, syncFileName, cleanTitle, sanitizedMd, mdBytes, sha256,
+                sanitizeReport, parseResult, storageDir, parsedWithAi, null
+        );
+        UserResumeEntity saved = write.resume();
+        emitSyncProgress(progressListener, new ResumeSyncProgress(
+                OnboardingTaskService.STAGE_SAVED_LOCAL,
+                "已保存 " + platName + " 脱敏简历（本机整理版）",
+                saved.getId(), saved.getTitle(), saved.getParseMode(), saved.getModelUsed(), false, write.reused()
+        ));
+        int staleAiMarked = write.existed() && !write.reused() ? markRelatedAiReportsStaleOnResumeChange(saved.getId()) : 0;
+
+        ResumeDetailResult detail = buildDetailResult(saved, getCurrentProfileActiveResumeId());
+        String msg = (write.reused() ? "在线简历无变化，已复用现有简历"
+                : write.existed() ? "已更新平台在线简历" : "已同步并导入平台在线简历")
+                + (ResumeModels.PARSE_AI_STRUCTURED.equalsIgnoreCase(saved.getParseMode()) ? "（AI 已结构化提取）" : "（已完成本地脱敏提取）");
+        if (staleAiMarked > 0) {
+            msg += "，并已标记 " + staleAiMarked + " 份旧 AI 研判报告待刷新";
+        }
+        log.info("平台 {} 在线简历同步完成: resumeId={}, parseMode={}, staleAiMarked={}",
+                platform, saved.getId(), saved.getParseMode(), staleAiMarked);
+        return new PlatformResumeSyncResult(
+                true, platform, com.zeqi.application.scoring.dto.PlatformResumeModels.STATUS_SUCCESS,
+                msg, detail.resume(), detail.draft(), detail.sanitizedText(), detail.summaryText(),
+                detail.sanitizeSummary(), detail.warnings(), write.reused(),
+                attachments, staleAiMarked
+        );
+    }
+
+    private PlatformResumeSyncResult describeChangedPlatformResume(
+            String platform, UserResumeEntity current, List<String> attachments, int staleAiMarked
+    ) {
+        if (current == null) {
+            return new PlatformResumeSyncResult(
+                    false, platform, com.zeqi.application.scoring.dto.PlatformResumeModels.STATUS_ERROR,
+                    "你在 AI 整理期间删除了这份简历，已取消回写。",
+                    null, null, null, null, null, List.of(), false, attachments, staleAiMarked
+            );
+        }
+        ResumeDetailResult detail = buildDetailResult(current, getCurrentProfileActiveResumeId());
+        return new PlatformResumeSyncResult(
+                true, platform, com.zeqi.application.scoring.dto.PlatformResumeModels.STATUS_SUCCESS,
+                "AI 整理期间，这份简历有更新。已保留最新版本。",
+                detail.resume(), detail.draft(), detail.sanitizedText(), detail.summaryText(),
+                detail.sanitizeSummary(), detail.warnings(), false, attachments, staleAiMarked
+        );
+    }
+
+    private record PlatformResumeBaseline(
+            Long id, LocalDateTime updatedAt, String sha256, String title, String structuredMarkdown, String parseMode
+    ) {
+        static PlatformResumeBaseline capture(UserResumeEntity resume) {
+            return new PlatformResumeBaseline(resume.getId(), resume.getUpdatedAt(), resume.getFileSha256(),
+                    resume.getTitle(), resume.getStructuredMarkdown(), resume.getParseMode());
+        }
+
+        boolean matches(UserResumeEntity resume) {
+            return resume != null && Objects.equals(id, resume.getId())
+                    && Objects.equals(updatedAt, resume.getUpdatedAt())
+                    && Objects.equals(sha256, resume.getFileSha256())
+                    && Objects.equals(title, resume.getTitle())
+                    && Objects.equals(structuredMarkdown, resume.getStructuredMarkdown())
+                    && Objects.equals(parseMode, resume.getParseMode());
+        }
+    }
+
+    private record PlatformResumeWrite(UserResumeEntity resume, boolean existed, boolean reused, boolean baselineChanged) {}
+
+    private PlatformResumeWrite persistPlatformOnlineResume(
+            String platform,
+            String syncFileName,
+            String cleanTitle,
+            String sanitizedMd,
+            byte[] mdBytes,
+            String sha256,
+            ResumeSanitizer.SanitizeReport sanitizeReport,
+            ResumeParserService.ParseResult parseResult,
+            Path storageDir,
+            boolean parsedWithAi,
+            PlatformResumeBaseline baseline
+    ) {
         ParsedResumeDraftDto draft = parseResult.draft();
         if (draft.getStructuredMarkdown() == null || draft.getStructuredMarkdown().isBlank()) {
             draft.setStructuredMarkdown(sanitizedMd);
@@ -879,17 +1091,18 @@ public class UserResumeService {
                 .build();
         String payloadJson = toJson(payload);
 
-        Path storageDir = resolveStorageDir();
-        Files.createDirectories(storageDir);
-        record SyncWrite(UserResumeEntity resume, boolean existed, boolean reused) {}
-        boolean parsedWithAi = ResumeModels.PARSE_AI_STRUCTURED.equalsIgnoreCase(parseResult.parseMode());
-        SyncWrite write = ScoringWriteLock.executeInWriteTransaction(
+        return ScoringWriteLock.executeInWriteTransaction(
                 transactionManager,
                 this::primeResumeWriteLock,
                 () -> {
-                    UserResumeEntity current = findPlatformSyncResume(platform);
+                    UserResumeEntity current = baseline == null
+                            ? findPlatformSyncResume(platform)
+                            : userResumeMapper.selectById(baseline.id());
+                    if (baseline != null && !baseline.matches(current)) {
+                        return new PlatformResumeWrite(current, current != null, false, true);
+                    }
                     if (canReusePlatformResume(current, sha256, parsedWithAi)) {
-                        return new SyncWrite(current, true, true);
+                        return new PlatformResumeWrite(current, true, true, false);
                     }
                     LocalDateTime now = LocalDateTime.now();
                     UserResumeEntity entity = new UserResumeEntity();
@@ -936,28 +1149,17 @@ public class UserResumeService {
                     patch.setId(entity.getId());
                     patch.setRelativePath(relPath);
                     userResumeMapper.updateById(patch);
-                    return new SyncWrite(userResumeMapper.selectById(entity.getId()), current != null, false);
+                    return new PlatformResumeWrite(userResumeMapper.selectById(entity.getId()), current != null, false, false);
                 }
         );
-        UserResumeEntity saved = write.resume();
-        int staleAiMarked = write.existed() && !write.reused() ? markRelatedAiReportsStaleOnResumeChange(saved.getId()) : 0;
+    }
 
-        ResumeDetailResult detail = buildDetailResult(saved, getCurrentProfileActiveResumeId());
-        String msg = (write.reused() ? "在线简历无变化，已复用现有简历"
-                : write.existed() ? "已更新平台在线简历" : "已同步并导入平台在线简历")
-                + (ResumeModels.PARSE_AI_STRUCTURED.equalsIgnoreCase(saved.getParseMode()) ? "（AI 已结构化提取）" : "（已完成本地脱敏提取）");
-        if (staleAiMarked > 0) {
-            msg += "，并已标记 " + staleAiMarked + " 份旧 AI 研判报告待刷新";
+    private static void emitSyncProgress(Consumer<ResumeSyncProgress> listener, ResumeSyncProgress progress) {
+        if (listener == null || progress == null) return;
+        try {
+            listener.accept(progress);
+        } catch (Exception ignored) {
         }
-        log.info("平台 {} 在线简历同步完成: resumeId={}, parseMode={}, staleAiMarked={}",
-                platform, saved.getId(), saved.getParseMode(), staleAiMarked);
-        return new PlatformResumeSyncResult(
-                true, platform, com.zeqi.application.scoring.dto.PlatformResumeModels.STATUS_SUCCESS,
-                msg, detail.resume(), detail.draft(), detail.sanitizedText(), detail.summaryText(),
-                detail.sanitizeSummary(), detail.warnings(), write.reused(),
-                fetched.detectedAttachments() != null ? fetched.detectedAttachments() : List.of(),
-                staleAiMarked
-        );
     }
 
     private int markRelatedAiReportsStaleOnResumeChange(Long resumeId) {

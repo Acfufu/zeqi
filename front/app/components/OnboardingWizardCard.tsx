@@ -5,8 +5,13 @@ import { createPortal } from 'react-dom'
 import Link from 'next/link'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Switch } from '@/components/ui/switch'
 import { InfoTip } from '@/components/ui/tooltip'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
+import {
+  COMM_AUTO_SYNC_ACTIVE_HOURS_OPTIONS,
+  COMM_AUTO_SYNC_INTERVAL_OPTIONS,
+} from '@/app/offers/components/CommAutoSyncPopover'
 import {
   SearchableCitySelect,
   SearchableDistrictSelect,
@@ -15,6 +20,18 @@ import {
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { API_BASE } from '@/lib/api'
 import { gatewayOrigin, needsGatewayKeyConfirmation, resolveDraftKeySourceOrigin } from '@/lib/llm-gateway'
+import type { CommAutoSyncConfig } from '@/lib/offers-badge'
+import {
+  type OnboardingResumeSyncTask,
+  type OnboardingSmartFillTask,
+  type OnboardingTasksSnapshot,
+  type OnboardingTasksUpdate,
+  type SmartFillResult,
+  formatResumeSyncStageShort,
+  getPendingSmartFillTrackIds,
+  getRunningResumeSyncTasks,
+  mergeOnboardingTasksSnapshot,
+} from '@/lib/onboarding-tasks'
 import { isImeSafeEnter } from '@/lib/utils'
 import {
   type JobTrack,
@@ -29,6 +46,9 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock,
   Compass,
   ExternalLink,
   Eye,
@@ -65,27 +85,10 @@ type ScoringPresetOption = {
   subjectiveRatio: number
 }
 
-type SmartFillItemResult = {
-  trackId: number
-  trackName: string
-  status: 'FILLED' | 'KEPT_EXISTING' | 'SKIPPED_CROSS_DOMAIN' | 'NEEDS_CONFIRMATION' | string
-  relevance: string
-  appliedCoreSkills: string[]
-  appliedBonusSkills: string[]
-  boundResume: boolean
-  reason: string
-}
-
-type SmartFillResult = {
-  resumeId: number
-  resumeTitle: string
-  mode: string
-  modelUsed?: string | null
-  filledCount: number
-  keptExistingCount: number
-  skippedCrossDomainCount: number
-  items: SmartFillItemResult[]
-  message: string
+export type WizardStepRequest = {
+  step: number
+  resumeId?: number | null
+  restoreTrackIds?: number[]
 }
 
 type Props = {
@@ -96,6 +99,11 @@ type Props = {
   busyPlatform: string | null
   syncingPlatforms?: string[]
   syncCompletedSeq?: number
+  initialStep?: number
+  stepRequest?: WizardStepRequest | null
+  onStepChange?: (step: number) => void
+  onboardingTasks?: OnboardingTasksSnapshot | null
+  onOnboardingTasksChange?: (update: OnboardingTasksUpdate) => void
   defaultHomeCity?: string | null
   defaultSalaryMinK?: number | null
   onLoginPlatform: (code: string) => Promise<void> | void
@@ -138,6 +146,11 @@ export default function OnboardingWizardCard({
   busyPlatform,
   syncingPlatforms = [],
   syncCompletedSeq = 0,
+  initialStep = 1,
+  stepRequest,
+  onStepChange,
+  onboardingTasks,
+  onOnboardingTasksChange,
   defaultHomeCity,
   defaultSalaryMinK,
   onLoginPlatform,
@@ -146,7 +159,32 @@ export default function OnboardingWizardCard({
   onClose,
 }: Props) {
   const { privacyMode } = usePrivacy()
-  const [step, setStep] = useState<number>(1)
+  const [step, setStepState] = useState<number>(() => Math.min(5, Math.max(1, initialStep || 1)))
+  const setStep = useCallback(
+    (next: number) => {
+      const clamped = Math.min(5, Math.max(1, next))
+      setStepState(clamped)
+      onStepChange?.(clamped)
+    },
+    [onStepChange]
+  )
+
+  const [localTasksSnapshot, setLocalTasksSnapshot] = useState<OnboardingTasksSnapshot>({
+    resumeSyncs: {},
+    latestResumeSync: null,
+    smartFill: null,
+  })
+  const activeTasks = onboardingTasks ?? localTasksSnapshot
+  const usesLocalTasks = onboardingTasks === undefined
+  const publishTasksSnapshot = useCallback(
+    (incoming: OnboardingTasksUpdate) => {
+      if (usesLocalTasks) {
+        setLocalTasksSnapshot((previous) => mergeOnboardingTasksSnapshot(previous, incoming))
+      }
+      onOnboardingTasksChange?.(incoming)
+    },
+    [usesLocalTasks, onOnboardingTasksChange]
+  )
 
   // Step 1: 大模型 API 配置（支持 0-Key 跳过）
   const [baseUrl, setBaseUrl] = useState('')
@@ -174,6 +212,7 @@ export default function OnboardingWizardCard({
 
   // Step 2: 平台登录 + 自动拉取自选岗位 & 平台在线简历
   const [syncingPlatform, setSyncingPlatform] = useState<string | null>(null)
+  const [submittingResumePlatform, setSubmittingResumePlatform] = useState<string | null>(null)
   const [supportedResumeSyncPlatforms, setSupportedResumeSyncPlatforms] = useState<string[]>([
     'boss',
     'zhilian',
@@ -183,6 +222,10 @@ export default function OnboardingWizardCard({
   const [step2Notice, setStep2Notice] = useState<{ ok: boolean; text: string } | null>(null)
 
   // Step 3: 选方向 + 简历分析智能填充
+  const [resumeUseAiPref, setResumeUseAiPref] = useState(true)
+  const actualResumeUseAi = effectiveUseAi && resumeUseAiPref
+  const [autoFillAfterSync, setAutoFillAfterSync] = useState(false)
+  const [attachingAutoFill, setAttachingAutoFill] = useState(false)
   const [localTracks, setLocalTracks] = useState<JobTrack[]>(() => tracks.filter((track) => !track.baselineOnly))
   const [selectedTrackIds, setSelectedTrackIds] = useState<number[]>([])
   const [targetPlatformForBinding, setTargetPlatformForBinding] = useState('')
@@ -191,15 +234,57 @@ export default function OnboardingWizardCard({
   const [creatingQuickTrack, setCreatingQuickTrack] = useState(false)
   const [resumes, setResumes] = useState<ResumeSummary[]>([])
   const [selectedResumeId, setSelectedResumeId] = useState<number | null>(null)
+  const selectedResumePinned = useRef(false)
+  const restoreResumeSelection = useCallback((resumeId?: number | null, trackIds: number[] = []) => {
+    if (resumeId != null) {
+      selectedResumePinned.current = true
+      setSelectedResumeId(resumeId)
+    }
+    if (trackIds.length > 0) {
+      setSelectedTrackIds((previous) => [...new Set([...previous, ...trackIds])])
+    }
+  }, [])
   const [uploadingResume, setUploadingResume] = useState(false)
-  const [smartFilling, setSmartFilling] = useState(false)
-  const [smartFillResult, setSmartFillResult] = useState<SmartFillResult | null>(null)
+  const [smartFillingPending, setSmartFillingPending] = useState(false)
+  const [localSmartFillResult, setLocalSmartFillResult] = useState<SmartFillResult | null>(null)
+  const [supersededSmartFillTask, setSupersededSmartFillTask] = useState<string | null>(null)
+  const smartFillTask: OnboardingSmartFillTask | null = activeTasks.smartFill ?? null
+  const smartFillResult = smartFillTask && smartFillTask.taskId !== supersededSmartFillTask
+    ? smartFillTask.result ?? null
+    : localSmartFillResult
+  const pendingSmartFillTrackIds = getPendingSmartFillTrackIds(smartFillResult)
+  const selectedSmartFillResult = smartFillResult?.resumeId === selectedResumeId ? smartFillResult : null
+  const smartFilling = smartFillingPending || Boolean(smartFillTask?.running)
+  const runningResumeTasks = useMemo(() => getRunningResumeSyncTasks(activeTasks), [activeTasks])
+  const latestResumeSync: OnboardingResumeSyncTask | null = activeTasks.latestResumeSync ?? null
+  const activeResumeSync: OnboardingResumeSyncTask | null = runningResumeTasks[0] ?? null
+  const hasServerTrackedTask = runningResumeTasks.length > 0 || smartFilling
+  const hasPendingTask = hasServerTrackedTask || uploadingResume
   const [confirmedWeakTrackIds, setConfirmedWeakTrackIds] = useState<number[]>([])
   const weakTrackIdsToApply = smartFillResult?.resumeId === selectedResumeId
     ? confirmedWeakTrackIds.filter((id) => selectedTrackIds.includes(id))
     : []
   const [step3Notice, setStep3Notice] = useState<{ ok: boolean; text: string } | null>(null)
+  const [confirmingCloseWithTask, setConfirmingCloseWithTask] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const lastSeenResumeEventRef = useRef<string>('')
+  const lastSeenSmartFillEventRef = useRef<string>('')
+
+  // Step 5: 沟通进展自动只读拉取策略（只读回显，拨动即实时保存）
+  const [autoSyncConfig, setAutoSyncConfig] = useState<CommAutoSyncConfig>({
+    syncAfterScan: true,
+    syncOnPageOpen: true,
+    periodicEnabled: false,
+    intervalMinutes: 30,
+    activeHours: '08:00-23:00',
+  })
+  const [autoSyncReady, setAutoSyncReady] = useState(false)
+  const [autoSyncLoadError, setAutoSyncLoadError] = useState(false)
+  const [savingAutoSync, setSavingAutoSync] = useState(false)
+  const [autoSyncError, setAutoSyncError] = useState<string | null>(null)
+  const [autoSyncFreqOpen, setAutoSyncFreqOpen] = useState(false)
+  const autoSyncSavingRef = useRef(false)
+  const autoSyncSeqRef = useRef(0)
 
   // Step 4: 15 秒偏好问卷
   const [presets, setPresets] = useState<ScoringPresetOption[]>(FALLBACK_PRESETS)
@@ -260,13 +345,63 @@ export default function OnboardingWizardCard({
     [resumes]
   )
 
+  const loadAutoSyncConfigOnly = useCallback(async () => {
+    if (autoSyncSavingRef.current) return
+    const seq = ++autoSyncSeqRef.current
+    try {
+      const res = await fetch(`${API_BASE}/api/scoring/offers/comm/auto-sync/config`, { cache: 'no-store' })
+      const data = await res.json().catch(() => ({}))
+      if (seq === autoSyncSeqRef.current && res.ok && data.success && data.config) {
+        setAutoSyncConfig(data.config as CommAutoSyncConfig)
+        setAutoSyncReady(true)
+        setAutoSyncLoadError(false)
+      } else if (seq === autoSyncSeqRef.current) {
+        setAutoSyncLoadError(true)
+      }
+    } catch {
+      if (seq === autoSyncSeqRef.current) setAutoSyncLoadError(true)
+    }
+  }, [])
+
+  const handleSaveAutoSyncConfig = async (patch: Partial<CommAutoSyncConfig>) => {
+    if (!autoSyncReady || autoSyncSavingRef.current) return
+    autoSyncSavingRef.current = true
+    autoSyncSeqRef.current++
+    setSavingAutoSync(true)
+    setAutoSyncError(null)
+    try {
+      const res = await fetch(`${API_BASE}/api/scoring/offers/comm/auto-sync/config`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success && data.config) {
+        const next = data.config as CommAutoSyncConfig
+        setAutoSyncConfig(next)
+        if (patch.periodicEnabled === true) {
+          setAutoSyncFreqOpen(true)
+        }
+      } else {
+        setAutoSyncError(data.message || '保存自动拉取策略失败，请稍后重试')
+      }
+    } catch {
+      setAutoSyncError('保存自动拉取策略失败，请检查后端连接')
+    } finally {
+      autoSyncSavingRef.current = false
+      setSavingAutoSync(false)
+    }
+  }
+
   const refreshWizardData = useCallback(async () => {
     try {
-      const [cfgRes, resumeRes, trackRes, profRes] = await Promise.allSettled([
+      const autoSeq = autoSyncSavingRef.current ? -1 : ++autoSyncSeqRef.current
+      const [cfgRes, resumeRes, trackRes, profRes, autoSyncRes] = await Promise.allSettled([
         fetch(`${API_BASE}/api/config`, { cache: 'no-store' }).then((r) => r.json()),
         fetch(`${API_BASE}/api/resumes`, { cache: 'no-store' }).then((r) => r.json()),
         fetch(`${API_BASE}/api/tracks`, { cache: 'no-store' }).then((r) => r.json()),
         fetch(`${API_BASE}/api/scoring/profile`, { cache: 'no-store' }).then((r) => r.json()),
+        fetch(`${API_BASE}/api/scoring/offers/comm/auto-sync/config`, { cache: 'no-store' }).then((r) => r.json()),
       ])
 
       if (cfgRes.status === 'fulfilled' && cfgRes.value?.success && cfgRes.value.data) {
@@ -339,6 +474,16 @@ export default function OnboardingWizardCard({
         }
         if (!editedPrefs.current.has('filterDeadHr') && typeof p.filterDeadHr === 'boolean') setFilterDeadHr(p.filterDeadHr)
       }
+
+      if (autoSeq > 0 && autoSeq === autoSyncSeqRef.current && !autoSyncSavingRef.current) {
+        if (autoSyncRes.status === 'fulfilled' && autoSyncRes.value?.success && autoSyncRes.value.config) {
+          setAutoSyncConfig(autoSyncRes.value.config as CommAutoSyncConfig)
+          setAutoSyncReady(true)
+          setAutoSyncLoadError(false)
+        } else {
+          setAutoSyncLoadError(true)
+        }
+      }
     } catch {
       // 忽略首次加载抖动
     }
@@ -347,6 +492,64 @@ export default function OnboardingWizardCard({
   useEffect(() => {
     void refreshWizardData()
   }, [refreshWizardData])
+
+  useEffect(() => {
+    if (!usesLocalTasks) return
+    let active = true
+    fetch(`${API_BASE}/api/resumes/onboarding-tasks`, { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((d) => {
+        if (active && d?.success && d.snapshot) {
+          publishTasksSnapshot(d.snapshot as OnboardingTasksSnapshot)
+        }
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [usesLocalTasks, publishTasksSnapshot])
+
+  useEffect(() => {
+    if (!stepRequest) return
+    setStepState(Math.min(5, Math.max(1, stepRequest.step)))
+    restoreResumeSelection(stepRequest.resumeId, stepRequest.restoreTrackIds)
+  }, [stepRequest, restoreResumeSelection])
+
+  // 本机版一落库就刷新列表，同时保留用户选中的简历。
+  useEffect(() => {
+    if (!latestResumeSync) return
+    const sig = `${latestResumeSync.taskId}:${latestResumeSync.stage}:${latestResumeSync.resumeId ?? ''}:${latestResumeSync.updatedAt}`
+    if (sig === lastSeenResumeEventRef.current) return
+    lastSeenResumeEventRef.current = sig
+    if (latestResumeSync.stage === 'SAVED_LOCAL' || latestResumeSync.stage === 'AI_PARSING' || latestResumeSync.stage === 'DONE') {
+      if (latestResumeSync.resumeId && !selectedResumePinned.current) {
+        setSelectedResumeId(latestResumeSync.resumeId)
+      }
+      void refreshWizardData()
+    }
+  }, [latestResumeSync, refreshWizardData])
+
+  // 当后台智能填充完成后清空待确认勾选并刷新方向列表
+  useEffect(() => {
+    if (!smartFillTask) return
+    const sig = `${smartFillTask.taskId}:${smartFillTask.stage}:${smartFillTask.updatedAt}`
+    if (sig === lastSeenSmartFillEventRef.current) return
+    lastSeenSmartFillEventRef.current = sig
+    if (smartFillTask.stage === 'DONE' && smartFillTask.result) {
+      setConfirmedWeakTrackIds([])
+      setStep3Notice({ ok: true, text: smartFillTask.message || '已完成简历分析与填充' })
+      void refreshWizardData()
+    } else if (smartFillTask.stage === 'FAILED') {
+      setLocalSmartFillResult(null)
+      setStep3Notice({ ok: false, text: smartFillTask.message || '一键智能填充失败' })
+    }
+  }, [smartFillTask, refreshWizardData])
+
+  useEffect(() => {
+    if (!hasPendingTask || step !== 5) {
+      setConfirmingCloseWithTask(false)
+    }
+  }, [hasPendingTask, step])
 
   useEffect(() => {
     if (syncCompletedSeq > 0) {
@@ -510,7 +713,7 @@ export default function OnboardingWizardCard({
     }
   }
 
-  // Step 2: 顺序同步自选岗位 + 平台在线简历（按需自动唤醒已存凭证）
+  // Step 2: 顺序同步自选岗位 + 后台异步启动平台在线简历同步（按需自动唤醒已存凭证）
   const handleSyncPlatformAssets = async (platformCode: string) => {
     const norm = normalizePlatformCode(platformCode)
     setSyncingPlatform(norm)
@@ -521,10 +724,13 @@ export default function OnboardingWizardCard({
       const expRes = await fetch(`${API_BASE}/api/platforms/${norm}/expectations/detect`, { method: 'POST' })
       const expData = await expRes.json().catch(() => ({}))
       if (expData.skipped) {
-        setStep2Notice({ ok: false, text: expData.message || '当前无法同步平台自选方向，请稍后重试' })
-        return
-      }
-      if (expRes.ok && expData.supported) {
+        const msg = String(expData.message || '当前无法同步平台自选方向，请稍后重试')
+        if (msg.includes('采集任务')) {
+          setStep2Notice({ ok: false, text: msg })
+          return
+        }
+        parts.push('自选方向已在后台同步中')
+      } else if (expRes.ok && expData.supported) {
         const { lastStatus, detectedCount } = expData.syncState ?? {}
         if (lastStatus === 'SUCCESS' || lastStatus === 'EMPTY') {
           anySuccess = true
@@ -535,20 +741,23 @@ export default function OnboardingWizardCard({
       }
 
       if (supportedResumeSyncPlatforms.includes(norm)) {
+        selectedResumePinned.current = false
         const resRes = await fetch(`${API_BASE}/api/resumes/sync-platform/${norm}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ useAi: effectiveUseAi }),
+          body: JSON.stringify({ useAi: actualResumeUseAi, async: true }),
         })
         const resData = await resRes.json().catch(() => ({}))
-        if (resRes.ok && resData.success && resData.resume) {
+        if ((resRes.ok || resRes.status === 202) && resData.success) {
           anySuccess = true
-          setSelectedResumeId(resData.resume.id)
-          const attachTip =
-            Array.isArray(resData.detectedAttachments) && resData.detectedAttachments.length > 0
-              ? `（检测到 ${resData.detectedAttachments.length} 份平台附件）`
-              : ''
-          parts.push(`${resData.message || '已同步平台在线简历'}${attachTip}`)
+          if (resData.snapshot || resData.task) {
+            publishTasksSnapshot(resData.snapshot ?? { resumeSync: resData.task })
+          }
+          parts.push(
+            actualResumeUseAi
+              ? `已启动在线简历同步（先脱敏保存，再用 ${model || 'AI'} 整理，约 20–60 秒，可继续下一步）`
+              : '已启动在线简历同步（仅在本机脱敏整理）'
+          )
         } else if (resData.message) {
           parts.push(resData.message)
         }
@@ -564,6 +773,88 @@ export default function OnboardingWizardCard({
       setStep2Notice({ ok: false, text: '同步平台资产失败，请确认登录态与后端服务正常' })
     } finally {
       setSyncingPlatform(null)
+    }
+  }
+
+  // Step 3: 仅同步指定平台在线简历（不再重扫自选方向，后台持续运行不随向导卸载中断）
+  const handleSyncResumeOnly = async (platformCode: string) => {
+    const norm = normalizePlatformCode(platformCode)
+    setSubmittingResumePlatform(norm)
+    setStep3Notice(null)
+    selectedResumePinned.current = false
+    const autoIds = autoFillAfterSync && selectedTrackIds.length > 0 ? selectedTrackIds : []
+    try {
+      const res = await fetch(`${API_BASE}/api/resumes/sync-platform/${norm}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          useAi: actualResumeUseAi,
+          async: true,
+          autoFillTrackIds: autoIds,
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if ((res.ok || res.status === 202) && data.success) {
+        if (data.snapshot || data.task) {
+          publishTasksSnapshot(data.snapshot ?? { resumeSync: data.task })
+        } else if (data.resume?.id) {
+          setSelectedResumeId(data.resume.id)
+          await refreshWizardData()
+          setStep3Notice({ ok: true, text: data.message || '已同步平台在线简历' })
+        }
+      } else {
+        setStep3Notice({ ok: false, text: data.message || '启动在线简历同步失败，请确认登录态后重试' })
+      }
+    } catch {
+      setStep3Notice({ ok: false, text: '启动在线简历同步失败，请检查后端服务状态' })
+    } finally {
+      setSubmittingResumePlatform(null)
+    }
+  }
+
+  const handleAttachAutoFill = async (platformCode: string) => {
+    if (selectedTrackIds.length === 0 || attachingAutoFill) return
+    const norm = normalizePlatformCode(platformCode)
+    setAttachingAutoFill(true)
+    try {
+      const res = await fetch(`${API_BASE}/api/resumes/sync-platform/${norm}/auto-fill`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          trackIds: selectedTrackIds,
+          useAi: actualResumeUseAi,
+          triggerIfCompleted: true,
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success) {
+        const accepted = Boolean(data.attached || data.triggeredNow)
+        if (accepted) setAutoFillAfterSync(true)
+        publishTasksSnapshot(data.snapshot ?? { resumeSync: data.resumeTask, smartFill: data.smartFillTask })
+        setStep3Notice({ ok: accepted, text: data.message || '请查看简历同步进度后再试' })
+      } else {
+        setStep3Notice({ ok: false, text: data.message || '设置自动填充失败' })
+      }
+    } catch {
+      setStep3Notice({ ok: false, text: '设置自动填充失败，请检查后端连接' })
+    } finally {
+      setAttachingAutoFill(false)
+    }
+  }
+
+  const handleDismissResumeTask = async (platform?: string) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/resumes/onboarding-tasks/dismiss`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: 'resume', platform }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success && data.snapshot) {
+        publishTasksSnapshot(data.snapshot as OnboardingTasksSnapshot)
+      }
+    } catch {
+      // ignore
     }
   }
 
@@ -615,15 +906,17 @@ export default function OnboardingWizardCard({
     try {
       const fd = new FormData()
       fd.append('file', file)
-      fd.append('useAi', String(effectiveUseAi))
+      fd.append('useAi', String(actualResumeUseAi))
       const res = await fetch(`${API_BASE}/api/resumes/upload`, { method: 'POST', body: fd })
       const data = await res.json().catch(() => ({}))
       if (res.ok && data.success && data.resume) {
-        setSelectedResumeId(data.resume.id)
+        restoreResumeSelection(data.resume.id)
         await refreshWizardData()
         setStep3Notice({
           ok: true,
-          text: '已上传并脱敏解析简历，可点击下方一键填充所选方向',
+          text: actualResumeUseAi
+            ? '已上传并完成脱敏与 AI 整理，可点击下方按钮填充所选方向'
+            : '已上传并在本机完成脱敏整理，可点击下方按钮填充所选方向',
         })
       } else {
         setStep3Notice({ ok: false, text: data.message || '上传简历失败，支持 PDF / Word(.docx) / Markdown / TXT' })
@@ -647,7 +940,11 @@ export default function OnboardingWizardCard({
       setStep3Notice({ ok: false, text: '请先同步平台在线简历或上传一份本地 PDF / Word 简历' })
       return
     }
-    setSmartFilling(true)
+    if (!confirming) {
+      setLocalSmartFillResult(null)
+      setSupersededSmartFillTask(smartFillTask?.taskId ?? null)
+    }
+    setSmartFillingPending(true)
     setStep3Notice(null)
     try {
       const res = await fetch(`${API_BASE}/api/tracks/smart-fill-from-resume`, {
@@ -657,34 +954,42 @@ export default function OnboardingWizardCard({
           resumeId: selectedResumeId,
           trackIds,
           confirmedWeakTrackIds: confirmedIds,
-          useAi: !confirming && effectiveUseAi,
+          useAi: !confirming && actualResumeUseAi,
           overwriteExisting: false,
+          async: true,
         }),
       })
       const data = await res.json().catch(() => ({}))
-      if (res.ok && data.success && data.result) {
-        const result: SmartFillResult = data.result
-        setSmartFillResult((previous) => {
-          if (!confirming || previous?.resumeId !== result.resumeId) return result
-          const updated = new Map(result.items.map((item) => [item.trackId, item]))
-          return {
-            ...previous,
-            message: result.message,
-            items: previous.items.map((item) => updated.get(item.trackId) ?? item),
+      if ((res.ok || res.status === 202) && data.success) {
+        if (data.snapshot || data.task) {
+          publishTasksSnapshot(data.snapshot ?? { smartFill: data.task })
+          if (data.alreadyRunning) {
+            setStep3Notice({ ok: false, text: '已有方向分析正在运行，请稍后重试。' })
           }
-        })
-        setConfirmedWeakTrackIds([])
-        if (Array.isArray(data.tracks)) setLocalTracks(data.tracks.filter((track: JobTrack) => !track.baselineOnly))
-        setStep3Notice({ ok: true, text: data.message || '已完成简历智能分析与填充' })
-        await refreshWizardData()
-        await onRefreshOverview()
+        } else if (data.result) {
+          const result: SmartFillResult = data.result
+          setLocalSmartFillResult((previous) => {
+            if (!confirming || previous?.resumeId !== result.resumeId) return result
+            const updated = new Map(result.items.map((item) => [item.trackId, item]))
+            return {
+              ...previous,
+              message: result.message,
+              items: previous.items.map((item) => updated.get(item.trackId) ?? item),
+            }
+          })
+          setConfirmedWeakTrackIds([])
+          if (Array.isArray(data.tracks)) setLocalTracks(data.tracks.filter((track: JobTrack) => !track.baselineOnly))
+          setStep3Notice({ ok: true, text: data.message || '已完成简历分析与填充' })
+          await refreshWizardData()
+          await onRefreshOverview()
+        }
       } else {
         setStep3Notice({ ok: false, text: data.message || '一键智能填充失败' })
       }
     } catch {
       setStep3Notice({ ok: false, text: '一键智能填充失败，请检查后端连接' })
     } finally {
-      setSmartFilling(false)
+      setSmartFillingPending(false)
     }
   }
 
@@ -1042,6 +1347,9 @@ export default function OnboardingWizardCard({
             </h3>
             <p className="text-xs text-muted-foreground">
               单向只读拉取，本地脱敏、零打扰 HR；已存凭证的平台将按需自动唤醒。
+              {actualResumeUseAi
+                ? ` 同步在线简历将先脱敏保存，再调用已配置 AI（${model || '大模型'}）整理，约 20–60 秒，可在后台继续。`
+                : ' 同步在线简历当前仅在本机脱敏整理（0 Token · 秒级）。'}
             </p>
           </div>
 
@@ -1050,7 +1358,8 @@ export default function OnboardingWizardCard({
               const norm = normalizePlatformCode(p.code)
               const ready = isPlatformReady(p)
               const isAutoSyncing = syncingPlatforms.some((code) => normalizePlatformCode(code) === norm)
-              const isSyncing = syncingPlatform === norm || isAutoSyncing
+              const isResumeTaskRunning = Boolean(activeTasks.resumeSyncs?.[norm]?.running)
+              const isSyncing = syncingPlatform === norm || isAutoSyncing || isResumeTaskRunning
               const isLogging = busyPlatform === p.code
               const supportsAutoSync = norm === 'boss' || supportedResumeSyncPlatforms.includes(norm)
               return (
@@ -1104,7 +1413,7 @@ export default function OnboardingWizardCard({
                       <Button
                         type="button"
                         size="sm"
-                        disabled={Boolean(syncingPlatform) || isAutoSyncing}
+                        disabled={Boolean(syncingPlatform) || isAutoSyncing || isResumeTaskRunning}
                         onClick={() => void handleSyncPlatformAssets(p.code)}
                         className="w-full h-8 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs"
                       >
@@ -1113,17 +1422,19 @@ export default function OnboardingWizardCard({
                         ) : (
                           <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
                         )}
-                        {isAutoSyncing && syncingPlatform !== norm
+                        {isResumeTaskRunning
+                          ? formatResumeSyncStageShort(activeTasks.resumeSyncs[norm].stage)
+                          : isAutoSyncing && syncingPlatform !== norm
                           ? '自动同步方向中…'
                           : isSyncing
                           ? '同步中…'
                           : '同步自选与简历'}
                       </Button>
-                      {!p.isLoggedIn && p.savedSession && (
-                        <div className="text-[10.5px] text-muted-foreground text-center">
-                          只读同步 · 约 20–60 秒
-                        </div>
-                      )}
+                      <div className="text-[10.5px] text-muted-foreground text-center">
+                        {actualResumeUseAi
+                          ? `只读 · 含 AI 整理（约 20–60 秒）`
+                          : '只读 · 仅本机整理（0 Token）'}
+                      </div>
                     </div>
                   ) : (
                     <div className="space-y-1">
@@ -1310,8 +1621,52 @@ export default function OnboardingWizardCard({
                 </span>
                 <InfoTip
                   maxWidth={340}
-                  content="简历先在本地脱敏再分析；高相关方向自动填充真实核心技能与经历，明显跨方向会诚实保留空白绝不编造。"
+                  content="在线简历会先在本地脱敏并保存本机版，启用 AI 后再调用模型零编造整理；离开或收起向导后任务继续在后台运行，可在总览顶部查看结果。"
                 />
+              </div>
+
+              {/* 透明标注本次使用「已配置 AI」还是「仅在本机整理」 */}
+              <div className="rounded-lg border border-slate-200/80 dark:border-white/10 bg-white/80 dark:bg-white/[0.03] px-2.5 py-2 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <span className="text-[11px] font-medium text-foreground/85">整理方式</span>
+                  {effectiveUseAi ? (
+                    <div className="inline-flex rounded-full border border-slate-200 dark:border-white/15 bg-slate-100/80 dark:bg-white/[0.04] p-0.5 text-[10.5px]">
+                      <button
+                        type="button"
+                        aria-pressed={resumeUseAiPref}
+                        onClick={() => setResumeUseAiPref(true)}
+                        className={`rounded-full px-2 py-0.5 font-medium transition-colors cursor-pointer ${
+                          resumeUseAiPref
+                            ? 'bg-teal-600 text-white shadow-xs'
+                            : 'text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        已配置 AI
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={!resumeUseAiPref}
+                        onClick={() => setResumeUseAiPref(false)}
+                        className={`rounded-full px-2 py-0.5 font-medium transition-colors cursor-pointer ${
+                          !resumeUseAiPref
+                            ? 'bg-white dark:bg-white/15 text-foreground shadow-xs'
+                            : 'text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        仅本机整理
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="rounded-full bg-slate-100 dark:bg-white/10 px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">
+                      仅本机整理 · 0-Key
+                    </span>
+                  )}
+                </div>
+                <p className="text-[10.5px] text-muted-foreground leading-relaxed">
+                  {actualResumeUseAi
+                    ? `本次将先脱敏保存，再调用 ${model || '已配置 AI'} 整理与提取（约 20–60 秒），离开向导也会在后台继续。`
+                    : '本次仅在本机脱敏并用规则整理（0 Token · 秒级，不外发至大模型）。'}
+                </p>
               </div>
 
               {masterResumes.length > 0 ? (
@@ -1322,7 +1677,7 @@ export default function OnboardingWizardCard({
                       <button
                         key={r.id}
                         type="button"
-                        onClick={() => setSelectedResumeId(r.id)}
+                        onClick={() => restoreResumeSelection(r.id)}
                         className={`w-full flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left text-xs transition-colors cursor-pointer ${
                           picked
                             ? 'border-teal-600 bg-teal-600/10 text-foreground'
@@ -1339,7 +1694,7 @@ export default function OnboardingWizardCard({
                 </div>
               ) : (
                 <div className="rounded-lg border border-dashed border-slate-300 dark:border-white/15 px-3 py-3 text-xs text-muted-foreground text-center">
-                  暂无本地简历，可同步已登录平台的在线简历或上传本地 PDF / Word
+                  暂无本地简历，可只读同步已登录平台的在线简历或上传本地 PDF / Word
                 </div>
               )}
 
@@ -1353,39 +1708,158 @@ export default function OnboardingWizardCard({
                   className="h-8 rounded-lg px-2.5 text-xs flex-1"
                 >
                   {uploadingResume ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Upload className="mr-1 h-3.5 w-3.5" />}
-                  上传本地 PDF/Word
+                  {uploadingResume ? (actualResumeUseAi ? '上传并 AI 整理中…' : '上传整理中…') : '上传本地 PDF/Word'}
                 </Button>
-                {readyResumePlatforms.map((platform) => (
-                  <Button
-                    key={platform}
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={Boolean(syncingPlatform)}
-                    onClick={() => void handleSyncPlatformAssets(platform)}
-                    className="h-8 rounded-lg px-2.5 text-xs gap-1"
-                  >
-                    <PlatformBrandLogo platform={platform} className="h-3.5 w-3.5 rounded-[3px]" />
-                    <span>{syncingPlatform === platform ? '同步中…' : `同步 ${formatPlatformShort(platform)} 在线简历`}</span>
-                  </Button>
-                ))}
+                {readyResumePlatforms.map((platform) => {
+                  const pTask = activeTasks.resumeSyncs?.[platform]
+                  const isThisRunning = Boolean(pTask?.running) || submittingResumePlatform === platform
+                  return (
+                    <Button
+                      key={platform}
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={isThisRunning || Boolean(submittingResumePlatform)}
+                      onClick={() => void handleSyncResumeOnly(platform)}
+                      className="h-8 rounded-lg px-2.5 text-xs gap-1"
+                    >
+                      {isThisRunning ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600 dark:text-teal-400 shrink-0" />
+                      ) : (
+                        <PlatformBrandLogo platform={platform} className="h-3.5 w-3.5 rounded-[3px]" />
+                      )}
+                      <span>
+                        {isThisRunning
+                          ? pTask?.running
+                            ? `${formatPlatformShort(platform)} ${formatResumeSyncStageShort(pTask.stage)}`
+                            : '启动中…'
+                          : `同步 ${formatPlatformShort(platform)} 在线简历`}
+                      </span>
+                    </Button>
+                  )
+                })}
               </div>
-              {syncingPlatforms.length > 0 && !syncingPlatform && (
-            <div
-              role="status"
-              aria-live="polite"
-              className="flex items-center gap-2 rounded-xl border border-[#00BEBD]/35 bg-[#00BEBD]/[0.07] px-3 py-2 text-xs text-teal-900 dark:text-teal-200"
-            >
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600 dark:text-teal-400 shrink-0" />
-              <span>
-                已检测到平台登录，正在自动同步 {syncingPlatforms.map((code) => formatPlatformShort(code)).join('、')} 自选方向，完成后下方方向将自动更新…
-              </span>
-            </div>
-          )}
 
-          {step2Notice && (
-                <p role="status" className={step2Notice.ok ? 'text-xs text-muted-foreground' : 'text-xs text-destructive'}>
-                  <span className="privacy-mask-strong">{step2Notice.text}</span>
+              {readyResumePlatforms.length > 0 && selectedTrackIds.length > 0 && (
+                <label className="flex items-center gap-1.5 text-[11px] text-muted-foreground cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(activeResumeSync?.autoFillRequested) || autoFillAfterSync}
+                    disabled={attachingAutoFill || Boolean(activeResumeSync?.autoFillRequested)}
+                    onChange={(e) => {
+                      const checked = e.target.checked
+                      setAutoFillAfterSync(checked)
+                      if (checked && activeResumeSync && !activeResumeSync.autoFillRequested) {
+                        void handleAttachAutoFill(activeResumeSync.platform)
+                      }
+                    }}
+                    className="h-3.5 w-3.5 rounded border-slate-300 text-teal-600 focus:ring-teal-500"
+                  />
+                  <span>
+                    {activeResumeSync?.autoFillRequested
+                      ? `已预约：简历同步完成后自动填充 ${activeResumeSync.autoFillTrackIds?.length || selectedTrackIds.length} 个方向`
+                      : `同步完成后自动${actualResumeUseAi ? '用 AI ' : '用本机规则'}填充已选 ${selectedTrackIds.length} 个方向`}
+                  </span>
+                </label>
+              )}
+
+              {/* 实时分段进度卡：正在读取 -> 已保存 -> AI 整理中（离开向导不中断） */}
+              {activeResumeSync && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="rounded-xl border border-[#00BEBD]/40 bg-[#00BEBD]/[0.07] p-2.5 space-y-2 text-[11px] text-teal-950 dark:text-teal-100"
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(activeResumeSync.useAi
+                      ? [
+                          { key: 'FETCHING', label: '1. 正在读取' },
+                          { key: 'SAVED_LOCAL', label: '2. 已保存' },
+                          { key: 'AI_PARSING', label: '3. AI 整理中' },
+                          ...(activeResumeSync.autoFillRequested ? [{ key: 'AUTO_FILLING', label: '4. 自动填充' }] : []),
+                        ]
+                      : [
+                          { key: 'FETCHING', label: '1. 正在读取' },
+                          { key: 'SAVED_LOCAL', label: '2. 已保存' },
+                          ...(activeResumeSync.autoFillRequested ? [{ key: 'AUTO_FILLING', label: '3. 自动填充' }] : []),
+                        ]
+                    ).map((st, idx, arr) => {
+                      const order = arr.map((x) => x.key)
+                      const curIdx = Math.max(0, order.indexOf(activeResumeSync.stage))
+                      const done = idx < curIdx
+                      const current = idx === curIdx
+                      return (
+                        <span
+                          key={st.key}
+                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                            done
+                              ? 'bg-emerald-500/18 text-emerald-800 dark:text-emerald-200'
+                              : current
+                              ? 'bg-teal-600 text-white'
+                              : 'bg-white/70 dark:bg-white/10 text-muted-foreground'
+                          }`}
+                        >
+                          {done ? (
+                            <Check className="h-2.5 w-2.5 stroke-[3]" />
+                          ) : current ? (
+                            <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                          ) : null}
+                          <span>{st.label}</span>
+                        </span>
+                      )
+                    })}
+                  </div>
+                  <div className="leading-snug text-teal-900 dark:text-teal-200 privacy-mask-strong">
+                    {activeResumeSync.message}
+                  </div>
+                  <div className="text-[10px] text-muted-foreground">
+                    可先点「下一步」或收起向导，任务会在后台继续运行，完成后在总览顶部「查看结果」。
+                  </div>
+                </div>
+              )}
+
+              {!activeResumeSync && latestResumeSync && !latestResumeSync.running && (
+                <div
+                  role="status"
+                  className={`flex items-start justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                    latestResumeSync.stage === 'DONE'
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                      : 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                  }`}
+                >
+                  <span className="privacy-mask-strong leading-snug">
+                    {latestResumeSync.message}
+                    {Array.isArray(latestResumeSync.detectedAttachments) && latestResumeSync.detectedAttachments.length > 0
+                      ? `（检测到 ${latestResumeSync.detectedAttachments.length} 份平台附件）`
+                      : ''}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="关闭同步提示"
+                    onClick={() => void handleDismissResumeTask(latestResumeSync.platform)}
+                    className="opacity-60 hover:opacity-100 shrink-0 cursor-pointer"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              )}
+
+              {syncingPlatforms.length > 0 && !syncingPlatform && !activeResumeSync && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="flex items-center gap-2 rounded-xl border border-[#00BEBD]/35 bg-[#00BEBD]/[0.07] px-3 py-2 text-xs text-teal-900 dark:text-teal-200"
+                >
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600 dark:text-teal-400 shrink-0" />
+                  <span>
+                    正在后台同步 {syncingPlatforms.map((code) => formatPlatformShort(code)).join('、')} 自选方向，完成后左侧方向将自动更新…
+                  </span>
+                </div>
+              )}
+
+              {activeResumeSync?.stage === 'AI_PARSING' && activeResumeSync.resumeId === selectedResumeId && (
+                <p className="text-[10.5px] text-muted-foreground leading-snug">
+                  已保存脱敏本机版，AI 正在继续精整；建议勾选上方「同步完成后自动填充」，也可直接用当前本机版开始填充。
                 </p>
               )}
 
@@ -1398,29 +1872,47 @@ export default function OnboardingWizardCard({
               >
                 {smartFilling ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Sparkles className="mr-1.5 h-3.5 w-3.5" />}
                 {smartFilling
-                  ? aiConfigured
-                    ? 'AI 正在按方向零编造提取技能与经历…'
-                    : '本地规则正在分析简历并填充…'
-                  : `一键分析简历并填充已选 ${selectedTrackIds.length} 个方向`}
+                  ? (smartFillTask?.useAi ?? actualResumeUseAi)
+                    ? 'AI 正在零编造提取技能与经历（可继续下一步）…'
+                    : '本机规则正在整理简历并填充…'
+                  : actualResumeUseAi
+                  ? `AI 分析简历并填充已选 ${selectedTrackIds.length} 个方向`
+                  : `本机规则整理并填充已选 ${selectedTrackIds.length} 个方向`}
               </Button>
+              {smartFilling && (
+                <p className="text-[10.5px] text-teal-800/85 dark:text-teal-200/85 text-center">
+                  分析任务已在后台运行，离开或收起向导不会中断，完成后可在总览顶部「查看结果」。
+                </p>
+              )}
             </div>
           </div>
 
-          {smartFillResult && smartFillResult.items.length > 0 && (
+          {smartFillResult && pendingSmartFillTrackIds.length > 0 &&
+            (!selectedSmartFillResult || pendingSmartFillTrackIds.some((id) => !selectedTrackIds.includes(id))) && (
+              <button
+                type="button"
+                onClick={() => restoreResumeSelection(smartFillResult.resumeId, pendingSmartFillTrackIds)}
+                className="text-xs font-semibold text-teal-700 dark:text-teal-300 hover:underline cursor-pointer"
+              >
+                继续处理 {pendingSmartFillTrackIds.length} 个待确认方向 →
+              </button>
+            )}
+
+          {selectedSmartFillResult && selectedSmartFillResult.items.length > 0 && (
             <div className="rounded-xl border border-slate-200/80 dark:border-white/10 bg-white dark:bg-white/[0.02] p-3 space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="font-semibold text-foreground flex items-center gap-1.5">
                   <ShieldCheck className="h-3.5 w-3.5 text-teal-600" />
-                  <span>{smartFillResult.message}</span>
+                  <span className="privacy-mask-strong">{selectedSmartFillResult.message}</span>
                 </span>
                 <span className="text-[11px] text-muted-foreground">
-                  {smartFillResult.mode === 'AI_MATCHED'
-                    ? `AI 定向提取${smartFillResult.modelUsed ? ` · ${smartFillResult.modelUsed}` : ''}`
+                  {selectedSmartFillResult.mode === 'AI_MATCHED'
+                    ? `AI 定向提取${selectedSmartFillResult.modelUsed ? ` · ${selectedSmartFillResult.modelUsed}` : ''}`
                     : '0-Key 本地规则匹配'}
                 </span>
               </div>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                {smartFillResult.items.map((item) => (
+                {selectedSmartFillResult.items.map((item) => (
                   <div
                     key={item.trackId}
                     className={`rounded-lg border px-2.5 py-2 text-[11.5px] space-y-1 ${
@@ -1457,7 +1949,7 @@ export default function OnboardingWizardCard({
                         <input
                           type="checkbox"
                           checked={weakTrackIdsToApply.includes(item.trackId)}
-                          disabled={smartFilling || smartFillResult.resumeId !== selectedResumeId || !selectedTrackIds.includes(item.trackId)}
+                          disabled={smartFilling || !selectedTrackIds.includes(item.trackId)}
                           onChange={(event) => {
                             const checked = event.target.checked
                             setConfirmedWeakTrackIds((ids) => checked ? [...ids, item.trackId] : ids.filter((id) => id !== item.trackId))
@@ -1481,7 +1973,7 @@ export default function OnboardingWizardCard({
                   </div>
                 ))}
               </div>
-              {smartFillResult.items.some((item) => item.status === 'NEEDS_CONFIRMATION') && (
+              {pendingSmartFillTrackIds.length > 0 && (
                 <Button
                   size="sm"
                   variant="outline"
@@ -1494,8 +1986,9 @@ export default function OnboardingWizardCard({
             </div>
           )}
 
-          {step3Notice && !smartFillResult && (
+          {step3Notice && (!step3Notice.ok || !selectedSmartFillResult) && (
             <div
+              role={step3Notice.ok ? 'status' : 'alert'}
               className={`rounded-xl border px-3 py-2 text-xs ${
                 step3Notice.ok
                   ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
@@ -1777,12 +2270,32 @@ export default function OnboardingWizardCard({
             </div>
             <div className="rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/60 dark:bg-white/[0.02] p-3 space-y-1">
               <div className="text-[11px] text-muted-foreground">关联简历</div>
-              <div className="font-semibold text-foreground truncate privacy-mask-strong">
-                {selectedResumeObj
-                  ? privacyMode
+              <div className="font-semibold text-foreground truncate privacy-mask-strong flex items-center gap-1">
+                {activeResumeSync ? (
+                  <>
+                    <Loader2 className="h-3 w-3 animate-spin text-teal-600 shrink-0" />
+                    <span className="text-teal-700 dark:text-teal-300 truncate">
+                      {activeResumeSync.stage === 'AI_PARSING'
+                        ? '已保存 · AI 整理中'
+                        : activeResumeSync.stage === 'AUTO_FILLING'
+                        ? '已保存 · 自动填充中'
+                        : formatResumeSyncStageShort(activeResumeSync.stage)}
+                    </span>
+                  </>
+                ) : smartFilling ? (
+                  <>
+                    <Loader2 className="h-3 w-3 animate-spin text-teal-600 shrink-0" />
+                    <span className="text-teal-700 dark:text-teal-300 truncate">
+                      {(smartFillTask?.useAi ?? actualResumeUseAi) ? 'AI 填充方向中…' : '本机填充方向中…'}
+                    </span>
+                  </>
+                ) : selectedResumeObj ? (
+                  privacyMode
                     ? '已隐藏简历名称'
                     : selectedResumeObj.title || selectedResumeObj.fileName
-                  : '暂未上传'}
+                ) : (
+                  '暂未上传'
+                )}
               </div>
             </div>
             <div className="rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/60 dark:bg-white/[0.02] p-3 space-y-1">
@@ -1792,6 +2305,258 @@ export default function OnboardingWizardCard({
               </div>
             </div>
           </div>
+
+          {/* 后台简历同步 / AI 填充仍在运行时给出清晰说明与预期提示 */}
+          {hasServerTrackedTask && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="rounded-xl border border-[#00BEBD]/40 bg-[#00BEBD]/[0.07] px-3.5 py-2.5 text-xs text-teal-950 dark:text-teal-100 space-y-1.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-medium text-teal-900 dark:text-teal-200">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600 dark:text-teal-400 shrink-0" />
+                  <span className="privacy-mask-strong">
+                    {activeResumeSync
+                      ? activeResumeSync.message
+                      : smartFillTask?.message || '正在后台分析简历并填充所选方向…'}
+                  </span>
+                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  {activeResumeSync && !activeResumeSync.autoFillRequested && selectedTrackIds.length > 0 && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={attachingAutoFill}
+                      onClick={() => void handleAttachAutoFill(activeResumeSync.platform)}
+                      className="h-7 rounded-full px-2.5 text-[11px] bg-white/80 dark:bg-white/5"
+                    >
+                      {attachingAutoFill && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}
+                      同步完自动填充 {selectedTrackIds.length} 个方向
+                    </Button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setStep(3)}
+                    className="text-[11px] font-semibold text-teal-700 dark:text-teal-300 hover:underline cursor-pointer"
+                  >
+                    回第 3 步查看 →
+                  </button>
+                </div>
+              </div>
+              <p className="text-[11px] text-muted-foreground leading-snug">
+                现在点「立即快扫」将按当前已保存的设置启动；分析完成后会自动保存，并重算已采集岗位的初筛分（扫岗结束后刷新即可全部对齐）。收起向导也不会中断任务。
+              </p>
+            </div>
+          )}
+
+          {uploadingResume && (
+            <p role="status" className="text-xs text-teal-900 dark:text-teal-200">
+              本地简历仍在上传整理中。
+            </p>
+          )}
+          {step3Notice && !step3Notice.ok && (
+            <p role="alert" className="text-xs text-amber-800 dark:text-amber-200 privacy-mask-strong">
+              {step3Notice.text}
+            </p>
+          )}
+
+          {!hasPendingTask && smartFillResult && pendingSmartFillTrackIds.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/40 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-900 dark:text-amber-200">
+              <span>
+                有 {pendingSmartFillTrackIds.length} 个方向待你确认是否关联简历。
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  restoreResumeSelection(smartFillResult.resumeId, pendingSmartFillTrackIds)
+                  setStep(3)
+                }}
+                className="font-semibold hover:underline cursor-pointer shrink-0"
+              >
+                去第 3 步确认 →
+              </button>
+            </div>
+          )}
+
+          {/* 沟通进展自动拉取策略（只读回显实际状态，拨动即实时保存） */}
+          {(() => {
+            const anyAutoEnabled =
+              autoSyncReady &&
+              (autoSyncConfig.syncAfterScan || autoSyncConfig.syncOnPageOpen || autoSyncConfig.periodicEnabled)
+            const isDefaultAuto =
+              autoSyncConfig.syncAfterScan &&
+              autoSyncConfig.syncOnPageOpen &&
+              !autoSyncConfig.periodicEnabled &&
+              autoSyncConfig.intervalMinutes === 30 &&
+              (autoSyncConfig.activeHours || '08:00-23:00') === '08:00-23:00'
+            return (
+              <div className="rounded-xl border border-slate-200/85 dark:border-white/12 bg-slate-50/55 dark:bg-white/[0.02] p-3.5 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-foreground inline-flex items-center gap-1.5">
+                        <Clock className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
+                        <span>沟通进展自动拉取</span>
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+                          !autoSyncReady
+                            ? 'bg-slate-200/75 dark:bg-white/10 text-muted-foreground'
+                            : anyAutoEnabled
+                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-slate-200/75 dark:bg-white/10 text-muted-foreground'
+                        }`}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            anyAutoEnabled ? 'bg-emerald-500' : 'bg-slate-400 dark:bg-slate-500'
+                          }`}
+                        />
+                        <span>
+                          {!autoSyncReady
+                            ? autoSyncLoadError
+                              ? '读取失败'
+                              : '读取中…'
+                            : anyAutoEnabled
+                            ? isDefaultAuto
+                              ? '已默认开启'
+                              : '已开启'
+                            : '已关闭'}
+                        </span>
+                      </span>
+                      {savingAutoSync && <Loader2 className="h-3 w-3 animate-spin text-teal-600" />}
+                    </div>
+                    <p className="text-[11px] text-muted-foreground leading-snug">
+                      只读同步已在线平台的沟通和投递进展，绝不唤醒休眠会话；后续可随时在「面试与 Offer → 自动拉取」调整。
+                    </p>
+                  </div>
+
+                  {autoSyncReady ? (
+                    <button
+                      type="button"
+                      aria-expanded={autoSyncFreqOpen}
+                      onClick={() => setAutoSyncFreqOpen((v) => !v)}
+                      className="inline-flex items-center gap-1 rounded-full border border-slate-200 dark:border-white/15 bg-white dark:bg-white/5 px-2.5 py-1 text-[11px] font-medium text-muted-foreground hover:text-foreground transition-colors cursor-pointer shrink-0"
+                    >
+                      <span className="tabular-nums">间隔 {autoSyncConfig.intervalMinutes} 分钟</span>
+                      <span>· 调整</span>
+                      {autoSyncFreqOpen ? (
+                        <ChevronUp className="h-3 w-3" />
+                      ) : (
+                        <ChevronDown className="h-3 w-3" />
+                      )}
+                    </button>
+                  ) : autoSyncLoadError ? (
+                    <button
+                      type="button"
+                      onClick={() => void loadAutoSyncConfigOnly()}
+                      className="text-[11px] font-medium text-teal-700 dark:text-teal-300 hover:underline cursor-pointer shrink-0"
+                    >
+                      重新读取
+                    </button>
+                  ) : null}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <label className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/75 dark:border-white/10 bg-white dark:bg-white/[0.03] px-2.5 py-2 cursor-pointer">
+                    <div className="min-w-0">
+                      <div className="text-[11.5px] font-medium text-foreground truncate">扫岗后顺手拉取</div>
+                      <div className="text-[10px] text-muted-foreground leading-snug">扫岗后检查沟通进展</div>
+                    </div>
+                    <Switch
+                      size="sm"
+                      checked={autoSyncConfig.syncAfterScan}
+                      disabled={savingAutoSync || !autoSyncReady}
+                      onCheckedChange={(v) => void handleSaveAutoSyncConfig({ syncAfterScan: v })}
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/75 dark:border-white/10 bg-white dark:bg-white/[0.03] px-2.5 py-2 cursor-pointer">
+                    <div className="min-w-0">
+                      <div className="text-[11.5px] font-medium text-foreground truncate">打开页面时更新</div>
+                      <div className="text-[10px] text-muted-foreground leading-snug">打开「面试与 Offer」时更新</div>
+                    </div>
+                    <Switch
+                      size="sm"
+                      checked={autoSyncConfig.syncOnPageOpen}
+                      disabled={savingAutoSync || !autoSyncReady}
+                      onCheckedChange={(v) => void handleSaveAutoSyncConfig({ syncOnPageOpen: v })}
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/75 dark:border-white/10 bg-white dark:bg-white/[0.03] px-2.5 py-2 cursor-pointer">
+                    <div className="min-w-0">
+                      <div className="text-[11.5px] font-medium text-foreground truncate">定时更新</div>
+                      <div className="text-[10px] text-muted-foreground leading-snug">定时检查并提示新回复</div>
+                    </div>
+                    <Switch
+                      size="sm"
+                      checked={autoSyncConfig.periodicEnabled}
+                      disabled={savingAutoSync || !autoSyncReady}
+                      onCheckedChange={(v) => void handleSaveAutoSyncConfig({ periodicEnabled: v })}
+                    />
+                  </label>
+                </div>
+
+                {autoSyncFreqOpen && autoSyncReady && (
+                  <div className="pt-2 border-t border-slate-200/70 dark:border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] text-muted-foreground">最小间隔：</span>
+                      {COMM_AUTO_SYNC_INTERVAL_OPTIONS.map((min) => {
+                        const active = autoSyncConfig.intervalMinutes === min
+                        return (
+                          <button
+                            key={min}
+                            type="button"
+                            disabled={savingAutoSync}
+                            onClick={() => void handleSaveAutoSyncConfig({ intervalMinutes: min })}
+                            className={`rounded-lg border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                              active
+                                ? 'border-teal-600 bg-teal-600/12 text-teal-800 dark:text-teal-200 font-semibold'
+                                : 'border-slate-200 dark:border-white/12 bg-white dark:bg-white/5 text-muted-foreground hover:text-foreground'
+                            }`}
+                          >
+                            {min} 分钟
+                          </button>
+                        )
+                      })}
+                    </div>
+                    {autoSyncConfig.periodicEnabled && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] text-muted-foreground">活跃时段：</span>
+                        {COMM_AUTO_SYNC_ACTIVE_HOURS_OPTIONS.map((opt) => {
+                          const active = (autoSyncConfig.activeHours || '08:00-23:00') === opt.value
+                          return (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              disabled={savingAutoSync}
+                              onClick={() => void handleSaveAutoSyncConfig({ activeHours: opt.value })}
+                              className={`rounded-lg border px-2 py-0.5 text-[11px] transition-colors cursor-pointer ${
+                                active
+                                  ? 'border-teal-600 bg-teal-600/12 text-teal-800 dark:text-teal-200 font-medium'
+                                  : 'border-slate-200 dark:border-white/12 bg-white dark:bg-white/5 text-muted-foreground hover:text-foreground'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {autoSyncError && (
+                  <p role="alert" className="text-[11px] text-amber-700 dark:text-amber-300">
+                    {autoSyncError}
+                  </p>
+                )}
+              </div>
+            )
+          })()}
 
           {readyPlatforms.length === 0 ? (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200">
@@ -1916,13 +2681,65 @@ export default function OnboardingWizardCard({
             </div>
           )}
 
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-white/[0.07]">
-            <Button type="button" size="sm" variant="ghost" onClick={() => setStep(4)} className="h-8 rounded-full text-xs">
-              ← 上一步
-            </Button>
-            <Button type="button" size="sm" variant="outline" onClick={onClose} className="h-8 rounded-full px-3.5 text-xs">
-              完成并收起
-            </Button>
+          <div className="space-y-2 pt-3 border-t border-slate-100 dark:border-white/[0.07]">
+            {confirmingCloseWithTask && hasPendingTask && (
+              <div
+                role="status"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#00BEBD]/35 bg-[#00BEBD]/[0.08] px-3 py-2 text-xs text-teal-950 dark:text-teal-100"
+              >
+                <div className="space-y-1">
+                  {uploadingResume && (
+                    <p>本地简历仍在上传整理中，建议稍等完成。若现在收起，稍后请到「简历中心」确认结果。</p>
+                  )}
+                  {hasServerTrackedTask && (
+                    <p>在线简历同步或方向分析会继续运行，完成后可在总览顶部查看结果。</p>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setConfirmingCloseWithTask(false)}
+                    className="h-7 rounded-full px-2.5 text-[11px]"
+                  >
+                    留在这里
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => {
+                      setConfirmingCloseWithTask(false)
+                      onClose()
+                    }}
+                    className="h-7 rounded-full bg-teal-600 hover:bg-teal-700 text-white px-3 text-[11px]"
+                  >
+                    收起向导
+                  </Button>
+                </div>
+              </div>
+            )}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Button type="button" size="sm" variant="ghost" onClick={() => setStep(4)} className="h-8 rounded-full text-xs">
+                ← 上一步
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  if (hasPendingTask && !confirmingCloseWithTask) {
+                    setConfirmingCloseWithTask(true)
+                    return
+                  }
+                  setConfirmingCloseWithTask(false)
+                  onClose()
+                }}
+                className="h-8 rounded-full px-3.5 text-xs"
+              >
+                {hasServerTrackedTask ? '完成并后台继续' : '完成并收起'}
+              </Button>
+            </div>
           </div>
         </div>
       )}

@@ -3,6 +3,7 @@ package com.zeqi.application.scoring.controller;
 import com.zeqi.application.controller.SystemLifecycleController;
 import com.zeqi.application.scoring.dto.ResumeModels;
 import jakarta.servlet.http.HttpServletRequest;
+import com.zeqi.application.scoring.service.OnboardingTaskService;
 import com.zeqi.application.scoring.service.ResumeSanitizer;
 import com.zeqi.application.scoring.service.ResumeTailorService;
 import com.zeqi.application.scoring.service.UserResumeService;
@@ -36,7 +37,9 @@ import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.HandlerMapping;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 
@@ -54,6 +57,9 @@ public class ResumeController {
 
     @Autowired(required = false)
     private ResumeTailorService resumeTailorService;
+
+    @Autowired(required = false)
+    private OnboardingTaskService onboardingTaskService;
 
     /**
      * 上传简历并执行本地提取 + 隐私脱敏 + 双轨结构化识别（绝不自动覆盖用户偏好表单）。
@@ -145,27 +151,145 @@ public class ResumeController {
             @RequestBody(required = false) Map<String, Object> body
     ) {
         boolean useAi = body != null && Boolean.TRUE.equals(body.get("useAi"));
+        boolean async = body != null && Boolean.TRUE.equals(body.get("async"));
+        List<Long> autoFillTrackIds = parseTrackIdList(body != null ? body.get("autoFillTrackIds") : null);
         try {
+            if (onboardingTaskService != null) {
+                if (async) {
+                    var launched = onboardingTaskService.startResumeSyncAsync(platform, useAi, autoFillTrackIds);
+                    Map<String, Object> resp = new LinkedHashMap<>();
+                    resp.put("success", true);
+                    resp.put("accepted", launched.accepted());
+                    resp.put("alreadyRunning", launched.alreadyRunning());
+                    resp.put("platform", launched.task() != null ? launched.task().platform() : platform);
+                    resp.put("task", launched.task());
+                    resp.put("snapshot", onboardingTaskService.getSnapshot());
+                    resp.put("message", launched.message());
+                    return ResponseEntity.status(HttpStatus.ACCEPTED).body(resp);
+                }
+                var outcome = onboardingTaskService.runResumeSyncBlocking(platform, useAi, autoFillTrackIds);
+                if (outcome.alreadyRunning()) {
+                    Map<String, Object> resp = new LinkedHashMap<>();
+                    resp.put("success", false);
+                    resp.put("skipped", true);
+                    resp.put("alreadyRunning", true);
+                    resp.put("platform", outcome.task() != null ? outcome.task().platform() : platform);
+                    resp.put("task", outcome.task());
+                    resp.put("message", outcome.task() != null && outcome.task().message() != null
+                            ? outcome.task().message()
+                            : "正在同步该平台在线简历，请稍候");
+                    return ResponseEntity.status(HttpStatus.CONFLICT).body(resp);
+                }
+                Map<String, Object> resp = buildResumeSyncResponse(outcome.result());
+                resp.put("task", outcome.task());
+                return ResponseEntity.ok(resp);
+            }
             UserResumeService.PlatformResumeSyncResult res = userResumeService.syncPlatformOnlineResume(platform, useAi);
-            Map<String, Object> resp = new LinkedHashMap<>();
-            resp.put("success", res.success());
-            resp.put("platform", res.platform());
-            resp.put("status", res.status());
-            resp.put("message", res.message());
-            resp.put("resume", res.resume());
-            resp.put("draft", res.draft());
-            resp.put("sanitizedText", res.sanitizedText());
-            resp.put("summaryText", res.summaryText());
-            resp.put("sanitizeSummary", res.sanitizeSummary());
-            resp.put("warnings", res.warnings());
-            resp.put("reusedExisting", res.reusedExisting());
-            resp.put("detectedAttachments", res.detectedAttachments());
-            resp.put("staleAiReportsMarked", res.staleAiReportsMarked());
-            return ResponseEntity.ok(resp);
+            return ResponseEntity.ok(buildResumeSyncResponse(res));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(errorBody(e.getMessage()));
         } catch (Exception e) {
             log.error("同步平台 {} 在线简历失败", platform, e);
             return ResponseEntity.internalServerError().body(errorBody("同步平台在线简历失败：" + e.getMessage()));
         }
+    }
+
+    /**
+     * 为正在进行中的平台在线简历同步任务挂载「完成后自动填充已选方向」；若刚完成且 triggerIfCompleted=true 则立即启动填充。
+     */
+    @PostMapping("/sync-platform/{platform}/auto-fill")
+    public ResponseEntity<Map<String, Object>> attachAutoFillToResumeSync(
+            @PathVariable String platform,
+            @RequestBody(required = false) Map<String, Object> body
+    ) {
+        if (onboardingTaskService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(errorBody("后台任务协调器未就绪"));
+        }
+        try {
+            List<Long> trackIds = parseTrackIdList(body != null ? body.get("trackIds") : null);
+            boolean useAi = body != null && Boolean.TRUE.equals(body.get("useAi"));
+            boolean triggerIfCompleted = body == null || !Boolean.FALSE.equals(body.get("triggerIfCompleted"));
+            var outcome = onboardingTaskService.attachAutoFillToResumeSync(platform, trackIds, useAi, triggerIfCompleted);
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("success", true);
+            resp.put("attached", outcome.attached());
+            resp.put("alreadyCompleted", outcome.alreadyCompleted());
+            resp.put("triggeredNow", outcome.triggeredNow());
+            resp.put("resumeId", outcome.resumeId());
+            resp.put("resumeTask", outcome.resumeTask());
+            resp.put("smartFillTask", outcome.smartFillTask());
+            resp.put("snapshot", onboardingTaskService.getSnapshot());
+            resp.put("message", outcome.message());
+            return ResponseEntity.ok(resp);
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(errorBody(e.getMessage()));
+        }
+    }
+
+    /**
+     * 查询当前新手引导/简历同步与方向智能填充的实时后台状态与最近一次结果（切页或重开向导时恢复展示）。
+     */
+    @GetMapping("/onboarding-tasks")
+    public ResponseEntity<Map<String, Object>> getOnboardingTasks() {
+        Map<String, Object> resp = new LinkedHashMap<>();
+        resp.put("success", true);
+        resp.put("snapshot", onboardingTaskService != null ? onboardingTaskService.getSnapshot() : null);
+        return ResponseEntity.ok(resp);
+    }
+
+    /**
+     * 清除已结束（非运行中）的简历同步或智能填充提示结果。
+     */
+    @PostMapping("/onboarding-tasks/dismiss")
+    public ResponseEntity<Map<String, Object>> dismissOnboardingTasks(
+            @RequestBody(required = false) Map<String, Object> body
+    ) {
+        String kind = body != null && body.get("kind") != null ? String.valueOf(body.get("kind")) : "all";
+        String platform = body != null && body.get("platform") != null ? String.valueOf(body.get("platform")) : null;
+        try {
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("success", true);
+            resp.put("snapshot", onboardingTaskService != null
+                    ? onboardingTaskService.dismissCompleted(kind, platform) : null);
+            return ResponseEntity.ok(resp);
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(errorBody(e.getMessage()));
+        }
+    }
+
+    private static Map<String, Object> buildResumeSyncResponse(UserResumeService.PlatformResumeSyncResult res) {
+        Map<String, Object> resp = new LinkedHashMap<>();
+        resp.put("success", res.success());
+        resp.put("platform", res.platform());
+        resp.put("status", res.status());
+        resp.put("message", res.message());
+        resp.put("resume", res.resume());
+        resp.put("draft", res.draft());
+        resp.put("sanitizedText", res.sanitizedText());
+        resp.put("summaryText", res.summaryText());
+        resp.put("sanitizeSummary", res.sanitizeSummary());
+        resp.put("warnings", res.warnings());
+        resp.put("reusedExisting", res.reusedExisting());
+        resp.put("detectedAttachments", res.detectedAttachments());
+        resp.put("staleAiReportsMarked", res.staleAiReportsMarked());
+        return resp;
+    }
+
+    private static List<Long> parseTrackIdList(Object raw) {
+        if (!(raw instanceof List<?> items) || items.isEmpty()) return List.of();
+        List<Long> ids = new ArrayList<>();
+        for (Object item : items) {
+            if (item instanceof Number n) {
+                if (n.longValue() > 0) ids.add(n.longValue());
+            } else if (item != null) {
+                try {
+                    long parsed = Long.parseLong(String.valueOf(item).trim());
+                    if (parsed > 0) ids.add(parsed);
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        return OnboardingTaskService.sanitizeIds(ids);
     }
 
     /**

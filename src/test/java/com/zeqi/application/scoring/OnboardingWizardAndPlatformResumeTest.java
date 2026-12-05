@@ -40,6 +40,8 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -1229,5 +1231,249 @@ class OnboardingWizardAndPlatformResumeTest {
         assertEquals(3, fullTracks.size(), "未指定子集时应照常覆盖全部启用方向");
         assertTrue(env.trackService.hasExecutableTracks("boss", List.of(opsTrack.getId())));
         assertFalse(env.trackService.hasExecutableTracks("boss", List.of(999999L)));
+    }
+
+    @Test
+    void twoStageOnlineResumeSyncPersistsSanitizedLocalCopyBeforeAiAndSurvivesAiException() throws Exception {
+        ResumeParserService parser = new ResumeParserService(null, null);
+        Env env = createEnv("two_stage_resume_sync.db", parser);
+        env.resumeService.setPlatformResumeProvidersForTesting(List.of(onlineProvider()));
+
+        java.util.List<String> stages = new java.util.ArrayList<>();
+        java.util.concurrent.atomic.AtomicBoolean localSavedBeforeAi = new java.util.concurrent.atomic.AtomicBoolean(false);
+        parser.setLlmCallerForTesting((sys, user, json, timeout) -> {
+            // 在大模型调用尚未返回前，脱敏本机版必须已经安全落库
+            var rows = env.resumeService.listResumes();
+            localSavedBeforeAi.set(rows.size() == 1
+                    && ResumeModels.PARSE_LOCAL_RULE.equals(rows.getFirst().getParseMode()));
+            return new AiService.AiChatResult(
+                    """
+                    {
+                      "userDegree": "本科",
+                      "yearsOfExperience": 4,
+                      "suggestedTargetLevels": ["MID"],
+                      "suggestedTargetRoles": ["电商运营"],
+                      "coreSkills": ["电商运营", "用户研究"],
+                      "bonusSkills": ["效果追踪"],
+                      "homeCity": "南宁",
+                      "summaryText": "4年电商运营与用户研究经验，擅长效果追踪。",
+                      "structuredMarkdown": "# 在线简历\\n## 核心技能\\n- 电商运营、用户研究、效果追踪"
+                    }
+                    """,
+                    "test-model",
+                    "chat/completions",
+                    100,
+                    80,
+                    180,
+                    120L
+            );
+        });
+
+        var result = env.resumeService.syncPlatformOnlineResume("boss", true, p -> stages.add(p.stage()));
+        assertTrue(result.success());
+        assertTrue(localSavedBeforeAi.get(), "AI 调用期间数据库必须已保存脱敏本机版简历");
+        assertEquals(List.of("FETCHING", "SAVED_LOCAL", "AI_PARSING"), stages);
+        assertEquals(ResumeModels.PARSE_AI_STRUCTURED, result.resume().getParseMode());
+        assertEquals(1, env.resumeService.countMasterResumes());
+
+        // 若新内容在 AI 整理阶段抛出未捕获异常，阶段一写入的脱敏本机版仍应保留并返回 success=true
+        ResumeParserService throwingParser = mock(ResumeParserService.class);
+        ResumeParserService localFallback = new ResumeParserService(null, null);
+        when(throwingParser.isAiConfigured()).thenReturn(true);
+        when(throwingParser.parse(anyString(), eq(false)))
+                .thenAnswer(inv -> localFallback.parse(inv.getArgument(0), false));
+        when(throwingParser.parse(anyString(), eq(true)))
+                .thenThrow(new RuntimeException("simulated llm crash"));
+        Env crashEnv = createEnv("two_stage_resume_crash.db", throwingParser);
+        crashEnv.resumeService.setPlatformResumeProvidersForTesting(List.of(onlineProvider()));
+
+        var survived = crashEnv.resumeService.syncPlatformOnlineResume("boss", true);
+        assertTrue(survived.success());
+        assertNotNull(survived.resume());
+        assertEquals(ResumeModels.PARSE_LOCAL_RULE, survived.resume().getParseMode());
+        assertTrue(survived.message().contains("本机"));
+        assertEquals(1, crashEnv.resumeService.countMasterResumes());
+    }
+
+    @Test
+    void platformResumeAiWritePreservesEditsMadeWhileAiWasRunning() throws Exception {
+        ResumeParserService parser = aiReadyResumeParser();
+        Env env = createEnv("online_resume_ai_edit.db", parser);
+        env.resumeService.setPlatformResumeProvidersForTesting(List.of(onlineProvider()));
+        when(parser.parse(anyString(), eq(true))).thenAnswer(invocation -> {
+            var baseline = env.resumeService.listResumes().getFirst();
+            env.resumeService.updateResumeContent(baseline.getId(), ResumeModels.UpdateResumeContentRequest.builder()
+                    .title("我的最新简历")
+                    .structuredMarkdown("# 我的最新简历\n手动补充了用户研究经历。")
+                    .build());
+            return structuredAiParse();
+        });
+
+        var result = env.resumeService.syncPlatformOnlineResume("boss", true);
+        assertTrue(result.success(), result.message());
+        assertTrue(result.message().contains("已保留最新版本"));
+        assertEquals("我的最新简历", result.resume().getTitle());
+        var current = env.resumeMapper.selectById(result.resume().getId());
+        assertTrue(current.getStructuredMarkdown().contains("手动补充了用户研究经历"));
+        assertNotEquals(ResumeModels.PARSE_AI_STRUCTURED, current.getParseMode());
+        assertEquals(1, env.resumeService.countMasterResumes());
+    }
+
+    @Test
+    void platformResumeAiWriteDoesNotRecreateADeletedResume() throws Exception {
+        ResumeParserService parser = aiReadyResumeParser();
+        Env env = createEnv("online_resume_ai_delete.db", parser);
+        env.resumeService.setPlatformResumeProvidersForTesting(List.of(onlineProvider()));
+        when(parser.parse(anyString(), eq(true))).thenAnswer(invocation -> {
+            var baseline = env.resumeService.listResumes().getFirst();
+            env.resumeService.deleteResume(baseline.getId());
+            return structuredAiParse();
+        });
+
+        var result = env.resumeService.syncPlatformOnlineResume("boss", true);
+        assertFalse(result.success());
+        assertTrue(result.message().contains("删除了这份简历"));
+        assertNull(result.resume());
+        assertTrue(env.resumeService.listResumes().isEmpty());
+    }
+
+    private static ResumeParserService aiReadyResumeParser() {
+        ResumeParserService parser = mock(ResumeParserService.class);
+        ResumeParserService local = new ResumeParserService(null, null);
+        when(parser.isAiConfigured()).thenReturn(true);
+        when(parser.parse(anyString(), eq(false))).thenAnswer(invocation -> local.parse(invocation.getArgument(0), false));
+        return parser;
+    }
+
+    private static ResumeParserService.ParseResult structuredAiParse() {
+        return new ResumeParserService.ParseResult(ResumeModels.PARSE_AI_STRUCTURED, "test-model",
+                ResumeModels.ParsedResumeDraftDto.builder()
+                        .structuredMarkdown("# AI 整理版\n电商运营与用户研究。")
+                        .build(),
+                List.of(), false);
+    }
+
+    @Test
+    void onboardingTaskServiceDeduplicatesAsyncSyncAndChainsAutoFill() throws Exception {
+        Env env = createEnv("onboarding_task_service.db");
+        var ecom = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("电商运营")
+                .platforms(List.of("boss"))
+                .searchKeywords(List.of("电商运营"))
+                .build());
+        CountDownLatch fetchStarted = new CountDownLatch(1);
+        CountDownLatch releaseFetch = new CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicInteger fetchCount = new java.util.concurrent.atomic.AtomicInteger(0);
+        PlatformResumeProvider slowProvider = new PlatformResumeProvider() {
+            @Override
+            public boolean supportsResumeSync(String platform) {
+                return ScoringModels.PLATFORM_BOSS.equals(platform);
+            }
+
+            @Override
+            public PlatformResumeFetchResult fetchOnlineResume(String platform) {
+                fetchCount.incrementAndGet();
+                fetchStarted.countDown();
+                try {
+                    releaseFetch.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return PlatformResumeFetchResult.success(
+                        platform, "ok", "Boss在线简历",
+                        "# 电商运营\n5年电商运营、数据分析、用户运营、活动策划经验。", List.of()
+                );
+            }
+        };
+        env.resumeService.setPlatformResumeProvidersForTesting(List.of(slowProvider));
+
+        List<OnboardingTaskService.OnboardingTasksSnapshot> emitted = new CopyOnWriteArrayList<>();
+        OnboardingTaskService taskService = new OnboardingTaskService(env.resumeService, env.trackService, null, event -> {
+            if (event instanceof OnboardingTaskService.OnboardingTaskUpdated updated) {
+                emitted.add(updated.snapshot());
+            }
+        });
+        try {
+            long beforeStart = taskService.getSnapshot().version();
+            var first = taskService.startResumeSyncAsync("boss", false, List.of());
+            assertTrue(first.accepted());
+            assertFalse(first.alreadyRunning());
+            assertTrue(fetchStarted.await(5, TimeUnit.SECONDS));
+
+            // 并发二次触发应命中防重锁，不再重复调用 provider，且允许挂载 autoFillTrackIds
+            var second = taskService.startResumeSyncAsync("boss", false, List.of(ecom.getId()));
+            assertTrue(second.alreadyRunning());
+            assertEquals(1, fetchCount.get());
+
+            // 运行中 dismiss 不得清掉进行中的任务
+            taskService.dismissCompleted("all", null);
+            assertTrue(taskService.getSnapshot().resumeSyncs().get("boss").running());
+
+            releaseFetch.countDown();
+            long deadline = System.currentTimeMillis() + 10_000L;
+            while (System.currentTimeMillis() < deadline) {
+                var snap = taskService.getSnapshot();
+                if (snap.latestResumeSync() != null && !snap.latestResumeSync().running()
+                        && snap.smartFill() != null && !snap.smartFill().running()) {
+                    break;
+                }
+                Thread.sleep(50);
+            }
+            var finalSnap = taskService.getSnapshot();
+            assertEquals(1, fetchCount.get());
+            assertEquals(OnboardingTaskService.STAGE_DONE, finalSnap.latestResumeSync().stage());
+            assertNotNull(finalSnap.smartFill());
+            assertEquals(OnboardingTaskService.STAGE_DONE, finalSnap.smartFill().stage());
+            assertNotNull(finalSnap.smartFill().result());
+
+            // 完成后可被 dismiss 清理
+            var afterDismiss = taskService.dismissCompleted("all", null);
+            assertTrue(afterDismiss.resumeSyncs().isEmpty());
+            assertNull(afterDismiss.smartFill());
+            assertTrue(emitted.getFirst().version() > beforeStart);
+            for (int i = 1; i < emitted.size(); i++) {
+                assertTrue(emitted.get(i).version() > emitted.get(i - 1).version());
+            }
+            assertEquals(afterDismiss.version(), emitted.getLast().version());
+        } finally {
+            ReflectionTestUtils.invokeMethod(taskService, "shutdown");
+        }
+    }
+
+    @Test
+    void onboardingAutoFillReportsBusyOnCompletionAndOnLateAttachment() throws Exception {
+        Env env = createEnv("onboarding_autofill_busy.db");
+        env.resumeService.setPlatformResumeProvidersForTesting(List.of(onlineProvider()));
+        JobTrackService fillingTracks = mock(JobTrackService.class);
+        CountDownLatch fillStarted = new CountDownLatch(1);
+        CountDownLatch releaseFill = new CountDownLatch(1);
+        when(fillingTracks.smartFillTracksFromResume(any())).thenAnswer(invocation -> {
+            fillStarted.countDown();
+            assertTrue(releaseFill.await(10, TimeUnit.SECONDS));
+            return SmartFillTracksFromResumeResponse.builder().resumeId(99L).message("已完成").build();
+        });
+
+        OnboardingTaskService taskService = new OnboardingTaskService(env.resumeService, fillingTracks, null, null);
+        try {
+            taskService.startSmartFillAsync(SmartFillTracksFromResumeRequest.builder()
+                    .resumeId(99L).trackIds(List.of(1L)).build());
+            assertTrue(fillStarted.await(5, TimeUnit.SECONDS));
+
+            var sync = taskService.runResumeSyncBlocking("boss", false, List.of(2L));
+            assertTrue(sync.result().success());
+            assertEquals(OnboardingTaskService.STAGE_DONE, sync.task().stage());
+            assertFalse(sync.task().autoFillRequested());
+            assertTrue(sync.task().message().contains("请稍后手动点击一键填充"));
+
+            var late = taskService.attachAutoFillToResumeSync("boss", List.of(2L), false, true);
+            assertTrue(late.alreadyCompleted());
+            assertFalse(late.triggeredNow());
+            assertTrue(late.message().contains("请稍后手动点击一键填充"));
+            assertEquals(99L, taskService.getSnapshot().smartFill().resumeId());
+            verify(fillingTracks, times(1)).smartFillTracksFromResume(any());
+        } finally {
+            releaseFill.countDown();
+            ReflectionTestUtils.invokeMethod(taskService, "shutdown");
+        }
     }
 }

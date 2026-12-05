@@ -61,6 +61,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class PlatformExpectationService {
 
     public static final long AUTO_SYNC_COOLDOWN_HOURS = 6L;
+    public static final long AUTO_SYNC_FAILURE_COOLDOWN_MINUTES = 4L;
     public static final int FAVORITE_MAX_DETAIL_BACKFILL_PER_SYNC = 15;
     private static final DateTimeFormatter DT_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
@@ -165,7 +166,8 @@ public class PlatformExpectationService {
 
     /**
      * 判断该平台在登录态就绪时是否需要静默自动同步自选期望：
-     * 从未同步过，或距离上次成功同步已超过 6 小时。
+     * - 风控或异常等同步失败后冷却 4 分钟，未登录导致的失败在重新登录后可立即重试；
+     * - 从未成功同步过，或距离上次成功同步已超过 6 小时，允许自动同步。
      */
     public boolean shouldAutoSyncOnLogin(String rawPlatform) {
         String platform = ScoringModels.normalizePlatform(rawPlatform);
@@ -173,10 +175,24 @@ public class PlatformExpectationService {
             return false;
         }
         PlatformExpectationSyncStateEntity state = syncStateMapper.selectById(platform);
-        if (state == null || state.getLastSyncedAt() == null) {
+        if (state == null) {
             return true;
         }
-        long elapsedHours = Duration.between(state.getLastSyncedAt(), LocalDateTime.now()).toHours();
+        LocalDateTime now = LocalDateTime.now();
+        String lastStatus = state.getLastStatus();
+        boolean lastFailed = lastStatus != null && !lastStatus.isBlank()
+                && !STATUS_SUCCESS.equals(lastStatus) && !STATUS_EMPTY.equals(lastStatus)
+                && !STATUS_NOT_LOGGED_IN.equals(lastStatus);
+        if (lastFailed && state.getUpdatedAt() != null) {
+            long failedElapsedSec = Math.max(0L, Duration.between(state.getUpdatedAt(), now).getSeconds());
+            if (failedElapsedSec < AUTO_SYNC_FAILURE_COOLDOWN_MINUTES * 60L) {
+                return false;
+            }
+        }
+        if (state.getLastSyncedAt() == null) {
+            return true;
+        }
+        long elapsedHours = Duration.between(state.getLastSyncedAt(), now).toHours();
         return elapsedHours >= AUTO_SYNC_COOLDOWN_HOURS;
     }
 

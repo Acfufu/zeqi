@@ -6,12 +6,15 @@ import { Switch } from '@/components/ui/switch'
 import { FLOATING_SECONDARY_BTN_CLASS } from '@/app/components/FloatingTopBar'
 import type { CommAutoSyncConfig } from '@/lib/offers-badge'
 
-const INTERVAL_OPTIONS = [15, 30, 60, 120] as const
-const ACTIVE_HOURS_OPTIONS = [
+export const COMM_AUTO_SYNC_INTERVAL_OPTIONS = [15, 30, 60, 120] as const
+export const COMM_AUTO_SYNC_ACTIVE_HOURS_OPTIONS = [
   { value: '08:00-23:00', label: '08:00-23:00（推荐）' },
   { value: '09:00-21:00', label: '09:00-21:00（白天）' },
   { value: '00:00-23:59', label: '全天' },
 ] as const
+
+const INTERVAL_OPTIONS = COMM_AUTO_SYNC_INTERVAL_OPTIONS
+const ACTIVE_HOURS_OPTIONS = COMM_AUTO_SYNC_ACTIVE_HOURS_OPTIONS
 
 type Props = {
   config: CommAutoSyncConfig
