@@ -1,8 +1,17 @@
+export type SmartFillMatchSource =
+  | 'AI_EXTRACTED'
+  | 'LOCAL_FALLBACK'
+  | 'LOCAL_RULE'
+  | 'KEPT_EXISTING'
+  | string
+
 export type SmartFillItemResult = {
   trackId: number
   trackName: string
   status: 'FILLED' | 'KEPT_EXISTING' | 'SKIPPED_CROSS_DOMAIN' | 'NEEDS_CONFIRMATION' | string
   relevance: string
+  matchSource?: SmartFillMatchSource | null
+  fallbackReason?: string | null
   appliedCoreSkills: string[]
   appliedBonusSkills: string[]
   boundResume: boolean
@@ -17,8 +26,32 @@ export type SmartFillResult = {
   filledCount: number
   keptExistingCount: number
   skippedCrossDomainCount: number
+  fallbackCount?: number
+  aiTimedOutOrFailed?: boolean
+  aiFallbackReason?: string | null
   items: SmartFillItemResult[]
   message: string
+}
+
+export function mergeSmartFillResult(previous: SmartFillResult | null, incoming: SmartFillResult): SmartFillResult {
+  if (previous?.resumeId !== incoming.resumeId) return incoming
+
+  const byTrack = new Map(previous.items.map((item) => [item.trackId, item]))
+  for (const item of incoming.items) byTrack.set(item.trackId, item)
+  const items = [...byTrack.values()]
+  const fallbackCount = items.filter((item) => item.matchSource === 'LOCAL_FALLBACK').length
+  return {
+    ...incoming,
+    mode: items.some((item) => item.matchSource === 'AI_EXTRACTED') ? 'AI_MATCHED' : 'LOCAL_MATCHED',
+    modelUsed: incoming.modelUsed?.trim() ? incoming.modelUsed : previous.modelUsed,
+    filledCount: items.filter((item) => item.status === 'FILLED').length,
+    keptExistingCount: items.filter((item) => item.status === 'KEPT_EXISTING').length,
+    skippedCrossDomainCount: items.filter((item) => item.status === 'SKIPPED_CROSS_DOMAIN').length,
+    fallbackCount,
+    aiTimedOutOrFailed: fallbackCount > 0 && Boolean(incoming.aiTimedOutOrFailed || previous.aiTimedOutOrFailed),
+    aiFallbackReason: fallbackCount > 0 ? incoming.aiFallbackReason ?? previous.aiFallbackReason : null,
+    items,
+  }
 }
 
 export type ResumeSyncStage =

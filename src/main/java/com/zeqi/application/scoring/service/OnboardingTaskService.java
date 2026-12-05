@@ -336,29 +336,15 @@ public class OnboardingTaskService {
                     current != null && current.message() != null ? current.message() : "正在分析简历并填充方向，请稍候"
             );
         }
-        String taskId = "sfill-" + taskSeq.incrementAndGet();
-        List<Long> trackIds = sanitizeIds(req.getTrackIds());
-        String label = confirming
-                ? "正在填充已确认的 " + req.getConfirmedWeakTrackIds().size() + " 个方向…"
-                : effectiveAi
-                ? "AI 正在按方向零编造提取技能与经历（约 15–60 秒）…"
-                : "正在用本机规则匹配简历并填充方向…";
-        SmartFillTaskSnapshot previous = smartFillState.get();
-        SmartFillTaskSnapshot initial = new SmartFillTaskSnapshot(
-                taskId, true, STAGE_RUNNING, effectiveAi,
-                req.getResumeId(), resolveResumeTitleQuietly(req.getResumeId()),
-                trackIds, label, confirming && previous != null ? previous.result() : null,
-                0, System.currentTimeMillis()
-        );
-        putSmartFillSnapshot(initial);
+        SmartFillTaskSnapshot initial = publishStartingSmartFill(req, confirming, effectiveAi);
         executor.submit(() -> {
             try {
-                executeSmartFillUnderLock(taskId, req, effectiveAi);
+                executeSmartFillUnderLock(initial.taskId(), req, effectiveAi);
             } finally {
                 smartFillLock.set(false);
             }
         });
-        return new AsyncSmartFillLaunch(true, false, initial, label);
+        return new AsyncSmartFillLaunch(true, false, initial, initial.message());
     }
 
     public BlockingSmartFillOutcome runSmartFillBlocking(SmartFillTracksFromResumeRequest rawReq) {
@@ -368,26 +354,37 @@ public class OnboardingTaskService {
         if (!smartFillLock.compareAndSet(false, true)) {
             return new BlockingSmartFillOutcome(true, null, 0, smartFillState.get());
         }
-        String taskId = "sfill-" + taskSeq.incrementAndGet();
-        List<Long> trackIds = sanitizeIds(req.getTrackIds());
+        try {
+            SmartFillTaskSnapshot initial = publishStartingSmartFill(req, confirming, effectiveAi);
+            ExecutedSmartFill executed = executeSmartFillUnderLock(initial.taskId(), req, effectiveAi);
+            return new BlockingSmartFillOutcome(false, executed.response(), executed.recalculatedCount(), smartFillState.get());
+        } finally {
+            smartFillLock.set(false);
+        }
+    }
+
+    private SmartFillTaskSnapshot publishStartingSmartFill(
+            SmartFillTracksFromResumeRequest req, boolean confirming, boolean effectiveAi
+    ) {
         String label = confirming
                 ? "正在填充已确认的 " + req.getConfirmedWeakTrackIds().size() + " 个方向…"
                 : effectiveAi
                 ? "AI 正在按方向零编造提取技能与经历（约 15–60 秒）…"
                 : "正在用本机规则匹配简历并填充方向…";
         SmartFillTaskSnapshot previous = smartFillState.get();
-        putSmartFillSnapshot(new SmartFillTaskSnapshot(
-                taskId, true, STAGE_RUNNING, effectiveAi,
-                req.getResumeId(), resolveResumeTitleQuietly(req.getResumeId()),
-                trackIds, label, confirming && previous != null ? previous.result() : null,
-                0, System.currentTimeMillis()
-        ));
-        try {
-            ExecutedSmartFill executed = executeSmartFillUnderLock(taskId, req, effectiveAi);
-            return new BlockingSmartFillOutcome(false, executed.response(), executed.recalculatedCount(), smartFillState.get());
-        } finally {
-            smartFillLock.set(false);
+        SmartFillTracksFromResumeResponse keptResult = null;
+        if ((confirming || req.isMergeIntoPrevious()) && previous != null && previous.result() != null
+                && Objects.equals(req.getResumeId(), previous.result().getResumeId())) {
+            keptResult = previous.result();
         }
+        SmartFillTaskSnapshot initial = new SmartFillTaskSnapshot(
+                "sfill-" + taskSeq.incrementAndGet(), true, STAGE_RUNNING, effectiveAi,
+                req.getResumeId(), resolveResumeTitleQuietly(req.getResumeId()),
+                sanitizeIds(req.getTrackIds()), label, keptResult,
+                0, System.currentTimeMillis()
+        );
+        putSmartFillSnapshot(initial);
+        return initial;
     }
 
     private UserResumeService.PlatformResumeSyncResult executeResumeSyncUnderLock(
@@ -498,12 +495,12 @@ public class OnboardingTaskService {
             SmartFillTracksFromResumeRequest req,
             boolean effectiveAi
     ) {
-        if (jobTrackService == null) {
-            throw new IllegalStateException("求职方向服务未就绪");
-        }
-        SmartFillTaskSnapshot previous = smartFillState.get();
-        boolean confirming = req.getConfirmedWeakTrackIds() != null && !req.getConfirmedWeakTrackIds().isEmpty();
+        SmartFillTaskSnapshot running = smartFillState.get();
+        SmartFillTracksFromResumeResponse keptResult = running != null ? running.result() : null;
         try {
+            if (jobTrackService == null) {
+                throw new IllegalStateException("求职方向服务未就绪");
+            }
             SmartFillTracksFromResumeResponse res = jobTrackService.smartFillTracksFromResume(req);
             int totalRescored = 0;
             if (preScreenScoringService != null && res.getUpdatedTrackIds() != null) {
@@ -520,8 +517,7 @@ public class OnboardingTaskService {
                     }
                 }
             }
-            SmartFillTracksFromResumeResponse mergedForSnapshot =
-                    mergeConfirmedResultIfApplicable(confirming ? previous : null, res);
+            SmartFillTracksFromResumeResponse mergedForSnapshot = mergeSmartFillResult(keptResult, res);
             putSmartFillSnapshot(new SmartFillTaskSnapshot(
                     taskId, false, STAGE_DONE, effectiveAi,
                     mergedForSnapshot.getResumeId(), mergedForSnapshot.getResumeTitle(),
@@ -531,7 +527,7 @@ public class OnboardingTaskService {
                     totalRescored,
                     System.currentTimeMillis()
             ));
-            return new ExecutedSmartFill(res, totalRescored);
+            return new ExecutedSmartFill(req.isMergeIntoPrevious() ? mergedForSnapshot : res, totalRescored);
         } catch (Exception e) {
             log.warn("简历智能填充方向失败: {}", e.getMessage());
             String msg = e.getMessage() != null && !e.getMessage().isBlank() ? e.getMessage() : "智能填充失败";
@@ -540,7 +536,7 @@ public class OnboardingTaskService {
                     req.getResumeId(), resolveResumeTitleQuietly(req.getResumeId()),
                     sanitizeIds(req.getTrackIds()),
                     msg,
-                    confirming && previous != null ? previous.result() : null,
+                    keptResult,
                     0,
                     System.currentTimeMillis()
             ));
@@ -548,15 +544,11 @@ public class OnboardingTaskService {
         }
     }
 
-    private SmartFillTracksFromResumeResponse mergeConfirmedResultIfApplicable(
-            SmartFillTaskSnapshot previous,
+    private SmartFillTracksFromResumeResponse mergeSmartFillResult(
+            SmartFillTracksFromResumeResponse prevRes,
             SmartFillTracksFromResumeResponse incoming
     ) {
-        if (previous == null || previous.result() == null || incoming == null) {
-            return incoming;
-        }
-        SmartFillTracksFromResumeResponse prevRes = previous.result();
-        if (!Objects.equals(prevRes.getResumeId(), incoming.getResumeId())) {
+        if (prevRes == null || incoming == null || !Objects.equals(prevRes.getResumeId(), incoming.getResumeId())) {
             return incoming;
         }
         Map<Long, SmartFillTrackItemDto> updated = new LinkedHashMap<>();
@@ -580,19 +572,31 @@ public class OnboardingTaskService {
         int filled = 0;
         int kept = 0;
         int skipped = 0;
+        int fallback = 0;
+        boolean aiExtracted = false;
         for (SmartFillTrackItemDto item : mergedItems) {
             if ("FILLED".equals(item.getStatus())) filled++;
             else if ("KEPT_EXISTING".equals(item.getStatus())) kept++;
             else if ("SKIPPED_CROSS_DOMAIN".equals(item.getStatus())) skipped++;
+            if (SmartFillTrackItemDto.SOURCE_LOCAL_FALLBACK.equals(item.getMatchSource())) fallback++;
+            if (SmartFillTrackItemDto.SOURCE_AI_EXTRACTED.equals(item.getMatchSource())) aiExtracted = true;
         }
+        boolean aiFailed = fallback > 0 && (incoming.isAiTimedOutOrFailed() || prevRes.isAiTimedOutOrFailed());
+        String fallbackReason = incoming.getAiFallbackReason() != null
+                ? incoming.getAiFallbackReason()
+                : prevRes.getAiFallbackReason();
         return SmartFillTracksFromResumeResponse.builder()
                 .resumeId(prevRes.getResumeId())
                 .resumeTitle(prevRes.getResumeTitle())
-                .mode(prevRes.getMode())
-                .modelUsed(prevRes.getModelUsed())
+                .mode(aiExtracted ? "AI_MATCHED" : "LOCAL_MATCHED")
+                .modelUsed(incoming.getModelUsed() != null && !incoming.getModelUsed().isBlank()
+                        ? incoming.getModelUsed() : prevRes.getModelUsed())
                 .filledCount(filled)
                 .keptExistingCount(kept)
                 .skippedCrossDomainCount(skipped)
+                .fallbackCount(fallback)
+                .aiTimedOutOrFailed(aiFailed)
+                .aiFallbackReason(fallback > 0 ? fallbackReason : null)
                 .items(mergedItems)
                 .updatedTrackIds(incoming.getUpdatedTrackIds())
                 .message(incoming.getMessage())
@@ -683,6 +687,7 @@ public class OnboardingTaskService {
                         ? new ArrayList<>(req.getConfirmedWeakTrackIds()) : null)
                 .useAi(req.isUseAi())
                 .overwriteExisting(req.isOverwriteExisting())
+                .mergeIntoPrevious(req.isMergeIntoPrevious())
                 .async(req.isAsync())
                 .build();
     }

@@ -33,10 +33,14 @@ import org.mybatis.spring.SqlSessionTemplate;
 import org.mybatis.spring.transaction.SpringManagedTransactionFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.http.HttpStatus;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.sqlite.SQLiteDataSource;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -1475,5 +1479,345 @@ class OnboardingWizardAndPlatformResumeTest {
             releaseFill.countDown();
             ReflectionTestUtils.invokeMethod(taskService, "shutdown");
         }
+    }
+
+    @Test
+    void smartFillPreFiltersCompletedAndDedicatedTracksAndUses90sTimeout() throws Exception {
+        Env env = createEnv("smart_fill_prefilter_ai.db");
+        var dedicatedResume = env.resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()
+                .title("专属简历").structuredMarkdown("# 专属简历\nPython 后端开发").build()).resume();
+        var masterResume = env.resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()
+                .title("电商母版").structuredMarkdown("# 电商母版\n负责电商运营、拼多多运营、数据分析与活动策划。").build()).resume();
+
+        var dedicatedTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("后端开发").resumeId(dedicatedResume.getId()).applyResumeDraft(false).build());
+        var populatedTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("电商运营").searchKeywords(List.of("电商运营")).build());
+        var emptyTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("拼多多运营").searchKeywords(List.of("拼多多运营")).build());
+
+        // 先用本地规则把 populatedTrack 填满核心技能与经历
+        env.trackService.smartFillTracksFromResume(SmartFillTracksFromResumeRequest.builder()
+                .resumeId(masterResume.getId()).trackIds(List.of(populatedTrack.getId())).useAi(false).build());
+
+        List<String> prompts = new java.util.ArrayList<>();
+        List<Integer> timeouts = new java.util.ArrayList<>();
+        env.trackService.setLlmCallerForTesting((sys, user, expectJson, timeout) -> {
+            prompts.add(user);
+            timeouts.add(timeout);
+            return new AiService.AiChatResult(
+                    String.format("""
+                            {"tracks":[{"trackId":%d,"relevance":"HIGH","coreSkills":["拼多多运营","数据分析"],"bonusSkills":[],"targetLevels":["MID"],"reason":"经历契合"}]}
+                            """, emptyTrack.getId()),
+                    "mock-model", "chat/completions", 80, 40, 120, 100L
+            );
+        });
+
+        // 1. 全是已完善/已绑专属简历的方向 -> 根本不调用 AI
+        var skipAll = env.trackService.smartFillTracksFromResume(SmartFillTracksFromResumeRequest.builder()
+                .resumeId(masterResume.getId())
+                .trackIds(List.of(dedicatedTrack.getId(), populatedTrack.getId()))
+                .useAi(true)
+                .overwriteExisting(false)
+                .build());
+        assertTrue(prompts.isEmpty(), "已完善方向不应触发 AI 调用");
+        assertEquals(2, skipAll.getKeptExistingCount());
+        assertFalse(skipAll.isAiTimedOutOrFailed());
+        assertEquals(0, skipAll.getFallbackCount());
+        assertTrue(skipAll.getItems().stream().allMatch(i -> SmartFillTrackItemDto.SOURCE_KEPT_EXISTING.equals(i.getMatchSource())));
+
+        // 2. 混合 3 个方向 -> 只把空白的 emptyTrack 发给 AI，且超时为 90 秒
+        var mixed = env.trackService.smartFillTracksFromResume(SmartFillTracksFromResumeRequest.builder()
+                .resumeId(masterResume.getId())
+                .trackIds(List.of(dedicatedTrack.getId(), populatedTrack.getId(), emptyTrack.getId()))
+                .useAi(true)
+                .overwriteExisting(false)
+                .build());
+        assertEquals(1, prompts.size());
+        assertEquals(List.of(90), timeouts);
+        assertTrue(prompts.getFirst().contains("拼多多运营"));
+        assertFalse(prompts.getFirst().contains("后端开发"), "已绑其他专属简历的方向不应陪跑发给 AI");
+        assertFalse(prompts.getFirst().contains("\"trackId\":" + populatedTrack.getId()), "已完善方向不应陪跑发给 AI");
+        assertEquals("AI_MATCHED", mixed.getMode());
+        assertEquals(1, mixed.getFilledCount());
+        assertEquals(2, mixed.getKeptExistingCount());
+        var emptyItem = mixed.getItems().stream().filter(i -> emptyTrack.getId().equals(i.getTrackId())).findFirst().orElseThrow();
+        assertEquals(SmartFillTrackItemDto.SOURCE_AI_EXTRACTED, emptyItem.getMatchSource());
+    }
+
+    @Test
+    void smartFillGroundsSkillsAgainstOriginalSanitizedTextWhenMarkdownSummarized() throws Exception {
+        Env env = createEnv("smart_fill_raw_grounding.db");
+        var created = env.resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()
+                .title("电商简历")
+                .structuredMarkdown("# 电商简历\n熟练使用电商数据分析工具与 ERP 系统做复盘。")
+                .build()).resume();
+
+        // 模拟第一阶段 AI 改写把具体词精简掉了，但原始 sanitized_text 仍保留真实证据
+        var entity = env.resumeMapper.selectById(created.getId());
+        entity.setSanitizedText("3年电商运营经验，熟练使用生意参谋、聚水潭 ERP、SQL 做销售复盘。");
+        env.resumeMapper.updateById(entity);
+
+        var track = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("电商运营").searchKeywords(List.of("电商运营")).build());
+
+        env.trackService.setLlmCallerForTesting((sys, user, expectJson, timeout) -> new AiService.AiChatResult(
+                String.format("""
+                        {"tracks":[{"trackId":%d,"relevance":"HIGH","coreSkills":["生意参谋","SQL","Kubernetes"],"bonusSkills":["聚水潭"],"targetLevels":[],"reason":"原始简历明确提及"}]}
+                        """, track.getId()),
+                "mock-model", "chat/completions", 80, 40, 120, 100L
+        ));
+
+        var res = env.trackService.smartFillTracksFromResume(SmartFillTracksFromResumeRequest.builder()
+                .resumeId(created.getId()).trackIds(List.of(track.getId())).useAi(true).build());
+        assertEquals(1, res.getFilledCount());
+        var prof = env.trackService.getProfileForTrack(track.getId());
+        assertTrue(prof.getCoreSkills().contains("生意参谋"), "应回源原始 sanitizedText 保留真实技能");
+        assertTrue(prof.getCoreSkills().contains("SQL"), "应回源原始 sanitizedText 保留 SQL");
+        assertFalse(prof.getCoreSkills().contains("Kubernetes"), "未在任何文本出现的技能仍须过滤");
+        assertTrue(prof.getBonusSkills().contains("聚水潭"));
+    }
+
+    @Test
+    void smartFillReportsPerItemProvenanceForOmittedTrackAndTimeoutFallback() throws Exception {
+        Env env = createEnv("smart_fill_provenance.db");
+        var resume = env.resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()
+                .title("运营母版")
+                .structuredMarkdown("# 运营母版\n负责电商运营、拼多多运营、数据分析。")
+                .build()).resume();
+        var trackA = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("电商运营").searchKeywords(List.of("电商运营")).build());
+        var trackB = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("拼多多运营").searchKeywords(List.of("拼多多运营")).build());
+
+        // 1. AI 返回漏掉 trackB -> trackA 标 AI_EXTRACTED，trackB 诚实标 LOCAL_FALLBACK
+        env.trackService.setLlmCallerForTesting((sys, user, expectJson, timeout) -> new AiService.AiChatResult(
+                String.format("""
+                        {"tracks":[{"trackId":%d,"relevance":"HIGH","coreSkills":["电商运营","数据分析"],"bonusSkills":[],"targetLevels":[],"reason":"高度契合"}]}
+                        """, trackA.getId()),
+                "mock-model", "chat/completions", 80, 40, 120, 100L
+        ));
+        var partial = env.trackService.smartFillTracksFromResume(SmartFillTracksFromResumeRequest.builder()
+                .resumeId(resume.getId()).trackIds(List.of(trackA.getId(), trackB.getId())).useAi(true).build());
+        assertEquals("AI_MATCHED", partial.getMode());
+        assertFalse(partial.isAiTimedOutOrFailed());
+        assertEquals(1, partial.getFallbackCount());
+        var itemA = partial.getItems().stream().filter(i -> trackA.getId().equals(i.getTrackId())).findFirst().orElseThrow();
+        var itemB = partial.getItems().stream().filter(i -> trackB.getId().equals(i.getTrackId())).findFirst().orElseThrow();
+        assertEquals(SmartFillTrackItemDto.SOURCE_AI_EXTRACTED, itemA.getMatchSource());
+        assertEquals(SmartFillTrackItemDto.SOURCE_LOCAL_FALLBACK, itemB.getMatchSource());
+        assertNotNull(itemB.getFallbackReason());
+        assertTrue(itemB.getFallbackReason().contains("未包含该方向"));
+
+        // 2. AI 超时异常 -> 明确标 aiTimedOutOrFailed=true 与 90 秒超时原因
+        env.trackService.setLlmCallerForTesting((sys, user, expectJson, timeout) -> {
+            throw new RuntimeException("request failed", new java.net.http.HttpTimeoutException("request timed out"));
+        });
+        var timedOut = env.trackService.smartFillTracksFromResume(SmartFillTracksFromResumeRequest.builder()
+                .resumeId(resume.getId()).trackIds(List.of(trackA.getId())).useAi(true).overwriteExisting(true).build());
+        assertEquals("LOCAL_MATCHED", timedOut.getMode());
+        assertTrue(timedOut.isAiTimedOutOrFailed());
+        assertNotNull(timedOut.getAiFallbackReason());
+        assertTrue(timedOut.getAiFallbackReason().contains("90 秒"));
+        assertEquals(1, timedOut.getFallbackCount());
+        assertEquals(SmartFillTrackItemDto.SOURCE_LOCAL_FALLBACK, timedOut.getItems().getFirst().getMatchSource());
+    }
+
+    @Test
+    void reparseResumeWithOverrideTextResanitizesAndReplacesStoredRawText() throws Exception {
+        Env env = createEnv("resume_reparse_override.db");
+        var uploaded = env.resumeService.uploadResume(
+                new org.springframework.mock.web.MockMultipartFile(
+                        "file", "cv.txt", "text/plain",
+                        "漏网私密代号XYZ\n手机：13800138000\n3年电商运营与数据分析经验，熟悉SQL与Excel。".getBytes(java.nio.charset.StandardCharsets.UTF_8)
+                ),
+                "本地测试简历",
+                false,
+                false
+        );
+        Long id = uploaded.resume().getId();
+        assertTrue(uploaded.sanitizedText().contains("漏网私密代号XYZ"));
+
+        String edited = "3年电商运营与拼多多运营经验，熟悉SQL与Excel。\n备用电话：13912345678";
+        var reparsed = env.resumeService.reparseResume(id, false, edited);
+        assertFalse(reparsed.sanitizedText().contains("漏网私密代号XYZ"), "用户手动删除的敏感词必须移除");
+        assertFalse(reparsed.sanitizedText().contains("13912345678"), "核对文本中新出现的手机号必须二次脱敏");
+        assertTrue(reparsed.sanitizedText().contains("拼多多运营"));
+
+        assertTrue(reparsed.resume().getMaskedCount() >= 1);
+
+        // 再次无参重解析不得把旧 rawText 里已手动删掉的敏感词复活
+        var reparsedAgain = env.resumeService.reparseResume(id, false);
+        assertFalse(reparsedAgain.sanitizedText().contains("漏网私密代号XYZ"), "后续重解析绝不能复活已删除的隐私内容");
+        assertFalse(reparsedAgain.sanitizedText().contains("13912345678"), "后续重解析绝不能复活已脱敏手机号");
+    }
+
+    @Test
+    void reviewedResumeTextDoesNotBringBackTheOldProjects() throws Exception {
+        Env env = createEnv("reviewed_resume_projects.db");
+        var uploaded = uploadResumeText(env, "3 年电商运营经验，负责演示项目代号与销售分析。");
+        Long id = uploaded.resume().getId();
+        var draft = uploaded.draft();
+        draft.setProjects(List.of(ResumeModels.ParsedResumeProjectDto.builder().name("演示项目代号").build()));
+        env.resumeService.updateResumeContent(id, ResumeModels.UpdateResumeContentRequest.builder().draft(draft).build());
+
+        assertEquals(1, env.resumeService.reparseResume(id, false).draft().getProjects().size());
+        var reviewed = env.resumeService.reparseResume(id, false, "3 年电商运营经验，负责销售分析和报表复核。");
+        assertTrue(reviewed.draft().getProjects().isEmpty());
+        assertTrue(env.resumeService.extractStructuredProjects(env.resumeMapper.selectById(id)).isEmpty());
+        assertFalse(env.resumeMapper.selectById(id).getParsedProfileJson().contains("演示项目代号"));
+    }
+
+    @Test
+    void reviewedResumeKeepsTheEntireLongSourceAndAcceptsEquivalentVersionFormatting() throws Exception {
+        Env env = createEnv("reviewed_resume_long.db");
+        var uploaded = uploadResumeText(env, "3 年电商运营经验，熟悉数据分析与用户研究。");
+        Long id = uploaded.resume().getId();
+        String version = uploaded.resume().getUpdatedAt()
+                .format(DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss.SSSSSSSSS"));
+        String longText = "电".repeat(7494) + "最后一条经历";
+        assertEquals(7500, longText.length());
+
+        var result = env.resumeService.reparseResume(id, false, longText, version);
+
+        var saved = env.resumeMapper.selectById(id);
+        assertEquals(longText, result.sanitizedText());
+        assertEquals(longText, saved.getRawText());
+        assertEquals(longText, saved.getSanitizedText());
+    }
+
+    @Test
+    void reviewedResumeRejectsAnOldPreviewBeforeCallingAi() throws Exception {
+        ResumeParserService parser = aiReadyResumeParser();
+        Env env = createEnv("reviewed_resume_stale.db", parser);
+        var uploaded = uploadResumeText(env, "3 年电商运营经验，熟悉数据分析与用户研究。");
+        Long id = uploaded.resume().getId();
+        String previewVersion = uploaded.resume().getUpdatedAt().toString();
+        String newMarkdown = "# 新版简历\n补充了从事用户研究的经历。";
+        env.resumeService.updateResumeContent(id, ResumeModels.UpdateResumeContentRequest.builder()
+                .structuredMarkdown(newMarkdown).build());
+
+        var response = new ResumeController(env.resumeService).reparseResume(id, Map.of(
+                "useAi", true, "sanitizedText", uploaded.sanitizedText(), "expectedUpdatedAt", previewVersion));
+
+        assertEquals(HttpStatus.CONFLICT, response.getStatusCode());
+        assertTrue(response.getBody().get("message").toString().contains("重新核对正文"));
+        verify(parser, never()).parse(anyString(), eq(true));
+        assertEquals(newMarkdown, env.resumeMapper.selectById(id).getStructuredMarkdown());
+    }
+
+    @Test
+    void reviewedResumeChecksTheVersionAgainBeforeWritingAiResults() throws Exception {
+        ResumeParserService parser = aiReadyResumeParser();
+        Env env = createEnv("reviewed_resume_ai_race.db", parser);
+        var uploaded = uploadResumeText(env, "3 年电商运营经验，熟悉数据分析与用户研究。");
+        Long id = uploaded.resume().getId();
+        String newMarkdown = "# 新版简历\n正在 AI 整理时保存了新版内容。";
+        when(parser.parse(anyString(), eq(true))).thenAnswer(invocation -> {
+            env.resumeService.updateResumeContent(id, ResumeModels.UpdateResumeContentRequest.builder()
+                    .structuredMarkdown(newMarkdown).build());
+            return structuredAiParse();
+        });
+
+        var response = new ResumeController(env.resumeService).reparseResume(id, Map.of(
+                "useAi", true, "sanitizedText", uploaded.sanitizedText(),
+                "expectedUpdatedAt", uploaded.resume().getUpdatedAt().toString()));
+
+        assertEquals(HttpStatus.CONFLICT, response.getStatusCode());
+        verify(parser).parse(anyString(), eq(true));
+        assertEquals(newMarkdown, env.resumeMapper.selectById(id).getStructuredMarkdown());
+    }
+
+    @Test
+    void smartFillRetryMergesOneDirectionAndKeepsAnotherResumeBinding() throws Exception {
+        Env env = createEnv("smart_fill_retry_merge.db");
+        var uploaded = uploadResumeText(env, "3 年电商运营经验，负责拼多多运营、客户支持和数据分析。");
+        Long resumeId = uploaded.resume().getId();
+        Long firstId = env.trackService.createTrack(CreateJobTrackRequest.builder().name("电商运营").build()).getId();
+        Long retryId = env.trackService.createTrack(CreateJobTrackRequest.builder().name("拼多多运营").build()).getId();
+        Long reboundId = env.trackService.createTrack(CreateJobTrackRequest.builder().name("客户支持").build()).getId();
+        List<OnboardingTaskService.SmartFillTaskSnapshot> events = new CopyOnWriteArrayList<>();
+        OnboardingTaskService tasks = new OnboardingTaskService(env.resumeService, env.trackService, null, event -> {
+            if (event instanceof OnboardingTaskService.OnboardingTaskUpdated updated && updated.snapshot().smartFill() != null) {
+                events.add(updated.snapshot().smartFill());
+            }
+        });
+        try {
+            env.trackService.setLlmCallerForTesting((sys, user, json, timeout) -> modelTrackResult(firstId, "电商运营", "first-model"));
+            var initial = tasks.runSmartFillBlocking(SmartFillTracksFromResumeRequest.builder()
+                    .resumeId(resumeId).trackIds(List.of(firstId, retryId, reboundId)).useAi(true).build()).result();
+            assertEquals(2, initial.getFallbackCount());
+
+            env.trackService.setLlmCallerForTesting((sys, user, json, timeout) -> modelTrackResult(retryId, "拼多多运营", "retry-model"));
+            var retried = tasks.runSmartFillBlocking(SmartFillTracksFromResumeRequest.builder()
+                    .resumeId(resumeId).trackIds(List.of(retryId)).useAi(true)
+                    .overwriteExisting(true).mergeIntoPrevious(true).build()).result();
+
+            assertEquals(initial, events.stream().filter(event -> event.running() && event.trackIds().equals(List.of(retryId)))
+                    .findFirst().orElseThrow().result());
+            assertEquals(List.of(firstId, retryId, reboundId), retried.getItems().stream().map(SmartFillTrackItemDto::getTrackId).toList());
+            assertEquals(SmartFillTrackItemDto.SOURCE_AI_EXTRACTED, retried.getItems().get(1).getMatchSource());
+            assertEquals(1, retried.getFallbackCount());
+            assertEquals("retry-model", retried.getModelUsed());
+
+            Long otherResumeId = uploadResumeText(env, "专属客服简历，熟悉客户支持和售后服务。").resume().getId();
+            env.trackService.updateTrack(reboundId, UpdateJobTrackRequest.builder().resumeId(otherResumeId).build());
+            env.trackService.setLlmCallerForTesting((sys, user, json, timeout) -> {
+                fail("已绑定另一份简历的方向不能发给 AI");
+                return null;
+            });
+            var kept = tasks.runSmartFillBlocking(SmartFillTracksFromResumeRequest.builder()
+                    .resumeId(resumeId).trackIds(List.of(reboundId)).useAi(true)
+                    .overwriteExisting(true).mergeIntoPrevious(true).build()).result();
+            assertEquals(otherResumeId, env.trackMapper.selectById(reboundId).getResumeId());
+            assertEquals("KEPT_EXISTING", kept.getItems().get(2).getStatus());
+            assertEquals(1, kept.getKeptExistingCount());
+            assertEquals(0, kept.getFallbackCount());
+            assertFalse(kept.isAiTimedOutOrFailed());
+            assertNull(kept.getAiFallbackReason());
+            assertEquals("AI_MATCHED", kept.getMode());
+            assertEquals("retry-model", kept.getModelUsed());
+
+            assertThrows(IllegalArgumentException.class, () -> tasks.runSmartFillBlocking(
+                    SmartFillTracksFromResumeRequest.builder().resumeId(resumeId).trackIds(List.of(Long.MAX_VALUE))
+                            .useAi(true).overwriteExisting(true).mergeIntoPrevious(true).build()));
+            assertEquals(OnboardingTaskService.STAGE_FAILED, tasks.getSnapshot().smartFill().stage());
+            assertEquals(kept, tasks.getSnapshot().smartFill().result());
+        } finally {
+            ReflectionTestUtils.invokeMethod(tasks, "shutdown");
+        }
+    }
+
+    @Test
+    void smartFillDoesNotReviveDirectionsAndSkillsRemovedFromEditedMarkdown() throws Exception {
+        Env env = createEnv("smart_fill_edited_resume.db");
+        var uploaded = uploadResumeText(env, "曾担任后端架构师，负责 Kubernetes、微服务架构和后端研发。");
+        Long resumeId = uploaded.resume().getId();
+        Long trackId = env.trackService.createTrack(CreateJobTrackRequest.builder().name("后端架构师").build()).getId();
+        env.resumeService.updateResumeContent(resumeId, ResumeModels.UpdateResumeContentRequest.builder()
+                .structuredMarkdown("# 电商运营\n负责门店商品和客群调研。").build());
+        assertTrue(env.resumeMapper.selectById(resumeId).getSanitizedText().contains("后端架构师"));
+
+        var local = env.trackService.smartFillTracksFromResume(SmartFillTracksFromResumeRequest.builder()
+                .resumeId(resumeId).trackIds(List.of(trackId)).useAi(false).build());
+        assertEquals("SKIPPED_CROSS_DOMAIN", local.getItems().getFirst().getStatus());
+        assertNull(env.trackMapper.selectById(trackId).getResumeId());
+
+        env.trackService.setLlmCallerForTesting((sys, user, json, timeout) -> modelTrackResult(trackId, "Kubernetes", "mock-model"));
+        var ai = env.trackService.smartFillTracksFromResume(SmartFillTracksFromResumeRequest.builder()
+                .resumeId(resumeId).trackIds(List.of(trackId)).useAi(true).build());
+        assertEquals("SKIPPED_CROSS_DOMAIN", ai.getItems().getFirst().getStatus());
+        assertNull(env.trackMapper.selectById(trackId).getResumeId());
+    }
+
+    private static UserResumeService.UploadResumeResult uploadResumeText(Env env, String text) throws Exception {
+        return env.resumeService.uploadResume(new MockMultipartFile(
+                "file", "resume.txt", "text/plain", text.getBytes(StandardCharsets.UTF_8)), null, false, false);
+    }
+
+    private static AiService.AiChatResult modelTrackResult(Long trackId, String skill, String model) {
+        return new AiService.AiChatResult("""
+                {"tracks":[{"trackId":%d,"relevance":"HIGH","coreSkills":["%s"],"bonusSkills":[],"targetLevels":[]}]}
+                """.formatted(trackId, skill), model, "chat/completions", 80, 40, 120, 100L);
     }
 }

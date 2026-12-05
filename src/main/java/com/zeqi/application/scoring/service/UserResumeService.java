@@ -74,6 +74,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -101,6 +102,7 @@ import java.util.stream.Stream;
 @Slf4j
 @Service
 public class UserResumeService {
+    private static final int MAX_CONFIRMED_RESUME_CHARS = 200_000;
 
     private static final ObjectMapper MAPPER = new ObjectMapper().registerModule(new JavaTimeModule());
     private static final Pattern CONTROL_CHARS = Pattern.compile("[\\u0000-\\u001F\\u007F]");
@@ -1938,6 +1940,8 @@ public class UserResumeService {
                 .draft(nextDraft)
                 .sanitizeSummary(nextSanitizeSummary)
                 .warnings(existingWarnings)
+                .manuallyEditedText((stored != null && stored.isManuallyEditedText())
+                        || (req.getStructuredMarkdown() != null && !req.isRebuildMarkdownFromDraft()))
                 .build();
         String nextPayloadJson = toJson(nextPayload);
 
@@ -2346,22 +2350,61 @@ public class UserResumeService {
      * 使用当前 AI 配置或本地规则重新解析已有简历原件（严禁修改 user_preference_profile）。
      */
     public UploadResumeResult reparseResume(Long id, boolean useAi) {
+        return reparseResume(id, useAi, null, null);
+    }
+
+    public UploadResumeResult reparseResume(Long id, boolean useAi, String overrideText) {
+        return reparseResume(id, useAi, overrideText, null);
+    }
+
+    public static final class ResumePreviewConflictException extends IllegalArgumentException {
+        private ResumePreviewConflictException() {
+            super("这份简历已在别处更新。请刷新后重新核对正文。");
+        }
+    }
+
+    /**
+     * 使用当前 AI 配置或本地规则重新解析已有简历；若传入 {@code overrideText}（用户在预览弹窗中核对/微调后的脱敏正文），
+     * 会先二次脱敏再送入解析器，并同步覆盖持久化原文，防止已手动删改的隐私信息在后续重解析中重新出现。
+     */
+    public UploadResumeResult reparseResume(Long id, boolean useAi, String overrideText, String expectedUpdatedAt) {
         UserResumeEntity existing = requireResume(id);
-        String rawText = existing.getRawText() != null ? existing.getRawText() : "";
-        int effectiveChars = ResumeDocumentExtractor.countEffectiveChars(rawText);
+        if (expectedUpdatedAt != null) {
+            LocalDateTime expected;
+            try {
+                expected = LocalDateTime.parse(expectedUpdatedAt.trim().replace(' ', 'T'));
+            } catch (DateTimeParseException e) {
+                throw new IllegalArgumentException("无法核对简历版本，请刷新后重新核对正文");
+            }
+            if (!expected.equals(existing.getUpdatedAt())) {
+                throw new ResumePreviewConflictException();
+            }
+        }
+        boolean hasOverride = overrideText != null;
+        String sourceText = hasOverride
+                ? overrideText.trim()
+                : (existing.getRawText() != null ? existing.getRawText() : "");
+        if (hasOverride && sourceText.length() > MAX_CONFIRMED_RESUME_CHARS) {
+            throw new IllegalArgumentException("核对后的正文超过 20 万字，请缩短后再保存");
+        }
+        int effectiveChars = ResumeDocumentExtractor.countEffectiveChars(sourceText);
         boolean pdf = ResumeModels.EXT_PDF.equals(existing.getFileExt());
-        if (rawText.isBlank() || (pdf && effectiveChars < ResumeDocumentExtractor.MIN_USABLE_PDF_CHARS)) {
-            throw new IllegalArgumentException("原件没有足够的文字可重新识别，已保留当前编辑内容");
+        if (sourceText.isBlank() || (hasOverride && effectiveChars < ResumeDocumentExtractor.MIN_USABLE_PDF_CHARS)
+                || (!hasOverride && pdf && effectiveChars < ResumeDocumentExtractor.MIN_USABLE_PDF_CHARS)) {
+            throw new IllegalArgumentException(hasOverride
+                    ? "核对后的简历正文过短，请保留至少 10 个有效字符后再继续"
+                    : "原件没有足够的文字可重新识别，已保留当前编辑内容");
         }
 
-        ResumeSanitizer.SanitizeReport sanitizeReport = ResumeSanitizer.sanitizeResumeWithReport(rawText);
-        var parseResult = parserService.parse(sanitizeReport.sanitizedText(), useAi);
+        ResumeSanitizer.SanitizeReport sanitizeReport = ResumeSanitizer.sanitizeResumeWithReport(sourceText);
+        String confirmedSanitized = sanitizeReport.sanitizedText();
+        var parseResult = parserService.parse(confirmedSanitized, useAi);
         ParsedResumeDraftDto draft = parseResult.draft();
         List<String> warnings = new ArrayList<>(parseResult.warnings());
         if (pdf && effectiveChars < ResumeDocumentExtractor.MIN_EFFECTIVE_CHARS_FOR_TEXT_PDF) {
             warnings.add("PDF 提取到的文字较少，请核对识别结果是否完整");
         }
-        if (ResumeModels.PARSE_LOCAL_RULE.equals(parseResult.parseMode())
+        if (!hasOverride && ResumeModels.PARSE_LOCAL_RULE.equals(parseResult.parseMode())
                 && (draft.getProjects() == null || draft.getProjects().isEmpty())) {
             var existingProjects = extractStructuredProjects(existing);
             if (!existingProjects.isEmpty()) {
@@ -2376,6 +2419,10 @@ public class UserResumeService {
                 .warnings(warnings)
                 .build();
         String payloadJson = toJson(payload);
+        int nextMaskedCount = hasOverride
+                ? Math.max(existing.getMaskedCount() != null ? existing.getMaskedCount() : 0,
+                        sanitizeReport.summary().getTotalMasked())
+                : sanitizeReport.summary().getTotalMasked();
 
         UserResumeEntity updated = ScoringWriteLock.executeInWriteTransaction(
                 transactionManager,
@@ -2383,21 +2430,30 @@ public class UserResumeService {
                 () -> {
                     UserResumeEntity current = requireResume(id);
                     if (!Objects.equals(existing.getUpdatedAt(), current.getUpdatedAt())) {
+                        if (expectedUpdatedAt != null) {
+                            throw new ResumePreviewConflictException();
+                        }
                         throw new IllegalArgumentException("识别期间简历已更新，已保留最新编辑。请刷新后再试");
                     }
                     LocalDateTime now = LocalDateTime.now();
                     current.setParseMode(parseResult.parseMode());
                     current.setModelUsed(parseResult.modelUsed());
-                    if (pdf && ResumeModels.EXTRACT_SCANNED_IMAGE_ONLY.equals(current.getExtractionStatus())) {
+                    if (ResumeModels.EXTRACT_SCANNED_IMAGE_ONLY.equals(current.getExtractionStatus())
+                            && (hasOverride || pdf)) {
                         current.setExtractionStatus(ResumeModels.EXTRACT_OK);
                     }
-                    current.setSanitizedText(sanitizeReport.sanitizedText());
+                    if (hasOverride) {
+                        current.setRawText(confirmedSanitized);
+                    }
+                    current.setSanitizedText(confirmedSanitized);
                     current.setStructuredMarkdown(draft.getStructuredMarkdown());
                     current.setSummaryText(draft.getSummaryText());
                     current.setParsedProfileJson(payloadJson);
-                    current.setMaskedCount(sanitizeReport.summary().getTotalMasked());
+                    current.setMaskedCount(nextMaskedCount);
                     current.setUpdatedAt(now);
-                    userResumeMapper.updateById(current);
+                    userResumeMapper.update(current, new UpdateWrapper<UserResumeEntity>()
+                            .eq("id", current.getId())
+                            .set(current.getModelUsed() == null, "model_used", null));
                     return current;
                 }
         );
@@ -2411,7 +2467,7 @@ public class UserResumeService {
                 updated.getParseMode(),
                 sanitizeReport.summary(),
                 draft,
-                sanitizeReport.sanitizedText(),
+                confirmedSanitized,
                 warnings,
                 parseResult.aiFailed()
         );
@@ -2991,6 +3047,7 @@ public class UserResumeService {
                 ? new ArrayList<>(payload.getWarnings())
                 : new ArrayList<>();
         ResumeSummaryDto summaryDto = toSummaryDto(entity, activeProfileResumeId);
+        summaryDto.setManuallyEditedText(payload != null && payload.isManuallyEditedText());
         enrichTailoredJobStatus(List.of(summaryDto));
         ResumeModels.ResumeTailorWorkbenchDto tailorReport = parseTailorReport(entity.getTailorReportJson());
         if (tailorReport != null && tailorReport.getSavedResumeId() == null) {

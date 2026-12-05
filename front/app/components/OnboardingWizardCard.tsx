@@ -8,6 +8,10 @@ import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { InfoTip } from '@/components/ui/tooltip'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
+import ResumeSanitizePreviewModal, {
+  type ResumeSanitizePreviewData,
+  type ResumeSanitizePreviewOutcome,
+} from '@/app/components/ResumeSanitizePreviewModal'
 import {
   COMM_AUTO_SYNC_ACTIVE_HOURS_OPTIONS,
   COMM_AUTO_SYNC_INTERVAL_OPTIONS,
@@ -31,6 +35,7 @@ import {
   getPendingSmartFillTrackIds,
   getRunningResumeSyncTasks,
   mergeOnboardingTasksSnapshot,
+  mergeSmartFillResult,
 } from '@/lib/onboarding-tasks'
 import { isImeSafeEnter } from '@/lib/utils'
 import {
@@ -186,6 +191,49 @@ export default function OnboardingWizardCard({
     [usesLocalTasks, onOnboardingTasksChange]
   )
 
+const DEFAULT_AUTO_SELECT_TRACK_LIMIT = 3
+const RECOMMENDED_MAX_TRACK_SELECTION = 4
+
+function pickDefaultSelectedTrackIds(tracks: JobTrack[]): number[] {
+  const enabledBound = tracks.filter((t) => t.enabled && (t.platforms?.length ?? 0) > 0)
+  const pool = enabledBound.length > 0 ? enabledBound : tracks.filter((t) => t.enabled)
+  return pool
+    .map((track, idx) => ({ track, idx }))
+    .sort((a, b) => {
+      const platDiff = (b.track.platforms?.length ?? 0) - (a.track.platforms?.length ?? 0)
+      if (platDiff !== 0) return platDiff
+      const defDiff = (b.track.isDefault ? 1 : 0) - (a.track.isDefault ? 1 : 0)
+      if (defDiff !== 0) return defDiff
+      return a.idx - b.idx
+    })
+    .slice(0, DEFAULT_AUTO_SELECT_TRACK_LIMIT)
+    .map((entry) => entry.track.id)
+}
+
+function formatMatchSourceBadge(source?: string | null): { label: string; cls: string } | null {
+  switch (source) {
+    case 'AI_EXTRACTED':
+      return {
+        label: 'AI 提取',
+        cls: 'border-teal-500/30 bg-teal-500/10 text-teal-800 dark:text-teal-300',
+      }
+    case 'LOCAL_FALLBACK':
+      return {
+        label: '规则兜底',
+        cls: 'border-amber-500/40 bg-amber-500/12 text-amber-800 dark:text-amber-300',
+      }
+    case 'LOCAL_RULE':
+      return {
+        label: '本机规则',
+        cls: 'border-slate-300/80 dark:border-white/15 bg-slate-100/90 dark:bg-white/[0.06] text-muted-foreground',
+      }
+    case 'KEPT_EXISTING':
+      return null
+    default:
+      return null
+  }
+}
+
   // Step 1: 大模型 API 配置（支持 0-Key 跳过）
   const [baseUrl, setBaseUrl] = useState('')
   const [apiKey, setApiKey] = useState('')
@@ -245,8 +293,11 @@ export default function OnboardingWizardCard({
     }
   }, [])
   const [uploadingResume, setUploadingResume] = useState(false)
+  const [sanitizePreview, setSanitizePreview] = useState<ResumeSanitizePreviewData | null>(null)
+  const [lastLocalUploadPreview, setLastLocalUploadPreview] = useState<ResumeSanitizePreviewData | null>(null)
   const [smartFillingPending, setSmartFillingPending] = useState(false)
   const [localSmartFillResult, setLocalSmartFillResult] = useState<SmartFillResult | null>(null)
+  const [fallbackRetryResult, setFallbackRetryResult] = useState<SmartFillResult | null>(null)
   const [supersededSmartFillTask, setSupersededSmartFillTask] = useState<string | null>(null)
   const smartFillTask: OnboardingSmartFillTask | null = activeTasks.smartFill ?? null
   const smartFillResult = smartFillTask && smartFillTask.taskId !== supersededSmartFillTask
@@ -309,20 +360,24 @@ export default function OnboardingWizardCard({
   const [step4Notice, setStep4Notice] = useState<{ ok: boolean; text: string } | null>(null)
   const { cities: cityOptions, districts: districtOptions } = useCityDistrictOptions(homeCity)
 
-  // 弹框模式下支持 Esc 关闭并锁定底层滚动
+  // 弹框模式下锁定底层滚动，由当前最上层的弹窗处理 Esc。
   useEffect(() => {
     if (mode !== 'modal') return
     const prevOverflow = document.body.style.overflow
     document.body.style.overflow = 'hidden'
+    return () => {
+      document.body.style.overflow = prevOverflow
+    }
+  }, [mode])
+
+  useEffect(() => {
+    if (mode !== 'modal' || sanitizePreview) return
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose()
     }
     window.addEventListener('keydown', onKeyDown)
-    return () => {
-      document.body.style.overflow = prevOverflow
-      window.removeEventListener('keydown', onKeyDown)
-    }
-  }, [mode, onClose])
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [mode, onClose, sanitizePreview])
 
   useEffect(() => {
     if (tracks.length > 0) setLocalTracks(tracks.filter((track) => !track.baselineOnly))
@@ -443,8 +498,7 @@ export default function OnboardingWizardCard({
           if (trackSelectionEdited.current || prev.length > 0) {
             return prev.filter((id) => list.some((t) => t.id === id))
           }
-          const enabledBound = list.filter((t) => t.enabled && (t.platforms?.length ?? 0) > 0).map((t) => t.id)
-          return enabledBound.length > 0 ? enabledBound : list.filter((t) => t.enabled).map((t) => t.id)
+          return pickDefaultSelectedTrackIds(list)
         })
         if (Array.isArray(trackRes.value.scoringPresets) && trackRes.value.scoringPresets.length > 0) {
           setPresets(trackRes.value.scoringPresets)
@@ -904,20 +958,59 @@ export default function OnboardingWizardCard({
     setUploadingResume(true)
     setStep3Notice(null)
     try {
+      // 先在本机完成提取与隐私脱敏落盘，绝不未经核对直接外发本地 PDF / Word 正文给外部大模型
       const fd = new FormData()
       fd.append('file', file)
-      fd.append('useAi', String(actualResumeUseAi))
+      fd.append('useAi', 'false')
       const res = await fetch(`${API_BASE}/api/resumes/upload`, { method: 'POST', body: fd })
       const data = await res.json().catch(() => ({}))
       if (res.ok && data.success && data.resume) {
         restoreResumeSelection(data.resume.id)
         await refreshWizardData()
-        setStep3Notice({
-          ok: true,
-          text: actualResumeUseAi
-            ? '已上传并完成脱敏与 AI 整理，可点击下方按钮填充所选方向'
-            : '已上传并在本机完成脱敏整理，可点击下方按钮填充所选方向',
-        })
+        const sanitizedText = typeof data.sanitizedText === 'string' ? data.sanitizedText : ''
+        const extractionStatus = typeof data.extractionStatus === 'string' ? data.extractionStatus : ''
+        const maskedCount = Number(data.sanitizeSummary?.totalMasked ?? data.resume.maskedCount ?? 0)
+        const warnings = Array.isArray(data.warnings) ? (data.warnings as string[]) : []
+        const hasUsableText = sanitizedText.trim().length >= 10 && extractionStatus !== 'SCANNED_IMAGE_ONLY'
+        const alreadyAiStructured = Boolean(data.reusedExisting) && data.parseMode === 'AI_STRUCTURED'
+
+        const previewPayload: ResumeSanitizePreviewData | null = hasUsableText
+          ? {
+              resumeId: data.resume.id,
+              expectedUpdatedAt: data.resume.updatedAt,
+              title: data.resume.title || file.name,
+              fileName: data.resume.fileName || file.name,
+              sanitizedText,
+              maskedCount,
+              warnings,
+              allowAiParse: actualResumeUseAi,
+              modelLabel: savedAiSnapshot.model || '已配置 AI',
+            }
+          : null
+        setLastLocalUploadPreview(previewPayload)
+
+        if (previewPayload && actualResumeUseAi && !alreadyAiStructured) {
+          setSanitizePreview(previewPayload)
+          setStep3Notice({
+            ok: true,
+            text: '已在本机提取并脱敏保存，请在弹窗中核对正文后再确认是否交给 AI 整理',
+          })
+        } else if (alreadyAiStructured) {
+          setStep3Notice({
+            ok: true,
+            text: '检测到相同简历，已复用现有 AI 整理版，可直接填充所选方向',
+          })
+        } else if (extractionStatus === 'SCANNED_IMAGE_ONLY') {
+          setStep3Notice({
+            ok: false,
+            text: warnings[0] || '检测到扫描件或图片型 PDF，暂无法提取足够文字；请导出单栏文字版 PDF / DOCX 后重试',
+          })
+        } else {
+          setStep3Notice({
+            ok: true,
+            text: '已上传并在本机完成脱敏整理（未外发至大模型），可直接填充所选方向',
+          })
+        }
       } else {
         setStep3Notice({ ok: false, text: data.message || '上传简历失败，支持 PDF / Word(.docx) / Markdown / TXT' })
       }
@@ -929,9 +1022,31 @@ export default function OnboardingWizardCard({
     }
   }
 
-  const handleSmartFillSelected = async (confirmedIds: number[] = []) => {
+  const handleSanitizePreviewCompleted = async (outcome: ResumeSanitizePreviewOutcome) => {
+    setSanitizePreview(null)
+    setLastLocalUploadPreview((prev) =>
+      prev && prev.resumeId === outcome.resumeId
+        ? {
+            ...prev,
+            expectedUpdatedAt: outcome.updatedAt ?? prev.expectedUpdatedAt,
+            sanitizedText: outcome.sanitizedText,
+            warnings: outcome.warnings ?? prev.warnings,
+            allowAiParse: actualResumeUseAi,
+            modelLabel: savedAiSnapshot.model || '已配置 AI',
+          }
+        : prev
+    )
+    setStep3Notice({ ok: true, text: outcome.message })
+    await refreshWizardData()
+  }
+
+  const handleSmartFillSelected = async (
+    confirmedIds: number[] = [],
+    retryTrackIds?: number[]
+  ) => {
     const confirming = confirmedIds.length > 0
-    const trackIds = confirming ? confirmedIds : selectedTrackIds
+    const mergeIntoPrevious = !confirming && Boolean(retryTrackIds?.length)
+    const trackIds = confirming ? confirmedIds : retryTrackIds ?? selectedTrackIds
     if (trackIds.length === 0) {
       setStep3Notice({ ok: false, text: '请先至少勾选 1 个求职方向' })
       return
@@ -940,7 +1055,8 @@ export default function OnboardingWizardCard({
       setStep3Notice({ ok: false, text: '请先同步平台在线简历或上传一份本地 PDF / Word 简历' })
       return
     }
-    if (!confirming) {
+    setFallbackRetryResult(null)
+    if (!confirming && !mergeIntoPrevious) {
       setLocalSmartFillResult(null)
       setSupersededSmartFillTask(smartFillTask?.taskId ?? null)
     }
@@ -955,7 +1071,8 @@ export default function OnboardingWizardCard({
           trackIds,
           confirmedWeakTrackIds: confirmedIds,
           useAi: !confirming && actualResumeUseAi,
-          overwriteExisting: false,
+          overwriteExisting: mergeIntoPrevious,
+          mergeIntoPrevious,
           async: true,
         }),
       })
@@ -969,14 +1086,11 @@ export default function OnboardingWizardCard({
         } else if (data.result) {
           const result: SmartFillResult = data.result
           setLocalSmartFillResult((previous) => {
-            if (!confirming || previous?.resumeId !== result.resumeId) return result
-            const updated = new Map(result.items.map((item) => [item.trackId, item]))
-            return {
-              ...previous,
-              message: result.message,
-              items: previous.items.map((item) => updated.get(item.trackId) ?? item),
-            }
+            if (!confirming && !mergeIntoPrevious) return result
+            const baseline = previous?.resumeId === result.resumeId ? previous : selectedSmartFillResult
+            return mergeSmartFillResult(baseline, result)
           })
+          setSupersededSmartFillTask(smartFillTask?.taskId ?? null)
           setConfirmedWeakTrackIds([])
           if (Array.isArray(data.tracks)) setLocalTracks(data.tracks.filter((track: JobTrack) => !track.baselineOnly))
           setStep3Notice({ ok: true, text: data.message || '已完成简历分析与填充' })
@@ -1511,11 +1625,39 @@ export default function OnboardingWizardCard({
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
             <div className="lg:col-span-7 space-y-2.5 rounded-xl border border-slate-200/80 dark:border-white/10 p-3.5 bg-slate-50/40 dark:bg-white/[0.015]">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+                <div className="text-xs font-semibold text-foreground flex flex-wrap items-center gap-1.5">
                   <span>① 勾选本轮要找的岗位方向</span>
                   <span className="rounded-full bg-[#00BEBD]/14 text-[#007a79] dark:text-[#2dd4bf] px-2 py-0 text-[10.5px] tabular-nums">
                     已选 {selectedTrackIds.length} / {localTracks.length}
                   </span>
+                  {localTracks.length > DEFAULT_AUTO_SELECT_TRACK_LIMIT && (
+                    <span className="inline-flex items-center gap-1.5 pl-0.5 text-[10.5px] font-normal">
+                      {selectedTrackIds.length > DEFAULT_AUTO_SELECT_TRACK_LIMIT && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            trackSelectionEdited.current = true
+                            setSelectedTrackIds(pickDefaultSelectedTrackIds(localTracks))
+                          }}
+                          className="text-teal-700 dark:text-teal-300 hover:underline cursor-pointer"
+                        >
+                          仅选前 {DEFAULT_AUTO_SELECT_TRACK_LIMIT} 个
+                        </button>
+                      )}
+                      {selectedTrackIds.length < localTracks.length && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            trackSelectionEdited.current = true
+                            setSelectedTrackIds(localTracks.map((t) => t.id))
+                          }}
+                          className="text-muted-foreground hover:text-foreground hover:underline cursor-pointer"
+                        >
+                          全选
+                        </button>
+                      )}
+                    </span>
+                  )}
                 </div>
                 {readyPlatforms.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
@@ -1585,6 +1727,12 @@ export default function OnboardingWizardCard({
                   )
                 })}
               </div>
+
+              {selectedTrackIds.length > RECOMMENDED_MAX_TRACK_SELECTION && (
+                <p className="rounded-lg border border-amber-400/35 bg-amber-500/[0.08] px-2.5 py-1.5 text-[11px] text-amber-900 dark:text-amber-200 leading-snug">
+                  当前已选 {selectedTrackIds.length} 个方向，建议先选本轮主投的 1–4 个更准更快；其余可随时在「求职意向」按需单方向填充。
+                </p>
+              )}
 
               <div className="flex items-center gap-2 pt-1">
                 <Input
@@ -1708,7 +1856,7 @@ export default function OnboardingWizardCard({
                   className="h-8 rounded-lg px-2.5 text-xs flex-1"
                 >
                   {uploadingResume ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Upload className="mr-1 h-3.5 w-3.5" />}
-                  {uploadingResume ? (actualResumeUseAi ? '上传并 AI 整理中…' : '上传整理中…') : '上传本地 PDF/Word'}
+                  {uploadingResume ? '提取脱敏中…' : '上传本地 PDF/Word'}
                 </Button>
                 {readyResumePlatforms.map((platform) => {
                   const pTask = activeTasks.resumeSyncs?.[platform]
@@ -1739,6 +1887,20 @@ export default function OnboardingWizardCard({
                   )
                 })}
               </div>
+
+              {lastLocalUploadPreview && lastLocalUploadPreview.resumeId === selectedResumeId && (
+                <button
+                  type="button"
+                  onClick={() => setSanitizePreview({
+                    ...lastLocalUploadPreview,
+                    allowAiParse: actualResumeUseAi,
+                    modelLabel: savedAiSnapshot.model || '已配置 AI',
+                  })}
+                  className="text-xs font-semibold text-teal-700 dark:text-teal-300 hover:underline cursor-pointer"
+                >
+                  核对 / 微调提取文本 →
+                </button>
+              )}
 
               {readyResumePlatforms.length > 0 && selectedTrackIds.length > 0 && (
                 <label className="flex items-center gap-1.5 text-[11px] text-muted-foreground cursor-pointer select-none">
@@ -1898,98 +2060,175 @@ export default function OnboardingWizardCard({
               </button>
             )}
 
-          {selectedSmartFillResult && selectedSmartFillResult.items.length > 0 && (
-            <div className="rounded-xl border border-slate-200/80 dark:border-white/10 bg-white dark:bg-white/[0.02] p-3 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="font-semibold text-foreground flex items-center gap-1.5">
-                  <ShieldCheck className="h-3.5 w-3.5 text-teal-600" />
-                  <span className="privacy-mask-strong">{selectedSmartFillResult.message}</span>
-                </span>
-                <span className="text-[11px] text-muted-foreground">
-                  {selectedSmartFillResult.mode === 'AI_MATCHED'
-                    ? `AI 定向提取${selectedSmartFillResult.modelUsed ? ` · ${selectedSmartFillResult.modelUsed}` : ''}`
-                    : '0-Key 本地规则匹配'}
-                </span>
-              </div>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                {selectedSmartFillResult.items.map((item) => (
-                  <div
-                    key={item.trackId}
-                    className={`rounded-lg border px-2.5 py-2 text-[11.5px] space-y-1 ${
-                      item.status === 'FILLED'
-                        ? 'border-emerald-500/30 bg-emerald-500/[0.06]'
-                        : item.status === 'SKIPPED_CROSS_DOMAIN' || item.status === 'NEEDS_CONFIRMATION'
-                        ? 'border-amber-400/35 bg-amber-500/[0.06]'
-                        : 'border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.03]'
+          {selectedSmartFillResult && selectedSmartFillResult.items.length > 0 && (() => {
+            const fallbackTrackIds = selectedSmartFillResult.items
+              .filter((it) => it.matchSource === 'LOCAL_FALLBACK')
+              .map((it) => it.trackId)
+            const fallbackCount = selectedSmartFillResult.fallbackCount ?? fallbackTrackIds.length
+            const confirmingRetry = fallbackRetryResult === selectedSmartFillResult
+            return (
+              <div className="rounded-xl border border-slate-200/80 dark:border-white/10 bg-white dark:bg-white/[0.02] p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-foreground flex items-center gap-1.5">
+                    <ShieldCheck className="h-3.5 w-3.5 text-teal-600 shrink-0" />
+                    <span className="privacy-mask-strong">{selectedSmartFillResult.message}</span>
+                  </span>
+                  <span
+                    className={`text-[11px] ${
+                      selectedSmartFillResult.aiTimedOutOrFailed || fallbackCount > 0
+                        ? 'text-amber-700 dark:text-amber-300 font-medium'
+                        : 'text-muted-foreground'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-foreground">{item.trackName}</span>
-                      <span
-                        className={`rounded-full px-2 py-0 text-[10px] font-medium ${
+                    {selectedSmartFillResult.aiTimedOutOrFailed
+                      ? 'AI 异常 · 本机规则兜底'
+                      : selectedSmartFillResult.mode === 'AI_MATCHED'
+                      ? `AI 定向提取${selectedSmartFillResult.modelUsed ? ` · ${selectedSmartFillResult.modelUsed}` : ''}${
+                          fallbackCount > 0 ? ` · 含 ${fallbackCount} 项规则兜底` : ''
+                        }`
+                      : '0-Key 本地规则匹配'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                  {selectedSmartFillResult.items.map((item) => {
+                    const sourceBadge = formatMatchSourceBadge(item.matchSource)
+                    return (
+                      <div
+                        key={item.trackId}
+                        className={`rounded-lg border px-2.5 py-2 text-[11.5px] space-y-1 ${
                           item.status === 'FILLED'
-                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            ? item.matchSource === 'LOCAL_FALLBACK'
+                              ? 'border-amber-400/40 bg-amber-500/[0.05]'
+                              : 'border-emerald-500/30 bg-emerald-500/[0.06]'
                             : item.status === 'SKIPPED_CROSS_DOMAIN' || item.status === 'NEEDS_CONFIRMATION'
-                            ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
-                            : 'bg-slate-200/80 dark:bg-white/10 text-muted-foreground'
+                            ? 'border-amber-400/35 bg-amber-500/[0.06]'
+                            : 'border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.03]'
                         }`}
                       >
-                        {item.status === 'FILLED'
-                          ? '已智能填充'
-                          : item.status === 'SKIPPED_CROSS_DOMAIN'
-                          ? '跨方向已留白'
-                          : item.status === 'NEEDS_CONFIRMATION'
-                          ? '待确认'
-                          : '保留原配置'}
-                      </span>
-                    </div>
-                    <div className="text-muted-foreground">{item.reason}</div>
-                    {item.status === 'NEEDS_CONFIRMATION' && (
-                      <label className="flex items-center gap-1.5 pt-1 text-foreground">
-                        <input
-                          type="checkbox"
-                          checked={weakTrackIdsToApply.includes(item.trackId)}
-                          disabled={smartFilling || !selectedTrackIds.includes(item.trackId)}
-                          onChange={(event) => {
-                            const checked = event.target.checked
-                            setConfirmedWeakTrackIds((ids) => checked ? [...ids, item.trackId] : ids.filter((id) => id !== item.trackId))
-                          }}
-                        />
-                        确认填充{item.trackName}
-                      </label>
-                    )}
-                    {item.appliedCoreSkills.length > 0 && (
-                      <div className="flex flex-wrap gap-1 pt-0.5">
-                        {item.appliedCoreSkills.slice(0, 6).map((s) => (
-                          <span
-                            key={s}
-                            className="rounded bg-white/90 dark:bg-white/10 border border-slate-200/70 dark:border-white/10 px-1.5 py-0 text-[10px] text-foreground/85"
-                          >
-                            {s}
-                          </span>
-                        ))}
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="font-semibold text-foreground truncate">{item.trackName}</span>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {sourceBadge && (
+                              <span
+                                title={item.fallbackReason || undefined}
+                                className={`rounded-full border px-1.5 py-0 text-[9.5px] font-medium ${sourceBadge.cls}`}
+                              >
+                                {sourceBadge.label}
+                              </span>
+                            )}
+                            <span
+                              className={`rounded-full px-2 py-0 text-[10px] font-medium ${
+                                item.status === 'FILLED'
+                                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                  : item.status === 'SKIPPED_CROSS_DOMAIN' || item.status === 'NEEDS_CONFIRMATION'
+                                  ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                  : 'bg-slate-200/80 dark:bg-white/10 text-muted-foreground'
+                              }`}
+                            >
+                              {item.status === 'FILLED'
+                                ? '已填充'
+                                : item.status === 'SKIPPED_CROSS_DOMAIN'
+                                ? '跨方向留白'
+                                : item.status === 'NEEDS_CONFIRMATION'
+                                ? '待确认'
+                                : '保留原配置'}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="text-muted-foreground">{item.reason}</div>
+                        {item.matchSource === 'LOCAL_FALLBACK' && item.fallbackReason && (
+                          <div className="text-[10.5px] text-amber-800 dark:text-amber-300">
+                            说明：{item.fallbackReason}
+                          </div>
+                        )}
+                        {item.status === 'NEEDS_CONFIRMATION' && (
+                          <label className="flex items-center gap-1.5 pt-1 text-foreground">
+                            <input
+                              type="checkbox"
+                              checked={weakTrackIdsToApply.includes(item.trackId)}
+                              disabled={smartFilling || !selectedTrackIds.includes(item.trackId)}
+                              onChange={(event) => {
+                                const checked = event.target.checked
+                                setConfirmedWeakTrackIds((ids) => checked ? [...ids, item.trackId] : ids.filter((id) => id !== item.trackId))
+                              }}
+                            />
+                            确认填充{item.trackName}
+                          </label>
+                        )}
+                        {item.appliedCoreSkills.length > 0 && (
+                          <div className="flex flex-wrap gap-1 pt-0.5">
+                            {item.appliedCoreSkills.slice(0, 6).map((s) => (
+                              <span
+                                key={s}
+                                className="rounded bg-white/90 dark:bg-white/10 border border-slate-200/70 dark:border-white/10 px-1.5 py-0 text-[10px] text-foreground/85"
+                              >
+                                {s}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
+                    )
+                  })}
+                </div>
+                {(pendingSmartFillTrackIds.length > 0 || (fallbackTrackIds.length > 0 && actualResumeUseAi)) && (
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    {pendingSmartFillTrackIds.length > 0 && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={smartFilling || weakTrackIdsToApply.length === 0}
+                        onClick={() => void handleSmartFillSelected(weakTrackIdsToApply)}
+                      >
+                        填充已确认方向
+                      </Button>
+                    )}
+                    {fallbackTrackIds.length > 0 && actualResumeUseAi && !confirmingRetry && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={smartFilling}
+                        onClick={() => setFallbackRetryResult(selectedSmartFillResult)}
+                        className="text-amber-800 dark:text-amber-200 border-amber-400/50 hover:bg-amber-500/10"
+                      >
+                        重试 {fallbackTrackIds.length} 个兜底方向（AI）
+                      </Button>
                     )}
                   </div>
-                ))}
+                )}
+                {confirmingRetry && fallbackTrackIds.length > 0 && actualResumeUseAi && (
+                  <div
+                    role="group"
+                    aria-label="确认重试方向"
+                    className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-400/40 bg-amber-500/[0.06] px-2.5 py-2 text-xs text-amber-900 dark:text-amber-200"
+                  >
+                    <p className="min-w-0 flex-1">
+                      重试会重新填写这 {fallbackTrackIds.length} 个方向的技能、简历背景和目标职级。
+                      已绑定其他专属简历的方向会保留原配置。
+                    </p>
+                    <Button type="button" size="sm" variant="ghost" onClick={() => setFallbackRetryResult(null)}>
+                      取消
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={smartFilling}
+                      onClick={() => void handleSmartFillSelected([], fallbackTrackIds)}
+                    >
+                      确认重试
+                    </Button>
+                  </div>
+                )}
               </div>
-              {pendingSmartFillTrackIds.length > 0 && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={smartFilling || weakTrackIdsToApply.length === 0}
-                  onClick={() => void handleSmartFillSelected(weakTrackIdsToApply)}
-                >
-                  填充已确认方向
-                </Button>
-              )}
-            </div>
-          )}
+            )
+          })()}
 
           {step3Notice && (!step3Notice.ok || !selectedSmartFillResult) && (
             <div
               role={step3Notice.ok ? 'status' : 'alert'}
-              className={`rounded-xl border px-3 py-2 text-xs ${
+              className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
                 step3Notice.ok
                   ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
                   : 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
@@ -1998,6 +2237,18 @@ export default function OnboardingWizardCard({
               <span className="privacy-mask-strong">{step3Notice.text}</span>
             </div>
           )}
+
+          <ResumeSanitizePreviewModal
+            data={sanitizePreview}
+            onCancelKeepLocal={() => {
+              setSanitizePreview(null)
+              setStep3Notice({
+                ok: true,
+                text: '已保留本机脱敏版（未外发至大模型），可随时点击「核对 / 微调提取文本」再确认',
+              })
+            }}
+            onCompleted={(outcome) => void handleSanitizePreviewCompleted(outcome)}
+          />
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-white/[0.07]">
             <Button type="button" size="sm" variant="ghost" onClick={() => setStep(2)} className="h-8 rounded-full text-xs">

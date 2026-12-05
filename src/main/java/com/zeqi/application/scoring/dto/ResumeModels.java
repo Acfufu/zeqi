@@ -146,6 +146,8 @@ public final class ResumeModels {
         private int rewriteCount;
         private LocalDateTime createdAt;
         private LocalDateTime updatedAt;
+        @com.fasterxml.jackson.annotation.JsonIgnore
+        private boolean manuallyEditedText;
     }
 
     /**
@@ -300,6 +302,9 @@ public final class ResumeModels {
     public static class StoredParsePayload {
         private ParsedResumeDraftDto draft;
         private SanitizeSummaryDto sanitizeSummary;
+        /** 自由编辑后的正文优先于历史提取内容。 */
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT)
+        private boolean manuallyEditedText;
         @Builder.Default
         private List<String> warnings = new ArrayList<>();
     }

@@ -41,6 +41,10 @@ import {
 } from '@/app/components/FloatingTopBar'
 import { ResumeCenterBrandIcon } from '@/app/components/PageBrandIcons'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
+import ResumeSanitizePreviewModal, {
+  type ResumeSanitizePreviewData,
+  type ResumeSanitizePreviewOutcome,
+} from '@/app/components/ResumeSanitizePreviewModal'
 import { formatPlatformShort } from '@/app/preferences/components/job-track-types'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -244,6 +248,8 @@ export default function ResumesCenterPage() {
     () => resumes.filter((r) => r.resumeKind === 'TAILORED'),
     [resumes]
   )
+
+  const [sanitizePreview, setSanitizePreview] = useState<ResumeSanitizePreviewData | null>(null)
 
   const masterById = useMemo(() => {
     const map = new Map<number, ResumeSummary>()
@@ -515,18 +521,19 @@ export default function ResumesCenterPage() {
       return
     }
 
+    const wantsAiPreview = !isImage && useAi && aiConfigured
     setNotice(null)
     setBusyStage(
       isImage
         ? '校验图片并归档为纯图简历原版...'
-        : useAi && aiConfigured
-        ? '提取正文 → 本地隐私脱敏 → AI 结构化识别与项目块抽取中...'
+        : wantsAiPreview
+        ? '提取正文 → 本地隐私脱敏（完成后供你核对再发给 AI）...'
         : '提取正文 → 本地隐私脱敏 → 本机规则识别中...'
     )
     try {
       const formData = new FormData()
       formData.append('file', file)
-      formData.append('useAi', String(useAi))
+      formData.append('useAi', 'false')
       formData.append('forceDuplicate', String(forceDuplicate))
 
       const res = await fetch(`${API_BASE}/api/resumes/upload`, {
@@ -545,12 +552,37 @@ export default function ResumesCenterPage() {
       await loadDetail(uploaded.id)
       setDetailSubTab(isImage ? 'assets' : 'profile')
 
+      const serverAiConfigured = typeof data.aiConfigured === 'boolean' ? data.aiConfigured : aiConfigured
+      setAiConfigured(serverAiConfigured)
+      const sanitizedText = typeof data.sanitizedText === 'string' ? data.sanitizedText : ''
+      const extractionStatus = typeof data.extractionStatus === 'string' ? data.extractionStatus : ''
+      const canOpenAiPreview =
+        !isImage && useAi && serverAiConfigured &&
+        !data.reusedExisting &&
+        extractionStatus !== 'SCANNED_IMAGE_ONLY' &&
+        sanitizedText.trim().length >= 10
+
       if (data.reusedExisting) {
         setNotice({
           type: 'warning',
           text: data.message || '检测到相同简历，已切换到该档案。',
           retryForceFile: file,
           duplicateHint: data.duplicateOf || null,
+        })
+      } else if (canOpenAiPreview) {
+        setSanitizePreview({
+          resumeId: uploaded.id,
+          expectedUpdatedAt: uploaded.updatedAt,
+          title: uploaded.title || file.name,
+          fileName: uploaded.fileName || file.name,
+          sanitizedText,
+          maskedCount: Number(data.sanitizeSummary?.totalMasked ?? uploaded.maskedCount ?? 0),
+          warnings: Array.isArray(data.warnings) ? (data.warnings as string[]) : [],
+          allowAiParse: true,
+        })
+        setNotice({
+          type: 'success',
+          text: '已在本机提取并脱敏保存，请在弹窗中核对正文后再确认是否交给 AI 整理。',
         })
       } else {
         setNotice({
@@ -2846,6 +2878,18 @@ export default function ResumesCenterPage() {
           onApply={handleApplyToProfile}
         />
       )}
+      <ResumeSanitizePreviewModal
+        data={sanitizePreview}
+        onCancelKeepLocal={() => {
+          setSanitizePreview(null)
+          setNotice({ type: 'success', text: '已保留本机脱敏版（未外发至大模型），可随时点击「重新识别」启动 AI 整理。' })
+        }}
+        onCompleted={(outcome: ResumeSanitizePreviewOutcome) => {
+          setSanitizePreview(null)
+          setNotice({ type: 'success', text: outcome.message })
+          void loadList({ selectMasterId: outcome.resumeId }).then(() => loadDetail(outcome.resumeId))
+        }}
+      />
     </div>
   )
 }

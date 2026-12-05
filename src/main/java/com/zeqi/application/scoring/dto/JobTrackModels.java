@@ -187,6 +187,9 @@ public final class JobTrackModels {
         /** 是否覆盖已有非空核心技能与经历（默认 false：仅补齐空白方向，不破坏用户已精调内容） */
         @Builder.Default
         private boolean overwriteExisting = false;
+        /** 重试上一次结果中的部分方向，与该简历原有报告合并。 */
+        @Builder.Default
+        private boolean mergeIntoPrevious = false;
         /** 是否转入后台异步执行并通过 SSE 推送进度与结果（默认 false：保持兼容同步返回） */
         @Builder.Default
         private boolean async = false;
@@ -197,12 +200,21 @@ public final class JobTrackModels {
     @NoArgsConstructor
     @AllArgsConstructor
     public static class SmartFillTrackItemDto {
+        public static final String SOURCE_AI_EXTRACTED = "AI_EXTRACTED";
+        public static final String SOURCE_LOCAL_FALLBACK = "LOCAL_FALLBACK";
+        public static final String SOURCE_LOCAL_RULE = "LOCAL_RULE";
+        public static final String SOURCE_KEPT_EXISTING = "KEPT_EXISTING";
+
         private Long trackId;
         private String trackName;
         /** FILLED | KEPT_EXISTING | SKIPPED_CROSS_DOMAIN | NEEDS_CONFIRMATION */
         private String status;
         /** HIGH | MEDIUM | LOW */
         private String relevance;
+        /** AI_EXTRACTED | LOCAL_FALLBACK | LOCAL_RULE | KEPT_EXISTING */
+        private String matchSource;
+        /** AI 超时/异常或漏项降级为本机规则时的简明说明 */
+        private String fallbackReason;
         @Builder.Default
         private List<String> appliedCoreSkills = new ArrayList<>();
         @Builder.Default
@@ -224,6 +236,12 @@ public final class JobTrackModels {
         private int filledCount;
         private int keptExistingCount;
         private int skippedCrossDomainCount;
+        /** 本次因 AI 超时/异常或漏项改走本机规则兜底的方向数 */
+        private int fallbackCount;
+        /** 整批 AI 调用是否超时或异常失败 */
+        private boolean aiTimedOutOrFailed;
+        /** 整批 AI 降级原因（供前端明确提示与引导重试） */
+        private String aiFallbackReason;
         @Builder.Default
         private List<SmartFillTrackItemDto> items = new ArrayList<>();
         @Builder.Default

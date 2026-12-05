@@ -79,6 +79,7 @@ public class ResumeController {
             resp.put("resume", result.resume());
             resp.put("duplicateOf", result.duplicateOf());
             resp.put("reusedExisting", result.reusedExisting());
+            resp.put("aiConfigured", userResumeService.isAiConfigured());
             resp.put("extractionStatus", result.extractionStatus());
             resp.put("parseMode", result.parseMode());
             resp.put("sanitizeSummary", result.sanitizeSummary());
@@ -646,7 +647,10 @@ public class ResumeController {
     ) {
         try {
             boolean useAi = body == null || !Boolean.FALSE.equals(body.get("useAi"));
-            UserResumeService.UploadResumeResult result = userResumeService.reparseResume(id, useAi);
+            String sanitizedText = body != null && body.get("sanitizedText") instanceof String s ? s : null;
+            String expectedUpdatedAt = body != null && body.get("expectedUpdatedAt") instanceof String s ? s : null;
+            UserResumeService.UploadResumeResult result =
+                    userResumeService.reparseResume(id, useAi, sanitizedText, expectedUpdatedAt);
             Map<String, Object> resp = new LinkedHashMap<>();
             resp.put("success", true);
             resp.put("resume", result.resume());
@@ -658,6 +662,8 @@ public class ResumeController {
             resp.put("warnings", result.warnings());
             resp.put("message", buildUploadSuccessMessage(result));
             return ResponseEntity.ok(resp);
+        } catch (UserResumeService.ResumePreviewConflictException e) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(errorBody(e.getMessage()));
         } catch (NoSuchElementException e) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body(errorBody(e.getMessage()));
         } catch (IllegalArgumentException e) {

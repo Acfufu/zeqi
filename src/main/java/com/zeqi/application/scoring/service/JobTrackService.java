@@ -60,6 +60,7 @@ public class JobTrackService {
 
     private static final Pattern CONTROL_CHARS = Pattern.compile("[\\p{Cntrl}&&[^\\r\\n\\t]]");
     private static final String DEFAULT_TRACK_NAME = "默认求职岗位";
+    static final int AI_TRACK_MATCH_TIMEOUT_SECONDS = 90;
 
     private final JobTrackMapper jobTrackMapper;
     private final PreferenceProfileService preferenceProfileService;
@@ -2063,11 +2064,15 @@ public class JobTrackService {
         }
         String sanitizedText = resumeDetail.sanitizedText() != null ? resumeDetail.sanitizedText().trim() : "";
         ParsedResumeDraftDto draft = resumeDetail.draft() != null ? resumeDetail.draft() : ParsedResumeDraftDto.builder().build();
-        String structuredMd = (draft.getStructuredMarkdown() != null && !draft.getStructuredMarkdown().isBlank())
-                ? draft.getStructuredMarkdown().trim()
-                : sanitizedText;
+        boolean useOriginalEvidence = !resumeDetail.resume().isManuallyEditedText();
+        String structuredMd = Objects.toString(draft.getStructuredMarkdown(), "").trim();
+        if (structuredMd.isBlank() && useOriginalEvidence) {
+            structuredMd = sanitizedText;
+        }
         String finalResumeText = ResumeSanitizer.sanitizeForExternalAi(structuredMd);
-        if (finalResumeText.isBlank() && (draft.getCoreSkills() == null || draft.getCoreSkills().isEmpty())) {
+        String rawSanitizedText = useOriginalEvidence ? ResumeSanitizer.sanitizeForExternalAi(sanitizedText) : "";
+        if (finalResumeText.isBlank()
+                && (!useOriginalEvidence || draft.getCoreSkills() == null || draft.getCoreSkills().isEmpty())) {
             throw new IllegalArgumentException("所选简历暂无可提取文字，请先更换为可读文本简历或补充简历正文");
         }
 
@@ -2079,21 +2084,53 @@ public class JobTrackService {
 
         boolean wantAi = req == null || req.isUseAi();
         boolean overwriteExisting = req != null && req.isOverwriteExisting();
+        boolean protectOtherResumeBinding = req == null || !overwriteExisting || req.isMergeIntoPrevious();
         Set<Long> confirmedWeakTrackIds = req == null || req.getConfirmedWeakTrackIds() == null
                 ? Set.of() : new HashSet<>(req.getConfirmedWeakTrackIds());
-        Map<Long, TrackMatchDraft> aiMatches = null;
-        String mode = "LOCAL_MATCHED";
-        String modelUsed = null;
+        boolean confirmingWeakOnly = !confirmedWeakTrackIds.isEmpty();
 
-        if (wantAi && hasAvailableLlm()) {
+        // 调 AI 前先过滤掉无需写入的方向（已绑其他专属简历，或已有完整核心技能与经历），避免陪跑浪费时间与 Token
+        List<JobTrackEntity> tracksForAi = new ArrayList<>();
+        Set<Long> aiRequestedTrackIds = new LinkedHashSet<>();
+        if (wantAi && !confirmingWeakOnly && hasAvailableLlm()) {
+            for (JobTrackEntity candidate : targetTracks) {
+                if (protectOtherResumeBinding && candidate.getResumeId() != null && !targetResumeId.equals(candidate.getResumeId())) {
+                    continue;
+                }
+                if (!overwriteExisting) {
+                    PreferenceProfileDto pref = getProfileForTrack(candidate.getId());
+                    boolean hasCore = pref != null && pref.getCoreSkills() != null && !pref.getCoreSkills().isEmpty();
+                    boolean hasResume = pref != null && pref.getResumeText() != null && !pref.getResumeText().isBlank();
+                    if (hasCore && hasResume) {
+                        continue;
+                    }
+                }
+                tracksForAi.add(candidate);
+                aiRequestedTrackIds.add(candidate.getId());
+            }
+        }
+
+        Map<Long, TrackMatchDraft> aiMatches = null;
+        String modelUsed = null;
+        boolean aiAttempted = !tracksForAi.isEmpty();
+        boolean aiBatchFailed = false;
+        String aiBatchFailureReason = null;
+
+        if (aiAttempted) {
             try {
-                AiSmartFillResult aiRes = runAiTrackMatching(finalResumeText, draft, targetTracks);
+                AiSmartFillResult aiRes = runAiTrackMatching(finalResumeText, rawSanitizedText, draft, tracksForAi, useOriginalEvidence);
                 if (aiRes != null && !aiRes.matches().isEmpty()) {
                     aiMatches = aiRes.matches();
-                    mode = "AI_MATCHED";
                     modelUsed = aiRes.modelUsed();
+                } else {
+                    aiBatchFailed = true;
+                    aiBatchFailureReason = "AI 返回结果为空或格式异常，已改用本机规则兜底";
                 }
             } catch (Exception e) {
+                aiBatchFailed = true;
+                aiBatchFailureReason = isTimeoutException(e)
+                        ? "AI 响应超时（超过 " + AI_TRACK_MATCH_TIMEOUT_SECONDS + " 秒），已改用本机规则兜底"
+                        : "AI 暂不可用或输出异常，已改用本机规则兜底";
                 log.warn("AI 简历定向匹配所选方向失败，平滑降级到本地规则匹配: {}", e.getMessage());
             }
         }
@@ -2104,8 +2141,10 @@ public class JobTrackService {
         String summaryText = resumeDetail.summaryText() != null ? resumeDetail.summaryText().trim() : "";
 
         final var resolvedMatches = aiMatches;
-        final String fillMode = mode;
         final String fillModel = modelUsed;
+        final boolean batchFailed = aiBatchFailed;
+        final String batchFailureReason = aiBatchFailureReason;
+        final boolean skippedAiAllExisting = wantAi && !confirmingWeakOnly && hasAvailableLlm() && !aiAttempted;
         return ScoringWriteLock.executeInWriteTransaction(transactionManager, this::primeTrackWriteLock, () -> {
             List<SmartFillTrackItemDto> items = new ArrayList<>();
             List<Long> updatedTrackIds = new ArrayList<>();
@@ -2114,16 +2153,19 @@ public class JobTrackService {
             int keptExistingCount = 0;
             int skippedCrossDomainCount = 0;
             int needsConfirmationCount = 0;
+            int fallbackCount = 0;
+            int aiExtractedCount = 0;
 
             for (JobTrackEntity selectedTrack : targetTracks) {
                 JobTrackEntity track = jobTrackMapper.selectById(selectedTrack.getId());
                 if (track == null) continue;
-                if (!overwriteExisting && track.getResumeId() != null && !targetResumeId.equals(track.getResumeId())) {
+                if (protectOtherResumeBinding && track.getResumeId() != null && !targetResumeId.equals(track.getResumeId())) {
                     keptExistingCount++;
                     items.add(SmartFillTrackItemDto.builder()
                             .trackId(track.getId())
                             .trackName(track.getName())
                             .status("KEPT_EXISTING")
+                            .matchSource(SmartFillTrackItemDto.SOURCE_KEPT_EXISTING)
                             .boundResume(false)
                             .reason("已保留本方向绑定的专属简历，请到求职意向手动改绑")
                             .build());
@@ -2132,15 +2174,60 @@ public class JobTrackService {
                 PreferenceProfileDto profile = getProfileForTrack(track.getId());
                 if (profile == null) continue;
 
-                boolean aiMatched = resolvedMatches != null && resolvedMatches.containsKey(track.getId());
-                TrackMatchDraft match = aiMatched
-                        ? resolvedMatches.get(track.getId())
-                        : matchTrackLocally(track, profile, finalResumeText, draft);
-                if (aiMatched && !"LOW".equalsIgnoreCase(match.relevance())
-                        && match.coreSkills().isEmpty() && match.bonusSkills().isEmpty()) {
-                    TrackMatchDraft localCheck = matchTrackLocally(track, profile, finalResumeText, draft);
-                    match = localCheck;
-                    aiMatched = false;
+                boolean alreadyHasCoreSkills = profile.getCoreSkills() != null && !profile.getCoreSkills().isEmpty();
+                boolean alreadyHasResume = profile.getResumeText() != null && !profile.getResumeText().isBlank();
+                if (!overwriteExisting && alreadyHasCoreSkills && alreadyHasResume) {
+                    // 已有完整画像：直接保留用户手调内容，不浪费 AI；若尚未绑专属简历且本机强匹配则顺手绑定母版
+                    TrackMatchDraft quickCheck = matchTrackLocally(track, profile, finalResumeText, draft, useOriginalEvidence);
+                    boolean boundNow = false;
+                    if (track.getResumeId() == null && "HIGH".equals(quickCheck.relevance())) {
+                        bindResumeToTrackInternal(track, targetResumeId);
+                        boundNow = true;
+                        updatedTrackIds.add(track.getId());
+                        bindingChangedTrackIds.add(track.getId());
+                    }
+                    keptExistingCount++;
+                    items.add(SmartFillTrackItemDto.builder()
+                            .trackId(track.getId())
+                            .trackName(track.getName())
+                            .status("KEPT_EXISTING")
+                            .relevance(quickCheck.relevance())
+                            .matchSource(SmartFillTrackItemDto.SOURCE_KEPT_EXISTING)
+                            .appliedCoreSkills(profile.getCoreSkills())
+                            .boundResume(boundNow || Objects.equals(track.getResumeId(), targetResumeId))
+                            .reason(boundNow ? "保留你已精调的技能与经历，并关联了本简历母版" : "已保留你此前完善好的技能与简历背景")
+                            .build());
+                    continue;
+                }
+
+                boolean sentToAi = aiRequestedTrackIds.contains(track.getId());
+                boolean aiMatched = sentToAi && resolvedMatches != null && resolvedMatches.containsKey(track.getId());
+                String itemFallbackReason = null;
+                TrackMatchDraft match;
+                if (aiMatched) {
+                    match = resolvedMatches.get(track.getId());
+                    if (!"LOW".equalsIgnoreCase(match.relevance())
+                            && match.coreSkills().isEmpty() && match.bonusSkills().isEmpty()) {
+                        match = matchTrackLocally(track, profile, finalResumeText, draft, useOriginalEvidence);
+                        aiMatched = false;
+                        itemFallbackReason = "AI 未提取到该方向技能，已改用本机规则复核";
+                    }
+                } else {
+                    match = matchTrackLocally(track, profile, finalResumeText, draft, useOriginalEvidence);
+                    if (sentToAi) {
+                        itemFallbackReason = batchFailed
+                                ? batchFailureReason
+                                : "AI 返回结果未包含该方向，已改用本机规则兜底";
+                    }
+                }
+
+                String matchSource = aiMatched
+                        ? SmartFillTrackItemDto.SOURCE_AI_EXTRACTED
+                        : (sentToAi ? SmartFillTrackItemDto.SOURCE_LOCAL_FALLBACK : SmartFillTrackItemDto.SOURCE_LOCAL_RULE);
+                if (aiMatched) {
+                    aiExtractedCount++;
+                } else if (sentToAi) {
+                    fallbackCount++;
                 }
 
                 if (!aiMatched && "MEDIUM".equals(match.relevance())
@@ -2151,13 +2238,12 @@ public class JobTrackService {
                             .trackName(track.getName())
                             .status("NEEDS_CONFIRMATION")
                             .relevance(match.relevance())
+                            .matchSource(matchSource)
+                            .fallbackReason(itemFallbackReason)
                             .reason("简历与该方向只有部分关键词相同，请确认后再关联简历和填充技能")
                             .build());
                     continue;
                 }
-
-                boolean alreadyHasCoreSkills = profile.getCoreSkills() != null && !profile.getCoreSkills().isEmpty();
-                boolean alreadyHasResume = profile.getResumeText() != null && !profile.getResumeText().isBlank();
 
                 if ("LOW".equalsIgnoreCase(match.relevance())) {
                     // 诚实保护：跨方向不硬塞无关技能，但若学历仍为空仍补齐通用学历
@@ -2172,30 +2258,10 @@ public class JobTrackService {
                             .trackName(track.getName())
                             .status("SKIPPED_CROSS_DOMAIN")
                             .relevance("LOW")
+                            .matchSource(matchSource)
+                            .fallbackReason(itemFallbackReason)
                             .boundResume(false)
                             .reason(match.reason())
-                            .build());
-                    continue;
-                }
-
-                if (!overwriteExisting && alreadyHasCoreSkills && alreadyHasResume) {
-                    // 已有完整画像：不破坏用户手调内容，仅在尚未绑专属简历时绑定母版
-                    boolean boundNow = false;
-                    if (track.getResumeId() == null) {
-                        bindResumeToTrackInternal(track, targetResumeId);
-                        boundNow = true;
-                        updatedTrackIds.add(track.getId());
-                        bindingChangedTrackIds.add(track.getId());
-                    }
-                    keptExistingCount++;
-                    items.add(SmartFillTrackItemDto.builder()
-                            .trackId(track.getId())
-                            .trackName(track.getName())
-                            .status("KEPT_EXISTING")
-                            .relevance(match.relevance())
-                            .appliedCoreSkills(profile.getCoreSkills())
-                            .boundResume(boundNow || Objects.equals(track.getResumeId(), targetResumeId))
-                            .reason(boundNow ? "保留你已精调的技能与经历，并关联了本简历母版" : "已保留你此前完善好的技能与简历背景")
                             .build());
                     continue;
                 }
@@ -2249,6 +2315,8 @@ public class JobTrackService {
                         .trackName(track.getName())
                         .status("FILLED")
                         .relevance(match.relevance())
+                        .matchSource(matchSource)
+                        .fallbackReason(itemFallbackReason)
                         .appliedCoreSkills(profile.getCoreSkills() != null ? profile.getCoreSkills() : List.of())
                         .appliedBonusSkills(profile.getBonusSkills() != null ? profile.getBonusSkills() : List.of())
                         .boundResume(true)
@@ -2256,21 +2324,33 @@ public class JobTrackService {
                         .build());
             }
 
+            String fillMode = aiExtractedCount > 0 ? "AI_MATCHED" : "LOCAL_MATCHED";
             StringBuilder summaryMsg = new StringBuilder();
-            summaryMsg.append("AI_MATCHED".equals(fillMode) ? "AI 智能分析完成：" : "本地规则提取完成：");
+            if (skippedAiAllExisting) {
+                summaryMsg.append("所选方向均已有配置，已跳过 AI 重复分析：");
+            } else if (batchFailed) {
+                summaryMsg.append(batchFailureReason).append("：");
+            } else if (aiExtractedCount > 0) {
+                summaryMsg.append("AI 智能分析完成：");
+            } else {
+                summaryMsg.append("本地规则提取完成：");
+            }
             summaryMsg.append("已填充 ").append(filledCount).append(" 个方向");
             if (keptExistingCount > 0) summaryMsg.append("，保留 ").append(keptExistingCount).append(" 个已有配置");
             if (skippedCrossDomainCount > 0) summaryMsg.append("，").append(skippedCrossDomainCount).append(" 个跨方向已诚实保留空白");
-
             if (needsConfirmationCount > 0) summaryMsg.append("，").append(needsConfirmationCount).append(" 个方向待确认");
+            if (!batchFailed && fallbackCount > 0) summaryMsg.append("，其中 ").append(fallbackCount).append(" 个由本机规则兜底");
             return SmartFillTracksFromResumeResponse.builder()
                     .resumeId(targetResumeId)
                     .resumeTitle(resumeDetail.resume().getTitle())
                     .mode(fillMode)
-                    .modelUsed(fillModel)
+                    .modelUsed(aiExtractedCount > 0 ? fillModel : null)
                     .filledCount(filledCount)
                     .keptExistingCount(keptExistingCount)
                     .skippedCrossDomainCount(skippedCrossDomainCount)
+                    .fallbackCount(fallbackCount)
+                    .aiTimedOutOrFailed(batchFailed)
+                    .aiFallbackReason(batchFailureReason)
                     .items(items)
                     .updatedTrackIds(updatedTrackIds)
                     .resumeBindingChangedTrackIds(bindingChangedTrackIds)
@@ -2490,8 +2570,10 @@ public class JobTrackService {
 
     private AiSmartFillResult runAiTrackMatching(
             String sanitizedResume,
+            String rawSanitizedResume,
             ParsedResumeDraftDto draft,
-            List<JobTrackEntity> tracks
+            List<JobTrackEntity> tracks,
+            boolean useOriginalEvidence
     ) {
         JSONArray trackArr = new JSONArray();
         for (JobTrackEntity t : tracks) {
@@ -2517,8 +2599,8 @@ public class JobTrackService {
                 + trimLen(sanitizedResume, 8000);
 
         AiService.AiChatResult res = llmCallerOverrideForTesting != null
-                ? llmCallerOverrideForTesting.call(sysPrompt, userPrompt, true, 60)
-                : aiService.sendChatCompletion(sysPrompt, userPrompt, true, 60);
+                ? llmCallerOverrideForTesting.call(sysPrompt, userPrompt, true, AI_TRACK_MATCH_TIMEOUT_SECONDS)
+                : aiService.sendChatCompletion(sysPrompt, userPrompt, true, AI_TRACK_MATCH_TIMEOUT_SECONDS);
         if (res == null || res.content() == null || res.content().isBlank()) return null;
 
         String raw = res.content().trim();
@@ -2546,9 +2628,11 @@ public class JobTrackService {
             if (!Set.of("HIGH", "MEDIUM", "LOW").contains(rel)) rel = "MEDIUM";
             List<String> rawCore = cleanKeywords(jsonArrayToList(item.optJSONArray("coreSkills")));
             List<String> rawBonus = cleanKeywords(jsonArrayToList(item.optJSONArray("bonusSkills")));
-            List<String> core = groundedSkills(item.optJSONArray("coreSkills"), sanitizedResume, draft.getCoreSkills());
+            List<String> core = groundedSkills(item.optJSONArray("coreSkills"), sanitizedResume, rawSanitizedResume,
+                    useOriginalEvidence ? draft.getCoreSkills() : null);
             if (core.size() > 12) core = core.subList(0, 12);
-            List<String> bonus = groundedSkills(item.optJSONArray("bonusSkills"), sanitizedResume, draft.getBonusSkills());
+            List<String> bonus = groundedSkills(item.optJSONArray("bonusSkills"), sanitizedResume, rawSanitizedResume,
+                    useOriginalEvidence ? draft.getBonusSkills() : null);
             if (bonus.size() > 8) bonus = bonus.subList(0, 8);
             List<String> levels = jsonArrayToList(item.optJSONArray("targetLevels")).stream()
                     .map(s -> s.trim().toUpperCase(Locale.ROOT))
@@ -2580,12 +2664,14 @@ public class JobTrackService {
             JobTrackEntity track,
             PreferenceProfileDto profile,
             String sanitizedText,
-            ParsedResumeDraftDto draft
+            ParsedResumeDraftDto draft,
+            boolean useOriginalEvidence
     ) {
-        String resumeLower = (sanitizedText + " "
+        String currentText = sanitizedText.toLowerCase(Locale.ROOT);
+        String resumeLower = useOriginalEvidence ? (sanitizedText + " "
                 + String.join(" ", draft.getSuggestedTargetRoles() != null ? draft.getSuggestedTargetRoles() : List.of()) + " "
                 + String.join(" ", draft.getCoreSkills() != null ? draft.getCoreSkills() : List.of()))
-                .toLowerCase(Locale.ROOT);
+                .toLowerCase(Locale.ROOT) : currentText;
 
         List<String> trackTerms = new ArrayList<>();
         if (track.getName() != null && !track.getName().isBlank()) trackTerms.add(track.getName().trim());
@@ -2620,6 +2706,10 @@ public class JobTrackService {
 
         List<String> core = draft.getCoreSkills() != null ? cleanKeywords(draft.getCoreSkills()) : List.of();
         List<String> bonus = draft.getBonusSkills() != null ? cleanKeywords(draft.getBonusSkills()) : List.of();
+        if (!useOriginalEvidence) {
+            core = core.stream().filter(skill -> CrossIndustrySkillCatalog.matchesProfileSkill(currentText, skill)).toList();
+            bonus = bonus.stream().filter(skill -> CrossIndustrySkillCatalog.matchesProfileSkill(currentText, skill)).toList();
+        }
         List<String> levels = draft.getSuggestedTargetLevels() != null
                 ? draft.getSuggestedTargetLevels().stream().filter(ResumeParserService.ALLOWED_TARGET_LEVELS::contains).distinct().toList()
                 : List.of();
@@ -2630,12 +2720,40 @@ public class JobTrackService {
         return new TrackMatchDraft(rel, core, bonus, levels, reason);
     }
 
-    private static List<String> groundedSkills(JSONArray skills, String resume, List<String> extracted) {
-        String lower = resume.toLowerCase(Locale.ROOT);
+    private static List<String> groundedSkills(
+            JSONArray skills,
+            String resume,
+            String rawSanitizedResume,
+            List<String> extracted
+    ) {
+        String lower = resume != null ? resume.toLowerCase(Locale.ROOT) : "";
+        String lowerRaw = rawSanitizedResume != null ? rawSanitizedResume.toLowerCase(Locale.ROOT) : "";
         return cleanKeywords(jsonArrayToList(skills)).stream()
                 .filter(skill -> CrossIndustrySkillCatalog.matchesProfileSkill(lower, skill)
+                        || (!lowerRaw.isEmpty() && CrossIndustrySkillCatalog.matchesProfileSkill(lowerRaw, skill))
                         || (extracted != null && extracted.stream().anyMatch(skill::equalsIgnoreCase)))
                 .toList();
+    }
+
+    private static boolean isTimeoutException(Throwable t) {
+        Throwable cursor = t;
+        int depth = 0;
+        while (cursor != null && depth++ < 8) {
+            if (cursor instanceof java.net.http.HttpTimeoutException
+                    || cursor instanceof java.net.SocketTimeoutException
+                    || cursor instanceof java.util.concurrent.TimeoutException) {
+                return true;
+            }
+            String msg = cursor.getMessage();
+            if (msg != null) {
+                String lower = msg.toLowerCase(Locale.ROOT);
+                if (lower.contains("timed out") || lower.contains("timeout") || msg.contains("超时")) {
+                    return true;
+                }
+            }
+            cursor = cursor.getCause();
+        }
+        return false;
     }
 
     private static List<String> jsonArrayToList(JSONArray arr) {
