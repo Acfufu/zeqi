@@ -321,40 +321,20 @@ foreach ($f in $UploadAssets) {
     Write-Host ("    - {0,-44} ({1,7:N2} MB)" -f (Split-Path -Leaf $f), $mb) -ForegroundColor DarkGray
 }
 
-# 4. 生成标准化 Release Notes
+# 4. 生成标准化 Release Notes（极简用户视角：置顶直链 + 简洁更新亮点，零系统 Emoji）
 Write-Host "`n[4/5] 生成标准化 Release Notes..." -ForegroundColor Yellow
 $FullZipMB = [math]::Round(((Get-Item -LiteralPath $FullZipPath).Length / 1MB), 1)
-$ChecksumText = (Get-Content -LiteralPath $ChecksumPath -Raw -Encoding UTF8).Trim()
 $NotesPath = Resolve-PackageOutputPath (Join-Path $DistRoot "release-notes-$TagName.md") $DistRoot
 $NotesContent = @"
+**[下载 Windows 便携版：$FullZipName（约 $FullZipMB MB）](https://github.com/$Repo/releases/download/$TagName/$FullZipName)**
+
+解压到不含中文和空格的目录后双击 ``ZeQi.exe`` 即可使用；老用户可直接在软件左下角版本号处一键在线更新。
+
 ## 更新亮点
 
 $($Changelog.Body)
 
----
-
-## 下载与快速使用（Windows 全内置便携版）
-
-1. 下载下方 **``$FullZipName``**（约 $FullZipMB MB，已内置 Java、Node.js 和开源 Chromium，桌面窗口使用 Windows WebView2）。
-2. 解压到不含中文与空格的路径（如 ``D:\ZeQi``），双击 **``ZeQi.exe``** 即可启动，按内置「5 步上手向导」点选完成配置。
-3. **老用户升级**：
-   - 可直接在择栖左下角版本弹窗中一键在线安全热更新（自动 Ed25519 验签、升级前热备数据库、异常自动回滚）；
-   - 如需手动升级，保留原有 ``data/`` 目录并覆盖其余程序文件即可无损迁移。
-4. 源码运行用户可单独下载 ``zeqi.db.template``（4 张静态字典表，零个人数据）并重命名为 ``db/zeqi.db``。
-
-> 说明：本页其余 ``zeqi-*.jar / .zip / .exe`` 与 ``update-manifest.json(.sig)`` 供桌面端安全热更新器按组件差量下载与验签，普通用户无需手动下载。
-
----
-
-## SHA256 校验值
-
-``````text
-$ChecksumText
-``````
-
----
-
-> 许可说明：本项目依据 [PolyForm Noncommercial License 1.0.0](https://github.com/$Repo/blob/main/LICENSE) 公开源码，个人求职与非商业用途永久免费，禁止未经授权商用。
+> 其余附件供应用内在线更新与校验使用，普通用户无需手动下载。
 "@
 if ([string]::IsNullOrWhiteSpace($NotesContent)) { throw '生成的 Release Notes 为空' }
 Write-Host '  Release Notes 内容和目标路径校验通过' -ForegroundColor Green
