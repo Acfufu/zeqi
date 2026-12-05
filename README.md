@@ -265,7 +265,7 @@
 <details>
 <summary><b>Q5 · SmartScreen 提示、开代理出滑块，以及以后升级会丢数据吗？</b></summary>
 
-- **SmartScreen 提示**：个人免费软件未购买商业签名证书，首次打开点击「更多信息」→「仍要运行」即可，也可核对 Release 页附带的 `SHA256SUMS`。
+- **SmartScreen 提示**：个人免费软件未购买商业签名证书，首次打开点击「更多信息」→「仍要运行」即可，也可核对 GitHub Release 附件旁自带的 SHA-256 摘要。
 - **开代理出滑块**：国内招聘网站建议走直连（Clash Verge / Mihomo 可参考 [`mihomo-direct-rules.yaml`](mihomo-direct-rules.yaml)）；大模型如需代理，可在「设置 → AI 与背调」单独填 `AI_PROXY`。
 - **版本升级**：Windows 便携版内置 Ed25519 验签差量热更新（升级前自动热备数据库、异常自动回滚）；手动升级只需保留 `data/` 目录即可无损迁移。
 
@@ -307,7 +307,7 @@ zeqi/
    git clone https://github.com/banbanzhige/zeqi.git
    cd zeqi
    ```
-3. 准备初始空库：从 [Releases 页面](https://github.com/banbanzhige/zeqi/releases) 下载脱敏模板库 `zeqi.db.template`，重命名为 `zeqi.db` 放入 `db/zeqi.db`（老用户升级勿覆盖）。
+3. 准备初始空库：从 [Releases 页面](https://github.com/banbanzhige/zeqi/releases) 下载便携包，取出其中的脱敏模板库 `app/template/zeqi.db` 放入 `db/zeqi.db`（老用户升级勿覆盖）。
 4. 首次构建需联网下载依赖。在仓库根目录执行 `cd front`、`corepack pnpm install --frozen-lockfile`，再回到根目录执行以下命令。
    - Windows 使用 `.\gradlew.bat installPatchrightDriver buildFrontend -PrebuildFrontend bootJar`。
    - macOS / Linux 使用 `./gradlew installPatchrightDriver buildFrontend -PrebuildFrontend bootJar`。
@@ -349,8 +349,8 @@ zeqi/
 
 <a href="https://star-history.com/#banbanzhige/zeqi&Date">
  <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=banbanzhige/zeqi&type=Date&theme=dark" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=banbanzhige/zeqi&type=Date" />
-   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=banbanzhige/zeqi&type=Date" />
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/image?repos=banbanzhige/zeqi&type=Date&theme=dark" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/image?repos=banbanzhige/zeqi&type=Date" />
+   <img alt="Star History Chart" src="https://api.star-history.com/image?repos=banbanzhige/zeqi&type=Date" />
  </picture>
 </a>
