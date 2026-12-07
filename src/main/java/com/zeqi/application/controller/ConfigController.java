@@ -211,6 +211,46 @@ public class ConfigController {
     }
 
     /**
+     * 查询首次启动使用须知与免责声明确认状态
+     */
+    @GetMapping("/disclaimer")
+    public ResponseEntity<Map<String, Object>> getDisclaimerStatus() {
+        Map<String, Object> response = new HashMap<>();
+        try {
+            response.put("success", true);
+            response.put("data", configService.getDisclaimerStatus());
+            return ResponseEntity.ok(response);
+        } catch (Exception e) {
+            log.error("查询免责声明状态失败", e);
+            response.put("success", false);
+            response.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "读取使用须知状态失败"));
+            return ResponseEntity.internalServerError().body(response);
+        }
+    }
+
+    /**
+     * 确认当前版本使用须知与免责声明
+     */
+    @PostMapping("/disclaimer/accept")
+    public ResponseEntity<Map<String, Object>> acceptDisclaimer(@RequestBody(required = false) Map<String, String> body) {
+        Map<String, Object> response = new HashMap<>();
+        try {
+            String version = body != null ? body.get("version") : null;
+            response.put("success", true);
+            response.put("message", "已记录使用须知与免责声明确认状态");
+            response.put("data", configService.acceptDisclaimer(version));
+            return ResponseEntity.ok(response);
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        } catch (Exception e) {
+            log.error("保存免责声明确认状态失败", e);
+            response.put("success", false);
+            response.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "保存确认状态失败"));
+            return ResponseEntity.internalServerError().body(response);
+        }
+    }
+
+    /**
      * 健康检查接口
      * @return 服务状态
      */

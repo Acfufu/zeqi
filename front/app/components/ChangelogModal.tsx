@@ -15,9 +15,11 @@ import {
   Loader2,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   X,
 } from 'lucide-react'
 import BrandLogo from './BrandLogo'
+import { useDisclaimer } from './DisclaimerGate'
 import { Switch } from '@/components/ui/switch'
 import { Tooltip } from '@/components/ui/tooltip'
 import { createTimeoutSignal } from '@/lib/utils'
@@ -98,6 +100,7 @@ export default function ChangelogModal({
   initialUpdateStatus?: UpdateStatusDto | null
   onUpdateStatusChange?: (next: UpdateStatusDto | null) => void
 }) {
+  const { openReview: openDisclaimerReview } = useDisclaimer()
   const [copied, setCopied] = useState(false)
   const [update, setUpdate] = useState<UpdateStatusDto | null>(null)
   const [action, setAction] = useState<'check' | 'download' | 'cancel' | 'NOW' | 'NEXT_BOOT' | 'settings' | 'dismiss' | null>(null)
@@ -811,23 +814,34 @@ export default function ChangelogModal({
             )}
           </div>
 
-          <button
-            type="button"
-            onClick={handleCopyDiagnostics}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200/90 dark:border-white/12 bg-white dark:bg-white/[0.05] px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10 transition-colors"
-          >
-            {copied ? (
-              <>
-                <Check className="h-3.5 w-3.5 text-emerald-500" />
-                已复制诊断信息
-              </>
-            ) : (
-              <>
-                <Copy className="h-3.5 w-3.5" />
-                复制诊断信息
-              </>
-            )}
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={openDisclaimerReview}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200/90 dark:border-white/12 bg-white dark:bg-white/[0.05] px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:border-teal-400/70 hover:text-teal-700 dark:hover:text-teal-300 transition-colors cursor-pointer"
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              使用须知与免责声明
+            </button>
+
+            <button
+              type="button"
+              onClick={handleCopyDiagnostics}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200/90 dark:border-white/12 bg-white dark:bg-white/[0.05] px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10 transition-colors cursor-pointer"
+            >
+              {copied ? (
+                <>
+                  <Check className="h-3.5 w-3.5 text-emerald-500" />
+                  已复制诊断信息
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3.5 w-3.5" />
+                  复制诊断信息
+                </>
+              )}
+            </button>
+          </div>
         </div>
       </div>
     </div>,

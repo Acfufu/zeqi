@@ -5,6 +5,7 @@ import Sidebar from "./components/Sidebar";
 import ContentArea from "./components/ContentArea";
 import DesktopThemeSync from "./components/DesktopThemeSync";
 import DesktopCloseGuard from "./components/DesktopCloseGuard";
+import { DisclaimerProvider } from "./components/DisclaimerGate";
 import { WhaleEasterEggLayer } from "./components/WhaleThemeArt";
 import { PrivacyProvider } from "./components/PrivacyProvider";
 import { ThemeProvider } from "next-themes";
@@ -56,14 +57,16 @@ export default function RootLayout({
           <DesktopCloseGuard />
           <WhaleEasterEggLayer />
           <MotionConfig reducedMotion="user">
-            <PrivacyProvider>
-              <div className="flex min-h-screen">
-                <Sidebar collapsed={sidebarCollapsed} onToggleCollapse={toggleSidebar} />
-                <ContentArea sidebarCollapsed={sidebarCollapsed}>
-                  {children}
-                </ContentArea>
-              </div>
-            </PrivacyProvider>
+            <DisclaimerProvider>
+              <PrivacyProvider>
+                <div className="flex min-h-screen">
+                  <Sidebar collapsed={sidebarCollapsed} onToggleCollapse={toggleSidebar} />
+                  <ContentArea sidebarCollapsed={sidebarCollapsed}>
+                    {children}
+                  </ContentArea>
+                </div>
+              </PrivacyProvider>
+            </DisclaimerProvider>
           </MotionConfig>
         </ThemeProvider>
       </body>

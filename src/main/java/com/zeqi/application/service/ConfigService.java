@@ -22,6 +22,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 
 import java.time.LocalDateTime;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -32,6 +33,10 @@ import java.util.Map;
 @Service
 @RequiredArgsConstructor
 public class ConfigService {
+    public static final String DISCLAIMER_CURRENT_VERSION = "v1";
+    public static final String KEY_DISCLAIMER_ACCEPTED_VERSION = "DISCLAIMER_ACCEPTED_VERSION";
+    public static final String KEY_DISCLAIMER_ACCEPTED_AT = "DISCLAIMER_ACCEPTED_AT";
+
     private final ConfigMapper configMapper;
     private final LiepinService liepinService;
     private final BossService bossService;
@@ -288,5 +293,46 @@ public class ConfigService {
      */
     public Job51Config getJob51Config() {
         return job51Service.loadJob51Config();
+    }
+
+    /**
+     * 查询首次启动使用须知与免责声明的确认状态。
+     */
+    public Map<String, Object> getDisclaimerStatus() {
+        String acceptedVersion = getConfigValue(KEY_DISCLAIMER_ACCEPTED_VERSION);
+        String acceptedAt = getConfigValue(KEY_DISCLAIMER_ACCEPTED_AT);
+        boolean accepted = DISCLAIMER_CURRENT_VERSION.equals(acceptedVersion);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("requiredVersion", DISCLAIMER_CURRENT_VERSION);
+        out.put("acceptedVersion", acceptedVersion);
+        out.put("accepted", accepted);
+        out.put("acceptedAt", accepted ? acceptedAt : null);
+        return out;
+    }
+
+    /**
+     * 原子记录用户已阅读并知晓当前版本的使用须知与免责声明。
+     */
+    public Map<String, Object> acceptDisclaimer(String requestedVersion) {
+        String version = (requestedVersion == null || requestedVersion.isBlank())
+                ? DISCLAIMER_CURRENT_VERSION
+                : requestedVersion.trim();
+        if (!DISCLAIMER_CURRENT_VERSION.equals(version)) {
+            throw new IllegalArgumentException("免责声明版本已更新，请刷新页面查看最新声明后再确认");
+        }
+        String acceptedAt = LocalDateTime.now().withNano(0).toString();
+        int updated = batchUpdateConfigs(Map.of(
+                KEY_DISCLAIMER_ACCEPTED_VERSION, version,
+                KEY_DISCLAIMER_ACCEPTED_AT, acceptedAt
+        ));
+        if (updated < 2) {
+            throw new IllegalStateException("保存免责声明确认记录失败");
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("requiredVersion", DISCLAIMER_CURRENT_VERSION);
+        out.put("acceptedVersion", version);
+        out.put("accepted", true);
+        out.put("acceptedAt", acceptedAt);
+        return out;
     }
 }

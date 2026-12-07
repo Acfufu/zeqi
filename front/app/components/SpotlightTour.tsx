@@ -13,6 +13,7 @@ import {
 import { createPortal } from 'react-dom'
 import { ArrowRight, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { useDisclaimer } from '@/app/components/DisclaimerGate'
 
 export interface SpotlightStep {
   /** 唯一标识 */
@@ -78,10 +79,11 @@ export function useSpotlightTourOnce(
   enabled = true,
   delayMs = 180
 ) {
+  const { gateActive } = useDisclaimer()
   const [open, setOpen] = useState(false)
 
   useEffect(() => {
-    if (!enabled || typeof window === 'undefined') return
+    if (!enabled || gateActive || typeof window === 'undefined') return
     try {
       if (window.localStorage.getItem(storageKey) === '1') return
     } catch {
@@ -91,7 +93,7 @@ export function useSpotlightTourOnce(
       setOpen(true)
     }, delayMs)
     return () => window.clearTimeout(timer)
-  }, [storageKey, enabled, delayMs])
+  }, [storageKey, enabled, gateActive, delayMs])
 
   const dismiss = useCallback(() => {
     setOpen(false)

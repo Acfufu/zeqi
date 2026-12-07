@@ -11,6 +11,7 @@ import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { API_BASE } from '@/lib/api'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
+import { useDisclaimer } from '@/app/components/DisclaimerGate'
 import { PlatformWorkbenchShell } from '@/app/components/workbench'
 import {
   DEFAULT_SOE_CONFIG,
@@ -72,6 +73,7 @@ function serializeDraft(cfg: SoeConfig, cities: string[]): string {
 }
 
 export default function SoePage() {
+  const { gateActive } = useDisclaimer()
   const [config, setConfig] = useState<SoeConfig>(DEFAULT_SOE_CONFIG)
   const [citiesInput, setCitiesInput] = useState('')
   const [inheritedCities, setInheritedCities] = useState<string[]>([])
@@ -132,9 +134,9 @@ export default function SoePage() {
     void loadSources()
   }, [loadConfig, loadSources])
 
-  // 首次访问「央国企招聘」弹出轻量遮罩引导（本地记录一次已读，后续不打扰）
+  // 首次访问「央国企招聘」弹出轻量遮罩引导（本地记录一次已读，后续不打扰；等待首次免责声明确认后再触发）
   useEffect(() => {
-    if (typeof window === 'undefined') return
+    if (gateActive || typeof window === 'undefined') return
     try {
       if (window.localStorage.getItem(SOE_WELCOME_STORAGE_KEY) !== '1') {
         setWelcomeOpen(true)
@@ -142,7 +144,7 @@ export default function SoePage() {
     } catch {
       // 忽略无痕模式 storage 异常
     }
-  }, [])
+  }, [gateActive])
 
   const dismissWelcome = useCallback(() => {
     setWelcomeOpen(false)
