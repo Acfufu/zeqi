@@ -2141,7 +2141,7 @@ function OffersWorkbenchInner() {
                         <PlatformBrandLogo
                           platform={st.platform}
                           description={st.platformLabel}
-                          className="h-5 w-5 rounded-[5px]"
+                          className="h-6 w-6 rounded-[6px]"
                         />
                         <span
                           className={`absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full ring-[1.5px] ring-white dark:ring-[#171d29] ${
@@ -2404,20 +2404,14 @@ function OffersWorkbenchInner() {
                       </button>
                     )}
 
-                    {/* 方案 A：独立圆角平台 Logo 头像锚点 */}
-                    <span
-                      title={snap.platformLabel}
-                      aria-label={snap.platformLabel}
-                      className={`mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-slate-200/85 dark:border-white/12 bg-white dark:bg-[#171d29] p-1 shadow-2xs ${
+                    {/* 独立圆角平台标识锚点（直接占满 28px，不套白边挤压字号） */}
+                    <PlatformBrandLogo
+                      platform={snap.platform}
+                      description={snap.platformLabel}
+                      className={`mt-0.5 h-7 w-7 rounded-lg shadow-2xs shrink-0 ${
                         snap.suspectedNoise || isDismissed ? 'opacity-65' : ''
                       }`}
-                    >
-                      <PlatformBrandLogo
-                        platform={snap.platform}
-                        description={snap.platformLabel}
-                        className="h-full w-full rounded-[3px]"
-                      />
-                    </span>
+                    />
 
                     <div className={`min-w-0 flex-1 max-w-full space-y-1.5 ${snap.suspectedNoise ? 'opacity-80' : ''}`}>
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">

@@ -1,16 +1,60 @@
 "use client"
 
 import { normalizePlatformId, type PlatformId } from "@/lib/platforms"
+import { cn } from "@/lib/utils"
 
-const PLATFORM_LOGO_META: Record<Exclude<PlatformId, "soe">, { src: string; alt: string }> = {
-  boss: { src: "/logos/boss-logo.png", alt: "BOSS直聘 Logo" },
-  liepin: { src: "/logos/liepin-logo.png", alt: "猎聘 Logo" },
-  job51: { src: "/logos/51job-logo.png", alt: "51job Logo" },
-  zhilian: { src: "/logos/zhilian-logo.png", alt: "智联招聘 Logo" },
+interface PlatformBadgeSpec {
+  char: string
+  label: string
+  from: string
+  to: string
+  numeric?: boolean
+}
+
+const BADGE_SANS_FONT =
+  '"PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", -apple-system, BlinkMacSystemFont, sans-serif'
+const BADGE_NUMERIC_FONT =
+  '-apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", "Microsoft YaHei UI", sans-serif'
+
+const PLATFORM_BADGE_META: Record<PlatformId, PlatformBadgeSpec> = {
+  boss: {
+    char: "直",
+    label: "Boss直聘",
+    from: "#0D9488",
+    to: "#0F766E",
+  },
+  zhilian: {
+    char: "智",
+    label: "智联招聘",
+    from: "#2563EB",
+    to: "#1D4ED8",
+  },
+  liepin: {
+    char: "猎",
+    label: "猎聘",
+    from: "#E11D48",
+    to: "#BE123C",
+  },
+  job51: {
+    char: "51",
+    label: "51job",
+    from: "#EA580C",
+    to: "#C2410C",
+    numeric: true,
+  },
+  soe: {
+    char: "央",
+    label: "央国企招聘",
+    from: "#92400E",
+    to: "#78350F",
+  },
 }
 
 /**
- * 招聘平台品牌标识（四大商业平台离线静态 Logo + 央国企招聘矢量徽标）
+ * 招聘平台原创标识 ——「实色无框粗体单字标」
+ *
+ * 使用原生 HTML 文本 + CSS 容器字号（cqw）渲染，在 Windows 14–28px 小尺寸下走系统原生
+ * 字体像素对齐（DirectWrite），彻底避免 SVG 缩放发糊，同时零第三方官方 Logo 图片依赖。
  */
 export default function PlatformBrandLogo({
   platform,
@@ -22,32 +66,34 @@ export default function PlatformBrandLogo({
   description?: string
 }) {
   const pid = normalizePlatformId(platform)
-  if (pid === "soe") {
-    return (
-      <span
-        role="img"
-        aria-label={description ?? "央国企招聘"}
-        title={description ?? "央国企招聘"}
-        className={`inline-flex items-center justify-center rounded-md bg-gradient-to-br from-[#b45309] to-[#92400e] text-[#fffbeb] shadow-xs select-none shrink-0 ${className}`}
-      >
-        <svg viewBox="0 0 24 24" className="h-[72%] w-[72%]" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-          <path d="M3 20h18" />
-          <path d="M5 20V10l7-5 7 5v10" />
-          <path d="M9 20v-5h6v5" />
-          <path d="M12 5v4" />
-        </svg>
-      </span>
-    )
-  }
-  const meta = PLATFORM_LOGO_META[pid]
+  const meta = PLATFORM_BADGE_META[pid]
+  const label = description ?? meta.label
+
   return (
-    <img
-      src={meta.src}
-      alt={description ?? meta.alt}
-      title={description}
-      width={48}
-      height={48}
-      className={`object-contain select-none ${className}`}
-    />
+    <span
+      role="img"
+      aria-label={label}
+      title={label}
+      style={{
+        backgroundImage: `linear-gradient(135deg, ${meta.from} 0%, ${meta.to} 100%)`,
+        containerType: "inline-size",
+      }}
+      className={cn(
+        "inline-flex items-center justify-center shrink-0 select-none overflow-hidden rounded-[26%] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.22)]",
+        className
+      )}
+    >
+      <span
+        aria-hidden="true"
+        style={{
+          fontSize: meta.numeric ? "56cqw" : "64cqw",
+          letterSpacing: meta.numeric ? "-0.05em" : "0",
+          fontFamily: meta.numeric ? BADGE_NUMERIC_FONT : BADGE_SANS_FONT,
+        }}
+        className="font-bold leading-none"
+      >
+        {meta.char}
+      </span>
+    </span>
   )
 }

@@ -689,7 +689,7 @@ export default function Sidebar({
 
                   <PlatformBrandLogo
                     platform={item.code}
-                    className="h-[19px] w-[19px] shrink-0 transition-transform group-hover:scale-105"
+                    className="h-[22px] w-[22px] rounded-[6px] shrink-0 transition-transform group-hover:scale-105"
                   />
 
                   {!collapsed && (

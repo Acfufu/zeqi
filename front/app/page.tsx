@@ -1661,13 +1661,11 @@ export default function HomeOverviewPage() {
                     >
                       <div className="min-w-0 flex-1 space-y-1">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span
-                            className={`rounded px-1.5 py-0.2 text-[10px] font-medium shrink-0 ${
-                              PLATFORM_BADGE_STYLES[platform] || 'border border-slate-200/90 bg-slate-50 text-slate-600'
-                            }`}
-                          >
-                            {platformLabel}
-                          </span>
+                          <PlatformBrandLogo
+                            platform={itemPlatform}
+                            description={platformLabel || itemDesc.displayName}
+                            className="h-5 w-5 rounded-[5px] shrink-0"
+                          />
                           {selectedTrackId == null && (data?.tracks?.length ?? 0) > 1 && job.bestTrackName && (() => {
                             const tc = getTrackColorStyle(job.bestTrackColor)
                             return (
