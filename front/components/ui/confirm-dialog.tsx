@@ -119,6 +119,7 @@ export function ConfirmDialog({
   privacyMaskSubtitle = false,
   maxWidthClassName = 'max-w-[380px]',
 }: ConfirmDialogProps) {
+  const dialogId = useId()
   const titleId = useId()
   const descId = useId()
   const dialogRef = useRef<HTMLDivElement | null>(null)
@@ -140,6 +141,7 @@ export function ConfirmDialog({
 
     const previousFocus = document.activeElement
     openDialogs.push(dialog)
+    window.dispatchEvent(new CustomEvent('zeqi:confirm-dialog-opened', { detail: { dialogId } }))
     const isTopmost = () => openDialogs.at(-1) === dialog
     const focusDefault = () => {
       const { isNoticeOnly, tone } = dialogOptions.current
@@ -150,13 +152,24 @@ export function ConfirmDialog({
       next.focus()
     }
 
+    const isOwnSelectPortal = (node: Node | null) =>
+      node instanceof Element &&
+      node.closest('[data-select-portal]')?.getAttribute('data-select-portal-owner') === dialogId
+
+    const hasOwnOpenSelect = () =>
+      Array.from(document.querySelectorAll('[data-select-portal]')).some(
+        (el) => el.getAttribute('data-select-portal-owner') === dialogId
+      )
+
     const handleKeyDown = (event: KeyboardEvent) => {
       if (!isTopmost()) return
       if (event.key === 'Escape') {
+        if (hasOwnOpenSelect()) return
         event.preventDefault()
         event.stopImmediatePropagation()
         if (!dialogOptions.current.loading) dialogOptions.current.onClose()
       } else if (event.key === 'Tab' && !event.altKey && !event.ctrlKey && !event.metaKey) {
+        if (isOwnSelectPortal(document.activeElement)) return
         event.preventDefault()
         event.stopImmediatePropagation()
         const tabStops = getTabStops(dialog)
@@ -167,8 +180,15 @@ export function ConfirmDialog({
         const next = tabStops[nextIndex] ?? dialog
         next.focus()
       } else if (event.key.startsWith('Arrow')) {
-        event.stopImmediatePropagation()
         const activeElement = document.activeElement
+        if (
+          activeElement instanceof HTMLElement &&
+          (isOwnSelectPortal(activeElement) ||
+            (dialog.contains(activeElement) && activeElement.matches('[role="combobox"], [role="option"]')))
+        ) {
+          return
+        }
+        event.stopImmediatePropagation()
         const isEditing = activeElement instanceof HTMLElement && dialog.contains(activeElement)
           && (activeElement.matches('input, textarea, select') || activeElement.isContentEditable)
         if (!isEditing) event.preventDefault()
@@ -176,7 +196,14 @@ export function ConfirmDialog({
     }
 
     const handleFocusIn = (event: FocusEvent) => {
-      if (isTopmost() && event.target instanceof Node && !dialog.contains(event.target)) focusDefault()
+      if (
+        isTopmost() &&
+        event.target instanceof Node &&
+        !dialog.contains(event.target) &&
+        !isOwnSelectPortal(event.target)
+      ) {
+        focusDefault()
+      }
     }
 
     window.addEventListener('keydown', handleKeyDown, true)
@@ -215,6 +242,7 @@ export function ConfirmDialog({
     <div
       ref={dialogRef}
       data-confirm-dialog=""
+      data-confirm-dialog-id={dialogId}
       tabIndex={-1}
       className="fixed inset-0 z-[10000] flex items-center justify-center bg-slate-950/45 dark:bg-black/65 backdrop-blur-[2px] p-4 animate-in fade-in duration-150"
       role="dialog"

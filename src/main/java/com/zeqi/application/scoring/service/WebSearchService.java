@@ -182,7 +182,7 @@ public class WebSearchService {
                     resp.put("success", false);
                     resp.put("provider", provider);
                     resp.put("elapsedMs", elapsedMs);
-                    resp.put("message", "当前大模型网关暂不支持 Responses 原生联网协议（深度研判时会自动退回纯本地分析，不影响评分；报告内仍支持一键检索知乎/小红书/脉脉/企查查并补充人工背调备注）");
+                    resp.put("message", "当前大模型网关暂不支持模型原生联网协议（已适配 Responses、阿里云百炼通义、智谱 GLM、火山豆包、腾讯混元、百度千帆与 OpenRouter；深度研判时会自动退回纯本地分析，不影响评分，报告内仍支持一键检索知乎/小红书/脉脉/企查查并补充人工背调备注）");
                     return resp;
                 }
                 List<AiService.WebCitation> usable = res.citations().stream()
@@ -191,7 +191,7 @@ public class WebSearchService {
                     resp.put("success", false);
                     resp.put("provider", provider);
                     resp.put("elapsedMs", elapsedMs);
-                    resp.put("message", "原生联网返回 0 条有效网页引用，请检查当前模型与网关配置");
+                    resp.put("message", "原生联网返回 0 条有效网页引用（为防止编造来源，深度研判时将退回纯本地分析，请检查当前模型与网关是否支持返回溯源链接）");
                     return resp;
                 }
                 resp.put("success", true);
@@ -418,9 +418,6 @@ public class WebSearchService {
     public static String normalizeValidHttpUrl(String raw) {
         if (raw == null || raw.isBlank()) return null;
         String trimmed = raw.trim();
-        while (trimmed.endsWith(")") || trimmed.endsWith("]") || trimmed.endsWith(",") || trimmed.endsWith("。")) {
-            trimmed = trimmed.substring(0, trimmed.length() - 1).trim();
-        }
         try {
             URI uri = URI.create(trimmed);
             String scheme = uri.getScheme();

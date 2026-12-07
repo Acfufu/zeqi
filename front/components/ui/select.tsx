@@ -36,6 +36,7 @@ const Select = React.forwardRef<HTMLDivElement, SelectProps>(
     const [open, setOpen] = React.useState(false)
     const [mounted, setMounted] = React.useState(false)
     const [activeIndex, setActiveIndex] = React.useState(-1)
+    const [ownerDialogId, setOwnerDialogId] = React.useState<string | null>(null)
     const wrapperRef = React.useRef<HTMLDivElement>(null)
     const buttonRef = React.useRef<HTMLButtonElement>(null)
     const dropdownRef = React.useRef<HTMLDivElement>(null)
@@ -109,6 +110,9 @@ const Select = React.forwardRef<HTMLDivElement, SelectProps>(
         preferredIndex != null
           ? Math.max(0, Math.min(options.length - 1, preferredIndex))
           : fallbackIndex
+      const ownerId =
+        buttonRef.current?.closest('[data-confirm-dialog]')?.getAttribute('data-confirm-dialog-id') ?? null
+      setOwnerDialogId(ownerId)
       updatePosition()
       setActiveIndex(targetIndex)
       setOpen(true)
@@ -195,6 +199,8 @@ const Select = React.forwardRef<HTMLDivElement, SelectProps>(
 
       const handleEscape = (event: KeyboardEvent) => {
         if (event.key !== 'Escape') return
+        const topDialog = Array.from(document.querySelectorAll('[data-confirm-dialog]')).at(-1)
+        if (topDialog && topDialog.getAttribute('data-confirm-dialog-id') !== ownerDialogId) return
         const confirmation = document.activeElement?.closest('[data-confirm-dialog]')
         if (confirmation && !confirmation.contains(buttonRef.current)) return
         event.preventDefault()
@@ -204,13 +210,23 @@ const Select = React.forwardRef<HTMLDivElement, SelectProps>(
         buttonRef.current?.focus({ preventScroll: true })
       }
 
+      const handleConfirmDialogOpened = (event: Event) => {
+        const openedId = (event as CustomEvent<{ dialogId?: string }>).detail?.dialogId ?? null
+        if (openedId !== ownerDialogId) {
+          setOpen(false)
+          setActiveIndex(-1)
+        }
+      }
+
       document.addEventListener('mousedown', handleClickOutside)
       window.addEventListener('keydown', handleEscape, true)
+      window.addEventListener('zeqi:confirm-dialog-opened', handleConfirmDialogOpened)
       return () => {
         document.removeEventListener('mousedown', handleClickOutside)
         window.removeEventListener('keydown', handleEscape, true)
+        window.removeEventListener('zeqi:confirm-dialog-opened', handleConfirmDialogOpened)
       }
-    }, [open])
+    }, [open, ownerDialogId])
 
     const handleTriggerKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
       if (disabled || options.length === 0) return
@@ -339,8 +355,11 @@ const Select = React.forwardRef<HTMLDivElement, SelectProps>(
           {open && mounted && dropdownPosition && createPortal(
             <div
               ref={dropdownRef}
+              data-select-portal=""
+              data-select-portal-owner={ownerDialogId ?? undefined}
               className={cn(
-                "dropdown-panel !z-[9999] p-1",
+                "dropdown-panel p-1",
+                ownerDialogId ? "!z-[10100]" : "!z-[9999]",
                 dropdownPosition.placeAbove ? "origin-bottom-left" : "origin-top-left"
               )}
               style={{

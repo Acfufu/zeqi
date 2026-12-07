@@ -1045,8 +1045,8 @@ export default function EnvConfig() {
                     <BiSearchAlt className="text-sky-600 dark:text-sky-400 text-sm shrink-0" />
                     <span>联网背调（模型原生）</span>
                     <InfoTip
-                      maxWidth={360}
-                      content="此处的切换立即保存，无需额外搜索 Key。原生联网依赖当前网关支持 Responses web_search 协议（如支持联网的 GPT / Gemini、火山方舟豆包或兼容中转站）；使用 DeepSeek / 通义 / 智谱等纯对话接口时会自动安全退回纯本地深度研判，不影响评分，报告内仍可一键核查社区口碑并补充人工备注。"
+                      maxWidth={380}
+                      content="此处的切换立即保存，无需额外搜索 Key。原生联网已自动适配阿里云百炼（通义千问）、智谱 GLM、火山方舟（豆包）、腾讯混元、百度千帆、OpenRouter 以及支持 Responses 联网的 GPT / Gemini / 兼容中转站；使用 DeepSeek 等纯对话接口时会自动安全退回纯本地深度研判，不影响评分，报告内仍可一键核查社区口碑并补充人工备注。"
                     />
                   </div>
                   <div className="flex flex-wrap items-center gap-2.5">
@@ -1077,7 +1077,7 @@ export default function EnvConfig() {
                   </div>
                 </div>
                 <p className="text-[11px] leading-relaxed text-muted-foreground">
-                  依赖接口支持 Responses 联网协议（如带联网的 GPT / Gemini、火山方舟豆包或兼容中转站）；纯对话接口（DeepSeek / 通义 / 智谱等）会自动退回纯本地深度分析，不影响评分，报告里仍可一键跳转知乎 / 小红书 / 脉脉 / 企查查核查并补充人工背调备注。
+                  已原生适配通义千问（百炼）、智谱 GLM、火山豆包、腾讯混元、百度千帆、OpenRouter 及 Responses 联网网关；DeepSeek 等纯对话接口会自动退回纯本地深度分析，不影响评分，报告里仍可一键跳转知乎 / 小红书 / 脉脉 / 企查查核查并补充人工背调备注。
                 </p>
               </div>
 

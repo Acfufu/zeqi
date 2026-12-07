@@ -649,7 +649,7 @@ public class CompanyResearchService {
                     industry,
                     cityHint,
                     oldVer,
-                    List.of("当前模型网关未启用或不支持原生 web_search 工具，已自动降级为纯本地深度评估"),
+                    List.of("当前模型网关未启用或暂不支持原生联网搜索，已自动降级为纯本地深度评估"),
                     existingNotes,
                     existingNotesAt
             );
@@ -662,14 +662,17 @@ public class CompanyResearchService {
             if (url == null || sources.containsKey(url)) continue;
             String title = c.title() != null && !c.title().isBlank() ? c.title() : url;
             String snippet = c.snippet() != null ? c.snippet() : "";
+            String publishedDate = c.publishedDate() != null ? c.publishedDate().trim() : "";
+            String sourceName = c.sourceName() != null && !c.sourceName().isBlank()
+                    ? c.sourceName().trim() : extractDomainFromUrl(url);
             EvidenceCategory category = classifyNativeEvidence(url, title, snippet);
             EvidenceItemDto evidence = EvidenceItemDto.builder()
                     .dimension(category.dimension())
                     .title(title)
                     .url(url)
                     .snippet(snippet)
-                    .publishedDate("")
-                    .sourceName(extractDomainFromUrl(url))
+                    .publishedDate(publishedDate)
+                    .sourceName(sourceName)
                     .queryTopic(category.topic())
                     .verified(true)
                     .build();

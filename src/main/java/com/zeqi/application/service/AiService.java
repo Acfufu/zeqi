@@ -19,8 +19,10 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -32,6 +34,11 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
 
 /**
@@ -54,15 +61,49 @@ public class AiService {
 
     private final ConfigService configService;
     private final AiMapper aiMapper;
+    private volatile RawJsonTransport customRawJsonTransport = null;
+    private volatile LongSupplier nanoClock = System::nanoTime;
 
     @Autowired(required = false)
     private PlatformTransactionManager transactionManager;
 
+    public enum NativeWebSearchDialect {
+        OPENAI_RESPONSES,
+        DASHSCOPE_NATIVE,
+        ZHIPU_CHAT,
+        HUNYUAN_CHAT,
+        QIANFAN_CHAT,
+        OPENROUTER_CHAT
+    }
+
+    public record RawJsonResponse(int statusCode, String body) {}
+
+    @FunctionalInterface
+    public interface RawJsonTransport {
+        RawJsonResponse send(String endpoint, String apiKey, String overrideProxy, JSONObject payload, int timeoutSeconds) throws Exception;
+    }
+
+    /** 便于单元测试替换底层原生联网 HTTP 传输而不发起真实外网请求。 */
+    public void setRawJsonTransportForTesting(RawJsonTransport transport) {
+        this.customRawJsonTransport = transport;
+    }
+
+    /** 便于单元测试确定性验证超时预算扣减。 */
+    public void setNanoClockForTesting(LongSupplier clock) {
+        this.nanoClock = clock != null ? clock : System::nanoTime;
+    }
+
     public record WebCitation(
             String title,
             String url,
-            String snippet
-    ) {}
+            String snippet,
+            String publishedDate,
+            String sourceName
+    ) {
+        public WebCitation(String title, String url, String snippet) {
+            this(title, url, snippet, "", "");
+        }
+    }
 
     public record AiChatResult(
             String content,
@@ -110,8 +151,9 @@ public class AiService {
     }
 
     /**
-     * 发送带模型原生联网搜索（Responses API web_search 工具）的请求；
-     * 若当前网关或模型不支持 web_search（返回 400/404/422），自动返回 webSearchApplied=false 而不抛异常阻断主流程。
+     * 发送带模型原生联网搜索的请求（自动识别并适配 Responses API、阿里云百炼通义、智谱 GLM、
+     * 腾讯混元、百度千帆、火山方舟豆包与 OpenRouter）；
+     * 若当前网关或模型不支持返回可溯源网页引用的联网协议，自动返回 webSearchApplied=false 而不抛异常阻断主流程。
      */
     public AiChatResult sendWebSearchCompletion(
             String systemPrompt,
@@ -140,27 +182,352 @@ public class AiService {
             throw new IllegalStateException("模型尚未配置（BASE_URL / API_KEY / MODEL），无法执行原生联网背调");
         }
         int effectiveTimeout = Math.max(15, timeoutSeconds > 0 ? timeoutSeconds : DEFAULT_TIMEOUT_SECONDS);
-        String responsesEndpoint = buildResponsesEndpoint(baseUrl);
+        String trimmedModel = model.trim();
+        String trimmedKey = apiKey.trim();
+        String normalizedEffort = normalizeReasoningEffort(reasoningEffort);
         long startMs = System.currentTimeMillis();
-        try {
-            JSONObject payload = buildWebSearchResponsesPayload(model.trim(), systemPrompt, userPrompt, reasoningEffort);
-            HttpResponse<String> resp = sendRawJson(responsesEndpoint, apiKey.trim(), overrideProxy, payload, effectiveTimeout);
-            if ((resp.statusCode() == 400 || resp.statusCode() == 422) && reasoningEffort != null && isParameterCompatibilityError(resp.body())) {
-                JSONObject plainPayload = buildWebSearchResponsesPayload(model.trim(), systemPrompt, userPrompt, null);
-                resp = sendRawJson(responsesEndpoint, apiKey.trim(), overrideProxy, plainPayload, effectiveTimeout);
+        long deadlineNanos = nanoClock.getAsLong() + TimeUnit.SECONDS.toNanos(effectiveTimeout);
+
+        List<NativeWebSearchDialect> plan = resolveNativeWebSearchPlan(baseUrl, trimmedModel);
+        AiChatResult bestNoCitationResult = null;
+        String lastEndpoint = buildResponsesEndpoint(baseUrl);
+
+        for (NativeWebSearchDialect dialect : plan) {
+            if (Thread.currentThread().isInterrupted()) {
+                log.warn("模型原生联网线程已中断，停止尝试后续协议: model={}", trimmedModel);
+                break;
             }
-            if (resp.statusCode() == 200) {
-                return parseSuccessResponse(resp.body(), responsesEndpoint, true, model.trim(), startMs, reasoningEffort, true);
+            if (remainingTimeoutSeconds(deadlineNanos, effectiveTimeout) <= 0) {
+                log.warn("模型原生联网总超时预算已耗尽，停止尝试后续协议: dialect={}, model={}", dialect, trimmedModel);
+                break;
             }
-            log.warn("模型原生联网搜索接口未启用或返回非 200 (status={}, endpoint={}): {}",
-                    resp.statusCode(), responsesEndpoint, truncate(resp.body(), 320));
-            return new AiChatResult("", model.trim(), responsesEndpoint, -1, -1, -1,
-                    Math.max(1L, System.currentTimeMillis() - startMs), null, false, List.of());
-        } catch (Exception e) {
-            log.warn("模型原生联网搜索调用异常 (endpoint={}): {}", responsesEndpoint, e.getMessage());
-            return new AiChatResult("", model.trim(), responsesEndpoint, -1, -1, -1,
-                    Math.max(1L, System.currentTimeMillis() - startMs), null, false, List.of());
+            try {
+                AiChatResult attempt = executeNativeWebSearchDialect(
+                        dialect, baseUrl, trimmedKey, trimmedModel, overrideProxy, normalizedEffort,
+                        systemPrompt, userPrompt, effectiveTimeout, startMs, deadlineNanos
+                );
+                if (attempt != null && attempt.endpointUsed() != null && !attempt.endpointUsed().isBlank()) {
+                    lastEndpoint = attempt.endpointUsed();
+                }
+                if (attempt != null && attempt.webSearchApplied()) {
+                    if (!attempt.citations().isEmpty()) {
+                        return attempt;
+                    }
+                    if (bestNoCitationResult == null) {
+                        bestNoCitationResult = attempt;
+                    }
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                log.warn("模型原生联网调用被中断，立即终止后续协议尝试: dialect={}, model={}", dialect, trimmedModel);
+                break;
+            } catch (Exception e) {
+                if (Thread.currentThread().isInterrupted()) {
+                    log.warn("模型原生联网调用期间线程被中断，立即终止后续协议尝试: dialect={}, model={}", dialect, trimmedModel);
+                    break;
+                }
+                log.warn("模型原生联网协议调用异常 (dialect={}, model={}): {}", dialect, trimmedModel, e.getMessage());
+            }
         }
+
+        if (bestNoCitationResult != null) {
+            return bestNoCitationResult;
+        }
+        return new AiChatResult("", trimmedModel, lastEndpoint, -1, -1, -1,
+                Math.max(1L, System.currentTimeMillis() - startMs), null, false, List.of());
+    }
+
+    /**
+     * 按网关域名与模型家族规划原生联网搜索协议顺序：
+     * 仅路由到可返回服务端结构化网页出处的单轮联网协议，避免触发扣费却无出处的兼容回退。
+     */
+    public static List<NativeWebSearchDialect> resolveNativeWebSearchPlan(String baseUrl, String model) {
+        String host = extractHostLower(baseUrl);
+        String modelTail = normalizeModelFamilyKey(model);
+        List<NativeWebSearchDialect> plan = new ArrayList<>();
+
+        if (isDashScopeStandardHost(host)) {
+            plan.add(NativeWebSearchDialect.DASHSCOPE_NATIVE);
+            plan.add(NativeWebSearchDialect.OPENAI_RESPONSES);
+            return List.copyOf(plan);
+        }
+        if (host.endsWith(".maas.aliyuncs.com")) {
+            plan.add(NativeWebSearchDialect.OPENAI_RESPONSES);
+            plan.add(NativeWebSearchDialect.DASHSCOPE_NATIVE);
+            return List.copyOf(plan);
+        }
+        if (isHostOrSubdomain(host, "bigmodel.cn") || isHostOrSubdomain(host, "z.ai")) {
+            return List.of(NativeWebSearchDialect.ZHIPU_CHAT);
+        }
+        if (isHostOrSubdomain(host, "hunyuan.cloud.tencent.com")) {
+            return List.of(NativeWebSearchDialect.HUNYUAN_CHAT);
+        }
+        if (host.equals("qianfan.baidubce.com") || host.endsWith(".baidubce.com")) {
+            return List.of(NativeWebSearchDialect.QIANFAN_CHAT);
+        }
+        if (isHostOrSubdomain(host, "volces.com")) {
+            return List.of(NativeWebSearchDialect.OPENAI_RESPONSES);
+        }
+        if (isHostOrSubdomain(host, "openrouter.ai")) {
+            return List.of(NativeWebSearchDialect.OPENROUTER_CHAT, NativeWebSearchDialect.OPENAI_RESPONSES);
+        }
+
+        // OpenAI / Gemini / OneAPI / NewAPI / 自定义中转站：默认优先标准 Responses API；
+        // 仅对明确能通过 Chat Completions 返回结构化网页出处的国产协议补充回退
+        // （百炼标准 compatible-mode Chat Completions 默认不返回 search_info 来源，故不做盲目回退以避免白耗搜索额度）
+        plan.add(NativeWebSearchDialect.OPENAI_RESPONSES);
+        if (modelTail.startsWith("glm") || modelTail.startsWith("chatglm")) {
+            plan.add(NativeWebSearchDialect.ZHIPU_CHAT);
+        } else if (modelTail.startsWith("hunyuan")) {
+            plan.add(NativeWebSearchDialect.HUNYUAN_CHAT);
+        } else if (modelTail.startsWith("ernie")) {
+            plan.add(NativeWebSearchDialect.QIANFAN_CHAT);
+        }
+        return List.copyOf(plan);
+    }
+
+    private int remainingTimeoutSeconds(long deadlineNanos, int maxSeconds) {
+        long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - nanoClock.getAsLong());
+        if (remainingMs < 1_000L) {
+            return 0;
+        }
+        return (int) Math.min(maxSeconds, remainingMs / 1_000L);
+    }
+
+    private RawJsonResponse sendWithinDeadline(
+            String endpoint,
+            String apiKey,
+            String overrideProxy,
+            JSONObject payload,
+            long deadlineNanos,
+            int maxSeconds
+    ) throws Exception {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new InterruptedException("模型原生联网请求已中断");
+        }
+        long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - nanoClock.getAsLong());
+        if (remainingMs < 1_000L) {
+            log.warn("模型原生联网剩余超时预算不足，跳过本次发送: endpoint={}", endpoint);
+            return null;
+        }
+        long maxMs = TimeUnit.SECONDS.toMillis(Math.max(1, maxSeconds));
+        long boundedMs = Math.min(maxMs, remainingMs);
+        RawJsonTransport overrideTransport = this.customRawJsonTransport;
+        if (overrideTransport != null) {
+            int remainingSec = (int) Math.min(maxSeconds, boundedMs / 1_000L);
+            if (remainingSec <= 0) {
+                log.warn("模型原生联网剩余超时预算不足，跳过本次发送: endpoint={}", endpoint);
+                return null;
+            }
+            return overrideTransport.send(endpoint, apiKey, overrideProxy, payload, remainingSec);
+        }
+        HttpResponse<String> resp = sendRawJsonWithBudgetMs(endpoint, apiKey, overrideProxy, payload, boundedMs);
+        return new RawJsonResponse(resp.statusCode(), resp.body());
+    }
+
+    private AiChatResult executeNativeWebSearchDialect(
+            NativeWebSearchDialect dialect,
+            String baseUrl,
+            String apiKey,
+            String model,
+            String overrideProxy,
+            String reasoningEffort,
+            String systemPrompt,
+            String userPrompt,
+            int maxTimeoutSeconds,
+            long startMs,
+            long deadlineNanos
+    ) throws Exception {
+        return switch (dialect) {
+            case OPENAI_RESPONSES -> executeOpenAiResponsesWebSearch(
+                    baseUrl, apiKey, model, overrideProxy, reasoningEffort, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos);
+            case DASHSCOPE_NATIVE -> executeDashScopeNativeWebSearch(
+                    baseUrl, apiKey, model, overrideProxy, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos);
+            case ZHIPU_CHAT -> executeZhipuWebSearch(
+                    baseUrl, apiKey, model, overrideProxy, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos);
+            case HUNYUAN_CHAT -> executeHunyuanWebSearch(
+                    baseUrl, apiKey, model, overrideProxy, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos);
+            case QIANFAN_CHAT -> executeQianfanWebSearch(
+                    baseUrl, apiKey, model, overrideProxy, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos);
+            case OPENROUTER_CHAT -> executeOpenRouterWebSearch(
+                    baseUrl, apiKey, model, overrideProxy, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos);
+        };
+    }
+
+    private AiChatResult executeOpenAiResponsesWebSearch(
+            String baseUrl,
+            String apiKey,
+            String model,
+            String overrideProxy,
+            String reasoningEffort,
+            String systemPrompt,
+            String userPrompt,
+            int maxTimeoutSeconds,
+            long startMs,
+            long deadlineNanos
+    ) throws Exception {
+        String endpoint = buildResponsesEndpoint(baseUrl);
+        JSONObject payload = buildWebSearchResponsesPayload(model, systemPrompt, userPrompt, reasoningEffort);
+        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, payload, deadlineNanos, maxTimeoutSeconds);
+        if (resp == null) return null;
+        String appliedEffort = reasoningEffort;
+        if ((resp.statusCode() == 400 || resp.statusCode() == 422) && reasoningEffort != null && isParameterCompatibilityError(resp.body())) {
+            JSONObject plainPayload = buildWebSearchResponsesPayload(model, systemPrompt, userPrompt, null);
+            resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, plainPayload, deadlineNanos, maxTimeoutSeconds);
+            if (resp == null) return null;
+            appliedEffort = null;
+        }
+        if (resp.statusCode() == 200) {
+            return parseSuccessResponse(resp.body(), endpoint, true, model, startMs, appliedEffort, true);
+        }
+        log.warn("Responses 原生联网接口未启用或返回非 200 (status={}, endpoint={}): {}",
+                resp.statusCode(), endpoint, truncate(resp.body(), 320));
+        return null;
+    }
+
+    private AiChatResult executeDashScopeNativeWebSearch(
+            String baseUrl,
+            String apiKey,
+            String model,
+            String overrideProxy,
+            String systemPrompt,
+            String userPrompt,
+            int maxTimeoutSeconds,
+            long startMs,
+            long deadlineNanos
+    ) throws Exception {
+        String endpoint = buildDashScopeNativeEndpoint(baseUrl);
+        if (endpoint == null) {
+            return null;
+        }
+        boolean disableThinking = isQwenThinkingSensitiveModel(model);
+        JSONObject payload = buildDashScopeNativeWebSearchPayload(model, systemPrompt, userPrompt, true, disableThinking);
+        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, payload, deadlineNanos, maxTimeoutSeconds);
+        if (resp == null) return null;
+        if ((resp.statusCode() == 400 || resp.statusCode() == 422) && isDashScopeRetryableParamError(resp.body())) {
+            boolean needDisableThinking = disableThinking || mentionsEnableThinkingError(resp.body());
+            JSONObject retryPayload = buildDashScopeNativeWebSearchPayload(model, systemPrompt, userPrompt, false, needDisableThinking);
+            resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, retryPayload, deadlineNanos, maxTimeoutSeconds);
+            if (resp == null) return null;
+        }
+        if (resp.statusCode() == 200) {
+            return parseSuccessResponse(resp.body(), endpoint, false, model, startMs, null, true);
+        }
+        log.warn("阿里云百炼原生联网接口返回非 200 (status={}, endpoint={}): {}",
+                resp.statusCode(), endpoint, truncate(resp.body(), 320));
+        return null;
+    }
+
+    private AiChatResult executeZhipuWebSearch(
+            String baseUrl,
+            String apiKey,
+            String model,
+            String overrideProxy,
+            String systemPrompt,
+            String userPrompt,
+            int maxTimeoutSeconds,
+            long startMs,
+            long deadlineNanos
+    ) throws Exception {
+        String endpoint = buildChatCompletionsEndpoint(baseUrl);
+        JSONObject payload = buildZhipuWebSearchPayload(model, systemPrompt, userPrompt, true);
+        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, payload, deadlineNanos, maxTimeoutSeconds);
+        if (resp == null) return null;
+        if ((resp.statusCode() == 400 || resp.statusCode() == 422) && isParameterCompatibilityError(resp.body())) {
+            JSONObject retryPayload = buildZhipuWebSearchPayload(model, systemPrompt, userPrompt, false);
+            resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, retryPayload, deadlineNanos, maxTimeoutSeconds);
+            if (resp == null) return null;
+        }
+        if (resp.statusCode() == 200) {
+            return parseSuccessResponse(resp.body(), endpoint, false, model, startMs, null, true);
+        }
+        log.warn("智谱 GLM 原生联网接口返回非 200 (status={}, endpoint={}): {}",
+                resp.statusCode(), endpoint, truncate(resp.body(), 320));
+        return null;
+    }
+
+    private AiChatResult executeHunyuanWebSearch(
+            String baseUrl,
+            String apiKey,
+            String model,
+            String overrideProxy,
+            String systemPrompt,
+            String userPrompt,
+            int maxTimeoutSeconds,
+            long startMs,
+            long deadlineNanos
+    ) throws Exception {
+        String endpoint = buildChatCompletionsEndpoint(baseUrl);
+        JSONObject payload = buildHunyuanWebSearchPayload(model, systemPrompt, userPrompt, true);
+        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, payload, deadlineNanos, maxTimeoutSeconds);
+        if (resp == null) return null;
+        if ((resp.statusCode() == 400 || resp.statusCode() == 422) && isParameterCompatibilityError(resp.body())) {
+            JSONObject retryPayload = buildHunyuanWebSearchPayload(model, systemPrompt, userPrompt, false);
+            resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, retryPayload, deadlineNanos, maxTimeoutSeconds);
+            if (resp == null) return null;
+        }
+        if (resp.statusCode() == 200) {
+            return parseSuccessResponse(resp.body(), endpoint, false, model, startMs, null, true);
+        }
+        log.warn("腾讯混元原生联网接口返回非 200 (status={}, endpoint={}): {}",
+                resp.statusCode(), endpoint, truncate(resp.body(), 320));
+        return null;
+    }
+
+    private AiChatResult executeQianfanWebSearch(
+            String baseUrl,
+            String apiKey,
+            String model,
+            String overrideProxy,
+            String systemPrompt,
+            String userPrompt,
+            int maxTimeoutSeconds,
+            long startMs,
+            long deadlineNanos
+    ) throws Exception {
+        String endpoint = buildChatCompletionsEndpoint(baseUrl);
+        JSONObject payload = buildQianfanWebSearchPayload(model, systemPrompt, userPrompt, true);
+        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, payload, deadlineNanos, maxTimeoutSeconds);
+        if (resp == null) return null;
+        if ((resp.statusCode() == 400 || resp.statusCode() == 422) && isParameterCompatibilityError(resp.body())) {
+            JSONObject retryPayload = buildQianfanWebSearchPayload(model, systemPrompt, userPrompt, false);
+            resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, retryPayload, deadlineNanos, maxTimeoutSeconds);
+            if (resp == null) return null;
+        }
+        if (resp.statusCode() == 200) {
+            return parseSuccessResponse(resp.body(), endpoint, false, model, startMs, null, true);
+        }
+        log.warn("百度千帆原生联网接口返回非 200 (status={}, endpoint={}): {}",
+                resp.statusCode(), endpoint, truncate(resp.body(), 320));
+        return null;
+    }
+
+    private AiChatResult executeOpenRouterWebSearch(
+            String baseUrl,
+            String apiKey,
+            String model,
+            String overrideProxy,
+            String systemPrompt,
+            String userPrompt,
+            int maxTimeoutSeconds,
+            long startMs,
+            long deadlineNanos
+    ) throws Exception {
+        String endpoint = buildChatCompletionsEndpoint(baseUrl);
+        JSONObject payload = buildOpenRouterWebSearchPayload(model, systemPrompt, userPrompt, false);
+        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, payload, deadlineNanos, maxTimeoutSeconds);
+        if (resp == null) return null;
+        if (resp.statusCode() == 400 || resp.statusCode() == 422) {
+            JSONObject legacyPayload = buildOpenRouterWebSearchPayload(model, systemPrompt, userPrompt, true);
+            resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, legacyPayload, deadlineNanos, maxTimeoutSeconds);
+            if (resp == null) return null;
+        }
+        if (resp.statusCode() == 200) {
+            return parseSuccessResponse(resp.body(), endpoint, false, model, startMs, null, true);
+        }
+        log.warn("OpenRouter 原生联网接口返回非 200 (status={}, endpoint={}): {}",
+                resp.statusCode(), endpoint, truncate(resp.body(), 320));
+        return null;
     }
 
     public static JSONObject buildWebSearchResponsesPayload(
@@ -178,6 +545,187 @@ public class AiService {
         return req;
     }
 
+    public static String buildDashScopeNativeEndpoint(String baseUrl) {
+        String normalized = normalizeBaseUrl(baseUrl);
+        if (normalized.isBlank()) return null;
+        try {
+            URI uri = URI.create(normalized);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (scheme == null || host == null || host.isBlank()) return null;
+            int port = uri.getPort();
+            String origin = port >= 0 ? (scheme + "://" + host + ":" + port) : (scheme + "://" + host);
+            return origin + "/api/v1/services/aigc/text-generation/generation";
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public static JSONObject buildDashScopeNativeWebSearchPayload(
+            String model,
+            String systemPrompt,
+            String userPrompt,
+            boolean forcedSearch,
+            boolean disableThinking
+    ) {
+        JSONObject req = new JSONObject();
+        req.put("model", model);
+        JSONObject input = new JSONObject();
+        input.put("messages", buildChatMessages(systemPrompt, userPrompt));
+        req.put("input", input);
+
+        JSONObject parameters = new JSONObject();
+        parameters.put("result_format", "message");
+        parameters.put("enable_search", true);
+        JSONObject searchOptions = new JSONObject();
+        searchOptions.put("enable_source", true);
+        if (forcedSearch) {
+            searchOptions.put("forced_search", true);
+        }
+        parameters.put("search_options", searchOptions);
+        if (disableThinking) {
+            parameters.put("enable_thinking", false);
+        }
+        req.put("parameters", parameters);
+        return req;
+    }
+
+    public static JSONObject buildZhipuWebSearchPayload(
+            String model,
+            String systemPrompt,
+            String userPrompt,
+            boolean includeSearchEngine
+    ) {
+        JSONObject req = buildRequestPayload(model, systemPrompt, userPrompt, false, false, false, null);
+        JSONObject wsCfg = new JSONObject();
+        wsCfg.put("enable", true);
+        wsCfg.put("search_result", true);
+        if (includeSearchEngine) {
+            wsCfg.put("search_engine", "search_std");
+        }
+        JSONObject tool = new JSONObject();
+        tool.put("type", "web_search");
+        tool.put("web_search", wsCfg);
+        req.put("tools", new JSONArray().put(tool));
+        return req;
+    }
+
+    public static JSONObject buildHunyuanWebSearchPayload(
+            String model,
+            String systemPrompt,
+            String userPrompt,
+            boolean forceSearch
+    ) {
+        JSONObject req = buildRequestPayload(model, systemPrompt, userPrompt, false, false, false, null);
+        req.put("enable_enhancement", true);
+        req.put("search_info", true);
+        req.put("citation", true);
+        if (forceSearch) {
+            req.put("force_search_enhancement", true);
+        }
+        return req;
+    }
+
+    public static JSONObject buildQianfanWebSearchPayload(
+            String model,
+            String systemPrompt,
+            String userPrompt,
+            boolean includeTrace
+    ) {
+        JSONObject req = buildRequestPayload(model, systemPrompt, userPrompt, false, false, false, null);
+        JSONObject ws = new JSONObject();
+        ws.put("enable", true);
+        ws.put("enable_citation", true);
+        if (includeTrace) {
+            ws.put("enable_trace", true);
+        }
+        req.put("web_search", ws);
+        return req;
+    }
+
+    public static JSONObject buildOpenRouterWebSearchPayload(
+            String model,
+            String systemPrompt,
+            String userPrompt,
+            boolean useLegacyPlugin
+    ) {
+        JSONObject req = buildRequestPayload(model, systemPrompt, userPrompt, false, false, false, null);
+        if (useLegacyPlugin) {
+            JSONObject plugin = new JSONObject();
+            plugin.put("id", "web");
+            plugin.put("max_results", 5);
+            req.put("plugins", new JSONArray().put(plugin));
+        } else {
+            JSONObject tool = new JSONObject();
+            tool.put("type", "openrouter:web_search");
+            req.put("tools", new JSONArray().put(tool));
+        }
+        return req;
+    }
+
+    private static JSONArray buildChatMessages(String systemPrompt, String userPrompt) {
+        JSONArray messages = new JSONArray();
+        if (systemPrompt != null && !systemPrompt.isBlank()) {
+            JSONObject sys = new JSONObject();
+            sys.put("role", "system");
+            sys.put("content", systemPrompt);
+            messages.put(sys);
+        }
+        JSONObject usr = new JSONObject();
+        usr.put("role", "user");
+        usr.put("content", userPrompt != null ? userPrompt : "");
+        messages.put(usr);
+        return messages;
+    }
+
+    private static String extractHostLower(String baseUrl) {
+        String normalized = normalizeBaseUrl(baseUrl);
+        if (normalized.isBlank()) return "";
+        try {
+            String host = URI.create(normalized).getHost();
+            return host != null ? host.trim().toLowerCase(Locale.ROOT) : "";
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static boolean isDashScopeStandardHost(String host) {
+        return host.equals("dashscope.aliyuncs.com")
+                || host.equals("dashscope-intl.aliyuncs.com")
+                || host.equals("dashscope-us.aliyuncs.com");
+    }
+
+    private static boolean isHostOrSubdomain(String host, String domain) {
+        return host.equals(domain) || host.endsWith("." + domain);
+    }
+
+    private static String normalizeModelFamilyKey(String model) {
+        if (model == null || model.isBlank()) return "";
+        String lower = model.trim().toLowerCase(Locale.ROOT);
+        int slash = lower.lastIndexOf('/');
+        if (slash >= 0 && slash + 1 < lower.length()) {
+            lower = lower.substring(slash + 1);
+        }
+        return lower;
+    }
+
+    private static boolean isQwenThinkingSensitiveModel(String model) {
+        String m = normalizeModelFamilyKey(model);
+        return m.startsWith("qwen3") && !m.contains("instruct");
+    }
+
+    private static boolean mentionsEnableThinkingError(String body) {
+        if (body == null) return false;
+        String lower = body.toLowerCase(Locale.ROOT);
+        return lower.contains("enable_thinking") || lower.contains("non-streaming");
+    }
+
+    private static boolean isDashScopeRetryableParamError(String body) {
+        return mentionsEnableThinkingError(body) || isParameterCompatibilityError(body)
+                || (body != null && body.toLowerCase(Locale.ROOT).contains("search_options"))
+                || (body != null && body.toLowerCase(Locale.ROOT).contains("forced_search"));
+    }
+
     private HttpResponse<String> sendRawJson(
             String endpoint,
             String apiKey,
@@ -185,18 +733,51 @@ public class AiService {
             JSONObject payload,
             int timeoutSeconds
     ) throws Exception {
+        return sendRawJsonWithBudgetMs(endpoint, apiKey, overrideProxy, payload,
+                TimeUnit.SECONDS.toMillis(Math.max(1, timeoutSeconds)));
+    }
+
+    /**
+     * 使用 sendAsync + 总截止时间等待完整响应（含响应头与响应正文），到期立即取消底层请求。
+     */
+    HttpResponse<String> sendRawJsonWithBudgetMs(
+            String endpoint,
+            String apiKey,
+            String overrideProxy,
+            JSONObject payload,
+            long timeoutMillis
+    ) throws Exception {
+        long effectiveMs = Math.max(1L, timeoutMillis);
         URI uri = URI.create(endpoint);
-        HttpClient client = buildHttpClient(uri, overrideProxy, timeoutSeconds);
+        int connectSec = (int) Math.max(1L, Math.min(30L, (effectiveMs + 999L) / 1_000L));
+        HttpClient client = buildHttpClient(uri, overrideProxy, connectSec);
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(uri)
-                .timeout(Duration.ofSeconds(timeoutSeconds))
+                .timeout(Duration.ofMillis(effectiveMs))
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")
                 .header("Authorization", "Bearer " + apiKey)
                 .header("api-key", apiKey)
                 .POST(HttpRequest.BodyPublishers.ofString(payload.toString()))
                 .build();
-        return client.send(request, HttpResponse.BodyHandlers.ofString());
+        CompletableFuture<HttpResponse<String>> future =
+                client.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+        try {
+            return future.get(effectiveMs, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException te) {
+            future.cancel(true);
+            throw new HttpTimeoutException("AI 请求超时（含响应正文超过 " + effectiveMs + "ms）");
+        } catch (InterruptedException ie) {
+            future.cancel(true);
+            Thread.currentThread().interrupt();
+            throw ie;
+        } catch (ExecutionException ee) {
+            Throwable cause = ee.getCause();
+            if (cause instanceof Exception ex) {
+                throw ex;
+            }
+            throw new RuntimeException(cause != null ? cause : ee);
+        }
     }
 
     /**
@@ -767,14 +1348,15 @@ public class AiService {
     }
 
     /**
-     * 从 OpenAI Responses API（output[].content[].annotations / web_search_call）、Chat Completions annotations
-     * 或 Gemini groundingMetadata 中提取真实网页引用链接（严格防幻觉白名单来源）。
+     * 从 OpenAI / 火山豆包 / 百炼 Responses API、百炼原生 search_info、智谱 web_search/search_result、
+     * 腾讯混元 search_info、百度千帆 search_results/references、OpenRouter annotations 及 Gemini groundingMetadata
+     * 中统一提取真实网页引用链接（严格防幻觉白名单来源）。
      */
     public static List<WebCitation> extractWebCitations(JSONObject root) {
         if (root == null) return List.of();
         Map<String, WebCitation> byUrl = new LinkedHashMap<>();
 
-        // 1. OpenAI Responses API: output[].content[].annotations[] (type=url_citation)
+        // 1. OpenAI / 火山豆包 / 百炼 Responses API: output[] 数组
         JSONArray output = root.optJSONArray("output");
         if (output != null) {
             for (int i = 0; i < output.length(); i++) {
@@ -791,11 +1373,31 @@ public class AiService {
                 JSONObject action = item.optJSONObject("action");
                 if (action != null) {
                     collectSources(action.optJSONArray("sources"), byUrl);
+                    collectSources(action.optJSONArray("results"), byUrl);
+                }
+                collectSources(item.optJSONArray("sources"), byUrl);
+                collectSources(item.optJSONArray("results"), byUrl);
+                collectSources(item.optJSONArray("search_results"), byUrl);
+                collectSearchInfo(item.opt("search_info"), byUrl);
+            }
+        }
+
+        // 2. 阿里云百炼 DashScope 原生接口: output 对象（含 output.search_info.search_results[]）
+        JSONObject outputObj = root.optJSONObject("output");
+        if (outputObj != null) {
+            collectSearchInfo(outputObj.opt("search_info"), byUrl);
+            collectSources(outputObj.optJSONArray("search_results"), byUrl);
+            JSONArray outChoices = outputObj.optJSONArray("choices");
+            if (outChoices != null && !outChoices.isEmpty()) {
+                JSONObject first = outChoices.optJSONObject(0);
+                JSONObject msg = first != null ? first.optJSONObject("message") : null;
+                if (msg != null) {
+                    collectAnnotations(msg.optJSONArray("annotations"), byUrl);
                 }
             }
         }
 
-        // 2. Chat Completions: choices[0].message.annotations[] 或 citations[]
+        // 3. Chat Completions: choices[0].message.annotations[] / citations[] / search_results[]
         JSONArray choices = root.optJSONArray("choices");
         if (choices != null && !choices.isEmpty()) {
             JSONObject first = choices.optJSONObject(0);
@@ -803,12 +1405,21 @@ public class AiService {
                 JSONObject msg = first.optJSONObject("message");
                 if (msg != null) {
                     collectAnnotations(msg.optJSONArray("annotations"), byUrl);
+                    collectSources(msg.optJSONArray("citations"), byUrl);
+                    collectSources(msg.optJSONArray("search_results"), byUrl);
                 }
             }
         }
-        collectSources(root.optJSONArray("citations"), byUrl);
 
-        // 3. Gemini groundingMetadata.groundingChunks[].web
+        // 4. 顶层联网引用：Perplexity/中转 citations、智谱 web_search/search_result、混元 search_info、千帆 search_results/references
+        collectSources(root.optJSONArray("citations"), byUrl);
+        collectSources(root.optJSONArray("web_search"), byUrl);
+        collectSources(root.optJSONArray("search_result"), byUrl);
+        collectSources(root.optJSONArray("search_results"), byUrl);
+        collectSources(root.optJSONArray("references"), byUrl);
+        collectSearchInfo(root.opt("search_info"), byUrl);
+
+        // 5. Gemini groundingMetadata.groundingChunks[].web
         JSONObject grounding = root.optJSONObject("groundingMetadata");
         if (grounding == null) {
             JSONArray candidates = root.optJSONArray("candidates");
@@ -823,7 +1434,7 @@ public class AiService {
                     JSONObject c = chunks.optJSONObject(i);
                     JSONObject web = c != null ? c.optJSONObject("web") : null;
                     if (web != null) {
-                        addCitation(byUrl, web.optString("title", ""), web.optString("uri", web.optString("url", "")), "");
+                        addCitation(byUrl, web.optString("title", ""), web.optString("uri", web.optString("url", "")), "", "", "");
                     }
                 }
             }
@@ -834,14 +1445,51 @@ public class AiService {
     private static boolean hasWebSearchCallItem(JSONObject root) {
         if (root == null) return false;
         JSONArray output = root.optJSONArray("output");
-        if (output == null) return false;
-        for (int i = 0; i < output.length(); i++) {
-            JSONObject item = output.optJSONObject(i);
-            if (item == null) continue;
-            String t = item.optString("type", "").toLowerCase(Locale.ROOT);
-            if (t.contains("web_search")) return true;
+        if (output != null) {
+            for (int i = 0; i < output.length(); i++) {
+                JSONObject item = output.optJSONObject(i);
+                if (item == null) continue;
+                String t = item.optString("type", "").toLowerCase(Locale.ROOT);
+                if (t.contains("web_search")) return true;
+            }
+        }
+        JSONObject outputObj = root.optJSONObject("output");
+        if (outputObj != null && outputObj.has("search_info") && !outputObj.isNull("search_info")) {
+            return true;
+        }
+        JSONObject usage = root.optJSONObject("usage");
+        if (usage != null) {
+            JSONObject plugins = usage.optJSONObject("plugins");
+            JSONObject searchPlugin = plugins != null ? plugins.optJSONObject("search") : null;
+            if (searchPlugin != null && searchPlugin.optInt("count", 0) > 0) return true;
+            JSONObject xTools = usage.optJSONObject("x_tools");
+            JSONObject wsTool = xTools != null ? xTools.optJSONObject("web_search") : null;
+            if (wsTool != null && wsTool.optInt("count", 0) > 0) return true;
+        }
+        if (hasNonEmptyArray(root, "web_search") || hasNonEmptyArray(root, "search_result")
+                || hasNonEmptyArray(root, "search_results") || hasNonEmptyArray(root, "references")) {
+            return true;
+        }
+        Object searchInfo = root.opt("search_info");
+        if (searchInfo instanceof JSONArray arr && !arr.isEmpty()) return true;
+        if (searchInfo instanceof JSONObject obj && (hasNonEmptyArray(obj, "search_results") || hasNonEmptyArray(obj, "results"))) {
+            return true;
         }
         return false;
+    }
+
+    private static boolean hasNonEmptyArray(JSONObject obj, String key) {
+        JSONArray arr = obj.optJSONArray(key);
+        return arr != null && !arr.isEmpty();
+    }
+
+    private static void collectSearchInfo(Object searchInfoObj, Map<String, WebCitation> byUrl) {
+        if (searchInfoObj instanceof JSONArray arr) {
+            collectSources(arr, byUrl);
+        } else if (searchInfoObj instanceof JSONObject obj) {
+            collectSources(obj.optJSONArray("search_results"), byUrl);
+            collectSources(obj.optJSONArray("results"), byUrl);
+        }
     }
 
     private static void collectAnnotations(JSONArray anns, Map<String, WebCitation> byUrl) {
@@ -851,10 +1499,27 @@ public class AiService {
             if (a == null) continue;
             JSONObject nested = a.optJSONObject("url_citation");
             JSONObject src = nested != null ? nested : a;
-            String url = src.optString("url", "");
-            String title = src.optString("title", "");
-            String snippet = src.optString("snippet", src.optString("text", ""));
-            addCitation(byUrl, title, url, snippet);
+            String url = firstNonBlank(src.optString("url", ""), src.optString("link", ""));
+            String title = firstNonBlank(src.optString("title", ""), src.optString("name", ""));
+            String snippet = firstNonBlank(
+                    src.optString("snippet", ""),
+                    firstNonBlank(
+                            src.optString("summary", ""),
+                            firstNonBlank(src.optString("content", ""), src.optString("text", ""))
+                    )
+            );
+            String date = cleanCitationDate(firstNonBlank(
+                    src.optString("publish_date", ""),
+                    firstNonBlank(
+                            src.optString("publish_time", ""),
+                            firstNonBlank(src.optString("published_date", ""), src.optString("date", ""))
+                    )
+            ));
+            String sourceName = firstNonBlank(
+                    src.optString("site_name", ""),
+                    firstNonBlank(src.optString("media", ""), src.optString("source", ""))
+            );
+            addCitation(byUrl, title, url, snippet, date, sourceName);
         }
     }
 
@@ -863,26 +1528,134 @@ public class AiService {
         for (int i = 0; i < arr.length(); i++) {
             Object el = arr.opt(i);
             if (el instanceof String s) {
-                addCitation(byUrl, "", s, "");
+                addCitation(byUrl, "", s, "", "", "");
             } else if (el instanceof JSONObject obj) {
-                addCitation(byUrl, obj.optString("title", ""), obj.optString("url", ""), obj.optString("snippet", ""));
+                String url = firstNonBlank(
+                        obj.optString("url", ""),
+                        firstNonBlank(obj.optString("link", ""), obj.optString("uri", ""))
+                );
+                String title = firstNonBlank(obj.optString("title", ""), obj.optString("name", ""));
+                String snippet = firstNonBlank(
+                        obj.optString("snippet", ""),
+                        firstNonBlank(
+                                obj.optString("content", ""),
+                                firstNonBlank(obj.optString("summary", ""), obj.optString("text", ""))
+                        )
+                );
+                String date = cleanCitationDate(firstNonBlank(
+                        obj.optString("publish_date", ""),
+                        firstNonBlank(
+                                obj.optString("publish_time", ""),
+                                firstNonBlank(
+                                        obj.optString("published_date", ""),
+                                        firstNonBlank(obj.optString("date", ""), obj.optString("datePublished", ""))
+                                )
+                        )
+                ));
+                String sourceName = firstNonBlank(
+                        obj.optString("site_name", ""),
+                        firstNonBlank(
+                                obj.optString("media", ""),
+                                firstNonBlank(obj.optString("source", ""), obj.optString("website", ""))
+                        )
+                );
+                addCitation(byUrl, title, url, snippet, date, sourceName);
             }
         }
     }
 
-    private static void addCitation(Map<String, WebCitation> byUrl, String title, String rawUrl, String snippet) {
-        if (rawUrl == null || rawUrl.isBlank()) return;
-        String url = rawUrl.trim();
-        if (!url.startsWith("http://") && !url.startsWith("https://")) return;
-        byUrl.putIfAbsent(url, new WebCitation(
+    private static void addCitation(
+            Map<String, WebCitation> byUrl,
+            String title,
+            String rawUrl,
+            String snippet,
+            String publishedDate,
+            String sourceName
+    ) {
+        String url = normalizeCitationUrl(rawUrl);
+        if (url == null) return;
+        WebCitation incoming = new WebCitation(
                 title != null ? title.trim() : "",
                 url,
-                snippet != null ? truncate(snippet.replaceAll("\\s+", " ").trim(), 280) : ""
+                snippet != null ? truncate(snippet.replaceAll("\\s+", " ").trim(), 280) : "",
+                publishedDate != null ? publishedDate.trim() : "",
+                sourceName != null ? sourceName.trim() : ""
+        );
+        mergeCitation(byUrl, incoming);
+    }
+
+    private static void mergeCitation(Map<String, WebCitation> byUrl, WebCitation incoming) {
+        if (incoming == null || incoming.url() == null || incoming.url().isBlank()) return;
+        String inTitle = incoming.title() != null ? incoming.title() : "";
+        String inSnippet = incoming.snippet() != null ? incoming.snippet() : "";
+        String inDate = incoming.publishedDate() != null ? incoming.publishedDate() : "";
+        String inSource = incoming.sourceName() != null ? incoming.sourceName() : "";
+        WebCitation existing = byUrl.get(incoming.url());
+        if (existing == null) {
+            byUrl.put(incoming.url(), new WebCitation(inTitle, incoming.url(), inSnippet, inDate, inSource));
+            return;
+        }
+        String exTitle = existing.title() != null ? existing.title() : "";
+        String exSnippet = existing.snippet() != null ? existing.snippet() : "";
+        String exDate = existing.publishedDate() != null ? existing.publishedDate() : "";
+        String exSource = existing.sourceName() != null ? existing.sourceName() : "";
+        // 首次非空字段优先，后续同 URL 仅补齐缺失的标题/摘要/日期/站点名
+        byUrl.put(incoming.url(), new WebCitation(
+                !exTitle.isBlank() ? exTitle : inTitle,
+                existing.url(),
+                !exSnippet.isBlank() ? exSnippet : inSnippet,
+                !exDate.isBlank() ? exDate : inDate,
+                !exSource.isBlank() ? exSource : inSource
         ));
     }
 
+    private static String normalizeCitationUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.isBlank()) return null;
+        return parseValidHttpUri(rawUrl.trim());
+    }
+
+    private static String parseValidHttpUri(String candidate) {
+        if (candidate == null || candidate.isBlank()) return null;
+        try {
+            URI uri = URI.create(candidate);
+            String scheme = uri.getScheme();
+            if (scheme == null || (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))) {
+                return null;
+            }
+            if (uri.getHost() == null || uri.getHost().isBlank()) {
+                return null;
+            }
+            return uri.toString();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static String cleanCitationDate(String rawDate) {
+        if (rawDate == null || rawDate.isBlank()) return "";
+        String t = rawDate.trim();
+        if (t.matches("\\d{4}-\\d{2}-\\d{2}(?:[T ].*)?")) {
+            try {
+                return LocalDate.parse(t.substring(0, 10)).toString();
+            } catch (Exception ignore) {
+                return "";
+            }
+        }
+        if (t.matches("\\d{10}")) {
+            try {
+                long epochSec = Long.parseLong(t);
+                if (epochSec >= 946684800L) {
+                    return Instant.ofEpochSecond(epochSec).atZone(ZoneId.systemDefault()).toLocalDate().toString();
+                }
+            } catch (Exception ignore) {
+                return "";
+            }
+        }
+        return "";
+    }
+
     /**
-     * 统一解析 Chat Completions 与 OpenAI Responses API（含 output[].content[].text 与数组内容块）响应正文，
+     * 统一解析 Chat Completions、OpenAI Responses API 与阿里云百炼 DashScope 原生接口响应正文，
      * 并自动清洗国产推理模型可能混入的 &lt;think&gt;...&lt;/think&gt; 思考过程标签。
      */
     public static String extractResponseText(JSONObject root, boolean preferResponses) {
@@ -892,13 +1665,25 @@ public class AiService {
             if (!fromResp.isBlank()) return stripThinkingBlocks(fromResp);
             String fromChat = extractFromChatChoices(root);
             if (!fromChat.isBlank()) return stripThinkingBlocks(fromChat);
+            String fromDash = extractFromDashScopeNative(root);
+            if (!fromDash.isBlank()) return stripThinkingBlocks(fromDash);
         } else {
             String fromChat = extractFromChatChoices(root);
             if (!fromChat.isBlank()) return stripThinkingBlocks(fromChat);
+            String fromDash = extractFromDashScopeNative(root);
+            if (!fromDash.isBlank()) return stripThinkingBlocks(fromDash);
             String fromResp = extractFromResponsesPayload(root);
             if (!fromResp.isBlank()) return stripThinkingBlocks(fromResp);
         }
         return "";
+    }
+
+    private static String extractFromDashScopeNative(JSONObject root) {
+        JSONObject outputObj = root.optJSONObject("output");
+        if (outputObj == null) return "";
+        String fromChoices = extractFromChatChoices(outputObj);
+        if (!fromChoices.isBlank()) return fromChoices;
+        return outputObj.optString("text", "").trim();
     }
 
     /**
@@ -1346,7 +2131,9 @@ public class AiService {
 
     private static String shortEndpointMode(String endpoint) {
         if (endpoint == null) return "-";
-        return endpoint.endsWith("/responses") ? "/responses" : "/chat/completions";
+        if (endpoint.endsWith("/responses")) return "/responses";
+        if (endpoint.endsWith("/text-generation/generation")) return "/dashscope-native";
+        return "/chat/completions";
     }
 
     private static String firstNonBlank(String a, String b) {

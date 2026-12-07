@@ -5,6 +5,7 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  ChevronDown,
   Copy,
   Download,
   Edit3,
@@ -191,11 +192,16 @@ export default function SkillCatalogPanel({
   const [loading, setLoading] = useState(true)
   const [feedback, setFeedback] = useState<{ success: boolean; text: string } | null>(null)
 
-  // 浏览筛选状态
+  // 浏览筛选与折叠分组状态
+  const CUSTOM_GROUP_KEY = '__CUSTOM__'
   const [searchQuery, setSearchQuery] = useState('')
-  const [selectedCategory, setSelectedCategory] = useState<string>('ALL')
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL')
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({
+    [CUSTOM_GROUP_KEY]: true,
+  })
+  const [filterCollapsedOverrides, setFilterCollapsedOverrides] = useState<Record<string, boolean>>({})
   const [expandedAliasKeys, setExpandedAliasKeys] = useState<Record<string, boolean>>({})
+  const lastExpandedCategoryRef = useRef<string | null>(null)
 
   const [recalculating, setRecalculating] = useState(false)
 
@@ -322,10 +328,11 @@ export default function SkillCatalogPanel({
     [entries]
   )
 
+  const isFilteringActive = Boolean(searchQuery.trim() || statusFilter !== 'ALL')
+
   const filteredEntries = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
     return entries.filter((e) => {
-      if (selectedCategory !== 'ALL' && e.category !== selectedCategory) return false
       if (statusFilter === 'ENABLED' && !e.enabled) return false
       if (statusFilter === 'DISABLED' && e.enabled) return false
       if (statusFilter === 'CUSTOM' && e.builtin) return false
@@ -335,12 +342,154 @@ export default function SkillCatalogPanel({
       if (e.categoryLabel?.toLowerCase().includes(q)) return true
       return e.aliases.some((a) => a.toLowerCase().includes(q))
     })
-  }, [entries, searchQuery, selectedCategory, statusFilter])
+  }, [entries, searchQuery, statusFilter])
 
-  const openCreateModal = () => {
+  const groupedSections = useMemo(() => {
+    const customItems: SkillCatalogEntry[] = []
+    const byCategory = new Map<string, SkillCatalogEntry[]>()
+
+    for (const entry of filteredEntries) {
+      if (!entry.builtin) {
+        customItems.push(entry)
+      } else {
+        const list = byCategory.get(entry.category)
+        if (list) list.push(entry)
+        else byCategory.set(entry.category, [entry])
+      }
+    }
+
+    const sections: Array<{
+      key: string
+      label: string
+      isCustomGroup: boolean
+      items: SkillCatalogEntry[]
+      enabledCount: number
+      disabledCount: number
+      modifiedCount: number
+      previewText: string
+    }> = []
+
+    const buildPreview = (items: SkillCatalogEntry[]) => {
+      const head = items.slice(0, 5).map((it) => it.canonical)
+      return items.length > 5 ? `${head.join(' · ')} …` : head.join(' · ')
+    }
+
+    if (customItems.length > 0) {
+      const enabledCount = customItems.filter((x) => x.enabled).length
+      sections.push({
+        key: CUSTOM_GROUP_KEY,
+        label: '我的自定义与 JD 发现',
+        isCustomGroup: true,
+        items: customItems,
+        enabledCount,
+        disabledCount: customItems.length - enabledCount,
+        modifiedCount: 0,
+        previewText: buildPreview(customItems),
+      })
+    }
+
+    const orderedCatCodes = categories.map((c) => c.code)
+    for (const code of byCategory.keys()) {
+      if (!orderedCatCodes.includes(code)) orderedCatCodes.push(code)
+    }
+
+    for (const code of orderedCatCodes) {
+      const items = byCategory.get(code)
+      if (!items || items.length === 0) continue
+      const catMeta = categories.find((c) => c.code === code)
+      const enabledCount = items.filter((x) => x.enabled).length
+      const modifiedCount = items.filter((x) => x.modified).length
+      sections.push({
+        key: code,
+        label: catMeta?.label || items[0].categoryLabel || code,
+        isCustomGroup: false,
+        items,
+        enabledCount,
+        disabledCount: items.length - enabledCount,
+        modifiedCount,
+        previewText: buildPreview(items),
+      })
+    }
+
+    return sections
+  }, [filteredEntries, categories])
+
+  const isSectionExpanded = (key: string) =>
+    isFilteringActive ? !filterCollapsedOverrides[key] : Boolean(expandedGroups[key])
+
+  const ensureCustomGroupExpanded = () => {
+    setExpandedGroups((prev) => ({ ...prev, [CUSTOM_GROUP_KEY]: true }))
+    setFilterCollapsedOverrides((prev) => {
+      if (!prev[CUSTOM_GROUP_KEY]) return prev
+      const next = { ...prev }
+      delete next[CUSTOM_GROUP_KEY]
+      return next
+    })
+  }
+
+  const toggleSection = (key: string) => {
+    if (isFilteringActive) {
+      const willExpand = Boolean(filterCollapsedOverrides[key])
+      if (key !== CUSTOM_GROUP_KEY) {
+        if (willExpand) {
+          lastExpandedCategoryRef.current = key
+        } else if (lastExpandedCategoryRef.current === key) {
+          lastExpandedCategoryRef.current = null
+        }
+      }
+      setFilterCollapsedOverrides((prev) => ({ ...prev, [key]: !prev[key] }))
+    } else {
+      const willExpand = !expandedGroups[key]
+      if (key !== CUSTOM_GROUP_KEY) {
+        if (willExpand) {
+          lastExpandedCategoryRef.current = key
+        } else if (lastExpandedCategoryRef.current === key) {
+          lastExpandedCategoryRef.current = null
+        }
+      }
+      setExpandedGroups((prev) => ({ ...prev, [key]: !prev[key] }))
+    }
+  }
+
+  const allSectionsExpanded =
+    groupedSections.length > 0 && groupedSections.every((sec) => isSectionExpanded(sec.key))
+
+  const toggleExpandAllSections = () => {
+    if (isFilteringActive) {
+      if (allSectionsExpanded) {
+        lastExpandedCategoryRef.current = null
+        const next: Record<string, boolean> = {}
+        for (const sec of groupedSections) next[sec.key] = true
+        setFilterCollapsedOverrides(next)
+      } else {
+        setFilterCollapsedOverrides({})
+      }
+      return
+    }
+    if (allSectionsExpanded) {
+      lastExpandedCategoryRef.current = null
+      setExpandedGroups({})
+    } else {
+      const next: Record<string, boolean> = {}
+      for (const sec of groupedSections) next[sec.key] = true
+      setExpandedGroups(next)
+    }
+  }
+
+  const openCreateModal = (prefillCanonical?: string) => {
+    const lastCat = lastExpandedCategoryRef.current
+    const lastValidExpanded =
+      lastCat &&
+      categories.some((c) => c.code === lastCat) &&
+      (isFilteringActive ? !filterCollapsedOverrides[lastCat] : Boolean(expandedGroups[lastCat]))
+        ? lastCat
+        : undefined
+    const expandedFromState = categories.find((c) => expandedGroups[c.code])?.code
+    const expandedFromSections = groupedSections.find((s) => !s.isCustomGroup && isSectionExpanded(s.key))?.key
+    const preferredCat = lastValidExpanded || expandedFromState || expandedFromSections || 'PRODUCT_OPS'
     setEditingEntry(null)
-    setFormCanonical('')
-    setFormCategory(selectedCategory !== 'ALL' ? selectedCategory : 'PRODUCT_OPS')
+    setFormCanonical((prefillCanonical?.trim() || '').slice(0, 48))
+    setFormCategory(preferredCat)
     setFormAliases([])
     setFormAliasInput('')
     setFormEnabled(true)
@@ -371,7 +520,7 @@ export default function SkillCatalogPanel({
   }
 
   const handleSaveEntry = async () => {
-    const cleanCanonical = formCanonical.trim()
+    const cleanCanonical = formCanonical.trim().slice(0, 48)
     if (!cleanCanonical) {
       setFormError('请填写技能标准名称')
       return
@@ -402,8 +551,28 @@ export default function SkillCatalogPanel({
         setFormError(data?.message || '保存失败，请检查输入')
         return
       }
+      const savedCanonical = String(data?.entry?.canonical || cleanCanonical).trim()
+      const savedAliases: string[] = Array.isArray(data?.entry?.aliases)
+        ? data.entry.aliases.map((a: unknown) => String(a))
+        : finalAliases
+      const savedCatLabel =
+        String(data?.entry?.categoryLabel || categories.find((c) => c.code === formCategory)?.label || '')
       setEditorOpen(false)
-      setFeedback({ success: true, text: data.message || `已保存「${cleanCanonical}」` })
+      if (!isEdit) {
+        ensureCustomGroupExpanded()
+      }
+      const activeQuery = searchQuery.trim().toLowerCase()
+      if (activeQuery) {
+        const matchesSaved =
+          savedCanonical.toLowerCase().includes(activeQuery) ||
+          savedCatLabel.toLowerCase().includes(activeQuery) ||
+          savedAliases.some((a) => a.toLowerCase().includes(activeQuery))
+        if (!matchesSaved) {
+          setSearchQuery(savedCanonical)
+          setFilterCollapsedOverrides({})
+        }
+      }
+      setFeedback({ success: true, text: data.message || `已保存「${savedCanonical}」` })
       await fetchCatalog(true)
     } catch {
       setFormError('网络异常，保存技能词条失败')
@@ -581,6 +750,7 @@ export default function SkillCatalogPanel({
       }
       const appliedIds = new Set(selectedCandidates.map((c) => c.id))
       setCandidates((prev) => prev.filter((c) => !appliedIds.has(c.id)))
+      ensureCustomGroupExpanded()
       setFeedback({ success: true, text: data.result?.message || '已收录所选技能词条' })
       await fetchCatalog(true)
     } catch {
@@ -714,6 +884,7 @@ export default function SkillCatalogPanel({
         setPackModalOpen(false)
         setImportPreview(null)
         setImportJsonText('')
+        ensureCustomGroupExpanded()
         setFeedback({ success: true, text: result.message || '导入词包成功' })
         await fetchCatalog(true)
       }
@@ -763,7 +934,7 @@ export default function SkillCatalogPanel({
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={openCreateModal}
+                onClick={() => openCreateModal()}
                 className="h-8 rounded-lg text-xs px-3 gap-1.5"
               >
                 <Plus className="h-3.5 w-3.5" />
@@ -1125,15 +1296,18 @@ export default function SkillCatalogPanel({
         </Card>
       )}
 
-      {/* 3. 全量词库透明查阅与管理列表 */}
+      {/* 3. 按行业大类折叠的词库目录（默认收起，搜索/筛选自动展开，组内双列紧凑卡片） */}
       <Card>
-        <CardHeader className="pb-3 space-y-3">
+        <CardHeader className="pb-3">
           <div className="flex flex-wrap items-center justify-between gap-2.5">
             <div className="relative flex-1 min-w-[220px] max-w-md">
               <Search className="h-3.5 w-3.5 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <Input
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value)
+                  setFilterCollapsedOverrides({})
+                }}
                 placeholder="搜索技能名、同义简称或行业大类（如：千川、Revit、CPA）..."
                 className="h-8 pl-8 pr-8 text-xs"
               />
@@ -1141,7 +1315,10 @@ export default function SkillCatalogPanel({
                 <button
                   type="button"
                   aria-label="清空搜索"
-                  onClick={() => setSearchQuery('')}
+                  onClick={() => {
+                    setSearchQuery('')
+                    setFilterCollapsedOverrides({})
+                  }}
                   className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
                 >
                   <X className="h-3.5 w-3.5" />
@@ -1149,59 +1326,45 @@ export default function SkillCatalogPanel({
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100/80 dark:bg-white/[0.05] p-0.5 text-[11.5px]">
-              {(
-                [
-                  { id: 'ALL', label: '全部' },
-                  { id: 'ENABLED', label: '已启用' },
-                  { id: 'CUSTOM', label: '自定义' },
-                  { id: 'MODIFIED', label: '已微调' },
-                  { id: 'DISABLED', label: '已停用' },
-                ] as Array<{ id: StatusFilter; label: string }>
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setStatusFilter(tab.id)}
-                  className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
-                    statusFilter === tab.id
-                      ? 'bg-white dark:bg-slate-800 text-foreground shadow-xs'
-                      : 'text-muted-foreground hover:text-foreground'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
-          </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100/80 dark:bg-white/[0.05] p-0.5 text-[11.5px]">
+                {(
+                  [
+                    { id: 'ALL', label: '全部' },
+                    { id: 'ENABLED', label: '已启用' },
+                    { id: 'CUSTOM', label: '自定义' },
+                    { id: 'MODIFIED', label: '已微调' },
+                    { id: 'DISABLED', label: '已停用' },
+                  ] as Array<{ id: StatusFilter; label: string }>
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => {
+                      setStatusFilter(tab.id)
+                      setFilterCollapsedOverrides({})
+                    }}
+                    className={`rounded-md px-2.5 py-1 font-medium transition-colors cursor-pointer ${
+                      statusFilter === tab.id
+                        ? 'bg-white dark:bg-slate-800 text-foreground shadow-xs'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
 
-          {/* 11 大类过滤胶囊 */}
-          <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
-            <button
-              type="button"
-              onClick={() => setSelectedCategory('ALL')}
-              className={`rounded-full px-2.5 py-1 border font-medium transition-colors tabular-nums ${
-                selectedCategory === 'ALL'
-                  ? 'border-teal-600 bg-teal-600 text-white'
-                  : 'border-border/80 bg-slate-50/80 dark:bg-white/[0.03] text-muted-foreground hover:text-foreground'
-              }`}
-            >
-              全部大类 ({summary?.totalCount ?? entries.length})
-            </button>
-            {categories.map((cat) => (
-              <button
-                key={cat.code}
-                type="button"
-                onClick={() => setSelectedCategory(cat.code)}
-                className={`rounded-full px-2.5 py-1 border font-medium transition-colors tabular-nums ${
-                  selectedCategory === cat.code
-                    ? 'border-teal-600 bg-teal-600 text-white'
-                    : 'border-border/80 bg-slate-50/80 dark:bg-white/[0.03] text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                {cat.label} ({cat.enabledCount}/{cat.totalCount})
-              </button>
-            ))}
+              {groupedSections.length > 0 && (
+                <button
+                  type="button"
+                  onClick={toggleExpandAllSections}
+                  className="h-7 rounded-lg px-2 text-[11.5px] font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-500/10 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  {allSectionsExpanded ? '全部收起' : '全部展开'}
+                </button>
+              )}
+            </div>
           </div>
         </CardHeader>
 
@@ -1211,153 +1374,228 @@ export default function SkillCatalogPanel({
               <Loader2 className="h-4 w-4 animate-spin" />
               正在加载行业技能词库...
             </div>
-          ) : filteredEntries.length === 0 ? (
+          ) : groupedSections.length === 0 ? (
             <div className="rounded-xl border border-dashed border-border px-4 py-10 text-center space-y-2">
               <p className="text-xs text-muted-foreground">当前筛选条件下没有匹配的技能词条。</p>
               <div className="flex items-center justify-center gap-2">
-                {(searchQuery || selectedCategory !== 'ALL' || statusFilter !== 'ALL') && (
+                {isFilteringActive && (
                   <Button
                     type="button"
                     variant="outline"
                     size="sm"
                     onClick={() => {
                       setSearchQuery('')
-                      setSelectedCategory('ALL')
                       setStatusFilter('ALL')
+                      setFilterCollapsedOverrides({})
                     }}
                     className="h-7 text-xs"
                   >
                     重置筛选条件
                   </Button>
                 )}
-                <Button type="button" size="sm" onClick={openCreateModal} className="h-7 text-xs gap-1">
+                <Button type="button" size="sm" onClick={() => openCreateModal(searchQuery)} className="h-7 text-xs gap-1">
                   <Plus className="h-3.5 w-3.5" />
                   新增「{searchQuery.trim() || '自定义技能'}」
                 </Button>
               </div>
             </div>
           ) : (
-            <div className="divide-y divide-border/60 rounded-xl border border-border/70 overflow-hidden">
-              {filteredEntries.map((entry) => {
-                const srcMeta = SOURCE_LABELS[entry.source] || SOURCE_LABELS.BUILTIN
-                const isExpanded = Boolean(expandedAliasKeys[entry.skillKey])
-                const visibleAliases = isExpanded ? entry.aliases : entry.aliases.slice(0, 10)
-                const hiddenCount = entry.aliases.length - visibleAliases.length
-
+            <div className="space-y-2">
+              {groupedSections.map((section) => {
+                const expanded = isSectionExpanded(section.key)
                 return (
-                  <div
-                    key={entry.skillKey}
-                    className={`flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 px-3.5 py-2.5 transition-colors ${
-                      entry.enabled
-                        ? 'bg-white/70 dark:bg-white/[0.015] hover:bg-slate-50/90 dark:hover:bg-white/[0.035]'
-                        : 'bg-slate-100/60 dark:bg-white/[0.01] opacity-65'
+                  <section
+                    key={section.key}
+                    className={`rounded-xl border overflow-hidden transition-colors ${
+                      section.isCustomGroup
+                        ? 'border-teal-500/30 bg-teal-500/[0.02]'
+                        : 'border-border/70 bg-white/75 dark:bg-white/[0.015]'
                     }`}
                   >
-                    <div className="min-w-0 flex-1 space-y-1.5">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className={`text-sm font-semibold ${entry.enabled ? 'text-foreground' : 'line-through text-muted-foreground'}`}>
-                          {entry.canonical}
+                    <button
+                      type="button"
+                      onClick={() => toggleSection(section.key)}
+                      aria-expanded={expanded}
+                      className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left hover:bg-slate-50/90 dark:hover:bg-white/[0.03] transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center gap-2 shrink-0 min-w-0">
+                        <span className="text-sm font-semibold text-foreground whitespace-nowrap">
+                          {section.label}
                         </span>
-                        <span className="rounded-md bg-slate-100 dark:bg-white/[0.08] px-1.5 py-0.5 text-[10.5px] text-slate-600 dark:text-slate-300">
-                          {entry.categoryLabel}
-                        </span>
-                        <span className={`rounded-full border px-1.5 py-0.2 text-[10px] font-medium ${srcMeta.cls}`}>
-                          {srcMeta.label}
-                        </span>
-                        {!entry.enabled && (
-                          <span className="rounded-full bg-slate-500/15 text-slate-600 dark:text-slate-300 px-1.5 py-0.2 text-[10px] font-medium">
-                            已停用
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-1">
-                        <span className="text-[11px] text-muted-foreground mr-0.5">匹配词：</span>
-                        {visibleAliases.map((alias) => (
-                          <span
-                            key={alias}
-                            className="rounded-md border border-border/70 bg-slate-50/90 dark:bg-white/[0.04] px-1.5 py-0.5 text-[11px] text-slate-700 dark:text-slate-300"
-                          >
-                            {alias}
-                          </span>
-                        ))}
-                        {hiddenCount > 0 && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedAliasKeys((prev) => ({ ...prev, [entry.skillKey]: true }))
-                            }
-                            className="text-[11px] text-teal-700 dark:text-teal-300 hover:underline px-1"
-                          >
-                            +{hiddenCount} 更多
-                          </button>
-                        )}
-                        {isExpanded && entry.aliases.length > 10 && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedAliasKeys((prev) => ({ ...prev, [entry.skillKey]: false }))
-                            }
-                            className="text-[11px] text-muted-foreground hover:underline px-1"
-                          >
-                            收起
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-2 shrink-0 self-end lg:self-center">
-                      <Tooltip content={entry.enabled ? '点击停用（不再参与行情统计与匹配）' : '点击重新启用'}>
-                        <div className="inline-flex items-center">
-                          <Switch
-                            checked={entry.enabled}
-                            disabled={togglingKey === entry.skillKey}
-                            onCheckedChange={(checked) => void handleToggleEntry(entry, checked)}
-                            aria-label={`${entry.enabled ? '停用' : '启用'} ${entry.canonical}`}
-                          />
-                        </div>
-                      </Tooltip>
-
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        onClick={() => openEditModal(entry)}
-                        className="h-7 rounded-md px-2 text-xs gap-1"
-                      >
-                        <Edit3 className="h-3 w-3" />
-                        编辑
-                      </Button>
-
-                      {entry.builtin ? (
-                        entry.modified && (
-                          <Tooltip content="还原为官方内置默认名称、别名与启用状态">
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => setDeleteTarget(entry)}
-                              className="h-7 rounded-md px-2 text-xs text-amber-700 dark:text-amber-300 hover:bg-amber-500/10 gap-1"
-                            >
-                              <RotateCcw className="h-3 w-3" />
-                              还原
-                            </Button>
-                          </Tooltip>
-                        )
-                      ) : (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => setDeleteTarget(entry)}
-                          className="h-7 rounded-md px-2 text-xs text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 gap-1"
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium tabular-nums whitespace-nowrap ${
+                            section.isCustomGroup
+                              ? 'bg-teal-500/15 text-teal-700 dark:text-teal-300'
+                              : 'bg-slate-100 dark:bg-white/[0.08] text-slate-600 dark:text-slate-300'
+                          }`}
                         >
-                          <Trash2 className="h-3 w-3" />
-                          删除
-                        </Button>
+                          {isFilteringActive
+                            ? `命中 ${section.items.length} 条`
+                            : `${section.enabledCount} / ${section.items.length} 生效`}
+                        </span>
+                        {section.modifiedCount > 0 && (
+                          <span className="rounded-full bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300 tabular-nums whitespace-nowrap">
+                            {section.modifiedCount} 微调
+                          </span>
+                        )}
+                        {section.disabledCount > 0 && (
+                          <span className="rounded-full bg-slate-500/12 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground tabular-nums whitespace-nowrap">
+                            {section.disabledCount} 停用
+                          </span>
+                        )}
+                      </div>
+
+                      {!expanded && (
+                        <span className="hidden md:block flex-1 truncate text-right text-[11.5px] text-muted-foreground/85 pr-1">
+                          {section.previewText}
+                        </span>
                       )}
-                    </div>
-                  </div>
+
+                      <ChevronDown
+                        className={`h-4 w-4 shrink-0 text-muted-foreground transition-transform duration-200 ${
+                          expanded ? 'rotate-180 text-foreground' : ''
+                        }`}
+                      />
+                    </button>
+
+                    {expanded && (
+                      <div className="border-t border-border/60 bg-slate-50/45 dark:bg-black/10 p-2.5 grid grid-cols-1 xl:grid-cols-2 gap-2">
+                        {section.items.map((entry) => {
+                          const srcMeta = SOURCE_LABELS[entry.source] || SOURCE_LABELS.BUILTIN
+                          const isAliasExpanded = Boolean(expandedAliasKeys[entry.skillKey])
+                          const visibleAliases = isAliasExpanded ? entry.aliases : entry.aliases.slice(0, 8)
+                          const hiddenCount = entry.aliases.length - visibleAliases.length
+
+                          return (
+                            <div
+                              key={entry.skillKey}
+                              className={`flex flex-col justify-between gap-2 rounded-xl border px-3 py-2.5 transition-colors ${
+                                entry.enabled
+                                  ? 'border-border/70 bg-white dark:bg-[#141a26]/85 hover:border-teal-500/35'
+                                  : 'border-border/50 bg-slate-100/75 dark:bg-white/[0.02] opacity-65'
+                              }`}
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="flex flex-1 flex-wrap items-center gap-1.5 min-w-0">
+                                  <span
+                                    title={entry.canonical}
+                                    className={`min-w-0 max-w-full text-[13px] font-semibold leading-snug [overflow-wrap:anywhere] ${
+                                      entry.enabled ? 'text-foreground' : 'line-through text-muted-foreground'
+                                    }`}
+                                  >
+                                    {entry.canonical}
+                                  </span>
+                                  {section.isCustomGroup && (
+                                    <span className="rounded-md bg-slate-100 dark:bg-white/[0.08] px-1.5 py-0.5 text-[10px] text-slate-600 dark:text-slate-300">
+                                      {entry.categoryLabel}
+                                    </span>
+                                  )}
+                                  {(!entry.builtin || entry.modified) && (
+                                    <span className={`rounded-full border px-1.5 py-0.5 text-[10px] font-medium leading-none ${srcMeta.cls}`}>
+                                      {srcMeta.label}
+                                    </span>
+                                  )}
+                                  {!entry.enabled && (
+                                    <span className="rounded-full bg-slate-500/15 text-slate-600 dark:text-slate-300 px-1.5 py-0.5 text-[10px] font-medium leading-none">
+                                      已停用
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <Tooltip content={entry.enabled ? '点击停用（不再参与行情统计与匹配）' : '点击重新启用'}>
+                                    <div className="inline-flex items-center">
+                                      <Switch
+                                        size="sm"
+                                        checked={entry.enabled}
+                                        disabled={togglingKey === entry.skillKey}
+                                        onCheckedChange={(checked) => void handleToggleEntry(entry, checked)}
+                                        aria-label={`${entry.enabled ? '停用' : '启用'} ${entry.canonical}`}
+                                      />
+                                    </div>
+                                  </Tooltip>
+
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={() => openEditModal(entry)}
+                                    className="h-7 rounded-md px-2 text-xs text-muted-foreground hover:text-foreground gap-1"
+                                  >
+                                    <Edit3 className="h-3 w-3" />
+                                    编辑
+                                  </Button>
+
+                                  {entry.builtin ? (
+                                    entry.modified && (
+                                      <Tooltip content="还原为官方内置默认名称、别名与启用状态">
+                                        <Button
+                                          type="button"
+                                          variant="ghost"
+                                          size="sm"
+                                          onClick={() => setDeleteTarget(entry)}
+                                          className="h-7 rounded-md px-1.5 text-xs text-amber-700 dark:text-amber-300 hover:bg-amber-500/10"
+                                          aria-label={`还原 ${entry.canonical}`}
+                                        >
+                                          <RotateCcw className="h-3 w-3" />
+                                        </Button>
+                                      </Tooltip>
+                                    )
+                                  ) : (
+                                    <Tooltip content="删除自定义词条">
+                                      <Button
+                                        type="button"
+                                        variant="ghost"
+                                        size="sm"
+                                        onClick={() => setDeleteTarget(entry)}
+                                        className="h-7 rounded-md px-1.5 text-xs text-rose-600 dark:text-rose-400 hover:bg-rose-500/10"
+                                        aria-label={`删除 ${entry.canonical}`}
+                                      >
+                                        <Trash2 className="h-3 w-3" />
+                                      </Button>
+                                    </Tooltip>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1">
+                                {visibleAliases.map((alias) => (
+                                  <span
+                                    key={alias}
+                                    className="rounded-md border border-border/65 bg-slate-50/90 dark:bg-white/[0.04] px-1.5 py-0.5 text-[11px] text-slate-600 dark:text-slate-300 leading-none"
+                                  >
+                                    {alias}
+                                  </span>
+                                ))}
+                                {hiddenCount > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedAliasKeys((prev) => ({ ...prev, [entry.skillKey]: true }))
+                                    }
+                                    className="text-[11px] text-teal-700 dark:text-teal-300 hover:underline px-1 cursor-pointer"
+                                  >
+                                    +{hiddenCount}
+                                  </button>
+                                )}
+                                {isAliasExpanded && entry.aliases.length > 8 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedAliasKeys((prev) => ({ ...prev, [entry.skillKey]: false }))
+                                    }
+                                    className="text-[11px] text-muted-foreground hover:underline px-1 cursor-pointer"
+                                  >
+                                    收起
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </section>
                 )
               })}
             </div>
