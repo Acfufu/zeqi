@@ -48,6 +48,15 @@ impl CloseBehavior {
             Self::Exit => "exit",
         }
     }
+
+    /// 当系统托盘不可用时，所有关闭策略统一降级为直接退出，避免隐藏窗口后无托盘入口唤回或退出。
+    pub(crate) const fn effective_for_tray(self, tray_available: bool) -> Self {
+        if tray_available {
+            self
+        } else {
+            Self::Exit
+        }
+    }
 }
 
 pub(crate) fn desktop_pref_file(file_name: &str) -> PathBuf {
@@ -142,5 +151,13 @@ mod tests {
         assert!(!is_loopback_workbench_url(&tauri::Url::parse("http://tauri.localhost/").unwrap()));
         assert!(!is_loopback_workbench_url(&tauri::Url::parse("https://example.com/").unwrap()));
         assert!(!is_loopback_workbench_url(&tauri::Url::parse("about:blank").unwrap()));
+    }
+
+    #[test]
+    fn falls_back_to_exit_when_tray_is_unavailable() {
+        for b in [CloseBehavior::Ask, CloseBehavior::Tray, CloseBehavior::Exit] {
+            assert_eq!(b.effective_for_tray(true), b);
+            assert_eq!(b.effective_for_tray(false), CloseBehavior::Exit);
+        }
     }
 }

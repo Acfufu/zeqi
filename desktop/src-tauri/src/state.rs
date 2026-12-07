@@ -50,6 +50,8 @@ pub(crate) struct AppState {
     pub(crate) startup: Mutex<StartupState>,
     pub(crate) splash_url: Mutex<Option<Url>>,
     pub(crate) quitting: Arc<AtomicBool>,
+    pub(crate) tray_available: AtomicBool,
+    pub(crate) tray_init_error: Mutex<Option<String>>,
     pub(crate) close_behavior: AtomicU8,
     pub(crate) close_prompt_ready: AtomicBool,
     pub(crate) pending_close_prompt: AtomicBool,
@@ -69,10 +71,20 @@ impl AppState {
             }),
             splash_url: Mutex::new(None),
             quitting: Arc::new(AtomicBool::new(false)),
+            tray_available: AtomicBool::new(false),
+            tray_init_error: Mutex::new(None),
             close_behavior: AtomicU8::new(load_preferred_close_behavior().as_u8()),
             close_prompt_ready: AtomicBool::new(false),
             pending_close_prompt: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn is_tray_available(&self) -> bool {
+        self.tray_available.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_tray_available(&self, available: bool) {
+        self.tray_available.store(available, Ordering::SeqCst);
     }
 
     pub(crate) fn get_close_behavior(&self) -> CloseBehavior {

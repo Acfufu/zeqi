@@ -51,6 +51,11 @@ fn rotate_launcher_log(log_path: &Path) {
     }
 }
 
+pub(crate) fn append_fallback_launcher_log(line: &str) {
+    let log_file = fallback_logs_dir().join("launcher.log");
+    append_launcher_log(&log_file, line);
+}
+
 fn append_launcher_log(log_path: &Path, line: &str) {
     if let Some(parent) = log_path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -166,6 +171,14 @@ pub(crate) fn spawn_backend_worker(app: AppHandle) {
             Err(err) => {
                 let fallback_dir = fallback_logs_dir();
                 let log_file = fallback_dir.join("launcher.log");
+                if let Ok(guard) = app.state::<AppState>().tray_init_error.lock() {
+                    if let Some(ref tray_err) = *guard {
+                        append_launcher_log(
+                            &log_file,
+                            &format!("托盘初始化失败，已降级为无托盘模式（关闭主窗口将直接退出）: {tray_err}"),
+                        );
+                    }
+                }
                 append_launcher_log(&log_file, &format!("布局探测失败: {err}"));
                 update_startup_state(
                     &app,
@@ -192,6 +205,14 @@ pub(crate) fn spawn_backend_worker(app: AppHandle) {
                 layout.java_exe.display()
             ),
         );
+        if let Ok(guard) = app.state::<AppState>().tray_init_error.lock() {
+            if let Some(ref tray_err) = *guard {
+                append_launcher_log(
+                    &layout.launcher_log,
+                    &format!("托盘初始化失败，已降级为无托盘模式（关闭主窗口将直接退出）: {tray_err}"),
+                );
+            }
+        }
 
         if let Ok(mut guard) = app.state::<AppState>().layout.lock() {
             *guard = Some(layout.clone());
