@@ -1,19 +1,20 @@
-name: 🐛 问题反馈 (Bug Report)
-description: 反馈运行报错、平台页面适配异常、评分逻辑或桌面端问题
+name: 问题反馈 (Bug Report)
+description: 反馈程序报错、桌面端启动/热更新异常、评分计算、AI 参谋或前端交互问题
 title: "[Bug] "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        感谢反馈！提交前请确认**切勿粘贴个人 Cookie、API Key、Webhook 地址或未脱敏的简历内容**（截图前可按 `Alt + P` 开启隐私小眼睛模式）。
+        感谢反馈。提交前请确认**切勿粘贴个人简历原文、手机号、Cookie、API Key 或推送 Webhook 地址**（截图前请先按 `Alt + P` 开启隐私遮蔽）。
+        若问题属于某招聘平台页面改版导致的采集或同步失效，请优先使用「招聘平台适配异常」模板。
   - type: dropdown
     id: launch_mode
     attributes:
       label: 运行方式
       options:
         - Windows 便携桌面版 (ZeQi.exe)
-        - 源码本地运行 (start-local.ps1 / gradlew bootRun)
+        - Windows 源码本地运行 (start-zeqi.bat / start-local.ps1)
         - macOS / Linux 源码运行
     validations:
       required: true
@@ -22,31 +23,48 @@ body:
     attributes:
       label: 版本号与系统环境
       description: 可在左下角版本弹窗中点击「复制诊断信息」直接粘贴
-      placeholder: 例如：v1.1.0 / Windows 11 / Chrome 131
+      placeholder: 例如：v1.1.5 / Windows 11 / 内置开源 Chromium
     validations:
       required: true
   - type: dropdown
-    id: platform
+    id: module
     attributes:
-      label: 涉及模块 / 招聘平台
+      label: 涉及模块
       options:
-        - Boss 直聘
-        - 智联招聘
-        - 猎聘
-        - 前程无忧 (51job)
-        - 总览指挥台 / 求职偏好 / 评分引擎
-        - AI 深度参谋 / 联网背调 / 简历精修
-        - 桌面壳 / 启动打包 / 数据库
+        - 总览工作台 / 推荐清单
+        - 市场行情大盘 / 商圈地图
+        - 求职意向 / 10 维评分引擎
+        - AI 深度参谋 / 联网背调
+        - 简历中心 / AI 简历精修
+        - 面试与 Offer 决策台
+        - 消息推送 / 定时任务
+        - 桌面壳 / 启动打包 / 自动热更新 / 数据库
         - 其他
     validations:
       required: true
+  - type: dropdown
+    id: network
+    attributes:
+      label: 网络与代理状态
+      options:
+        - 直连，未开启任何代理
+        - 开启了代理 / TUN，招聘网站已配置直连分流
+        - 开启了全局代理（未针对招聘站分流）
+        - 不确定
+    validations:
+      required: true
+  - type: input
+    id: ai_provider
+    attributes:
+      label: 大模型服务商与模型名（AI 相关问题选填）
+      placeholder: 例如：DeepSeek / deepseek-chat，或本地 Ollama / 第三方中转站
   - type: textarea
     id: description
     attributes:
       label: 问题描述与复现步骤
       placeholder: |
-        1. 点击了...
-        2. 预期行为是...
+        1. 执行了什么操作...
+        2. 预期结果是...
         3. 实际发生了...
     validations:
       required: true
@@ -54,5 +72,14 @@ body:
     id: logs
     attributes:
       label: 脱敏日志或截图（可选）
-      description: 可右键托盘「打开日志目录」截取报错附近的 launcher.log / zeqi.log（请先去除个人敏感信息）
+      description: 可右键托盘「打开日志目录」截取报错附近的 launcher.log / zeqi.log，或直接粘贴脱敏截图
       render: text
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 提交前自查
+      options:
+        - label: 我已确认正文、日志和截图中不包含个人隐私、Cookie、API Key 或 Webhook 密钥
+          required: true
+        - label: 如为启动拦截、代理滑块或基础配置问题，我已先查阅 README 常见问题
+          required: false

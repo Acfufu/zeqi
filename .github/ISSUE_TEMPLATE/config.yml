@@ -1,5 +1,11 @@
 blank_issues_enabled: false
 contact_links:
-  - name: 📖 查看项目 README 与配置指南
-    url: https://github.com/banbanzhige/zeqi#readme
-    about: 首次使用建议先阅读快速开始、代理直连规则与常见问题说明
+  - name: 观看 B 站项目介绍视频
+    url: https://www.bilibili.com/video/BV1L3CVzsEFK/
+    about: 完整实机演示核心能力、5 步上手流程与常见避坑要点
+  - name: 查看常见问题（SmartScreen / 代理滑块 / 0-Key / 升级迁移）
+    url: https://github.com/banbanzhige/zeqi#faq
+    about: 多数启动拦截、招聘站滑块验证与大模型配置问题可在此直接解决
+  - name: 使用咨询与经验交流（GitHub Discussions）
+    url: https://github.com/banbanzhige/zeqi/discussions
+    about: 非 Bug 类的配置求助、评分权重思路、模型选择与求职经验交流请前往讨论区

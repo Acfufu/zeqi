@@ -1,0 +1,82 @@
+name: 招聘平台适配异常 (Platform Adapter)
+description: 反馈 Boss 直聘、智联招聘、猎聘或前程无忧页面改版导致的登录、采集或只读同步失效
+title: "[Platform] "
+labels: ["bug", "platform-adapter"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        本模板专门用于定位四大招聘平台的页面改版、选择器失效或风控跳转问题。
+        提交前请确认**切勿粘贴个人 Cookie、真实简历、手机号或未脱敏的聊天截图**（截图前请先按 `Alt + P` 开启隐私遮蔽）。
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 涉及招聘平台
+      options:
+        - Boss 直聘
+        - 智联招聘
+        - 猎聘
+        - 前程无忧 (51job)
+    validations:
+      required: true
+  - type: dropdown
+    id: stage
+    attributes:
+      label: 失效环节
+      options:
+        - 扫码登录 / 登录态检测
+        - 岗位列表采集（搜索或平台推荐流）
+        - 岗位详情补抓
+        - 自选方向 / 收藏职位只读同步
+        - 在线简历只读同步
+        - HR 沟通记录与投递动态只读同步
+        - 单岗沟通 / 投递确认
+    validations:
+      required: true
+  - type: dropdown
+    id: captcha
+    attributes:
+      label: 浏览器窗口是否出现滑块 / 验证码 / 异常跳转
+      options:
+        - 否，页面正常打开但抓不到数据或报错
+        - 是，反复弹出滑块或安全验证
+        - 是，页面自动跳转到登录页 / 首页 / 未知路径
+        - 未留意
+    validations:
+      required: true
+  - type: dropdown
+    id: network
+    attributes:
+      label: 网络与代理状态
+      options:
+        - 直连，未开启任何代理
+        - 开启了代理 / TUN，招聘网站已配置直连分流
+        - 开启了全局代理（未针对招聘站分流）
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本号与系统环境
+      description: 可在左下角版本弹窗中点击「复制诊断信息」直接粘贴
+      placeholder: 例如：v1.1.5 / Windows 11 / 内置开源 Chromium
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: 异常现象与脱敏日志
+      description: 请描述具体现象，并粘贴托盘「打开日志目录」中报错附近的脱敏日志；如观察到目标网站页面结构变化可一并说明
+      placeholder: |
+        - 触发操作：
+        - 实际现象：
+        - 脱敏日志片段：
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 隐私确认
+      options:
+        - label: 我已确认不含个人 Cookie、手机号、姓名、简历原文或聊天隐私
+          required: true

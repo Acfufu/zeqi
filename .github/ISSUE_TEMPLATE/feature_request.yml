@@ -1,24 +1,44 @@
-name: ✨ 功能建议 (Feature Request)
-description: 提出新功能想法、评分维度优化或体验改进建议
+name: 功能建议 (Feature Request)
+description: 提出新能力想法、评分维度优化、跨行业适配或交互体验改进建议
 title: "[Feature] "
 labels: ["enhancement"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        择栖聚焦「查·择·研」个人求职决策工作台，坚持本地优先与默认纯采集，不规划对抗平台风控的全自动群投/海投能力。
+        欢迎围绕行情洞察、选岗打分、跨行业适配、AI 研判、简历精修与 Offer 决策提出建议。
+  - type: dropdown
+    id: module
+    attributes:
+      label: 所属模块
+      options:
+        - 市场行情 / 商圈地图 / 跨行业技能词库
+        - 多方向意向 / 10 维评分与排雷规则
+        - 平台采集与只读同步（Boss / 智联 / 猎聘 / 51job）
+        - AI 深度参谋 / 联网背调 / 面试备战
+        - 简历中心 / AI 简历精修
+        - 面试与 Offer 决策台 / 一手情报回填
+        - 桌面端体验 / 多通道推送 / 隐私与主题
+        - 其他
+    validations:
+      required: true
   - type: textarea
     id: problem
     attributes:
       label: 使用场景与痛点
-      description: 你在求职决策或日常使用中遇到了什么问题？
+      description: 你在求职决策或日常使用中遇到了什么不顺手的地方？
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
       label: 期望方案
-      description: 描述你希望实现的交互、评分维度或能力
+      description: 描述你期望实现的交互、评分维度或能力形态
     validations:
       required: true
   - type: textarea
     id: context
     attributes:
       label: 补充说明（可选）
-      description: 任何参考截图、思路或边界条件
+      description: 任何参考截图、边界条件，或说明是否愿意参与测试 / 提交 PR
