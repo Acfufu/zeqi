@@ -37,7 +37,11 @@ pub fn run() {
         .invoke_handler(commands::invoke_handler())
         .setup(|app| {
             let app_handle = app.handle().clone();
-            setup_tray(&app_handle)?;
+            // 托盘图标创建失败不应阻断整个桌面壳启动（例如受限 Windows 环境下
+            // 临时图标文件写入返回“拒绝访问”时），降级为记录日志并继续启动主窗口。
+            if let Err(err) = setup_tray(&app_handle) {
+                eprintln!("[zeqi] 托盘初始化失败，已跳过（不影响主窗口与后端）: {err}");
+            }
 
             let main_win = WebviewWindowBuilder::new(
                 app,
@@ -88,7 +92,8 @@ pub fn run() {
                 }
                 tauri::webview::NewWindowResponse::Deny
             })
-            .build()?;
+            .build()
+            .map_err(|e| format!("创建主窗口（WebView2）失败: {e}"))?;
 
             apply_window_theme(&main_win, load_preferred_window_theme());
 
