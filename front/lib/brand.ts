@@ -11,7 +11,7 @@ export const BRAND = {
   englishName: process.env.APP_ENGLISH_NAME || 'ZeQi',
   slogan: process.env.APP_SLOGAN || '良禽择善木而栖',
   subtitle: 'AI 求职决策工作台',
-  version: process.env.APP_VERSION || '1.1.5',
+  version: process.env.APP_VERSION || '1.1.6',
   author: 'banbanzhige',
   contactEmail: 'banbanzhige@gmail.com',
   repoUrl: 'https://github.com/banbanzhige/zeqi',
@@ -64,6 +64,44 @@ export const CHANGELOG_CATEGORY_META: Record<
 }
 
 export const CHANGELOG: ChangelogRelease[] = [
+  {
+    version: '1.1.6',
+    date: '2026-12-08',
+    title: '免登录央国企招聘平台、国产模型原生联网背调与首次免责声明',
+    summary:
+      '新增免登录第 5 平台「央国企招聘」（含官方源聚合、外部招聘表导入与公告附件 0-Key 筛岗）、国产大模型原生联网背调、跨行业技能词库透明化管理、首次启动使用须知与免责声明弹窗，以及学历红线分级评分、轻量聚光灯引导与受限 Windows 桌面端启动防闪退修复。',
+    highlight: true,
+    items: [
+      {
+        category: 'feat',
+        text: '新增免登录「央国企招聘」平台：内置国聘网、24365、省市国资委公告与央企/银行官网直连源，纯 HTTP 低频巡检不占浏览器、零账号风控；支持外部 Excel/CSV 招聘表导入、公告附件按个人学历/专业/城市 0-Key 一键筛岗、劳务派遣排雷与报名截止倒计时提醒',
+      },
+      {
+        category: 'feat',
+        text: '打通国产大模型原生联网背调：支持通义千问、智谱 GLM、Kimi 等主流模型直接启用原生联网查证公司近况，无需额外配置第三方搜索 API Key',
+      },
+      {
+        category: 'feat',
+        text: '上线跨行业技能词库透明化管理：在设置页开放内置技能与能力词库查看、按行业分组折叠、开关与自定义增删',
+      },
+      {
+        category: 'feat',
+        text: '新增首次启动「使用须知与免责声明」弹窗：清晰告知个人永久免费与防倒卖受骗、岗位核实与平台合规边界，确认状态本地持久化记忆，并可在「关于与更新」随时回看',
+      },
+      {
+        category: 'improve',
+        text: '上线学历硬门槛分级评分（自动读取个人学历并区分高一档/跨两档风险），收紧岗位列表顶部筛选栏并消除表格多余横向滚动条',
+      },
+      {
+        category: 'ui',
+        text: '在央国企首次上手、商业平台纯采集保护、公告筛岗与面试情报回填上线轻量一次性聚光灯引导，并重构设置页与「关于与更新」窗口体验',
+      },
+      {
+        category: 'fix',
+        text: '修复受限 Windows 环境下托盘图标初始化失败导致桌面壳闪退（0xc0000409）的问题（PR #1）：无托盘时降级运行、关闭主窗口直接优雅退出并落盘日志；同时修复弹窗下拉遮挡并加固央国企公网重定向、分页、多表导入与截止提醒并发安全',
+      },
+    ],
+  },
   {
     version: '1.1.5',
     date: '2026-12-05',

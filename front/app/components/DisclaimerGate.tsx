@@ -211,6 +211,10 @@ function DisclaimerModal({
     }, 20)
 
     const onKeyDown = (e: KeyboardEvent) => {
+      // 若桌面端系统关闭确认框已浮于本弹层之上，交由其自行处理键盘事件
+      if (document.getElementById('zeqi-close-dialog-title')) {
+        return
+      }
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopImmediatePropagation()
