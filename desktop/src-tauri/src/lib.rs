@@ -12,7 +12,7 @@ use std::sync::atomic::Ordering;
 use tauri::webview::PageLoadEvent;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
-use backend::{spawn_backend_worker, stop_backend_gracefully};
+use backend::{append_fallback_launcher_log, spawn_backend_worker, stop_backend_gracefully};
 use close_behavior::{is_loopback_workbench_url, CloseBehavior};
 use platform::open_external_url;
 use state::AppState;
@@ -37,7 +37,19 @@ pub fn run() {
         .invoke_handler(commands::invoke_handler())
         .setup(|app| {
             let app_handle = app.handle().clone();
-            setup_tray(&app_handle)?;
+            // 托盘图标创建失败不应阻断整个桌面壳启动（例如受限 Windows 环境下
+            // 临时图标文件写入返回“拒绝访问”时），降级为记录日志并继续启动主窗口。
+            let state = app.state::<AppState>();
+            match setup_tray(&app_handle) {
+                Ok(()) => state.set_tray_available(true),
+                Err(err) => {
+                    let detail = err.to_string();
+                    eprintln!("[zeqi] 托盘初始化失败，已降级为无托盘模式（不影响主窗口与后端）: {detail}");
+                    if let Ok(mut guard) = state.tray_init_error.lock() {
+                        *guard = Some(detail);
+                    }
+                }
+            }
 
             let main_win = WebviewWindowBuilder::new(
                 app,
@@ -88,7 +100,12 @@ pub fn run() {
                 }
                 tauri::webview::NewWindowResponse::Deny
             })
-            .build()?;
+            .build()
+            .map_err(|e| {
+                let msg = format!("创建主窗口（WebView2）失败: {e}");
+                append_fallback_launcher_log(&msg);
+                msg
+            })?;
 
             apply_window_theme(&main_win, load_preferred_window_theme());
 
@@ -100,7 +117,10 @@ pub fn run() {
                         return;
                     }
                     api.prevent_close();
-                    match state.get_close_behavior() {
+                    match state
+                        .get_close_behavior()
+                        .effective_for_tray(state.is_tray_available())
+                    {
                         CloseBehavior::Tray => {
                             if let Some(w) = handle_for_close.get_webview_window("main") {
                                 let _ = w.hide();

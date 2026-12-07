@@ -102,6 +102,14 @@ fn remember_close_behavior(
     Ok(())
 }
 
+fn resolve_close_action_for_tray(normalized: &'static str, tray_available: bool) -> &'static str {
+    if !tray_available && normalized == "tray" {
+        "exit"
+    } else {
+        normalized
+    }
+}
+
 #[tauri::command]
 fn perform_window_close(
     app: AppHandle,
@@ -112,7 +120,7 @@ fn perform_window_close(
     let normalized = validate_and_consume_close_action(&state.pending_close_prompt, &action)
         .map_err(|message| CloseActionError::InvalidRequest { message })?;
 
-    match normalized {
+    match resolve_close_action_for_tray(normalized, state.is_tray_available()) {
         "cancel" => Ok("cancel".to_string()),
         "tray" => {
             if remember == Some(true) {
@@ -124,7 +132,8 @@ fn perform_window_close(
             Ok("tray".to_string())
         }
         "exit" => {
-            if remember == Some(true) {
+            // 仅在用户主动选择退出时持久化偏好，避免无托盘降级覆盖用户原本偏好
+            if remember == Some(true) && normalized == "exit" {
                 remember_close_behavior(&state, CloseBehavior::Exit, save_preferred_close_behavior)?;
             }
             initiate_app_exit(&app);
@@ -146,7 +155,10 @@ fn retry_backend(app: AppHandle) -> Result<(), String> {
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::{remember_close_behavior, validate_and_consume_close_action, CloseActionError};
+    use super::{
+        remember_close_behavior, resolve_close_action_for_tray, validate_and_consume_close_action,
+        CloseActionError,
+    };
     use crate::{close_behavior::CloseBehavior, state::AppState};
 
     #[test]
@@ -185,5 +197,13 @@ mod tests {
             assert_eq!(state.get_close_behavior(), CloseBehavior::Ask);
             assert!(validate_and_consume_close_action(&state.pending_close_prompt, target.as_str()).is_ok());
         }
+    }
+
+    #[test]
+    fn degrades_tray_close_action_to_exit_when_tray_unavailable() {
+        assert_eq!(resolve_close_action_for_tray("tray", true), "tray");
+        assert_eq!(resolve_close_action_for_tray("tray", false), "exit");
+        assert_eq!(resolve_close_action_for_tray("exit", false), "exit");
+        assert_eq!(resolve_close_action_for_tray("cancel", false), "cancel");
     }
 }
