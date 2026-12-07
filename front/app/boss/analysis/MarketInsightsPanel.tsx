@@ -1757,43 +1757,69 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
           </CardContent>
         </Card>
 
-        {/* KPI 4：近期活跃 HR 占比 */}
-        <Card className="min-w-0">
-          <CardHeader className="pb-1.5">
-            <CardDescription className="text-xs flex items-center gap-1.5">
-              <span className="truncate">近期活跃 HR</span>
-              <InfoTip
-                maxWidth={340}
-                content="统计在线/刚刚/今日/3日/本周活跃的 HR 占比。观测满 1 天后「刚刚/今日活跃」自然降级为 3日/本周活跃，超过 7 天未复扫则视为观测过期；执行「增量快扫」可刷新最新活跃度。"
-              />
-            </CardDescription>
-            <CardTitle
-              className={`text-2xl tabular-nums ${
-                kpi?.activeHrRatioPct != null && kpi.activeHrRatioPct >= 60
-                  ? "text-emerald-600 dark:text-emerald-400"
-                  : kpi?.activeHrRatioPct != null && kpi.activeHrRatioPct >= 35
-                  ? "text-blue-600 dark:text-blue-400"
-                  : "text-amber-600 dark:text-amber-400"
-              }`}
-            >
-              {kpi?.activeHrRatioPct != null ? `${kpi.activeHrRatioPct}%` : "-"}
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="text-xs text-muted-foreground flex items-center justify-between gap-2 min-w-0">
-            <span className="truncate tabular-nums">
-              {kpi && kpi.uniqueJobs > 0
-                ? `${kpi.activeHrJobCount} / ${kpi.uniqueJobs} 岗活跃`
-                : "暂无岗位样本"}
-            </span>
-            {kpi && (kpi.staleHrJobCount ?? 0) > 0 && (
-              <Tooltip content="这些岗位上次观测曾活跃但已超 7 天未复扫，建议执行「增量快扫」更新活跃态">
-                <span className="rounded-full bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300 shrink-0 tabular-nums">
-                  {kpi.staleHrJobCount} 待复扫
-                </span>
-              </Tooltip>
-            )}
-          </CardContent>
-        </Card>
+        {/* KPI 4：商业平台展示近期活跃 HR 占比；央国企平台无 HR 在线概念，改为有效在招率 */}
+        {platform === "soe" ? (
+          <Card className="min-w-0">
+            <CardHeader className="pb-1.5">
+              <CardDescription className="text-xs flex items-center gap-1.5">
+                <span className="truncate">在招有效率</span>
+                <InfoTip
+                  maxWidth={320}
+                  content="央国企公开官网与国资委公告不提供 HR 在线态，此处统计未过期、未关闭的有效在招占比。"
+                />
+              </CardDescription>
+              <CardTitle className="text-2xl tabular-nums text-emerald-600 dark:text-emerald-400">
+                {kpi && kpi.uniqueJobs > 0
+                  ? `${Math.round((kpi.activeJobs * 100) / kpi.uniqueJobs)}%`
+                  : "-"}
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="text-xs text-muted-foreground flex items-center justify-between gap-2 min-w-0">
+              <span className="truncate tabular-nums">
+                {kpi && kpi.uniqueJobs > 0
+                  ? `在招 ${kpi.activeJobs} / ${kpi.uniqueJobs} 岗 · 免登录公开源`
+                  : "免登录公开源 · 暂无样本"}
+              </span>
+            </CardContent>
+          </Card>
+        ) : (
+          <Card className="min-w-0">
+            <CardHeader className="pb-1.5">
+              <CardDescription className="text-xs flex items-center gap-1.5">
+                <span className="truncate">近期活跃 HR</span>
+                <InfoTip
+                  maxWidth={340}
+                  content="统计在线/刚刚/今日/3日/本周活跃的 HR 占比。观测满 1 天后「刚刚/今日活跃」自然降级为 3日/本周活跃，超过 7 天未复扫则视为观测过期；执行「增量快扫」可刷新最新活跃度。"
+                />
+              </CardDescription>
+              <CardTitle
+                className={`text-2xl tabular-nums ${
+                  kpi?.activeHrRatioPct != null && kpi.activeHrRatioPct >= 60
+                    ? "text-emerald-600 dark:text-emerald-400"
+                    : kpi?.activeHrRatioPct != null && kpi.activeHrRatioPct >= 35
+                    ? "text-blue-600 dark:text-blue-400"
+                    : "text-amber-600 dark:text-amber-400"
+                }`}
+              >
+                {kpi?.activeHrRatioPct != null ? `${kpi.activeHrRatioPct}%` : "-"}
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="text-xs text-muted-foreground flex items-center justify-between gap-2 min-w-0">
+              <span className="truncate tabular-nums">
+                {kpi && kpi.uniqueJobs > 0
+                  ? `${kpi.activeHrJobCount} / ${kpi.uniqueJobs} 岗活跃`
+                  : "暂无岗位样本"}
+              </span>
+              {kpi && (kpi.staleHrJobCount ?? 0) > 0 && (
+                <Tooltip content="这些岗位上次观测曾活跃但已超 7 天未复扫，建议执行「增量快扫」更新活跃态">
+                  <span className="rounded-full bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300 shrink-0 tabular-nums">
+                    {kpi.staleHrJobCount} 待复扫
+                  </span>
+                </Tooltip>
+              )}
+            </CardContent>
+          </Card>
+        )}
       </div>
 
       {/* 方案 A：AI 行情速读与议价要点结论卡（平时完全隐身，仅在用户主动点击「AI 解读行情」后展开在 KPI 下方、图表上方） */}

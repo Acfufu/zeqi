@@ -65,6 +65,7 @@ type PlatformSummary = {
   href: string
   scoringEnabled: boolean
   isLoggedIn: boolean
+  requiresLogin?: boolean
   loginChecked?: boolean
   savedSession?: boolean
   isRunning: boolean
@@ -237,6 +238,7 @@ const PLATFORM_ORDER: Record<PlatformId, number> = {
   zhilian: 1,
   liepin: 2,
   job51: 3,
+  soe: 4,
 }
 
 const PLATFORM_BADGE_STYLES: Record<string, string> = {
@@ -245,6 +247,7 @@ const PLATFORM_BADGE_STYLES: Record<string, string> = {
   '51job': 'border border-slate-200/90 dark:border-white/12 bg-slate-50/90 dark:bg-white/[0.05] text-slate-600 dark:text-slate-300',
   job51: 'border border-slate-200/90 dark:border-white/12 bg-slate-50/90 dark:bg-white/[0.05] text-slate-600 dark:text-slate-300',
   zhilian: 'border border-slate-200/90 dark:border-white/12 bg-slate-50/90 dark:bg-white/[0.05] text-slate-600 dark:text-slate-300',
+  soe: 'border border-amber-700/25 bg-amber-700/10 text-amber-800 dark:text-amber-300',
 }
 
 function getGreetingByHour(): string {
@@ -932,7 +935,7 @@ export default function HomeOverviewPage() {
       .sort((a, b) => PLATFORM_ORDER[normalizePlatformId(a.code)] - PLATFORM_ORDER[normalizePlatformId(b.code)])
   }, [data?.platforms, liveLoginState])
   const liveLoggedInCount = useMemo(
-    () => platforms.filter((p) => p.isLoggedIn).length,
+    () => platforms.filter((p) => p.requiresLogin !== false && p.isLoggedIn).length,
     [platforms]
   )
   const savedSessionCount = useMemo(
@@ -1842,6 +1845,8 @@ export default function HomeOverviewPage() {
                               />
                               {pf.pausedByRisk
                                 ? '待验证'
+                                : pf.requiresLogin === false
+                                ? '免登录'
                                 : pf.isLoggedIn
                                 ? '已登录'
                                 : pf.loginChecked === false
@@ -1853,7 +1858,11 @@ export default function HomeOverviewPage() {
                           </div>
                           <div className="text-[11px] text-muted-foreground tabular-nums mt-0.5 truncate">
                             在招 {pf.activeJobs} 岗 · 优质待投 {pf.pendingHighGrade} 岗
-                            {pf.todayDelivered > 0 ? ` · 今日 ${pf.todayDelivered}/${pf.dailyGreetLimit || 30}` : ''}
+                            {pf.todayDelivered > 0
+                              ? pf.requiresLogin === false
+                                ? ` · 今日网申 ${pf.todayDelivered}`
+                                : ` · 今日 ${pf.todayDelivered}/${pf.dailyGreetLimit || 30}`
+                              : ''}
                             {pf.monitorEnabled ? ' · 监控已开' : ''}
                           </div>
                         </div>

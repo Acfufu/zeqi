@@ -32,7 +32,9 @@ import {
   BiX,
 } from "react-icons/bi"
 import {
+  AlertTriangle,
   ArrowRight,
+  Check,
   ChevronDown,
   ChevronUp,
   Columns3,
@@ -62,6 +64,11 @@ import { getPlatformDescriptor, type PlatformId } from "@/lib/platforms"
 import { createSSEWithBackoff } from "@/lib/sse"
 import { usePrivacy } from "@/app/components/PrivacyProvider"
 import { getTrackColorStyle } from "@/app/preferences/components/job-track-types"
+import {
+  formatCompanyTierLabel,
+  formatDeadlineCountdown,
+  formatRecruitmentTypeLabel,
+} from "@/app/soe/components/soe-types"
 
 type PagedResult = {
   items: BossJob[]
@@ -278,6 +285,9 @@ const AnalysisContent = memo(function AnalysisContent({
   externalRefreshSignal = 0,
   focusJobId = null,
   onFocusJobConsumed,
+  onTriggerScanNow,
+  onOpenConfig,
+  emptyLocationSummary,
 }: {
   platform?: PlatformId
   selectedTrackId?: number | null
@@ -294,6 +304,9 @@ const AnalysisContent = memo(function AnalysisContent({
   externalRefreshSignal?: number
   focusJobId?: number | null
   onFocusJobConsumed?: () => void
+  onTriggerScanNow?: () => void
+  onOpenConfig?: () => void
+  emptyLocationSummary?: string
 }) {
   const platformDesc = getPlatformDescriptor(platform)
   const showJobs = viewMode === "all" || viewMode === "jobs"
@@ -360,7 +373,12 @@ const AnalysisContent = memo(function AnalysisContent({
   const [actionNotice, setActionNotice] = useState<{ success: boolean; text: string; privacyText?: string } | null>(null)
 
   // 推荐清单专属视图筛选
-  const [sortBy, setSortBy] = useState<"score" | "ai_score" | "freshness" | "latest" | "salary">("score")
+  const [sortBy, setSortBy] = useState<"score" | "ai_score" | "freshness" | "latest" | "salary" | "deadline">("score")
+  const [soeRecruitmentType, setSoeRecruitmentType] = useState<"" | "CAMPUS" | "SOCIAL" | "INTERN">("")
+  const [soeEntryType, setSoeEntryType] = useState<"" | "JOB" | "NOTICE">("")
+  const [soeMajorDraft, setSoeMajorDraft] = useState("")
+  const [soeMajorFilter, setSoeMajorFilter] = useState("")
+  const [soeUnexpiredOnly, setSoeUnexpiredOnly] = useState(false)
   const [selectedGrades, setSelectedGrades] = useState<string[]>(externalGradesIntent?.grades ?? [])
   const appliedIntentSeqRef = useRef<number>(externalGradesIntent?.seq ?? 0)
   const [observationFilter, setObservationFilter] = useState<"DEFAULT" | "ACTIVE_ONLY" | "UNSEEN_ONLY" | "IGNORED_ONLY" | "ALL">(externalGradesIntent?.observationFilter ?? "DEFAULT")
@@ -458,6 +476,10 @@ const AnalysisContent = memo(function AnalysisContent({
   const [colMenuPos, setColMenuPos] = useState<{ top: number; right: number } | null>(null)
   const colBtnRef = useRef<HTMLButtonElement | null>(null)
   const colPopoverRef = useRef<HTMLDivElement | null>(null)
+  const [showMoreQuickMenu, setShowMoreQuickMenu] = useState(false)
+  const [moreQuickMenuPos, setMoreQuickMenuPos] = useState<{ top: number; right: number } | null>(null)
+  const moreQuickBtnRef = useRef<HTMLButtonElement | null>(null)
+  const moreQuickPopoverRef = useRef<HTMLDivElement | null>(null)
   const [extraCols, setExtraCols] = useState<ExtraColsState>(DEFAULT_EXTRA_COLS)
 
   // 从 localStorage 读取上次记住的补充列配置
@@ -513,9 +535,9 @@ const AnalysisContent = memo(function AnalysisContent({
     }
   }, [showJobs, selectedTrackId])
 
-  // 关闭行内 Portal 菜单 & 列设置弹窗
+  // 关闭行内 Portal 菜单、列设置与更多状态弹窗
   useEffect(() => {
-    if (!rowMenu && !showColMenu) return
+    if (!rowMenu && !showColMenu && !showMoreQuickMenu) return
     const handleDown = (e: MouseEvent) => {
       const target = e.target as Node
       if (rowMenu && !rowMenuRef.current?.contains(target)) {
@@ -524,15 +546,24 @@ const AnalysisContent = memo(function AnalysisContent({
       if (showColMenu && !colBtnRef.current?.contains(target) && !colPopoverRef.current?.contains(target)) {
         setShowColMenu(false)
       }
+      if (
+        showMoreQuickMenu &&
+        !moreQuickBtnRef.current?.contains(target) &&
+        !moreQuickPopoverRef.current?.contains(target)
+      ) {
+        setShowMoreQuickMenu(false)
+      }
     }
     const handleEsc = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setRowMenu(null)
         setShowColMenu(false)
+        setShowMoreQuickMenu(false)
       }
     }
     const handleScroll = () => {
       setRowMenu(null)
+      setShowMoreQuickMenu(false)
     }
     document.addEventListener("mousedown", handleDown)
     document.addEventListener("keydown", handleEsc)
@@ -542,7 +573,7 @@ const AnalysisContent = memo(function AnalysisContent({
       document.removeEventListener("keydown", handleEsc)
       window.removeEventListener("scroll", handleScroll, true)
     }
-  }, [rowMenu, showColMenu])
+  }, [rowMenu, showColMenu, showMoreQuickMenu])
 
   useEffect(() => {
     if (!externalGradesIntent || externalGradesIntent.seq === appliedIntentSeqRef.current) return
@@ -577,6 +608,10 @@ const AnalysisContent = memo(function AnalysisContent({
     freshOnly,
     changedOnly,
     trackerFilter,
+    soeRecruitmentType,
+    soeEntryType,
+    soeMajorFilter,
+    soeUnexpiredOnly,
   })
   latestViewRef.current = {
     selectedTrackId,
@@ -591,6 +626,10 @@ const AnalysisContent = memo(function AnalysisContent({
     freshOnly,
     changedOnly,
     trackerFilter,
+    soeRecruitmentType,
+    soeEntryType,
+    soeMajorFilter,
+    soeUnexpiredOnly,
   }
 
   const statusOptions = ["未投递", "已投递", "已过滤", "投递失败"]
@@ -611,7 +650,7 @@ const AnalysisContent = memo(function AnalysisContent({
       setChartRefreshSignal((n) => n + 1)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filterHeadhunter, statusesKey, sourceKeyword, sourceFilter, viewMode, sortBy, gradesKey, observationFilter, hideVetoed, activeHrOnly, freshOnly, changedOnly, trackerFilter, selectedTrackId])
+  }, [filterHeadhunter, statusesKey, sourceKeyword, sourceFilter, viewMode, sortBy, gradesKey, observationFilter, hideVetoed, activeHrOnly, freshOnly, changedOnly, trackerFilter, selectedTrackId, soeRecruitmentType, soeEntryType, soeMajorFilter, soeUnexpiredOnly])
 
   const formatDateOnly = (s?: string) => {
     if (!s) return "-"
@@ -677,6 +716,12 @@ const AnalysisContent = memo(function AnalysisContent({
     if (view.changedOnly) params.set("changedOnly", "true")
     if (view.trackerFilter) params.set("trackerFilter", view.trackerFilter)
     if (view.selectedTrackId != null) params.set("trackId", String(view.selectedTrackId))
+    if (platform === "soe") {
+      if (view.soeRecruitmentType) params.set("recruitmentType", view.soeRecruitmentType)
+      if (view.soeEntryType) params.set("entryType", view.soeEntryType)
+      if (view.soeMajorFilter.trim()) params.set("major", view.soeMajorFilter.trim())
+      if (view.soeUnexpiredOnly) params.set("unexpiredOnly", "true")
+    }
 
     try {
       setLoadingList(true)
@@ -1004,6 +1049,11 @@ const AnalysisContent = memo(function AnalysisContent({
     setSelectedGrades([])
     setHideVetoed(false)
     setObservationFilter("DEFAULT")
+    setSoeRecruitmentType("")
+    setSoeEntryType("")
+    setSoeMajorDraft("")
+    setSoeMajorFilter("")
+    setSoeUnexpiredOnly(false)
     await applyCurrentFilters(cleared)
   }
 
@@ -1024,7 +1074,8 @@ const AnalysisContent = memo(function AnalysisContent({
     Boolean(keyword.trim() || location.trim() || sourceKeyword.trim() || (sourceFilter && sourceFilter !== "ALL")) ||
     advancedFilterCount > 0 ||
     (showCharts && windowDays !== 0) ||
-    (showJobs && (activeHrOnly || freshOnly || changedOnly || Boolean(trackerFilter) || selectedGrades.length > 0 || hideVetoed || observationFilter !== "DEFAULT"))
+    (showJobs && (activeHrOnly || freshOnly || changedOnly || Boolean(trackerFilter) || selectedGrades.length > 0 || hideVetoed || observationFilter !== "DEFAULT" ||
+      Boolean(soeRecruitmentType || soeEntryType || soeMajorFilter || soeUnexpiredOnly)))
 
   const onReload = async () => {
     try {
@@ -1151,7 +1202,7 @@ const AnalysisContent = memo(function AnalysisContent({
     try {
       setDeliveringId(job.id)
       setActionNotice(null)
-      if (job.jobUrl) {
+      if (job.jobUrl && platform !== "soe") {
         void openInControlledBrowser(job.jobUrl, platform)
       }
       const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/${job.id}/mark-delivered`, { method: "POST" })
@@ -1221,6 +1272,12 @@ const AnalysisContent = memo(function AnalysisContent({
       if (view.trackerFilter) baseParams.set("trackerFilter", view.trackerFilter)
       baseParams.set("exportAll", "true")
       if (selectedTrackId != null) baseParams.set("trackId", String(selectedTrackId))
+      if (platform === "soe") {
+        if (view.soeRecruitmentType) baseParams.set("recruitmentType", view.soeRecruitmentType)
+        if (view.soeEntryType) baseParams.set("entryType", view.soeEntryType)
+        if (view.soeMajorFilter.trim()) baseParams.set("major", view.soeMajorFilter.trim())
+        if (view.soeUnexpiredOnly) baseParams.set("unexpiredOnly", "true")
+      }
 
       const res = await fetch(API_BASE + `/api/scoring/${platform}/recommendations?` + baseParams.toString())
       if (!res.ok) throw new Error("Export failed with HTTP " + res.status)
@@ -1996,23 +2053,25 @@ const AnalysisContent = memo(function AnalysisContent({
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
-                <Tooltip content={`只读同步你在 ${platformDesc.displayName} 手机 App / 网页收藏（感兴趣）的岗位并入库打分；老岗 0 点击打标，单次最多补抓 15 条缺 JD 收藏岗保护账号`}>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={syncingFavorites}
-                    onClick={() => void handleSyncFavorites()}
-                    className="h-8 text-xs px-2.5 gap-1"
-                  >
-                    {syncingFavorites ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-500" />
-                    ) : (
-                      <Star className="h-3.5 w-3.5 text-amber-500" />
-                    )}
-                    <span>{syncingFavorites ? "同步收藏中…" : "同步平台收藏"}</span>
-                  </Button>
-                </Tooltip>
+                {platformDesc.requiresLogin && (
+                  <Tooltip content={`只读同步你在 ${platformDesc.displayName} 手机 App / 网页收藏（感兴趣）的岗位并入库打分；老岗 0 点击打标，单次最多补抓 15 条缺 JD 收藏岗保护账号`}>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={syncingFavorites}
+                      onClick={() => void handleSyncFavorites()}
+                      className="h-8 text-xs px-2.5 gap-1"
+                    >
+                      {syncingFavorites ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-500" />
+                      ) : (
+                        <Star className="h-3.5 w-3.5 text-amber-500" />
+                      )}
+                      <span>{syncingFavorites ? "同步收藏中…" : "同步平台收藏"}</span>
+                    </Button>
+                  </Tooltip>
+                )}
                 {(() => {
                   const pActive = platformAiTasks.filter(
                     (t) => t.status === "QUEUED" || t.status === "COLLECTING" || t.status === "ANALYZING"
@@ -2101,23 +2160,30 @@ const AnalysisContent = memo(function AnalysisContent({
               </div>
             )}
 
-            {/* 第二层：列表专属 2 行紧凑快捷筛选栏（无截断丑下拉） */}
-            <div className="rounded-xl border border-slate-200/90 dark:border-white/10 bg-slate-50/75 dark:bg-white/5 px-3 py-2.5 space-y-2">
-              {/* 子行 1：时效/观测视角胶囊 + 3 个高频桌面开关 */}
+            {/* 第二层：列表专属 2 行清爽快捷筛选栏（排序收敛为下拉，低频开关收进「更多状态」） */}
+            {(() => {
+              const moreQuickActiveCount =
+                (activeHrOnly ? 1 : 0) +
+                (freshOnly ? 1 : 0) +
+                (changedOnly ? 1 : 0) +
+                (platform === "soe" && soeUnexpiredOnly ? 1 : 0)
+              return (
+            <div className="rounded-xl border border-slate-200/90 dark:border-white/10 bg-slate-50/75 dark:bg-white/5 px-3 py-2 space-y-1.5">
+              {/* 子行 1：时效视角 + 排序下拉 + 高频状态开关 + 更多状态浮层 */}
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-slate-200/90 dark:border-white/15 bg-white dark:bg-blacksection p-0.5">
+                <div className="inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-slate-200/90 dark:border-white/15 bg-white dark:bg-blacksection p-0.5">
                   {([
                     { value: "DEFAULT", label: "推荐池" },
                     { value: "ACTIVE_ONLY", label: "仅在招" },
-                    { value: "UNSEEN_ONLY", label: `近期未见 (${unseenCount})` },
-                    { value: "IGNORED_ONLY", label: `已忽略/关闭 (${ignoredCount})` },
+                    { value: "UNSEEN_ONLY", label: unseenCount > 0 ? `近期未见 (${unseenCount})` : "近期未见" },
+                    { value: "IGNORED_ONLY", label: ignoredCount > 0 ? `已忽略/关闭 (${ignoredCount})` : "已忽略/关闭" },
                     { value: "ALL", label: "全部" },
                   ] as const).map((tab) => (
                     <button
                       key={tab.value}
                       type="button"
                       onClick={() => setObservationFilter(tab.value)}
-                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                      className={`rounded-md px-2 py-1 text-xs font-medium transition-colors cursor-pointer ${
                         observationFilter === tab.value
                           ? "bg-blue-600 text-white shadow-sm"
                           : "text-muted-foreground hover:text-foreground hover:bg-slate-100/80 dark:hover:bg-white/10"
@@ -2128,12 +2194,29 @@ const AnalysisContent = memo(function AnalysisContent({
                   ))}
                 </div>
 
-                {/* 求职高频快捷开关 */}
                 <div className="flex flex-wrap items-center gap-1.5">
+                  {/* 排序收敛为紧凑下拉，腾出第二行空间 */}
+                  <div className="inline-flex items-center gap-1">
+                    <span className="text-[11px] text-muted-foreground hidden sm:inline">排序</span>
+                    <Select
+                      aria-label="列表排序方式"
+                      value={sortBy}
+                      onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
+                      className="h-7 w-[124px] rounded-full border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-2.5 text-xs"
+                    >
+                      <option value="score">规则分 ↓</option>
+                      <option value="ai_score">{`AI 深度分${aiDeepCount > 0 ? ` (${aiDeepCount})` : ""} ↓`}</option>
+                      {platform === "soe" && <option value="deadline">即将截止 ↑</option>}
+                      <option value="freshness">新鲜度 ↓</option>
+                      <option value="latest">最新发现 ↓</option>
+                      <option value="salary">薪资 ↓</option>
+                    </Select>
+                  </div>
+
                   <button
                     type="button"
                     onClick={toggleOnlyUndelivered}
-                    className={`rounded-full px-2.5 py-1 text-xs font-medium border transition-colors ${
+                    className={`rounded-full px-2.5 py-1 text-xs font-medium border transition-colors cursor-pointer ${
                       onlyUndeliveredActive
                         ? "border-cyan-500 bg-cyan-500/15 text-cyan-800 dark:text-cyan-200"
                         : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:text-foreground"
@@ -2141,39 +2224,40 @@ const AnalysisContent = memo(function AnalysisContent({
                   >
                     {onlyUndeliveredActive ? "✓ " : ""}仅未投递
                   </button>
-                  <Tooltip content="只看已纳入投后漏斗且推进中的岗位（含已投递/已沟通/约面/面试中/Offer）">
+
+                  {(trackedCount > 0 || trackerFilter === "TRACKED") && (
                     <button
                       type="button"
                       onClick={() => toggleTrackerFilter("TRACKED")}
-                      className={`rounded-full px-2.5 py-1 text-xs font-medium border transition-colors ${
+                      className={`rounded-full px-2.5 py-1 text-xs font-medium border transition-colors cursor-pointer ${
                         trackerFilter === "TRACKED"
                           ? "border-sky-500 bg-sky-500/15 text-sky-800 dark:text-sky-200"
                           : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:text-foreground"
                       }`}
                     >
-                      {trackerFilter === "TRACKED" ? "✓ " : ""}跟进中
-                      {trackedCount > 0 ? ` (${trackedCount})` : ""}
+                      {trackerFilter === "TRACKED" ? "✓ " : ""}跟进中{trackedCount > 0 ? ` (${trackedCount})` : ""}
                     </button>
-                  </Tooltip>
-                  <Tooltip content="只看已约面或面试中的岗位（即使原 Boss 贴已停招仍会保留显示）">
+                  )}
+
+                  {(interviewingCount > 0 || trackerFilter === "INTERVIEW") && (
                     <button
                       type="button"
                       onClick={() => toggleTrackerFilter("INTERVIEW")}
-                      className={`rounded-full px-2.5 py-1 text-xs font-medium border transition-colors ${
+                      className={`rounded-full px-2.5 py-1 text-xs font-medium border transition-colors cursor-pointer ${
                         trackerFilter === "INTERVIEW"
                           ? "border-indigo-500 bg-indigo-500/15 text-indigo-800 dark:text-indigo-200"
                           : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:text-foreground"
                       }`}
                     >
-                      {trackerFilter === "INTERVIEW" ? "✓ " : ""}待面试
-                      {interviewingCount > 0 ? ` (${interviewingCount})` : ""}
+                      {trackerFilter === "INTERVIEW" ? "✓ " : ""}待面试{interviewingCount > 0 ? ` (${interviewingCount})` : ""}
                     </button>
-                  </Tooltip>
+                  )}
+
                   {(offerCount > 0 || trackerFilter === "OFFER") && (
                     <button
                       type="button"
                       onClick={() => toggleTrackerFilter("OFFER")}
-                      className={`rounded-full px-2.5 py-1 text-xs font-medium border transition-colors ${
+                      className={`rounded-full px-2.5 py-1 text-xs font-medium border transition-colors cursor-pointer ${
                         trackerFilter === "OFFER"
                           ? "border-emerald-500 bg-emerald-500/15 text-emerald-800 dark:text-emerald-200"
                           : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:text-foreground"
@@ -2182,47 +2266,11 @@ const AnalysisContent = memo(function AnalysisContent({
                       {trackerFilter === "OFFER" ? "✓ " : ""}Offer ({offerCount})
                     </button>
                   )}
-                  {hasHrActiveStatus && (
-                    <button
-                      type="button"
-                      onClick={() => setActiveHrOnly((v) => !v)}
-                      className={`rounded-full px-2.5 py-1 text-xs font-medium border transition-colors ${
-                        activeHrOnly
-                          ? "border-emerald-500 bg-emerald-500/15 text-emerald-800 dark:text-emerald-200"
-                          : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:text-foreground"
-                      }`}
-                    >
-                      {activeHrOnly ? "✓ " : ""}仅活跃HR
-                    </button>
-                  )}
-                  <Tooltip content="仅看建库后近 7 天新冒出或平台标「最新」的岗位（排除首批建库基线存量）">
-                    <button
-                      type="button"
-                      onClick={() => setFreshOnly((v) => !v)}
-                      className={`rounded-full px-2.5 py-1 text-xs font-medium border transition-colors ${
-                        freshOnly
-                          ? "border-teal-500 bg-teal-500/15 text-teal-800 dark:text-teal-200"
-                          : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:text-foreground"
-                      }`}
-                    >
-                      {freshOnly ? "✓ " : ""}增量新岗
-                    </button>
-                  </Tooltip>
-                  <button
-                    type="button"
-                    onClick={() => setChangedOnly((v) => !v)}
-                    className={`rounded-full px-2.5 py-1 text-xs font-medium border transition-colors ${
-                      changedOnly
-                        ? "border-violet-500 bg-violet-500/15 text-violet-800 dark:text-violet-200"
-                        : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:text-foreground"
-                    }`}
-                  >
-                    {changedOnly ? "✓ " : ""}有条件异动
-                  </button>
+
                   <button
                     type="button"
                     onClick={() => setHideVetoed((v) => !v)}
-                    className={`rounded-full px-2.5 py-1 text-xs font-medium border transition-colors ${
+                    className={`rounded-full px-2.5 py-1 text-xs font-medium border transition-colors cursor-pointer ${
                       hideVetoed
                         ? "border-rose-500 bg-rose-500/15 text-rose-700 dark:text-rose-300"
                         : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:text-foreground"
@@ -2230,17 +2278,47 @@ const AnalysisContent = memo(function AnalysisContent({
                   >
                     {hideVetoed ? "✓ " : ""}隐藏红线(D)
                   </button>
+
+                  {/* 低频状态开关折叠进轻量浮层 */}
+                  <button
+                    ref={moreQuickBtnRef}
+                    type="button"
+                    aria-expanded={showMoreQuickMenu}
+                    onClick={() => {
+                      const rect = moreQuickBtnRef.current?.getBoundingClientRect()
+                      if (rect) {
+                        setMoreQuickMenuPos({
+                          top: rect.bottom + 6,
+                          right: Math.max(12, window.innerWidth - rect.right),
+                        })
+                      }
+                      setShowMoreQuickMenu((v) => !v)
+                    }}
+                    className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium border transition-colors cursor-pointer ${
+                      moreQuickActiveCount > 0 || showMoreQuickMenu
+                        ? "border-primary/50 bg-primary/10 text-primary"
+                        : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    <span>更多状态</span>
+                    {moreQuickActiveCount > 0 && (
+                      <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-semibold text-primary-foreground tabular-nums">
+                        {moreQuickActiveCount}
+                      </span>
+                    )}
+                    <ChevronDown className={`h-3 w-3 transition-transform ${showMoreQuickMenu ? "rotate-180" : ""}`} />
+                  </button>
                 </div>
               </div>
 
-              {/* 子行 2：等级多选胶囊 + 排序 */}
+              {/* 子行 2：等级多选胶囊 +（央国企页）招考/形态/专业筛合并同行 */}
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-200/70 dark:border-white/10">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="text-xs text-muted-foreground mr-0.5">等级：</span>
                   <button
                     type="button"
                     onClick={() => setSelectedGrades([])}
-                    className={`rounded-full px-2.5 py-0.5 text-xs font-medium border transition-colors ${
+                    className={`rounded-full px-2.5 py-0.5 text-xs font-medium border transition-colors cursor-pointer ${
                       selectedGrades.length === 0
                         ? "border-slate-700 bg-slate-800 text-white dark:border-slate-200 dark:bg-slate-200 dark:text-slate-900"
                         : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:text-foreground"
@@ -2270,7 +2348,7 @@ const AnalysisContent = memo(function AnalysisContent({
                             prev.includes(g) ? prev.filter((x) => x !== g) : [...prev, g]
                           )
                         }
-                        className={`rounded-full px-2.5 py-0.5 text-xs font-semibold border transition-colors tabular-nums ${
+                        className={`rounded-full px-2 py-0.5 text-xs font-semibold border transition-colors tabular-nums cursor-pointer ${
                           active
                             ? activeCls
                             : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-slate-700 dark:text-slate-200 hover:border-slate-400"
@@ -2282,41 +2360,75 @@ const AnalysisContent = memo(function AnalysisContent({
                   })}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-xs text-muted-foreground">排序：</span>
-                  {([
-                    { key: "score", label: "规则分 ↓" },
-                    { key: "ai_score", label: `AI 深度分${aiDeepCount > 0 ? ` (${aiDeepCount})` : ""} ↓` },
-                    { key: "freshness", label: "新鲜度 ↓" },
-                    { key: "latest", label: "最新发现 ↓" },
-                    { key: "salary", label: "薪资 ↓" },
-                  ] as const).map((opt) => (
-                    <Tooltip
-                      key={opt.key}
-                      content={
-                        opt.key === "ai_score"
-                          ? "仅展示并按 AI 深度评分降序排列（与规则初筛分严格隔离，不跨尺度混排）"
-                          : undefined
-                      }
+                {/* 央国企专属 0-Key 快捷筛并入第 2 行右侧，彻底消灭笨重第 3 行 */}
+                {platform === "soe" && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="inline-flex items-center gap-0.5 rounded-full border border-slate-200/90 dark:border-white/15 bg-white dark:bg-blacksection p-0.5">
+                      {([
+                        { key: "", label: "全招考" },
+                        { key: "CAMPUS", label: "校招" },
+                        { key: "SOCIAL", label: "社招" },
+                        { key: "INTERN", label: "实习" },
+                      ] as const).map((opt) => (
+                        <button
+                          key={opt.key || "ALL"}
+                          type="button"
+                          onClick={() => setSoeRecruitmentType(opt.key)}
+                          className={`rounded-full px-2 py-0.5 text-[11.5px] font-medium transition-colors cursor-pointer ${
+                            soeRecruitmentType === opt.key
+                              ? "bg-teal-600 text-white"
+                              : "text-muted-foreground hover:text-foreground"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <Select
+                      aria-label="央国企岗位形态"
+                      value={soeEntryType}
+                      onChange={(e) => setSoeEntryType(e.target.value as "" | "JOB" | "NOTICE")}
+                      className="h-7 w-[92px] rounded-full border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-2.5 text-xs"
                     >
-                      <button
-                        type="button"
-                        onClick={() => setSortBy(opt.key)}
-                        className={`rounded-full px-2.5 py-0.5 text-xs font-medium border transition-colors ${
-                          sortBy === opt.key
-                            ? opt.key === "ai_score"
-                              ? "border-violet-500 bg-violet-500/15 text-violet-700 dark:text-violet-300"
-                              : "border-blue-500 bg-blue-500/15 text-blue-700 dark:text-blue-300"
-                            : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:text-foreground"
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    </Tooltip>
-                  ))}
-                </div>
+                      <option value="">岗位+公告</option>
+                      <option value="JOB">仅具体岗位</option>
+                      <option value="NOTICE">仅招聘公告</option>
+                    </Select>
+
+                    <div className="relative">
+                      <Input
+                        value={soeMajorDraft}
+                        onChange={(e) => setSoeMajorDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (isImeSafeEnter(e)) {
+                            setSoeMajorFilter(soeMajorDraft.trim())
+                          }
+                        }}
+                        placeholder="按专业筛选（回车）"
+                        title="输入专业关键词后按回车筛选，自动包含「专业不限」岗位"
+                        className="h-7 w-40 rounded-full pr-6 text-xs bg-white dark:bg-blacksection"
+                      />
+                      {(soeMajorDraft || soeMajorFilter) && (
+                        <button
+                          type="button"
+                          aria-label="清空专业筛选"
+                          onClick={() => {
+                            setSoeMajorDraft("")
+                            setSoeMajorFilter("")
+                          }}
+                          className="absolute right-1.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer"
+                        >
+                          <BiX className="text-sm" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
+              )
+            })()}
 
             {/* Phase 3：AI 深度分析队列（按当前平台隔离展示，杜绝误点外平台任务打开同 ID 无关岗位） */}
             {(() => {
@@ -2507,9 +2619,10 @@ const AnalysisContent = memo(function AnalysisContent({
           <CardContent className="px-4 sm:px-5 pt-0">
             {(() => {
               const hasExtraCols = Object.values(extraCols).some(Boolean)
+              const actionColCls = platform === "soe" ? "w-[164px] min-w-[164px]" : "w-[140px] min-w-[140px]"
               return (
             <div className="overflow-x-auto rounded-xl border border-slate-200/90 dark:border-white/15 bg-white dark:bg-blacksection">
-              <table className={`w-full border-collapse text-left ${hasExtraCols ? "table-auto" : "min-w-[896px] table-fixed"}`}>
+              <table className={`w-full border-collapse text-left ${hasExtraCols ? "table-auto" : "min-w-[880px] table-fixed"}`}>
                 <thead>
                   <tr className="bg-slate-50/95 dark:bg-white/5 border-b border-slate-200 dark:border-white/15 divide-x divide-slate-200/60 dark:divide-white/10 text-xs font-semibold text-slate-600 dark:text-slate-300">
                     <th className="sticky left-0 z-20 w-9 min-w-[36px] bg-slate-50 dark:bg-neutral-900 px-2 py-3 text-center align-middle">
@@ -2521,22 +2634,22 @@ const AnalysisContent = memo(function AnalysisContent({
                         className="h-3.5 w-3.5 align-middle accent-blue-600 cursor-pointer"
                       />
                     </th>
-                    <th className="sticky left-9 z-20 w-[92px] min-w-[92px] bg-slate-50 dark:bg-neutral-900 px-1.5 py-3 text-center align-middle whitespace-nowrap shadow-[6px_0_12px_-6px_rgba(15,23,42,0.10)]">
+                    <th className="sticky left-9 z-20 w-[90px] min-w-[90px] bg-slate-50 dark:bg-neutral-900 px-1.5 py-3 text-center align-middle whitespace-nowrap shadow-[6px_0_12px_-6px_rgba(15,23,42,0.10)]">
                       匹配 / 等级
                     </th>
                     <th className={`${hasExtraCols ? "min-w-[164px] max-w-[280px]" : ""} px-2.5 py-3 text-center align-middle whitespace-nowrap`}>岗位 & 关键标签</th>
-                    <th className="w-[96px] min-w-[96px] px-2.5 py-3 text-center align-middle whitespace-nowrap">薪资</th>
-                    <th className={`${hasExtraCols ? "min-w-[128px] max-w-[220px]" : "w-[144px] 2xl:w-[196px]"} px-2.5 py-3 text-center align-middle whitespace-nowrap`}>公司 & 背景</th>
-                    <th className="w-[78px] min-w-[78px] px-1.5 py-3 text-center align-middle whitespace-nowrap">地点 / 商圈</th>
-                    <th className="w-[116px] min-w-[116px] px-2 py-3 text-center align-middle whitespace-nowrap">新鲜度 / HR</th>
-                    <th className="w-[72px] min-w-[72px] px-1.5 py-3 text-center align-middle whitespace-nowrap">状态 / 跟进</th>
+                    <th className="w-[104px] min-w-[96px] px-2 py-3 text-center align-middle whitespace-nowrap">薪资</th>
+                    <th className={`${hasExtraCols ? "min-w-[128px] max-w-[220px]" : "w-[138px] 2xl:w-[188px]"} px-2.5 py-3 text-center align-middle whitespace-nowrap`}>公司 & 背景</th>
+                    <th className="w-[76px] min-w-[76px] px-1.5 py-3 text-center align-middle whitespace-nowrap">地点 / 商圈</th>
+                    <th className="w-[112px] min-w-[112px] px-2 py-3 text-center align-middle whitespace-nowrap">新鲜度 / HR</th>
+                    <th className="w-[70px] min-w-[70px] px-1.5 py-3 text-center align-middle whitespace-nowrap">状态 / 跟进</th>
                     {extraCols.expDegree && <th className="w-[108px] min-w-[108px] px-3 py-3 text-center align-middle whitespace-nowrap">经验 / 学历</th>}
                     {extraCols.industry && <th className="w-[120px] min-w-[120px] max-w-[140px] px-3.5 py-3 text-center align-middle whitespace-nowrap">行业</th>}
                     {extraCols.hrDetail && <th className="w-[128px] min-w-[128px] max-w-[144px] px-3.5 py-3 text-center align-middle whitespace-nowrap">HR / 职位</th>}
                     {extraCols.recruitmentStatus && <th className="w-[92px] min-w-[92px] px-3 py-3 text-center align-middle whitespace-nowrap">招聘状态</th>}
                     {extraCols.firstSeen && <th className="w-[104px] min-w-[104px] px-3 py-3 text-center align-middle whitespace-nowrap">首次发现</th>}
                     {extraCols.address && <th className="w-[220px] min-w-[220px] max-w-[240px] px-3.5 py-3 text-center align-middle whitespace-nowrap">办公地址</th>}
-                    <th className="sticky right-0 z-20 w-[140px] min-w-[140px] bg-slate-50 dark:bg-neutral-900 px-1.5 py-3 text-center align-middle whitespace-nowrap shadow-[-6px_0_12px_-6px_rgba(15,23,42,0.12)]">
+                    <th className={`sticky right-0 z-20 ${actionColCls} bg-slate-50 dark:bg-neutral-900 px-1.5 py-3 text-center align-middle whitespace-nowrap shadow-[-6px_0_12px_-6px_rgba(15,23,42,0.12)]`}>
                       操作
                     </th>
                   </tr>
@@ -2573,9 +2686,43 @@ const AnalysisContent = memo(function AnalysisContent({
                               className="mx-auto h-32 w-auto object-contain opacity-95"
                             />
                           </div>
-                          <p className="celadon-serif text-sm font-medium text-foreground/85">当前筛选条件下暂无匹配岗位</p>
-                          <p className="celadon-only text-xs text-muted-foreground">风平水阔，可放宽筛选或点右上角「增量快扫」寻觅新岗</p>
-                          <p className="whale-only text-xs text-muted-foreground">大肥鱼抱着鲸鱼抱枕小憩中，放宽筛选或点右上角「增量快扫」随时叫醒我~</p>
+                          {platform === "soe" && !hasAnyFilter && !soeRecruitmentType && !soeEntryType && !soeMajorFilter.trim() && !soeUnexpiredOnly ? (
+                            <>
+                              <p className="celadon-serif text-sm font-medium text-foreground/85">尚未拉取央国企岗位</p>
+                              <p className="text-xs text-muted-foreground">
+                                当前定位「{emptyLocationSummary && emptyLocationSummary !== "未设地点" ? emptyLocationSummary : "默认意向城市"}」· 免登录公开源，点一次即完成首次建库
+                              </p>
+                              <div className="mt-1.5 flex flex-wrap items-center justify-center gap-2">
+                                {onTriggerScanNow && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    onClick={onTriggerScanNow}
+                                    className="h-8 rounded-full px-4 text-xs"
+                                  >
+                                    立即拉取
+                                  </Button>
+                                )}
+                                {onOpenConfig && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={onOpenConfig}
+                                    className="h-8 rounded-full px-3.5 text-xs"
+                                  >
+                                    调整城市与官方源
+                                  </Button>
+                                )}
+                              </div>
+                            </>
+                          ) : (
+                            <>
+                              <p className="celadon-serif text-sm font-medium text-foreground/85">当前筛选条件下暂无匹配岗位</p>
+                              <p className="celadon-only text-xs text-muted-foreground">风平水阔，可放宽筛选或点右上角「{platform === "soe" ? "立即拉取" : "增量快扫"}」寻觅新岗</p>
+                              <p className="whale-only text-xs text-muted-foreground">大肥鱼抱着鲸鱼抱枕小憩中，放宽筛选或点右上角「{platform === "soe" ? "立即拉取" : "增量快扫"}」随时叫醒我~</p>
+                            </>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -2749,7 +2896,7 @@ const AnalysisContent = memo(function AnalysisContent({
                           </td>
 
                           {/* 3. 岗位 & 关键标签 */}
-                          <td className="min-w-[164px] max-w-[280px] px-2.5 py-3 align-middle">
+                          <td className="px-2.5 py-3 align-middle overflow-hidden">
                             <div className="flex items-center gap-1 min-w-0">
                               <Tooltip
                                 content={
@@ -2863,6 +3010,33 @@ const AnalysisContent = memo(function AnalysisContent({
                                   </Tooltip>
                                 )
                               })()}
+                              {platform === "soe" && (
+                                <>
+                                  {it.entryType === "NOTICE" && (
+                                    <span className="inline-flex items-center rounded-md bg-indigo-500/14 px-1.5 py-0.5 text-[10.5px] font-medium text-indigo-700 dark:text-indigo-300 whitespace-nowrap">
+                                      公告
+                                    </span>
+                                  )}
+                                  {formatRecruitmentTypeLabel(it.recruitmentType) && (
+                                    <span className="inline-flex items-center rounded-md bg-teal-500/14 px-1.5 py-0.5 text-[10.5px] font-medium text-teal-800 dark:text-teal-200 whitespace-nowrap">
+                                      {formatRecruitmentTypeLabel(it.recruitmentType)}
+                                    </span>
+                                  )}
+                                  {it.riskFlags && it.riskFlags.length > 0 && (
+                                    <Tooltip content={`0-Key 用工排雷警示：检测到「${it.riskFlags.join(" / ")}」，请核对签约主体`}>
+                                      <span className="inline-flex items-center gap-0.5 rounded-md bg-rose-500/15 px-1.5 py-0.5 text-[10.5px] font-semibold text-rose-700 dark:text-rose-300 whitespace-nowrap">
+                                        <AlertTriangle className="h-3 w-3 shrink-0" />
+                                        {it.riskFlags[0]}
+                                      </span>
+                                    </Tooltip>
+                                  )}
+                                  {it.majorRequirements && (
+                                    <span className="text-[10.5px] text-muted-foreground truncate max-w-[140px]" title={`专业要求：${it.majorRequirements}`}>
+                                      专业:{it.majorRequirements}
+                                    </span>
+                                  )}
+                                </>
+                              )}
                               {compactTags.map((tag, idx) => (
                                 <span
                                   key={idx}
@@ -2884,7 +3058,7 @@ const AnalysisContent = memo(function AnalysisContent({
                           </td>
 
                           {/* 4. 薪资 */}
-                          <td className="w-[78px] min-w-[78px] px-2 py-3 align-middle whitespace-nowrap">
+                          <td className="w-[104px] min-w-[96px] px-2 py-3 align-middle whitespace-nowrap overflow-hidden">
                             <Tooltip content={salaryMeta.tooltip || undefined}>
                               <div
                                 className={`text-sm font-bold tabular-nums inline-flex items-center gap-0.5 ${
@@ -2909,7 +3083,7 @@ const AnalysisContent = memo(function AnalysisContent({
                           </td>
 
                           {/* 5. 公司 & 背景 */}
-                          <td className="min-w-[128px] max-w-[220px] px-2.5 py-3 align-middle">
+                          <td className="px-2.5 py-3 align-middle overflow-hidden">
                             <Tooltip
                               asBlock
                               content={
@@ -2942,13 +3116,23 @@ const AnalysisContent = memo(function AnalysisContent({
                                   )}
                               </div>
                               <div className="mt-1 text-[11px] text-muted-foreground leading-4 truncate">
-                                {companySubParts.length > 0 ? companySubParts.join(" · ") : "背景待核实"}
+                                {platform === "soe"
+                                  ? [
+                                      formatCompanyTierLabel(it.companyTier) || it.companyNature,
+                                      it.officialDomain,
+                                      !it.officialDomain ? it.sourceSubPlatform : null,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(" · ") || "官方公开源"
+                                  : companySubParts.length > 0
+                                  ? companySubParts.join(" · ")
+                                  : "背景待核实"}
                               </div>
                             </Tooltip>
                           </td>
 
                           {/* 6. 地点 / 商圈（同城默认仅展示行政区/商圈，跨城或异地时自动展示城市名） */}
-                          <td className="w-[78px] min-w-[78px] px-1.5 py-3 align-middle text-center whitespace-nowrap">
+                          <td className="w-[76px] min-w-[76px] px-1.5 py-3 align-middle text-center whitespace-nowrap overflow-hidden">
                             <Tooltip
                               content={
                                 locationMeta.tooltip || it.companyAddress ? (
@@ -3003,7 +3187,7 @@ const AnalysisContent = memo(function AnalysisContent({
                           </td>
 
                           {/* 7. 新鲜度 & HR 活跃（直接体现第 10 维 job_freshness 评分、阶段与复扫异动） */}
-                          <td className="w-[116px] min-w-[116px] px-2 py-3 align-middle whitespace-nowrap">
+                          <td className="w-[112px] min-w-[112px] px-2 py-3 align-middle whitespace-nowrap overflow-hidden">
                             {(() => {
                               const fScore = freshnessMeta.score
                               const isSpecialObs =
@@ -3078,41 +3262,71 @@ const AnalysisContent = memo(function AnalysisContent({
                                     )}
                                   </div>
 
-                                  {/* 第 2 行：HR 活跃状态（普通 HR 职称与观测日期收纳至悬停 Tooltip，仅决策人直招行内突出） */}
-                                  <div className="flex items-center gap-1 flex-wrap">
-                                    <Tooltip
-                                      content={
-                                        <div className="space-y-0.5">
-                                          <div className="font-semibold text-white">
-                                            HR 状态：{it.hrActiveStatus || "未知"}
-                                            {it.responseHeat === "HOT" ? " · 🔥 高活跃新放岗" : ""}
-                                          </div>
-                                          {(it.hrName || it.hrPosition) && (
-                                            <div className="text-slate-200 text-[11px]">
-                                              招聘人：{[it.hrName, it.hrPosition].filter(Boolean).join(" · ")}
+                                  {/* 第 2 行：央国企展示报名截止倒计时，商业平台展示 HR 活跃状态 */}
+                                  {platform === "soe" ? (
+                                    <div className="flex items-center gap-1 flex-wrap">
+                                      {(() => {
+                                        const ddl = formatDeadlineCountdown(it.deadlineAt)
+                                        if (!ddl) {
+                                          return (
+                                            <span className="text-[10.5px] text-muted-foreground">
+                                              {it.sourceSubPlatform ? it.sourceSubPlatform.slice(0, 10) : "长期有效/待核实"}
+                                            </span>
+                                          )
+                                        }
+                                        return (
+                                          <Tooltip content={`官方报名截止：${ddl.dateStr}`}>
+                                            <span
+                                              className={`-ml-1 inline-flex items-center rounded-md px-1.5 py-0.5 text-[10.5px] font-semibold whitespace-nowrap ${
+                                                ddl.expired
+                                                  ? "bg-slate-200 text-slate-600 dark:bg-white/10 dark:text-slate-300"
+                                                  : ddl.urgent
+                                                  ? "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                                                  : "bg-amber-500/12 text-amber-800 dark:text-amber-300"
+                                              }`}
+                                            >
+                                              {ddl.label}
+                                            </span>
+                                          </Tooltip>
+                                        )
+                                      })()}
+                                    </div>
+                                  ) : (
+                                    <div className="flex items-center gap-1 flex-wrap">
+                                      <Tooltip
+                                        content={
+                                          <div className="space-y-0.5">
+                                            <div className="font-semibold text-white">
+                                              HR 状态：{it.hrActiveStatus || "未知"}
+                                              {it.responseHeat === "HOT" ? " · 🔥 高活跃新放岗" : ""}
                                             </div>
-                                          )}
-                                          {!isSpecialObs && obsShort && (
-                                            <div className="text-slate-300 text-[11px]">观测记录：{obsShort}（{freshness.tip}）</div>
-                                          )}
-                                        </div>
-                                      }
-                                    >
-                                      <span className="inline-flex items-center gap-1">
-                                        <span className={`-ml-1 ${badgeClass("hr", it.hrActiveStatus)} !rounded-md !px-1.5`}>
-                                          {it.hrActiveStatus || "未知"}
-                                        </span>
-                                        {it.responseHeat === "HOT" && <span className="text-[11px]">🔥</span>}
-                                      </span>
-                                    </Tooltip>
-                                    {!extraCols.hrDetail && isDecisionMakerHr && it.hrPosition && (
-                                      <Tooltip content={`业务决策人直招：${[it.hrName, it.hrPosition].filter(Boolean).join(" · ")}`}>
-                                        <span className="rounded-md bg-violet-500/12 text-violet-700 dark:text-violet-300 px-1.5 py-0.5 text-[10px] font-medium truncate max-w-[100px]">
-                                          直招·{it.hrPosition}
+                                            {(it.hrName || it.hrPosition) && (
+                                              <div className="text-slate-200 text-[11px]">
+                                                招聘人：{[it.hrName, it.hrPosition].filter(Boolean).join(" · ")}
+                                              </div>
+                                            )}
+                                            {!isSpecialObs && obsShort && (
+                                              <div className="text-slate-300 text-[11px]">观测记录：{obsShort}（{freshness.tip}）</div>
+                                            )}
+                                          </div>
+                                        }
+                                      >
+                                        <span className="inline-flex items-center gap-1">
+                                          <span className={`-ml-1 ${badgeClass("hr", it.hrActiveStatus)} !rounded-md !px-1.5`}>
+                                            {it.hrActiveStatus || "未知"}
+                                          </span>
+                                          {it.responseHeat === "HOT" && <span className="text-[11px]">🔥</span>}
                                         </span>
                                       </Tooltip>
-                                    )}
-                                  </div>
+                                      {!extraCols.hrDetail && isDecisionMakerHr && it.hrPosition && (
+                                        <Tooltip content={`业务决策人直招：${[it.hrName, it.hrPosition].filter(Boolean).join(" · ")}`}>
+                                          <span className="rounded-md bg-violet-500/12 text-violet-700 dark:text-violet-300 px-1.5 py-0.5 text-[10px] font-medium truncate max-w-[100px]">
+                                            直招·{it.hrPosition}
+                                          </span>
+                                        </Tooltip>
+                                      )}
+                                    </div>
+                                  )}
 
                                   {/* 第 3 行（仅存在异动时按需显示）：近期复扫异动微标 */}
                                   {it.recentChanges && it.recentChanges.length > 0 && (() => {
@@ -3159,7 +3373,7 @@ const AnalysisContent = memo(function AnalysisContent({
                           </td>
 
                           {/* 8. 投递状态 & 投后跟进阶段 */}
-                          <td className="w-[72px] min-w-[72px] px-1.5 py-3 align-middle text-center whitespace-nowrap">
+                          <td className="w-[70px] min-w-[70px] px-1.5 py-3 align-middle text-center whitespace-nowrap overflow-hidden">
                             {it.tracker ? (
                               <Tooltip
                                 content={
@@ -3260,9 +3474,9 @@ const AnalysisContent = memo(function AnalysisContent({
                             </td>
                           )}
 
-                          {/* 9. 固定右侧操作列（与表头居中对齐，永不裁切） */}
+                          {/* 9. 固定右侧操作列（与表头居中对齐，央国企 4 按钮给足 164px 杜绝常驻横向滑条） */}
                           <td
-                            className={`sticky right-0 z-10 w-[140px] min-w-[140px] px-1.5 py-3 align-middle text-center whitespace-nowrap shadow-[-6px_0_12px_-6px_rgba(15,23,42,0.12)] transition-colors ${
+                            className={`sticky right-0 z-10 ${actionColCls} px-1.5 py-3 align-middle text-center whitespace-nowrap shadow-[-6px_0_12px_-6px_rgba(15,23,42,0.12)] transition-colors ${
                               isActiveDrawerRow
                                 ? "bg-blue-50 dark:bg-blue-950"
                                 : isSelected
@@ -3272,20 +3486,73 @@ const AnalysisContent = memo(function AnalysisContent({
                             onClick={(e) => e.stopPropagation()}
                           >
                             <div className="inline-flex items-center justify-center gap-1">
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant={isDelivered ? "outline" : "default"}
-                                disabled={isDelivered || isClosed || deliveringId !== null}
-                                onClick={() => handleDeliverSingle(it)}
-                                className={`h-7 w-[68px] px-0 justify-center text-xs ${
-                                  isDelivered
-                                    ? "text-muted-foreground border-slate-200/90 dark:border-white/15 bg-slate-50 dark:bg-white/5"
-                                    : "bg-primary hover:bg-primary/90 text-primary-foreground border-0"
-                                }`}
-                              >
-                                {deliveringId === it.id ? "..." : isDelivered ? "已投" : platformDesc.deliverActionLabel}
-                              </Button>
+                              {platform === "soe" ? (
+                                <>
+                                  {it.jobUrl ? (
+                                    <Button
+                                      asChild
+                                      size="sm"
+                                      variant={isDelivered ? "outline" : "default"}
+                                      className={`h-7 px-2 justify-center text-xs ${
+                                        isDelivered
+                                          ? "text-muted-foreground border-slate-200/90 dark:border-white/15 bg-slate-50 dark:bg-white/5"
+                                          : "bg-primary hover:bg-primary/90 text-primary-foreground border-0"
+                                      }`}
+                                    >
+                                      <a
+                                        href={it.jobUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        onClick={(e) => handleControlledJobLinkClick(e, it.jobUrl, "soe", true)}
+                                      >
+                                        {it.entryType === "NOTICE" ? "看公告" : "去网申"}
+                                      </a>
+                                    </Button>
+                                  ) : (
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="outline"
+                                      onClick={() => openDrawer(it, "jd")}
+                                      className="h-7 px-2 text-xs"
+                                    >
+                                      看详情
+                                    </Button>
+                                  )}
+                                  {!isDelivered && !isClosed && (
+                                    <Tooltip content="标记为已网申，自动加入「面试与 Offer」追踪漏斗">
+                                      <button
+                                        type="button"
+                                        disabled={deliveringId !== null}
+                                        onClick={() => void handleDeliverSingle(it)}
+                                        aria-label="标记已网申"
+                                        className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 transition-colors"
+                                      >
+                                        {deliveringId === it.id ? (
+                                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                        ) : (
+                                          <Check className="h-3.5 w-3.5" />
+                                        )}
+                                      </button>
+                                    </Tooltip>
+                                  )}
+                                </>
+                              ) : (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant={isDelivered ? "outline" : "default"}
+                                  disabled={isDelivered || isClosed || deliveringId !== null}
+                                  onClick={() => handleDeliverSingle(it)}
+                                  className={`h-7 w-[68px] px-0 justify-center text-xs ${
+                                    isDelivered
+                                      ? "text-muted-foreground border-slate-200/90 dark:border-white/15 bg-slate-50 dark:bg-white/5"
+                                      : "bg-primary hover:bg-primary/90 text-primary-foreground border-0"
+                                  }`}
+                                >
+                                  {deliveringId === it.id ? "..." : isDelivered ? "已投" : platformDesc.deliverActionLabel}
+                                </Button>
+                              )}
 
                               {(() => {
                                 const runningAi = getActiveAiTask(it)
@@ -3442,6 +3709,89 @@ const AnalysisContent = memo(function AnalysisContent({
           document.body
         )}
 
+      {/* Portal：「更多状态」低频筛选浮层 */}
+      {showMoreQuickMenu && moreQuickMenuPos && typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={moreQuickPopoverRef}
+            style={{ top: `${moreQuickMenuPos.top}px`, right: `${moreQuickMenuPos.right}px` }}
+            className="fixed z-[9999] w-52 origin-top-right rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-neutral-900 shadow-2xl p-2 text-xs space-y-1 animate-in fade-in zoom-in-95 duration-150"
+          >
+            <div className="px-2 py-1 text-[11px] font-semibold text-muted-foreground border-b border-slate-100 dark:border-white/10">
+              更多状态筛选
+            </div>
+            {hasHrActiveStatus && (
+              <label className="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-white/10 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={activeHrOnly}
+                  onChange={() => setActiveHrOnly((v) => !v)}
+                  className="h-3.5 w-3.5 accent-emerald-600"
+                />
+                <span>仅活跃 HR</span>
+              </label>
+            )}
+            <label className="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-white/10 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={freshOnly}
+                onChange={() => setFreshOnly((v) => !v)}
+                className="h-3.5 w-3.5 accent-teal-600"
+              />
+              <span>增量新岗（近 7 天新发现）</span>
+            </label>
+            <label className="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-white/10 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={changedOnly}
+                onChange={() => setChangedOnly((v) => !v)}
+                className="h-3.5 w-3.5 accent-violet-600"
+              />
+              <span>有条件异动</span>
+            </label>
+            {platform === "soe" && (
+              <label className="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-white/10 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={soeUnexpiredOnly}
+                  onChange={() => setSoeUnexpiredOnly((v) => !v)}
+                  className="h-3.5 w-3.5 accent-amber-600"
+                />
+                <span>只看未截止</span>
+              </label>
+            )}
+            {trackedCount === 0 && trackerFilter !== "TRACKED" && (
+              <label className="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-white/10 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={false}
+                  onChange={() => {
+                    toggleTrackerFilter("TRACKED")
+                    setShowMoreQuickMenu(false)
+                  }}
+                  className="h-3.5 w-3.5 accent-sky-600"
+                />
+                <span>跟进中 (0)</span>
+              </label>
+            )}
+            {interviewingCount === 0 && trackerFilter !== "INTERVIEW" && (
+              <label className="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-white/10 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={false}
+                  onChange={() => {
+                    toggleTrackerFilter("INTERVIEW")
+                    setShowMoreQuickMenu(false)
+                  }}
+                  className="h-3.5 w-3.5 accent-indigo-600"
+                />
+                <span>待面试 (0)</span>
+              </label>
+            )}
+          </div>,
+          document.body
+        )}
+
       {/* Portal：单行「⋯」操作菜单（绝不被表格容器裁切） */}
       {rowMenu && typeof document !== "undefined" &&
         createPortal(
@@ -3580,6 +3930,10 @@ const AnalysisContent = memo(function AnalysisContent({
         onReportNotice={setActionNotice}
         onTrackerChanged={handleTrackerChanged}
         onCompanyNotesChanged={onDataMutated}
+        onSoeJobsImported={() => {
+          void loadList(1, latestViewRef.current.size, latestViewRef.current.filters)
+          onDataMutated?.()
+        }}
       />
 
       {/* 手动打招呼发送前确认框（Boss 所见即所发，杜绝盲发） */}

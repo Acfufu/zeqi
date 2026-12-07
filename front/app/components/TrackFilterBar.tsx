@@ -6,6 +6,7 @@ import {
   JobTrack,
   getTrackColorStyle,
 } from '@/app/preferences/components/job-track-types'
+import { resolveTrackCity } from '@/lib/track-location'
 
 export type SyncedDirectionMeta = {
   platformLabel: string
@@ -15,6 +16,7 @@ export type SyncedDirectionMeta = {
 }
 
 type Props = {
+  platform?: string
   tracks: JobTrack[]
   selectedTrackId: number | null
   onSelect: (trackId: number | null) => void
@@ -33,6 +35,8 @@ type Props = {
   onOpenCollectionConfig?: () => void
   /** 仅 1 个方向时也保持展示（例如平台工作台需要透出「我的收藏」或平台同步状态） */
   alwaysShow?: boolean
+  /** 无方向时的提示文案（如央国企免登录全城浏览模式） */
+  emptyLabel?: string
   /** 嵌入到一体化双层控台卡的顶层（无独立外框和阴影，避免多层卡片叠罗汉） */
   embedded?: boolean
   compact?: boolean
@@ -46,6 +50,7 @@ type Props = {
  * - 可选集成「★ 我的收藏」快捷入口，统一取代以往喧宾夺主的关键词分流栏。
  */
 export default function TrackFilterBar({
+  platform,
   tracks,
   selectedTrackId,
   onSelect,
@@ -57,6 +62,7 @@ export default function TrackFilterBar({
   onToggleFavorite,
   onOpenCollectionConfig,
   alwaysShow = false,
+  emptyLabel,
   embedded = false,
   compact = false,
   showManageLink = true,
@@ -71,9 +77,14 @@ export default function TrackFilterBar({
 
   const totalCount = visibleTracks.reduce((sum, t) => sum + (t.matchedJobCount || 0), 0)
   const boundIdSet = boundTrackIds ? new Set(boundTrackIds) : null
+  const resolveCityForTrack = (t: JobTrack): string =>
+    resolveTrackCity(t, platform, platformSyncedMetaByTrackId?.[t.id])
+  const distinctCities = new Set(visibleTracks.map(resolveCityForTrack).filter(Boolean))
+  const showCityPerPill = distinctCities.size > 1
 
   return (
     <div
+      data-tour-anchor="platform-directions"
       className={`flex flex-wrap items-center gap-1 xl:gap-1.5 ${
         embedded
           ? 'px-3 xl:px-3.5 py-2 border-b border-slate-100 dark:border-white/[0.07] bg-slate-50/45 dark:bg-white/[0.015] rounded-t-2xl'
@@ -121,7 +132,7 @@ export default function TrackFilterBar({
           </span>
         </button>
       ) : onOpenCollectionConfig && (
-        <span className="text-xs text-muted-foreground">暂无关联方向</span>
+        <span className="text-xs text-muted-foreground">{emptyLabel || '暂无关联方向'}</span>
       )}
 
       {visibleTracks.map((track) => {
@@ -130,16 +141,18 @@ export default function TrackFilterBar({
         const scanning = activeScanningTrackId != null && activeScanningTrackId === track.id
         const isBound = boundIdSet ? boundIdSet.has(track.id) && track.enabled : null
         const syncedMeta = platformSyncedMetaByTrackId?.[track.id]
+        const trackCity = resolveCityForTrack(track)
+        const cityHint = trackCity ? ` · 定位：${trackCity}` : ''
         const syncedSuffix = syncedMeta
           ? ` · 来自${syncedMeta.platformLabel}自选${syncedMeta.salaryDesc ? ` (${syncedMeta.salaryDesc})` : ''}`
           : ''
         const titleHint = scanning
-          ? `${track.name}${syncedSuffix} · 正在扫描此方向（当前有效在招 ${track.matchedJobCount} 岗）`
+          ? `${track.name}${cityHint}${syncedSuffix} · 正在扫描此方向（当前有效在招 ${track.matchedJobCount} 岗）`
           : isBound === true
-          ? `${track.name}${syncedSuffix} · 已启用本平台采集（当前有效在招 ${track.matchedJobCount} 岗）`
+          ? `${track.name}${cityHint}${syncedSuffix} · 已启用本平台采集（当前有效在招 ${track.matchedJobCount} 岗）`
           : isBound === false
-          ? `${track.name}${syncedSuffix} · 未启用本平台采集，可在「平台配置」开启（当前有效在招 ${track.matchedJobCount} 岗）`
-          : `${track.name}${syncedSuffix} · 当前有效在招 ${track.matchedJobCount} 岗`
+          ? `${track.name}${cityHint}${syncedSuffix} · 未启用本平台采集，可在「平台配置」开启（当前有效在招 ${track.matchedJobCount} 岗）`
+          : `${track.name}${cityHint}${syncedSuffix} · 当前有效在招 ${track.matchedJobCount} 岗`
         return (
           <button
             key={track.id}
@@ -171,6 +184,11 @@ export default function TrackFilterBar({
               />
             )}
             <span className="max-w-[136px] truncate">{track.name}</span>
+            {showCityPerPill && trackCity && (
+              <span className={`text-[10.5px] shrink-0 ${active ? 'text-white/80' : 'text-muted-foreground'}`}>
+                · {trackCity}
+              </span>
+            )}
             {scanning && (
               <span
                 className={`rounded-full px-1.5 py-0 text-[10px] font-semibold shrink-0 ${

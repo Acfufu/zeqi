@@ -61,10 +61,11 @@ public class MarketInsightService {
     public static final int INSUFFICIENT_SAMPLE_THRESHOLD = 10;
 
     private static final Map<String, Integer> PLATFORM_PRIORITY = Map.of(
-            ScoringModels.PLATFORM_BOSS, 4,
-            ScoringModels.PLATFORM_LIEPIN, 3,
-            ScoringModels.PLATFORM_ZHILIAN, 2,
-            ScoringModels.PLATFORM_JOB51, 1
+            ScoringModels.PLATFORM_BOSS, 5,
+            ScoringModels.PLATFORM_LIEPIN, 4,
+            ScoringModels.PLATFORM_ZHILIAN, 3,
+            ScoringModels.PLATFORM_JOB51, 2,
+            ScoringModels.PLATFORM_SOE, 1
     );
 
     /**
@@ -823,7 +824,7 @@ public class MarketInsightService {
 
         LocalDateTime activeRecencyCutoff = refNow.minusDays(Math.max(1, demoteDays));
         List<PlatformBreakdownItem> breakdown = List.of(
-                buildPlatformBreakdownItem(normPlatform, (int) rawMatchedRows, uniqueJobs, uniqueJobs.size(), activeRecencyCutoff)
+                buildPlatformBreakdownItem(normPlatform, (int) rawMatchedRows, uniqueJobs, uniqueJobs.size(), activeRecencyCutoff, refNow)
         );
         if (sampledJobsOut != null) {
             sampledJobsOut.addAll(uniqueJobs);
@@ -959,7 +960,8 @@ public class MarketInsightService {
                     rawMatchedByPlatform.getOrDefault(pf, 0),
                     pfJobs,
                     totalBeforeCrossDedup,
-                    activeRecencyCutoff
+                    activeRecencyCutoff,
+                    refNow
             ));
         }
 
@@ -971,7 +973,7 @@ public class MarketInsightService {
         }
 
         String sourceLabel = includedPlatforms.size() == ScoringModels.ALL_PLATFORMS.size()
-                ? "跨 4 平台聚合去重样本"
+                ? "跨全平台聚合去重样本"
                 : includedPlatforms.stream().map(ScoringModels::platformShortLabel).collect(Collectors.joining(" + ")) + " 跨平台聚合样本";
         String dedupRule = "平台内岗位去重，跨平台按公司、城市、岗位和职级合并";
 
@@ -1141,6 +1143,15 @@ public class MarketInsightService {
         c.setLongitude(src.getLongitude());
         c.setLatitude(src.getLatitude());
         c.setGeoSource(src.getGeoSource());
+        c.setEntryType(src.getEntryType());
+        c.setDeadlineAt(src.getDeadlineAt());
+        c.setRecruitmentType(src.getRecruitmentType());
+        c.setMajorRequirements(src.getMajorRequirements());
+        c.setSourceSubPlatform(src.getSourceSubPlatform());
+        c.setOfficialDomain(src.getOfficialDomain());
+        c.setCompanyNature(src.getCompanyNature());
+        c.setCompanyTier(src.getCompanyTier());
+        c.setRiskFlagsJson(src.getRiskFlagsJson());
         c.setCreatedAt(src.getCreatedAt());
         c.setUpdatedAt(src.getUpdatedAt());
         return c;
@@ -1216,12 +1227,16 @@ public class MarketInsightService {
             int rawCount,
             List<BossJobDataEntity> pfUniqueJobs,
             int shareDenominator,
-            LocalDateTime activeRecencyCutoff
+            LocalDateTime activeRecencyCutoff,
+            LocalDateTime refNow
     ) {
         List<Double> salaries = new ArrayList<>();
         int active = 0;
         for (BossJobDataEntity job : pfUniqueJobs) {
-            if (isCurrentlyActiveJob(job, activeRecencyCutoff)) active++;
+            if (isCurrentlyActiveJob(job, activeRecencyCutoff, refNow)) active++;
+            if ("NOTICE".equalsIgnoreCase(job.getEntryType())) {
+                continue;
+            }
             BossService.SalaryInfo sal = BossService.parseSalary(job.getSalary());
             if (sal != null && sal.medianK != null) {
                 salaries.add(sal.medianK);
@@ -1466,7 +1481,7 @@ public class MarketInsightService {
                 if (maxDate == null || d.isAfter(maxDate)) maxDate = d;
             }
 
-            if (isCurrentlyActiveJob(job, activeRecencyCutoff)) {
+            if (isCurrentlyActiveJob(job, activeRecencyCutoff, refNow)) {
                 activeCount++;
             }
             if (isActiveHrStatus(BossService.recentHrStatus(job, refNow))) {
@@ -1502,11 +1517,13 @@ public class MarketInsightService {
             String expBucket = normalizeExperienceBucket(job.getExperience());
             jobsByExperience.computeIfAbsent(expBucket, k -> new ArrayList<>()).add(job);
 
-            BossService.SalaryInfo sal = BossService.parseSalary(job.getSalary());
-            if (sal != null && sal.medianK != null) {
-                salaryValidCount++;
-                allSalaries.add(sal.medianK);
-                salaryBucketMap.merge(toSalaryBucket(sal.medianK), 1, Integer::sum);
+            if (!"NOTICE".equalsIgnoreCase(job.getEntryType())) {
+                BossService.SalaryInfo sal = BossService.parseSalary(job.getSalary());
+                if (sal != null && sal.medianK != null) {
+                    salaryValidCount++;
+                    allSalaries.add(sal.medianK);
+                    salaryBucketMap.merge(toSalaryBucket(sal.medianK), 1, Integer::sum);
+                }
             }
 
             if (hasJdContent(job)) {
@@ -1550,6 +1567,7 @@ public class MarketInsightService {
             List<BossJobDataEntity> tierJobs = jobsByTier.get(tier);
             List<Double> tierSalaries = new ArrayList<>();
             for (BossJobDataEntity j : tierJobs) {
+                if ("NOTICE".equalsIgnoreCase(j.getEntryType())) continue;
                 BossService.SalaryInfo s = BossService.parseSalary(j.getSalary());
                 if (s != null && s.medianK != null) {
                     tierSalaries.add(s.medianK);
@@ -1578,6 +1596,7 @@ public class MarketInsightService {
             if (expJobs.isEmpty()) continue;
             List<Double> expSalaries = new ArrayList<>();
             for (BossJobDataEntity j : expJobs) {
+                if ("NOTICE".equalsIgnoreCase(j.getEntryType())) continue;
                 BossService.SalaryInfo s = BossService.parseSalary(j.getSalary());
                 if (s != null && s.medianK != null) {
                     expSalaries.add(s.medianK);
@@ -2465,7 +2484,7 @@ public class MarketInsightService {
     ) {
         Map<String, List<BossJobDataEntity>> byCompany = new LinkedHashMap<>();
         for (BossJobDataEntity job : uniqueJobs) {
-            if (!isCurrentlyActiveJob(job, activeRecencyCutoff)) continue;
+            if (!isCurrentlyActiveJob(job, activeRecencyCutoff, refNow)) continue;
             String company = safe(job.getCompanyName());
             if (company.isEmpty()) continue;
             String key = crossPlatform ? BossRecommendationService.normalizeCrossPlatformCompanyKey(company) : "";
@@ -2529,8 +2548,9 @@ public class MarketInsightService {
         return cId > eId;
     }
 
-    private static boolean isCurrentlyActiveJob(BossJobDataEntity job, LocalDateTime activeRecencyCutoff) {
-        if (BossService.isPlatformClosed(job) || BossService.isUserIgnored(job)) {
+    private static boolean isCurrentlyActiveJob(BossJobDataEntity job, LocalDateTime activeRecencyCutoff, LocalDateTime refNow) {
+        if (BossService.isPlatformClosed(job) || BossService.isUserIgnored(job)
+                || (job.getDeadlineAt() != null && !job.getDeadlineAt().isAfter(refNow))) {
             return false;
         }
         LocalDateTime recencyRef = job.getLastSeenAt() != null ? job.getLastSeenAt() : job.getCreatedAt();
@@ -2549,6 +2569,13 @@ public class MarketInsightService {
     }
 
     private static boolean hasJdContent(BossJobDataEntity job) {
+        if ("NOTICE".equalsIgnoreCase(job.getEntryType())) {
+            String description = safe(job.getJobDescription());
+            return !description.isBlank()
+                    && !description.endsWith("或在抽屉中上传官方 Excel/Word 岗位表按简历一键筛岗。")
+                    && !description.endsWith("点击直达官方详情页查看完整岗位说明与报名方式。")
+                    && !description.equals("来自公开 RSS 订阅源，点击查看详情原文。");
+        }
         if (job.getJobDescription() != null && !job.getJobDescription().isBlank()) return true;
         List<String> labels = PreScreenScoringService.parseStringList(job.getJobLabels());
         return !labels.isEmpty();

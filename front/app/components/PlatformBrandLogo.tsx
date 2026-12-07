@@ -2,7 +2,7 @@
 
 import { normalizePlatformId, type PlatformId } from "@/lib/platforms"
 
-const PLATFORM_LOGO_META: Record<PlatformId, { src: string; alt: string }> = {
+const PLATFORM_LOGO_META: Record<Exclude<PlatformId, "soe">, { src: string; alt: string }> = {
   boss: { src: "/logos/boss-logo.png", alt: "BOSS直聘 Logo" },
   liepin: { src: "/logos/liepin-logo.png", alt: "猎聘 Logo" },
   job51: { src: "/logos/51job-logo.png", alt: "51job Logo" },
@@ -10,7 +10,7 @@ const PLATFORM_LOGO_META: Record<PlatformId, { src: string; alt: string }> = {
 }
 
 /**
- * 四大招聘平台官方公开 Logo（本地静态托管，离线可用）
+ * 招聘平台品牌标识（四大商业平台离线静态 Logo + 央国企招聘矢量徽标）
  */
 export default function PlatformBrandLogo({
   platform,
@@ -21,7 +21,25 @@ export default function PlatformBrandLogo({
   className?: string
   description?: string
 }) {
-  const meta = PLATFORM_LOGO_META[normalizePlatformId(platform)]
+  const pid = normalizePlatformId(platform)
+  if (pid === "soe") {
+    return (
+      <span
+        role="img"
+        aria-label={description ?? "央国企招聘"}
+        title={description ?? "央国企招聘"}
+        className={`inline-flex items-center justify-center rounded-md bg-gradient-to-br from-[#b45309] to-[#92400e] text-[#fffbeb] shadow-xs select-none shrink-0 ${className}`}
+      >
+        <svg viewBox="0 0 24 24" className="h-[72%] w-[72%]" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M3 20h18" />
+          <path d="M5 20V10l7-5 7 5v10" />
+          <path d="M9 20v-5h6v5" />
+          <path d="M12 5v4" />
+        </svg>
+      </span>
+    )
+  }
+  const meta = PLATFORM_LOGO_META[pid]
   return (
     <img
       src={meta.src}

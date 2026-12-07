@@ -80,11 +80,20 @@ public class JobTrackController {
         List<JobTrackDto> bound = all.stream()
                 .filter(t -> t.getPlatforms() != null && t.getPlatforms().contains(norm))
                 .toList();
+        boolean inheritedDefault = false;
+        if (ScoringModels.PLATFORM_SOE.equals(norm)
+                && bound.isEmpty()
+                && jobTrackService.isSoeUsingDefaultInheritedTracks()) {
+            // 央国企招聘默认继承已启用的求职方向（保持与其他平台一致的操作惯性；用户手动调整后按显式选择生效）
+            bound = all.stream().filter(JobTrackDto::isEnabled).toList();
+            inheritedDefault = !bound.isEmpty();
+        }
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("success", true);
         resp.put("platform", norm);
         resp.put("tracks", all);
         resp.put("boundTracks", bound);
+        resp.put("inheritedDefault", inheritedDefault);
         resp.put("defaultTrackId", jobTrackService.resolveTrackIdOrDefault(null));
         if (monitorCoordinator != null) {
             resp.put("coordinator", monitorCoordinator.getCoordinatorSnapshot());

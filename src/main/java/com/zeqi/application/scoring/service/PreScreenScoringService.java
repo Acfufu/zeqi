@@ -49,7 +49,7 @@ import java.util.stream.Collectors;
 public class PreScreenScoringService {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
-    public static final String PRE_SCREEN_VERSION = "pre-v2.8";
+    public static final String PRE_SCREEN_VERSION = "pre-v2.9";
     /** 同步整库原子重算上限；超出时交由单一后台串行线程整库原子完成，杜绝半新半旧混排 */
     public static final int SYNC_RESCORE_LIMIT = 2000;
     private static final int MAX_SQLITE_RETRY_ATTEMPTS = 5;
@@ -292,12 +292,13 @@ public class PreScreenScoringService {
         });
     }
 
-    static ScoreAggregationResult reweightEvaluation(JobEvaluationEntity evaluation, Map<String, DimensionScore> dimensions, PreferenceProfileDto profile) {
+    public static ScoreAggregationResult reweightEvaluation(JobEvaluationEntity evaluation, Map<String, DimensionScore> dimensions, PreferenceProfileDto profile) {
+        String gradeCap = ScoringAggregator.inferGradeCapFromRiskNotes(parseStringList(evaluation.getRedFlagsJson()));
         return ScoringAggregator.aggregate(
                 dimensions, profile.getWeights(),
                 evaluation.getRiskPenalty() != null ? evaluation.getRiskPenalty() : 0,
                 Integer.valueOf(1).equals(evaluation.getVetoTriggered()),
-                parseStringList(evaluation.getVetoReasonsJson()), evaluation.getEvalStage());
+                parseStringList(evaluation.getVetoReasonsJson()), evaluation.getEvalStage(), gradeCap);
     }
 
     public int markAiDeepReportsStale(PreferenceProfileDto profile) {
@@ -715,11 +716,12 @@ public class PreScreenScoringService {
 
         // 3. 独立风险惩罚（与维度内部扣分严格互斥，杜绝双重扣分）
         List<String> riskNotes = new ArrayList<>();
-        double riskPenalty = evaluateIndependentRiskPenalty(job, profile, now, riskNotes);
+        double riskPenalty = evaluateIndependentRiskPenalty(job, normPlatform, profile, now, riskNotes);
+        String gradeCap = ScoringAggregator.inferGradeCapFromRiskNotes(riskNotes);
 
-        // 4. 聚合总分与互斥等级
+        // 4. 聚合总分与互斥等级（含学历硬门槛等级封顶）
         ScoreAggregationResult agg = ScoringAggregator.aggregate(
-                dims, profile.getWeights(), riskPenalty, vetoTriggered, vetoReasons, ScoringModels.STAGE_PRE_SCREEN
+                dims, profile.getWeights(), riskPenalty, vetoTriggered, vetoReasons, ScoringModels.STAGE_PRE_SCREEN, gradeCap
         );
 
         // 整理精简推荐理由（最多 4 条展示在列表首屏）
@@ -847,6 +849,13 @@ public class PreScreenScoringService {
         if (rules.isVetoSingleRest()) {
             if (containsPositiveTerm(jd, "单休")) {
                 reasons.add("明确单休");
+            }
+        }
+        if (rules.isVetoDegreeMismatch()) {
+            String reqDeg = effectiveJobDegree(job);
+            int degreeGap = compareJobDegreeToUserDegree(reqDeg, profile.getUserDegree());
+            if (degreeGap > 0) {
+                reasons.add("学历不达标(要求" + reqDeg + " > 本人" + safe(profile.getUserDegree()) + ")");
             }
         }
         return reasons;
@@ -1017,7 +1026,8 @@ public class PreScreenScoringService {
         List<String> bonusSkills = profile.getBonusSkills() != null ? profile.getBonusSkills() : Collections.emptyList();
 
         String titleLower = safe(job.getJobName()).toLowerCase(Locale.ROOT);
-        String bodyLower = (safe(job.getJobName()) + " " + safe(job.getJobDescription()) + " " + String.join(" ", labels))
+        String bodyLower = (safe(job.getJobName()) + " " + safe(job.getJobDescription()) + " "
+                + safe(job.getMajorRequirements()) + " " + String.join(" ", labels))
                 .toLowerCase(Locale.ROOT);
 
         if (targetRoles.isEmpty() && coreSkills.isEmpty() && bodyLower.isBlank()) {
@@ -1102,12 +1112,12 @@ public class PreScreenScoringService {
             }
         }
 
-        // 6. 本人实际学历门槛核查（若岗位要求严格高于本人实际学历，明确扣分并提示门槛风险）
-        int degreeGap = compareJobDegreeToUserDegree(job.getDegree(), profile.getUserDegree());
+        // 6. 本人实际学历门槛核查（独立阶梯罚分与等级封顶统一归口至 evaluateIndependentRiskPenalty，此处仅保留说明与标签，杜绝双重扣分）
+        String reqDegree = effectiveJobDegree(job);
+        int degreeGap = compareJobDegreeToUserDegree(reqDegree, profile.getUserDegree());
         if (degreeGap > 0) {
-            score -= 14.0;
-            notes.add("学历门槛高于本人(" + safe(job.getDegree()) + " > " + safe(profile.getUserDegree()) + ")");
-            topReasons.add("学历门槛风险(要" + safe(job.getDegree()) + ")");
+            notes.add("学历门槛高于本人(" + reqDegree + " > " + safe(profile.getUserDegree()) + ")");
+            topReasons.add("学历门槛风险(要" + reqDegree + ")");
         }
 
         double finalScore = ScoringAggregator.round1(ScoringAggregator.clamp(score, 10.0, 100.0));
@@ -1550,7 +1560,11 @@ public class PreScreenScoringService {
         }
 
         double score = 58.0;
+        String tierHint = safe(job.getCompanyTier());
         if (stage.contains("已上市")) score = 84.0;
+        else if (stage.contains("央企") || stage.contains("中央企业") || tierHint.contains("央企")) score = 84.0;
+        else if (stage.contains("事业单位") || stage.contains("机关")) score = 80.0;
+        else if (stage.contains("国有") || stage.contains("国企") || stage.contains("省属") || stage.contains("市属") || tierHint.contains("国企")) score = 78.0;
         else if (stage.contains("D轮") || stage.contains("以上")) score = 78.0;
         else if (stage.contains("C轮")) score = 72.0;
         else if (stage.contains("不需要融资")) score = (scale.contains("1000") || scale.contains("10000")) ? 80.0 : 68.0;
@@ -1600,11 +1614,33 @@ public class PreScreenScoringService {
 
     private double evaluateIndependentRiskPenalty(
             BossJobDataEntity job,
+            String normPlatform,
             PreferenceProfileDto profile,
             LocalDateTime now,
             List<String> riskNotes
     ) {
         double penalty = 0.0;
+
+        // 学历硬门槛独立阶梯罚分 + 等级封顶（不与 role_skill_fit 重复扣分）：
+        // - 跨 2 档及以上（如本科遇博士/博士后、大专遇硕士/博士）：-24 分，封顶 C 级；
+        // - 跨 1 档且为央国企（网申系统铁门槛）：-18 分，封顶 C 级；
+        // - 跨 1 档且为商业四平台（保留极少数经验破格空间）：-10 分，封顶 B 级（绝不进 S/A）。
+        if (profile != null) {
+            String reqDeg = effectiveJobDegree(job);
+            int degreeGap = compareJobDegreeToUserDegree(reqDeg, profile.getUserDegree());
+            if (degreeGap >= 2) {
+                penalty += 24.0;
+                riskNotes.add("学历硬门槛严重不符(要求" + reqDeg + " > 本人" + safe(profile.getUserDegree()) + "，封顶C级)");
+            } else if (degreeGap == 1) {
+                if (ScoringModels.PLATFORM_SOE.equals(normPlatform)) {
+                    penalty += 18.0;
+                    riskNotes.add("央国企学历硬门槛不符(要求" + reqDeg + " > 本人" + safe(profile.getUserDegree()) + "，封顶C级)");
+                } else {
+                    penalty += 10.0;
+                    riskNotes.add("学历门槛高于本人(要求" + reqDeg + " > 本人" + safe(profile.getUserDegree()) + "，封顶B级)");
+                }
+            }
+        }
 
         // 注：HR 长期不活跃与挂牌≥30天空置已归口至第 10 维「岗位新鲜度与活跃度」独立打分，
         // 仅在用户将该维度设为 0 星（关闭新鲜度权重）时才保留极端僵尸岗兜底风险扣分，彻底杜绝双重扣分。
@@ -1624,9 +1660,14 @@ public class PreScreenScoringService {
             }
         }
 
-        if (safe(job.getJobDescription()).length() < 30) {
+        if (!"NOTICE".equalsIgnoreCase(job.getEntryType()) && safe(job.getJobDescription()).length() < 30) {
             penalty += 6.0;
             riskNotes.add("岗位描述过于简略");
+        }
+        LocalDateTime refNow = now != null ? now : LocalDateTime.now();
+        if (job.getDeadlineAt() != null && job.getDeadlineAt().isBefore(refNow)) {
+            penalty += 12.0;
+            riskNotes.add("网申报名已截止");
         }
 
         // 负向排雷词独立于硬红线计分，解除红线后仍保留原扣分。
@@ -1652,7 +1693,21 @@ public class PreScreenScoringService {
             }
         }
 
-        return Math.min(20.0, penalty);
+        return Math.min(32.0, penalty);
+    }
+
+    /**
+     * 解析岗位有效学历要求：优先读结构化 degree 字段；若留空且岗位名明示「博士后 / 博士生」，自动补全为「博士」。
+     */
+    static String effectiveJobDegree(BossJobDataEntity job) {
+        if (job == null) return "";
+        String raw = safe(job.getDegree());
+        if (!raw.isBlank()) return raw;
+        String title = safe(job.getJobName());
+        if (title.contains("博士后") || title.contains("博士生")) {
+            return "博士";
+        }
+        return raw;
     }
 
     /**
@@ -1660,9 +1715,23 @@ public class PreScreenScoringService {
      */
     public static int compareJobDegreeToUserDegree(String jobDegree, String userDegree) {
         int userRank = degreeRank(userDegree);
-        int jobRank = degreeRank(jobDegree);
+        int jobRank = minimumJobDegreeRank(jobDegree);
         if (userRank <= 0 || jobRank <= 0) return 0;
         return jobRank - userRank;
+    }
+
+    private static final java.util.regex.Pattern DEGREE_LEVEL = java.util.regex.Pattern.compile(
+            "博士(?:后|研究生)?|硕士(?:研究生)?|研究生|本科|大专|专科|高中|中专|中技");
+
+    private static int minimumJobDegreeRank(String degree) {
+        if (degree == null || degree.isBlank() || degree.contains("不限")) return 0;
+        var levels = DEGREE_LEVEL.matcher(degree);
+        int minimum = 0;
+        while (levels.find()) {
+            int rank = degreeRank(levels.group());
+            if (minimum == 0 || rank < minimum) minimum = rank;
+        }
+        return minimum;
     }
 
     private static int degreeRank(String degree) {

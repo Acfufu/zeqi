@@ -19,6 +19,7 @@ export type PersonalBaselineData = {
     vetoHeadhunter: boolean
     vetoBelowFloorSalary: boolean
     vetoSingleRest: boolean
+    vetoDegreeMismatch?: boolean
   }
   unseenWarnDays: number
   unseenDemoteDays: number
@@ -75,6 +76,7 @@ export default function PersonalBaselineCard({
   const [vetoOutsource, setVetoOutsource] = useState(Boolean(baseline.hardVetoRules?.vetoOutsource))
   const [vetoHeadhunter, setVetoHeadhunter] = useState(Boolean(baseline.hardVetoRules?.vetoHeadhunter))
   const [vetoSingleRest, setVetoSingleRest] = useState(Boolean(baseline.hardVetoRules?.vetoSingleRest))
+  const [vetoDegreeMismatch, setVetoDegreeMismatch] = useState(Boolean(baseline.hardVetoRules?.vetoDegreeMismatch))
   const [unseenWarnDays, setUnseenWarnDays] = useState(baseline.unseenWarnDays || 7)
   const [unseenDemoteDays, setUnseenDemoteDays] = useState(baseline.unseenDemoteDays || 14)
 
@@ -88,6 +90,7 @@ export default function PersonalBaselineCard({
     setVetoOutsource(Boolean(baseline.hardVetoRules?.vetoOutsource))
     setVetoHeadhunter(Boolean(baseline.hardVetoRules?.vetoHeadhunter))
     setVetoSingleRest(Boolean(baseline.hardVetoRules?.vetoSingleRest))
+    setVetoDegreeMismatch(Boolean(baseline.hardVetoRules?.vetoDegreeMismatch))
     setUnseenWarnDays(baseline.unseenWarnDays || 7)
     setUnseenDemoteDays(baseline.unseenDemoteDays || 14)
     setShowAdvancedDays(false)
@@ -138,6 +141,7 @@ export default function PersonalBaselineCard({
         vetoHeadhunter,
         vetoBelowFloorSalary: Boolean(baseline.hardVetoRules?.vetoBelowFloorSalary),
         vetoSingleRest,
+        vetoDegreeMismatch,
       },
       unseenWarnDays: Math.max(1, Math.min(90, unseenWarnDays || 7)),
       unseenDemoteDays: Math.max(Math.max(1, unseenWarnDays || 7), Math.min(180, unseenDemoteDays || 14)),
@@ -307,6 +311,7 @@ export default function PersonalBaselineCard({
                     { checked: vetoOutsource, set: setVetoOutsource, label: '排除外包 / 驻场 / 劳务派遣' },
                     { checked: vetoHeadhunter, set: setVetoHeadhunter, label: '排除猎头代招岗位' },
                     { checked: vetoSingleRest, set: setVetoSingleRest, label: '排除明确单休岗位' },
+                    { checked: vetoDegreeMismatch, set: setVetoDegreeMismatch, label: '严格按学历红线拦截（超学历直接判 D）' },
                   ].map((item) => (
                     <label
                       key={item.label}

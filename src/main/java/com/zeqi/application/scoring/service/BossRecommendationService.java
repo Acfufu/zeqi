@@ -349,6 +349,43 @@ public class BossRecommendationService {
             Long trackId,             // null = 全部岗位聚合（每岗取最高分轨道）；非空 = 仅看该轨道
             String sourceFilter       // ALL / KEYWORD_SEARCH / PLATFORM_EXPECT_FEED / PLATFORM_FAVORITE
     ) {
+        return listPlatformRecommendations(
+                platform, deliveryStatuses, location, experience, degree, minK, maxK, keyword,
+                filterHeadhunter, grades, observationFilter, hideVetoed, activeHrOnly, changedOnly,
+                freshOnly, sortBy, page, size, industry, sourceKeyword, trackerFilter, trackId, sourceFilter,
+                null, null, null, false
+        );
+    }
+
+    public RecommendationPagedResult listPlatformRecommendations(
+            String platform,
+            List<String> deliveryStatuses,
+            String location,
+            String experience,
+            String degree,
+            Double minK,
+            Double maxK,
+            String keyword,
+            boolean filterHeadhunter,
+            List<String> grades,
+            String observationFilter,
+            boolean hideVetoed,
+            boolean activeHrOnly,
+            boolean changedOnly,
+            boolean freshOnly,
+            String sortBy,
+            int page,
+            int size,
+            String industry,
+            String sourceKeyword,
+            String trackerFilter,
+            Long trackId,
+            String sourceFilter,
+            String recruitmentType,
+            String entryType,
+            String majorFilter,
+            boolean unexpiredOnly
+    ) {
         String normPlatform = ScoringModels.normalizePlatform(platform);
         if (page <= 0) page = 1;
         if (size <= 0) size = 20;
@@ -447,6 +484,9 @@ public class BossRecommendationService {
         sourceCounts.put(com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_FAVORITE, 0L);
         for (BossJobDataEntity job : allJobs) {
             if (!matchesIndustry(job, industry) || !matchesBaseFilters(job, deliveryStatuses, location, experience, degree, minK, maxK, keyword, filterHeadhunter)) {
+                continue;
+            }
+            if (!matchesSoeFilters(job, recruitmentType, entryType, majorFilter, unexpiredOnly, now)) {
                 continue;
             }
             baseFilteredJobs.add(job);
@@ -661,6 +701,15 @@ public class BossRecommendationService {
                     .preScreen(preSummary)
                     .aiDeep(toSummaryDto(ai))
                     .tracker(tracker)
+                    .deadlineAt(job.getDeadlineAt())
+                    .recruitmentType(job.getRecruitmentType())
+                    .majorRequirements(job.getMajorRequirements())
+                    .sourceSubPlatform(job.getSourceSubPlatform())
+                    .officialDomain(job.getOfficialDomain())
+                    .entryType(job.getEntryType())
+                    .companyNature(job.getCompanyNature())
+                    .companyTier(job.getCompanyTier())
+                    .riskFlags(BossService.parseSearchKeywords(job.getRiskFlagsJson()))
                     .build();
             matched.add(dto);
         }
@@ -908,6 +957,15 @@ public class BossRecommendationService {
                 .preScreen(preSummary)
                 .aiDeep(toSummaryDto(ai))
                 .tracker(applicationTrackerService != null ? applicationTrackerService.getTrackerByJobKey(normPlatform, jobKey) : null)
+                .deadlineAt(job.getDeadlineAt())
+                .recruitmentType(job.getRecruitmentType())
+                .majorRequirements(job.getMajorRequirements())
+                .sourceSubPlatform(job.getSourceSubPlatform())
+                .officialDomain(job.getOfficialDomain())
+                .entryType(job.getEntryType())
+                .companyNature(job.getCompanyNature())
+                .companyTier(job.getCompanyTier())
+                .riskFlags(BossService.parseSearchKeywords(job.getRiskFlagsJson()))
                 .build();
         attachCrossPlatformMatches(normPlatform, List.of(dto));
         return dto;
@@ -1195,6 +1253,13 @@ public class BossRecommendationService {
                     (RecommendationItemDto it) -> it.getAiDeep() != null ? it.getAiDeep().getTotalScore() : null,
                     Comparator.nullsLast(Comparator.reverseOrder())
             ).thenComparing(byCreatedDesc);
+            case "deadline" -> {
+                LocalDateTime refNow = LocalDateTime.now();
+                yield Comparator
+                        .comparing((RecommendationItemDto it) -> it.getDeadlineAt() == null || it.getDeadlineAt().isBefore(refNow))
+                        .thenComparing(RecommendationItemDto::getDeadlineAt, Comparator.nullsLast(Comparator.naturalOrder()))
+                        .thenComparing(byCreatedDesc);
+            }
             default -> // "score": 正常在招优先于超期沉降，非红线优先于红线，统一按 PRE_SCREEN 规则分降序
                     Comparator.comparing(RecommendationItemDto::isDemotedByUnseen)
                             .thenComparing(it -> it.getPreScreen() != null && it.getPreScreen().isVetoTriggered())
@@ -1215,6 +1280,48 @@ public class BossRecommendationService {
     static boolean matchesIndustry(BossJobDataEntity job, String industry) {
         return industry == null || industry.isBlank()
                 || industry.trim().equalsIgnoreCase(industryLabel(job.getIndustry()));
+    }
+
+    /**
+     * 央国企专属轻量过滤（校社招、岗位/公告、未截止、专业大类且自动包含「专业不限」）。
+     */
+    static boolean matchesSoeFilters(
+            BossJobDataEntity job,
+            String recruitmentType,
+            String entryType,
+            String majorFilter,
+            boolean unexpiredOnly,
+            LocalDateTime now
+    ) {
+        if (job == null) return false;
+        if (recruitmentType != null && !recruitmentType.isBlank() && !"ALL".equalsIgnoreCase(recruitmentType.trim())) {
+            String target = recruitmentType.trim().toUpperCase(Locale.ROOT);
+            String actual = job.getRecruitmentType() != null ? job.getRecruitmentType().trim().toUpperCase(Locale.ROOT) : "";
+            if (!target.equals(actual)) return false;
+        }
+        if (entryType != null && !entryType.isBlank() && !"ALL".equalsIgnoreCase(entryType.trim())) {
+            String target = entryType.trim().toUpperCase(Locale.ROOT);
+            String actual = job.getEntryType() != null && !job.getEntryType().isBlank()
+                    ? job.getEntryType().trim().toUpperCase(Locale.ROOT) : "JOB";
+            if (!target.equals(actual)) return false;
+        }
+        if (unexpiredOnly && job.getDeadlineAt() != null && now != null && job.getDeadlineAt().isBefore(now)) {
+            return false;
+        }
+        if (majorFilter != null && !majorFilter.isBlank()) {
+            String jobMajor = job.getMajorRequirements() != null ? job.getMajorRequirements().trim() : "";
+            // 自动包含「专业不限」或未写明专业限制的岗位，不误杀宽口径好岗
+            if (jobMajor.isEmpty() || jobMajor.contains("不限")) {
+                return true;
+            }
+            String q = majorFilter.trim().toLowerCase(Locale.ROOT);
+            String stem = q.replaceAll("(相关专业|专业|大类|类)$", "").trim();
+            String searchKey = stem.length() >= 2 ? stem : q;
+            if (!jobMajor.toLowerCase(Locale.ROOT).contains(searchKey)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     static String industryLabel(String industry) {

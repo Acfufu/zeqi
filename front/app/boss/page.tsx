@@ -8,7 +8,7 @@ import Link from 'next/link'
 import { createSSEWithBackoff } from '@/lib/sse'
 import { createPortal } from 'react-dom'
 import { BiSave, BiPlay, BiStop, BiLogOut, BiImage, BiZoomIn, BiX, BiRadar, BiSlider, BiChevronDown, BiBarChart, BiListUl, BiHistory, BiCog, BiBrain } from 'react-icons/bi'
-import { ExternalLink, FileText, Loader2, Send } from 'lucide-react'
+import { ExternalLink, FileText, Loader2, MapPin, Send } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { CollapsibleSection } from '@/components/ui/collapsible-section'
@@ -24,10 +24,12 @@ import AnalysisContent, { BossFilterState, DEFAULT_BOSS_FILTER, readJobFilterPar
 import AiAdvisorPanel from '@/app/boss/analysis/AiAdvisorPanel'
 import TrackFilterBar, { type SyncedDirectionMeta } from '@/app/components/TrackFilterBar'
 import PlatformExpectationsCard, { type ExpectationBindingItem } from '@/app/components/PlatformExpectationsCard'
+import CommercialPlatformTour from '@/app/components/workbench/CommercialPlatformTour'
 import CollectionBudgetPresetsBar from '@/app/components/CollectionBudgetPresetsBar'
 import type { JobTrack } from '@/app/preferences/components/job-track-types'
 import { API_BASE } from '@/lib/api'
 import { getPlatformDescriptor, mergeAutoEnabledExpectFeed, normalizePlatformId, type PlatformId } from '@/lib/platforms'
+import { resolveWorkbenchLocation } from '@/lib/track-location'
 import {
   COLLECTION_LIMIT_BOUNDS,
   clampInt,
@@ -229,6 +231,7 @@ export default function BossPage() {
   const [requestedTrackId, setSelectedTrackId] = useState<number | null>(null)
   const selectedTrackId = boundTracks.find((track) => track.id === requestedTrackId)?.id ?? null
   const [syncedMetaByTrackId, setSyncedMetaByTrackId] = useState<Record<number, SyncedDirectionMeta>>({})
+  const [cityOptions, setCityOptions] = useState<BossOption[]>([])
   const [favoriteCount, setFavoriteCount] = useState<number>(0)
 
   const handleSelectTrack = useCallback((tid: number | null) => {
@@ -819,6 +822,7 @@ export default function BossPage() {
         if (!hasUnlimitedCity) {
           sortedCity = [{ id: -1, type: 'city', name: '不限', code: '0', sortOrder: 0 }, ...sortedCity]
         }
+        setCityOptions(sortedCity)
 
         // 将配置中的中文值映射为代码，用于UI显示与选择匹配
         const toCodes = (opts: BossOption[], items: string[]) => {
@@ -1224,12 +1228,27 @@ export default function BossPage() {
     }))
   }
 
+  const bossFallbackCity = (() => {
+    const code = (config.cityCode || '').trim()
+    if (!code || code === '0') return ''
+    const matched = cityOptions.find((c) => c.code === code || c.name === code)
+    return matched && matched.name !== '不限' ? matched.name : ''
+  })()
+  const headerLocation = resolveWorkbenchLocation({
+    platform: 'boss',
+    boundTracks,
+    selectedTrackId,
+    syncedMetaByTrackId,
+    fallbackCities: bossFallbackCity ? [bossFallbackCity] : [],
+  })
+  const locationHref = selectedTrackId != null ? `/preferences?trackId=${selectedTrackId}` : '/preferences'
+
   return (
     <div className="space-y-3.5">
       {/* 无框通透顶栏：左 平台身份态 | 中 独立居中悬浮胶囊 Tab | 右 核心扫描操作 + 记录 */}
       <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-x-2 xl:gap-x-3 gap-y-2 2xl:grid 2xl:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] 2xl:items-center px-0.5 py-0.5">
         {/* 左：品牌 + 账号态（点击已登录展开退出入口） + 轻量运行摘要 */}
-        <div className="flex items-center gap-2 min-w-0 shrink-0">
+        <div data-tour-anchor="platform-identity" className="flex items-center gap-2 min-w-0 shrink-0">
           <BossBrandLogo className="h-9 w-9 rounded-xl shadow-sm shrink-0" />
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
@@ -1346,6 +1365,20 @@ export default function BossPage() {
             </div>
 
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5 text-[11px] text-muted-foreground">
+              <Tooltip content={headerLocation.tooltip}>
+                <Link
+                  href={locationHref}
+                  className={`inline-flex items-center gap-0.5 transition-colors ${
+                    headerLocation.hasExplicitCity
+                      ? 'font-medium text-slate-700 dark:text-slate-200 hover:text-[#008483] dark:hover:text-[#2dd4bf]'
+                      : 'text-muted-foreground hover:text-[#008483] dark:hover:text-[#2dd4bf]'
+                  }`}
+                >
+                  <MapPin className="h-3 w-3 text-[#008483] dark:text-[#2dd4bf] shrink-0" />
+                  <span className="max-w-[140px] truncate">{headerLocation.label}</span>
+                </Link>
+              </Tooltip>
+              <span className="opacity-40">·</span>
               <span>{effectiveAutoGreet ? `自动打招呼 (${config.dailyGreetLimit ?? 30}/日)` : '纯采集模式'}</span>
               <span className="opacity-40">·</span>
               <Tooltip content="点击管理定时增量监控计划">
@@ -1479,14 +1512,16 @@ export default function BossPage() {
               <BiPlay className="mr-1" /> 检查登录…
             </Button>
           ) : !isLoggedIn && !hasSavedSession ? (
-            <Button
-              onClick={handleOpenBossLogin}
-              disabled={openingLogin}
-              size="sm"
-              className="h-9 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground px-3.5 text-xs shadow-sm"
-            >
-              <BiPlay className="mr-1 text-sm" /> {openingLogin ? '正在打开…' : '去登录 Boss'}
-            </Button>
+            <div data-tour-anchor="platform-fetch" className="inline-flex">
+              <Button
+                onClick={handleOpenBossLogin}
+                disabled={openingLogin}
+                size="sm"
+                className="h-9 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground px-3.5 text-xs shadow-sm"
+              >
+                <BiPlay className="mr-1 text-sm" /> {openingLogin ? '正在打开…' : '去登录 Boss'}
+              </Button>
+            </div>
           ) : isDelivering ? (
             <Button
               onClick={handleStopDelivery}
@@ -1571,7 +1606,7 @@ export default function BossPage() {
             }
             return (
             /* 分体下拉主按钮：点右侧箭头切换模式（不自动启动），点左侧主区才开始执行 */
-            <div ref={runMenuRef} className="relative inline-flex items-center">
+            <div ref={runMenuRef} data-tour-anchor="platform-fetch" className="relative inline-flex items-center">
               <div className={`inline-flex h-9 items-stretch rounded-xl shadow-sm overflow-hidden transition-colors ${primaryBgClass}`}>
                 <Tooltip content={primaryTooltip}>
                   <button
@@ -1779,6 +1814,7 @@ export default function BossPage() {
       {(() => {
         const visibleTracks = boundTracks.filter((t) => !t.baselineOnly)
         const directionBarProps = {
+          platform: 'boss',
           tracks: boundTracks,
           selectedTrackId,
           onSelect: handleSelectTrack,
@@ -2779,6 +2815,16 @@ export default function BossPage() {
         description={saveResult?.message}
         hideCancel
         confirmLabel="知道了"
+      />
+
+      <CommercialPlatformTour
+        enabled={!checkingLogin && activeView !== 'config'}
+        platformName="Boss直聘"
+        isLoggedInOrSaved={isLoggedIn || hasSavedSession}
+        onOpenConfig={() => {
+          setActiveView('config')
+          if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' })
+        }}
       />
     </div>
   )

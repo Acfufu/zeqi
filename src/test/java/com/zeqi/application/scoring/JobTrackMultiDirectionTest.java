@@ -8,6 +8,7 @@ import com.zeqi.application.entity.BossConfigEntity;
 import com.zeqi.application.entity.BossJobDataEntity;
 import com.zeqi.application.entity.BossOptionEntity;
 import com.zeqi.application.entity.Job51OptionEntity;
+import com.zeqi.application.scoring.controller.JobTrackController;
 import com.zeqi.application.scoring.dto.JobTrackModels;
 import com.zeqi.application.scoring.dto.JobTrackModels.CreateJobTrackRequest;
 import com.zeqi.application.scoring.dto.JobTrackModels.JobTrackDto;
@@ -35,6 +36,7 @@ import com.zeqi.application.scoring.service.ScoringSchemaInitializer;
 import com.zeqi.application.scoring.service.UserResumeService;
 import com.zeqi.application.service.BossResumeImageService;
 import com.zeqi.application.service.BossService;
+import com.zeqi.application.service.ConfigService;
 import com.zeqi.application.service.Job51Service;
 import com.zeqi.application.service.LiepinService;
 import com.zeqi.application.service.ZhilianService;
@@ -67,6 +69,8 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -897,8 +901,8 @@ class JobTrackMultiDirectionTest {
                 .searchKeywords(List.of("AI产品经理"))
                 .build());
 
-        // 1. 新建岗位未显式指定平台时默认全选 4 个平台
-        assertEquals(JobTrackModels.ALL_PLATFORMS, t2.getPlatforms(), "新建岗位默认应全选 4 个招聘平台");
+        // 1. 新建岗位未显式指定平台时默认全选 4 个商业招聘平台（央国企招聘按需手动勾选）
+        assertEquals(JobTrackModels.DEFAULT_COMMERCIAL_PLATFORMS, t2.getPlatforms(), "新建岗位默认应全选 4 个商业招聘平台");
         assertEquals(2, env.trackService.resolveExecutionTracks("boss", null).size());
         assertEquals(2, env.trackService.resolveExecutionTracks("liepin", null).size());
 
@@ -1074,5 +1078,64 @@ class JobTrackMultiDirectionTest {
         assertEquals(1, env.expectationBindingMapper.selectById(activeBoss.getId()).getEnabled());
         assertEquals(0, env.expectationBindingMapper.selectById(removedBoss.getId()).getEnabled());
         assertEquals(0, env.expectationBindingMapper.selectById(dismissedBoss.getId()).getEnabled());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void soeInheritsEnabledTracksByDefaultUntilExplicitlyCustomized() {
+        TestEnv env = createTestEnv("soe_default_inherit.db");
+        Map<String, String> kvStore = new LinkedHashMap<>();
+        ConfigService mockConfig = mock(ConfigService.class);
+        when(mockConfig.getConfigValue(anyString())).thenAnswer(inv -> kvStore.get(inv.getArgument(0)));
+        doAnswer(inv -> {
+            kvStore.put(inv.getArgument(0), inv.getArgument(1));
+            return null;
+        }).when(mockConfig).updateConfig(anyString(), anyString());
+        ReflectionTestUtils.setField(env.trackService, "configService", mockConfig);
+
+        env.trackService.ensureDefaultTrackExists();
+        JobTrackDto t1 = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("国内电商运营")
+                .searchKeywords(List.of("电商运营"))
+                .build());
+        JobTrackDto t2 = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("网店店长")
+                .searchKeywords(List.of("店长"))
+                .build());
+        JobTrackDto paused = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("已暂停方向")
+                .searchKeywords(List.of("测试"))
+                .build());
+        env.trackService.updateTrack(paused.getId(), UpdateJobTrackRequest.builder().enabled(false).build());
+
+        JobTrackController controller = new JobTrackController(env.trackService, env.profileService, env.scoringService);
+
+        // 1. 首次进入央国企招聘（未显式定制前）：默认继承已启用的非基线方向，跳过已暂停方向
+        assertTrue(env.trackService.isSoeUsingDefaultInheritedTracks());
+        Map<String, Object> firstResp = controller.listPlatformTracks("soe").getBody();
+        assertNotNull(firstResp);
+        assertEquals(Boolean.TRUE, firstResp.get("inheritedDefault"));
+        List<JobTrackDto> inheritedBound = (List<JobTrackDto>) firstResp.get("boundTracks");
+        assertEquals(2, inheritedBound.size());
+        assertEquals(Set.of(t1.getId(), t2.getId()),
+                inheritedBound.stream().map(JobTrackDto::getId).collect(java.util.stream.Collectors.toSet()));
+
+        // 2. 用户在央国企显式清空（全城浏览）：记录自定义标记，后续严格保持空绑定不再回退继承
+        controller.updatePlatformBindings("soe", Map.of("trackIds", List.of()));
+        assertEquals("1", kvStore.get(JobTrackService.CFG_SOE_BINDINGS_CUSTOMIZED));
+        assertFalse(env.trackService.isSoeUsingDefaultInheritedTracks());
+        Map<String, Object> clearedResp = controller.listPlatformTracks("soe").getBody();
+        assertNotNull(clearedResp);
+        assertEquals(Boolean.FALSE, clearedResp.get("inheritedDefault"));
+        assertTrue(((List<JobTrackDto>) clearedResp.get("boundTracks")).isEmpty());
+
+        // 3. 用户在央国企显式勾选单个方向：按显式配置返回且不影响商业平台绑定
+        controller.updatePlatformBindings("soe", Map.of("trackIds", List.of(t2.getId())));
+        Map<String, Object> singleResp = controller.listPlatformTracks("soe").getBody();
+        assertNotNull(singleResp);
+        assertEquals(Boolean.FALSE, singleResp.get("inheritedDefault"));
+        List<JobTrackDto> singleBound = (List<JobTrackDto>) singleResp.get("boundTracks");
+        assertEquals(1, singleBound.size());
+        assertEquals(t2.getId(), singleBound.get(0).getId());
     }
 }

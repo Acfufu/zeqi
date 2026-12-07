@@ -509,7 +509,8 @@ class ScoringPhase1ATest {
 
         assertTrue(dims.get(ScoringModels.DIM_ROLE_SKILL_FIT).getReason().contains("学历门槛高于本人"));
         assertTrue(topReasons.stream().anyMatch(r -> r.contains("学历门槛风险")));
-        assertEquals(8.0, eval.getRiskPenalty(), "命中1个负向排雷词(出差)应计入8分独立扣分");
+        assertEquals(18.0, eval.getRiskPenalty(), "商业平台差1档学历(-10)与1个排雷词出差(-8)应合计计入18分独立扣分");
+        assertTrue(Set.of("B", "C", "D").contains(eval.getGrade()), "学历不达标在商业平台最高封顶 B 级，实际=" + eval.getGrade());
         assertTrue(topReasons.stream().anyMatch(r -> r.contains("命中排雷词(出差)")));
 
         // 验证投递响应热度判定（HOT / COLD）
@@ -517,6 +518,86 @@ class ScoringPhase1ATest {
         BossJobDataEntity coldJob = new BossJobDataEntity();
         coldJob.setHrActiveStatus("2月前活跃");
         assertEquals("COLD", BossRecommendationService.evaluateResponseHeat(coldJob, 35L, now).code());
+    }
+
+    @Test
+    void tieredDegreePenaltyAndGradeCapAcrossCommercialAndSoePlatforms() {
+        PreScreenScoringService svc = new PreScreenScoringService(null, null);
+        PreferenceProfileDto profile = PreferenceProfileDto.builder()
+                .targetRoles(List.of("运营", "研发"))
+                .coreSkills(List.of("数据分析", "Python"))
+                .userDegree("本科")
+                .expectedSalaryMinK(10)
+                .expectedSalaryMaxK(15)
+                .hardFloorSalaryK(6)
+                .homeCity("南宁")
+                .preferredDistricts(List.of("良庆区"))
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .hardVetoRules(new HardVetoRules())
+                .build();
+        LocalDateTime now = LocalDateTime.of(2026, 12, 7, 20, 0);
+
+        // 构造一个其他维度几乎满分的优质央企岗位，验证学历硬门槛能有效拉低分数并封顶
+        java.util.function.BiFunction<String, String, BossJobDataEntity> buildJob = (title, deg) -> {
+            BossJobDataEntity j = new BossJobDataEntity();
+            j.setId(901L);
+            j.setEncryptId("soe-deg-1");
+            j.setCompanyName("中国—东盟信息港股份有限公司");
+            j.setJobName(title);
+            j.setSalary("10-15K·13薪");
+            j.setDegree(deg);
+            j.setExperience("应届生");
+            j.setLocation("南宁·良庆区");
+            j.setCompanyScale("1000-9999人");
+            j.setFinancingStage("央企");
+            j.setJobDescription("负责数据分析、Python自动化与运营增长策略落地，五险一金、双休、年终奖、餐补齐全。");
+            j.setFirstSeenAt(now.minusDays(1));
+            j.setLastSeenAt(now);
+            return j;
+        };
+
+        // 1. 央国企跨 1 档（本科遇硕士）：-18 分 + 封顶 C 级
+        JobEvaluationEntity soeMaster = svc.evaluateSingleJob(
+                ScoringModels.PLATFORM_SOE, buildJob.apply("营销主办", "硕士"),
+                profile, Set.of(), Set.of(), Set.of(), null, List.of(), now);
+        assertEquals(18.0, soeMaster.getRiskPenalty());
+        assertTrue(Set.of("C", "D").contains(soeMaster.getGrade()), "央国企差1档学历必须封顶C级，实际=" + soeMaster.getGrade());
+
+        // 2. 央国企跨 2 档（本科遇博士后，甚至 degree 留空由标题推断为博士）：-24 分 + 封顶 C 级
+        JobEvaluationEntity soePostdoc = svc.evaluateSingleJob(
+                ScoringModels.PLATFORM_SOE, buildJob.apply("2027届博士后（可全职入站）", ""),
+                profile, Set.of(), Set.of(), Set.of(), null, List.of(), now);
+        assertEquals(24.0, soePostdoc.getRiskPenalty());
+        assertTrue(Set.of("C", "D").contains(soePostdoc.getGrade()), "跨2档博士后必须封顶C级，实际=" + soePostdoc.getGrade());
+        assertTrue(soePostdoc.getTotalScore() < soeMaster.getTotalScore(), "差2档博士扣分应重于差1档硕士");
+
+        // 3. 0ms 权重重算仍必须维持 C 级封顶，绝不反弹回 A/S
+        var reweighted = PreScreenScoringService.reweightEvaluation(
+                soeMaster, PreScreenScoringService.parseDimensions(soeMaster.getDimensionScoresJson()), profile);
+        assertTrue(Set.of("C", "D").contains(reweighted.getGrade()), "0ms权重重算必须保持学历封顶");
+
+        // 4. 商业平台跨 1 档（本科遇硕士）：-10 分 + 封顶 B 级（绝不进 S/A）
+        JobEvaluationEntity bossMaster = svc.evaluateSingleJob(
+                ScoringModels.PLATFORM_BOSS, buildJob.apply("运营专家", "硕士"),
+                profile, Set.of(), Set.of(), Set.of(), null, List.of(), now);
+        assertEquals(10.0, bossMaster.getRiskPenalty());
+        assertTrue(Set.of("B", "C", "D").contains(bossMaster.getGrade()), "商业平台差1档最高封顶B级，实际=" + bossMaster.getGrade());
+
+        // 5. 商业平台跨 2 档（本科遇博士）：-24 分 + 封顶 C 级
+        JobEvaluationEntity bossPhd = svc.evaluateSingleJob(
+                ScoringModels.PLATFORM_BOSS, buildJob.apply("算法专家", "博士"),
+                profile, Set.of(), Set.of(), Set.of(), null, List.of(), now);
+        assertEquals(24.0, bossPhd.getRiskPenalty());
+        assertTrue(Set.of("C", "D").contains(bossPhd.getGrade()), "商业平台差2档必须封顶C级，实际=" + bossPhd.getGrade());
+
+        // 6. 开启「严格按学历红线拦截」后：直接触发硬红线判 D 级
+        profile.getHardVetoRules().setVetoDegreeMismatch(true);
+        JobEvaluationEntity vetoed = svc.evaluateSingleJob(
+                ScoringModels.PLATFORM_SOE, buildJob.apply("营销主办", "硕士"),
+                profile, Set.of(), Set.of(), Set.of(), null, List.of(), now);
+        assertEquals(1, vetoed.getVetoTriggered());
+        assertEquals("D", vetoed.getGrade());
+        assertTrue(vetoed.getVetoReasonsJson().contains("学历不达标"));
     }
 
     @Test

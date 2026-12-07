@@ -138,6 +138,7 @@ export const TRACK_PLATFORM_OPTIONS = [
   { code: 'liepin', label: '猎聘', short: '猎聘', href: '/liepin?tab=config' },
   { code: 'job51', label: '51job', short: '51job', href: '/51job?tab=config' },
   { code: 'zhilian', label: '智联招聘', short: '智联', href: '/zhilian?tab=config' },
+  { code: 'soe', label: '央国企招聘', short: '央国企', href: '/soe?tab=config' },
 ] as const
 
 export function normalizePlatformCode(code: string): string {

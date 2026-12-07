@@ -45,6 +45,7 @@ public final class NotificationModels {
     // ========== 日志事件类型 ==========
     public static final String EVENT_HIGH_SCORE_JOB = "HIGH_SCORE_JOB";
     public static final String EVENT_AI_UPGRADE_JOB = "AI_UPGRADE_JOB";
+    public static final String EVENT_SOE_DEADLINE = "SOE_DEADLINE";
     public static final String EVENT_DAILY_DIGEST = "DAILY_DIGEST";
     public static final String EVENT_LOGIN_EXPIRED = "LOGIN_EXPIRED";
     public static final String EVENT_SECURITY_VERIFY = "SECURITY_VERIFY";

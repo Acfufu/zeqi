@@ -715,12 +715,7 @@ public class SkillDiscoveryService {
 
         List<String> platforms;
         if (platformParam == null || platformParam.isBlank() || "all".equalsIgnoreCase(platformParam)) {
-            platforms = List.of(
-                    ScoringModels.PLATFORM_BOSS,
-                    ScoringModels.PLATFORM_ZHILIAN,
-                    ScoringModels.PLATFORM_LIEPIN,
-                    ScoringModels.PLATFORM_JOB51
-            );
+            platforms = ScoringModels.ALL_PLATFORMS;
         } else {
             platforms = List.of(ScoringModels.normalizePlatform(platformParam));
         }

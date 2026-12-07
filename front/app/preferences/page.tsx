@@ -70,6 +70,7 @@ type HardVetoRules = {
   vetoHeadhunter: boolean
   vetoBelowFloorSalary: boolean
   vetoSingleRest: boolean
+  vetoDegreeMismatch?: boolean
 }
 
 type PreferenceProfile = {
@@ -2593,6 +2594,13 @@ export default function PreferencesPage() {
                         : '设置底薪红线（K）后生效，留空则不触发底薪淘汰',
                   },
                   { key: 'vetoSingleRest' as const, title: '排除明确单休岗位', desc: 'JD 明确写明“单休”时直接判红线' },
+                  {
+                    key: 'vetoDegreeMismatch' as const,
+                    title: '严格按学历红线拦截',
+                    desc: profile.userDegree
+                      ? `岗位学历要求高于本人（${profile.userDegree}）时直接判 D 级；关闭时仍会自动阶梯降分并封顶`
+                      : '需先填写本人学历；开启后超学历岗位直接判 D 级，关闭时仍自动阶梯降分并封顶',
+                  },
                 ].map((item) => {
                   const checked = Boolean(profile.hardVetoRules[item.key])
                   return (

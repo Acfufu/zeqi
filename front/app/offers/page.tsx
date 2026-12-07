@@ -11,6 +11,7 @@ import { Input } from '@/components/ui/input'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { FloatingTabBar, FloatingTopBar, floatingTabButtonClass } from '@/app/components/FloatingTopBar'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
+import SpotlightTour, { type SpotlightStep, useSpotlightTourOnce } from '@/app/components/SpotlightTour'
 import { getTrackColorStyle } from '@/app/preferences/components/job-track-types'
 import { API_BASE } from '@/lib/api'
 import { handleControlledJobLinkClick } from '@/lib/controlled-browser'
@@ -488,6 +489,47 @@ function OffersWorkbenchInner() {
   const purgeSummary = purgeFields.length > 1
     ? `${purgeFields.slice(0, -1).join('、')}与${purgeFields.at(-1)}`
     : purgeFields[0] || ''
+
+  // 首次在「跟进与情报」查看已入库跟进岗时，用 2 步聚光灯介绍「情报回填重评」与「多 Offer 横向对比」
+  const offersLoopTourEnabled =
+    mainTab === 'follow' &&
+    Boolean(selectedKey && workspace?.items?.some((it) => offerKey(it) === selectedKey && it.jobId != null)) &&
+    !pickerOpen &&
+    !removeTarget
+  const offersLoopTour = useSpotlightTourOnce('zeqi:tour:offers-loop:v1', offersLoopTourEnabled, 280)
+  const offersLoopTourSteps = useMemo<SpotlightStep[]>(
+    () => [
+      {
+        key: 'intel-backfill',
+        anchor: 'offers-intel-tabs',
+        badge: '情报回填闭环',
+        icon: <MessageSquarePlus className="h-3.5 w-3.5" />,
+        title: '聊出新信息？填回来触发增量重评',
+        description:
+          '把跟 HR 或面试官问到的真实薪资、加班与团队情况填到这里，系统会自动重算匹配分、点亮原本「未知」的维度，还能算清有效时薪。',
+        paddingX: 8,
+        paddingY: 6,
+        cutoutTitle: '点击进入下一步',
+      },
+      {
+        key: 'compare-tab',
+        anchor: 'offers-compare-tab',
+        badge: '多 Offer 决策',
+        icon: <Scale className="h-3.5 w-3.5" />,
+        title: '同时推进多岗时，来这里横向对比',
+        description:
+          '一键把 2～5 个意向岗位放进对比表，拉通年包、有效时薪与各维度短板，帮你谈薪并做最终入职决策。',
+        primaryLabel: '知道了',
+        onPrimaryClick: offersLoopTour.dismiss,
+        onCutoutClick: () => {
+          offersLoopTour.dismiss()
+          setMainTab('compare')
+        },
+        cutoutTitle: '点击切到多 Offer 对比',
+      },
+    ],
+    [offersLoopTour.dismiss]
+  )
 
   // 成功提示条 3.5 秒自动收起
   useEffect(() => {
@@ -1373,6 +1415,7 @@ function OffersWorkbenchInner() {
             <button
               type="button"
               role="tab"
+              data-tour-anchor="offers-compare-tab"
               aria-selected={mainTab === 'compare'}
               onClick={() => setMainTab('compare')}
               className={floatingTabButtonClass(mainTab === 'compare', 'teal')}
@@ -1924,6 +1967,7 @@ function OffersWorkbenchInner() {
                       {/* 详情子切换：清雅底部下划线 Tab（减少同屏实心深青色块竞争） */}
                       {selectedItem.jobId != null && (
                         <div className="flex items-center gap-5 border-b border-slate-200/80 dark:border-white/10 -mx-4 sm:-mx-5 px-4 sm:px-5 -mb-4 sm:-mb-5 pt-1">
+                          <div data-tour-anchor="offers-intel-tabs" className="inline-flex items-center gap-5">
                           <button
                             type="button"
                             onClick={() => setDetailSubTab('intel')}
@@ -1955,6 +1999,7 @@ function OffersWorkbenchInner() {
                             <Wallet className="h-3.5 w-3.5" />
                             <span>谈薪与有效时薪</span>
                           </button>
+                          </div>
                         </div>
                       )}
                     </div>
@@ -3534,6 +3579,12 @@ function OffersWorkbenchInner() {
           </label>
         )}
       </ConfirmDialog>
+
+      <SpotlightTour
+        open={offersLoopTour.open}
+        steps={offersLoopTourSteps}
+        onClose={offersLoopTour.dismiss}
+      />
     </div>
   )
 }

@@ -257,6 +257,7 @@ export default function LiepinPage() {
       monitorDetailClickLimit={savedConfig.monitorDetailClickLimit ?? 25}
       fullDetailClickLimit={savedConfig.fullDetailClickLimit ?? 60}
       monitorDailyDetailLimit={savedConfig.monitorDailyDetailLimit ?? 150}
+      targetCities={savedConfig.city ? [savedConfig.city] : undefined}
       configSavedSeq={configSavedSeq}
       enableExpectFeed={config.enableExpectFeed === 1}
       enableKeywordSearch={config.enableKeywordSearch !== 0}

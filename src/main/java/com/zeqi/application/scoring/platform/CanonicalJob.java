@@ -26,6 +26,7 @@ public class CanonicalJob {
     public static final String SOURCE_KEYWORD_SEARCH = "KEYWORD_SEARCH";
     public static final String SOURCE_PLATFORM_EXPECT_FEED = "PLATFORM_EXPECT_FEED";
     public static final String SOURCE_PLATFORM_FAVORITE = "PLATFORM_FAVORITE";
+    public static final String SOURCE_SUBSCRIPTION = "SOURCE_SUBSCRIPTION";
 
     public static String normalizeSourceType(String raw) {
         if (raw == null || raw.isBlank()) {
@@ -34,6 +35,7 @@ public class CanonicalJob {
         String upper = raw.trim().toUpperCase(java.util.Locale.ROOT);
         if (SOURCE_PLATFORM_EXPECT_FEED.equals(upper)) return SOURCE_PLATFORM_EXPECT_FEED;
         if (SOURCE_PLATFORM_FAVORITE.equals(upper)) return SOURCE_PLATFORM_FAVORITE;
+        if (SOURCE_SUBSCRIPTION.equals(upper)) return SOURCE_SUBSCRIPTION;
         return SOURCE_KEYWORD_SEARCH;
     }
 
@@ -101,6 +103,17 @@ public class CanonicalJob {
     // Boss 专属兼容字段（其他平台为空）
     private String encryptId;
     private String encryptUserId;
+
+    // T-23：央国企招聘专属扩展字段（前 4 商业平台为空）
+    private LocalDateTime deadlineAt;
+    private String recruitmentType;
+    private String majorRequirements;
+    private String sourceSubPlatform;
+    private String officialDomain;
+    private String entryType;
+    private String companyNature;
+    private String companyTier;
+    private String riskFlagsJson;
 
     public static CanonicalJob fromBossEntity(BossJobDataEntity e) {
         if (e == null) return null;
@@ -208,6 +221,15 @@ public class CanonicalJob {
         v.setSourceExpectId(this.sourceExpectId);
         v.setSourceExpectLabel(this.sourceExpectLabel);
         v.setIsPlatformFavorite(this.isPlatformFavorite);
+        v.setDeadlineAt(this.deadlineAt);
+        v.setRecruitmentType(this.recruitmentType);
+        v.setMajorRequirements(this.majorRequirements);
+        v.setSourceSubPlatform(this.sourceSubPlatform);
+        v.setOfficialDomain(this.officialDomain);
+        v.setEntryType(this.entryType);
+        v.setCompanyNature(this.companyNature);
+        v.setCompanyTier(this.companyTier);
+        v.setRiskFlagsJson(this.riskFlagsJson);
         v.setCreatedAt(this.createdAt);
         v.setUpdatedAt(this.updatedAt);
         return v;

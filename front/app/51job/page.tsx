@@ -328,6 +328,13 @@ export default function Job51Page() {
     }
   }
 
+  const resolvedJob51FallbackCity = (() => {
+    const raw = (savedConfig.jobArea || '').trim()
+    if (!raw) return ''
+    const matched = areaOptions.find((o) => o.code === raw || o.name === raw)
+    return matched?.name || raw
+  })()
+
   return (
     <PlatformWorkbenchShell
       platform="job51"
@@ -341,6 +348,7 @@ export default function Job51Page() {
       monitorDetailClickLimit={savedConfig.monitorDetailClickLimit ?? 25}
       fullDetailClickLimit={savedConfig.fullDetailClickLimit ?? 60}
       monitorDailyDetailLimit={savedConfig.monitorDailyDetailLimit ?? 150}
+      targetCities={resolvedJob51FallbackCity ? [resolvedJob51FallbackCity] : undefined}
       configSavedSeq={configSavedSeq}
       enableExpectFeed={config.enableExpectFeed === 1}
       enableKeywordSearch={config.enableKeywordSearch !== 0}

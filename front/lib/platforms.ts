@@ -6,7 +6,7 @@
  * 严禁在 UI 组件中硬编码 if (platform === ...)。
  */
 
-export type PlatformId = 'boss' | 'zhilian' | 'liepin' | 'job51'
+export type PlatformId = 'boss' | 'zhilian' | 'liepin' | 'job51' | 'soe'
 
 export type PlatformDeliveryMode =
   | 'CHAT_GREETING'
@@ -27,6 +27,8 @@ export interface PlatformCapabilities {
   supportsSingleDeliver: boolean
   supportsMonitor: boolean
   scoringEnabled: boolean
+  requiresLogin: boolean
+  supportsExpectationsSync: boolean
 }
 
 export interface PlatformDescriptor extends PlatformCapabilities {
@@ -64,6 +66,8 @@ export const PLATFORM_DESCRIPTORS: Record<PlatformId, PlatformDescriptor> = {
     supportsSingleDeliver: true,
     supportsMonitor: true,
     scoringEnabled: true,
+    requiresLogin: true,
+    supportsExpectationsSync: true,
   },
   zhilian: {
     platform: 'zhilian',
@@ -86,6 +90,8 @@ export const PLATFORM_DESCRIPTORS: Record<PlatformId, PlatformDescriptor> = {
     supportsSingleDeliver: true,
     supportsMonitor: true,
     scoringEnabled: true,
+    requiresLogin: true,
+    supportsExpectationsSync: true,
   },
   liepin: {
     platform: 'liepin',
@@ -108,6 +114,8 @@ export const PLATFORM_DESCRIPTORS: Record<PlatformId, PlatformDescriptor> = {
     supportsSingleDeliver: true,
     supportsMonitor: true,
     scoringEnabled: true,
+    requiresLogin: true,
+    supportsExpectationsSync: true,
   },
   job51: {
     platform: 'job51',
@@ -130,6 +138,32 @@ export const PLATFORM_DESCRIPTORS: Record<PlatformId, PlatformDescriptor> = {
     supportsSingleDeliver: true,
     supportsMonitor: true,
     scoringEnabled: true,
+    requiresLogin: true,
+    supportsExpectationsSync: true,
+  },
+  soe: {
+    platform: 'soe',
+    displayName: '央国企招聘',
+    shortLabel: '央国企',
+    routePath: '/soe',
+    apiPrefix: 'soe',
+    sseKey: 'soe',
+    accentHex: '#B45309',
+    badgeClassName: 'bg-amber-700/12 text-amber-800 dark:text-amber-300 border-amber-700/25',
+    deliveryMode: 'EXTERNAL_LINK_ONLY',
+    deliverActionLabel: '前往官网网申',
+    deliverDoneLabel: '已网申',
+    externalLinkFallbackLabel: '前往官网网申',
+    hasHrActiveStatus: false,
+    hasNativeGeoCoords: false,
+    supportsDetailFetch: false,
+    supportsImageResume: false,
+    supportsAutoDeliver: false,
+    supportsSingleDeliver: false,
+    supportsMonitor: true,
+    scoringEnabled: true,
+    requiresLogin: false,
+    supportsExpectationsSync: false,
   },
 }
 
@@ -138,6 +172,7 @@ export function normalizePlatformId(platform?: string | null): PlatformId {
   if (raw === '51job' || raw === 'job51') return 'job51'
   if (raw === 'zhilian') return 'zhilian'
   if (raw === 'liepin') return 'liepin'
+  if (raw === 'soe' || raw === '央国企' || raw === '央国企招聘') return 'soe'
   return 'boss'
 }
 

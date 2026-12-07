@@ -31,6 +31,25 @@ import static org.mockito.Mockito.*;
 class MarketInsightServiceTest {
 
     @Test
+    void soePlaceholdersAndExpiredJobsDoNotInflateSkillAndActiveStats() {
+        var service = new MarketInsightService(null, null);
+        var now = LocalDateTime.of(2026, 12, 7, 18, 0);
+        var notice = job(1L, "notice", "notice-url", "公告单位", "官方招聘公告", "", "",
+                "来自「示例源」的官方招聘公告。点击下方链接可查看公告原文与附件岗位表，或在抽屉中上传官方 Excel/Word 岗位表按简历一键筛岗。");
+        notice.setEntryType("NOTICE");
+        notice.setLastSeenAt(now);
+        notice.setDeadlineAt(now.minusMinutes(1));
+        var job = job(2L, "active", "active-url", "招聘单位", "会计岗位", "", "", "熟悉财务报表与会计核算。");
+        job.setLastSeenAt(now);
+        job.setDeadlineAt(now.plusDays(2));
+        var result = service.analyzeJobs(List.of(notice, job), null, null, null, null, null, null,
+                null, null, false, 0, false, now);
+        assertEquals(1, result.getKpi().getActiveJobs());
+        assertEquals(1, result.getMeta().getJdValidCount());
+        assertTrue(result.getTopSkills().stream().noneMatch(skill -> skill.getSkill().contains("Excel")));
+    }
+
+    @Test
     void seniorityClassificationIsNonCircularAndSeparatesExpertFromManagement() {
         // 同一岗位仅修改薪资（8-10K vs 80-100K），职级判定必须 100% 相同（杜绝薪资循环污染）
         BossJobDataEntity lowPay = job(1L, "e1", "u1", "甲公司", "Java研发工程师", "8-10K", "3-5年", "负责后台模块开发");

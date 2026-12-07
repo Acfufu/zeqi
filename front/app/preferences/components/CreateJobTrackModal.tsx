@@ -86,7 +86,12 @@ function CreateJobTrackForm({
         const data = await res.json().catch(() => null)
         if (!active || !res.ok || !Array.isArray(data?.platforms)) return
         const ready: ReadyPlatformItem[] = data.platforms
-          .filter((p: { isLoggedIn?: boolean; savedSession?: boolean }) => Boolean(p?.isLoggedIn || p?.savedSession))
+          .filter(
+            (p: { code?: string; requiresLogin?: boolean; isLoggedIn?: boolean; savedSession?: boolean }) =>
+              p?.requiresLogin !== false &&
+              String(p?.code || '').toLowerCase() !== 'soe' &&
+              Boolean(p?.isLoggedIn || p?.savedSession)
+          )
           .map((p: { code?: string; name?: string; isLoggedIn?: boolean; savedSession?: boolean }) => ({
             code: p.code === '51job' ? 'job51' : String(p.code || '').toLowerCase(),
             name: p.name || formatPlatformShort(String(p.code || '')),

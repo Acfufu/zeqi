@@ -19,7 +19,7 @@ import java.util.Map;
  */
 public final class ScoringAggregator {
 
-    private static final double MAX_RISK_PENALTY = 20.0;
+    private static final double MAX_RISK_PENALTY = 32.0;
 
     private ScoringAggregator() {}
 
@@ -86,6 +86,21 @@ public final class ScoringAggregator {
             boolean vetoTriggered,
             List<String> vetoReasons,
             String evalStage
+    ) {
+        return aggregate(dimensions, rawWeights, riskPenalty, vetoTriggered, vetoReasons, evalStage, null);
+    }
+
+    /**
+     * 按已存分项原始分 + 当前归一化权重 + 风险扣分 + 红线状态 + 可选等级封顶（如学历硬门槛不符封顶 B/C），计算总分与互斥等级。
+     */
+    public static ScoreAggregationResult aggregate(
+            Map<String, DimensionScore> dimensions,
+            Map<String, Double> rawWeights,
+            double riskPenalty,
+            boolean vetoTriggered,
+            List<String> vetoReasons,
+            String evalStage,
+            String maxGradeCap
     ) {
         Map<String, Double> weights = normalizeWeights(rawWeights);
         double clampedPenalty = Math.max(0.0, Math.min(MAX_RISK_PENALTY, round1(riskPenalty)));
@@ -176,6 +191,9 @@ public final class ScoringAggregator {
 
         String grade = recommendationGrade(totalScore, hasWeightedEvidence, vetoTriggered,
                 ScoringModels.STAGE_AI_DEEP.equals(evalStage) && objCoverageRatio < 0.5);
+        if (!vetoTriggered && maxGradeCap != null && !maxGradeCap.isBlank()) {
+            grade = capGrade(grade, maxGradeCap);
+        }
         String quadrantLabel = recommendationQuadrant(subScore, objScore, vetoTriggered);
 
         String overallConfidence;
@@ -216,6 +234,46 @@ public final class ScoringAggregator {
         if (total >= 72.0) return "A";
         if (total >= 60.0) return "B";
         return total >= 45.0 ? "C" : "D";
+    }
+
+    /**
+     * 施加最高等级上限约束（只降不升，如封顶 C 级时 S/A/B -> C，D 保持 D）。
+     */
+    public static String capGrade(String grade, String maxGradeCap) {
+        if (grade == null || maxGradeCap == null || maxGradeCap.isBlank()) return grade;
+        int cur = gradeRank(grade);
+        int cap = gradeRank(maxGradeCap);
+        if (cur <= 0 || cap <= 0) return grade;
+        return cur > cap ? maxGradeCap.trim().toUpperCase(java.util.Locale.ROOT) : grade;
+    }
+
+    /**
+     * 从已持久化的 red_flags_json 推导最高等级封顶，确保 0ms 权重重算与首次预筛保持完全一致。
+     */
+    public static String inferGradeCapFromRiskNotes(List<String> riskNotes) {
+        if (riskNotes == null || riskNotes.isEmpty()) return null;
+        String cap = null;
+        for (String note : riskNotes) {
+            if (note == null) continue;
+            if (note.contains("封顶C级")) {
+                return "C";
+            }
+            if (note.contains("封顶B级")) {
+                cap = "B";
+            }
+        }
+        return cap;
+    }
+
+    private static int gradeRank(String grade) {
+        return switch (grade.trim().toUpperCase(java.util.Locale.ROOT)) {
+            case "S" -> 5;
+            case "A" -> 4;
+            case "B" -> 3;
+            case "C" -> 2;
+            case "D" -> 1;
+            default -> 0;
+        };
     }
 
     static String recommendationQuadrant(Double subjective, Double objective, boolean vetoed) {

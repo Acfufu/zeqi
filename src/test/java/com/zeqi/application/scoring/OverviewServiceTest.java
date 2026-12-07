@@ -64,12 +64,14 @@ class OverviewServiceTest {
         assertTrue(((List<?>) summary.get("recentRuns")).isEmpty());
 
         List<Map<String, Object>> platforms = (List<Map<String, Object>>) summary.get("platforms");
-        assertEquals(4, platforms.size());
+        assertEquals(5, platforms.size());
         assertEquals("boss", platforms.get(0).get("code"));
         assertEquals(Boolean.TRUE, platforms.get(0).get("scoringEnabled"));
         assertEquals("liepin", platforms.get(1).get("code"));
         assertEquals("51job", platforms.get(2).get("code"));
         assertEquals("zhilian", platforms.get(3).get("code"));
+        assertEquals("soe", platforms.get(4).get("code"));
+        assertEquals(Boolean.FALSE, platforms.get(4).get("requiresLogin"));
     }
 
     @Test

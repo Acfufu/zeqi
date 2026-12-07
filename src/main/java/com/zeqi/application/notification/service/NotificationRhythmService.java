@@ -49,6 +49,7 @@ import java.util.stream.Stream;
 public class NotificationRhythmService {
 
     private static final DateTimeFormatter TS_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+    public static final int SOE_DEADLINE_BATCH_SIZE = 8;
     private static final DateTimeFormatter FULL_TS_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final Set<String> DIGEST_HIGH_VALUE_CHANGES = Set.of(
             JobChangeLogService.TYPE_SALARY_UP,
@@ -192,6 +193,60 @@ public class NotificationRhythmService {
     }
 
     // ==================== 节奏 1B：AI 深度研判升档补推 ====================
+
+    /**
+     * T-23：央国企网申即将截止倒计时提醒（一次性汇总发送，调用方负责在发送成功后标记 deadline_notified_at 防重）。
+     */
+    public synchronized DispatchSummary dispatchSoeDeadlineReminder(
+            List<BossJobDataEntity> expiringJobs,
+            int remindDays,
+            LocalDateTime now
+    ) {
+        if (expiringJobs == null || expiringJobs.isEmpty()) {
+            return DispatchSummary.builder().skipped(true).message("无临近截止央国企岗位").outcomes(List.of()).build();
+        }
+        NotificationPolicyDto policy = dispatchService.getPolicy();
+        if (!policy.isEnabled()) {
+            return DispatchSummary.builder().skipped(true).message("通知总开关未开启").outcomes(List.of()).build();
+        }
+        String scope = dispatchService.hasEnabledChannelForScope(NotificationModels.SCOPE_INSTANT_HIGH_SCORE)
+                ? NotificationModels.SCOPE_INSTANT_HIGH_SCORE
+                : NotificationModels.SCOPE_DAILY_DIGEST;
+        if (!dispatchService.hasEnabledChannelForScope(scope)) {
+            return DispatchSummary.builder().skipped(true).message("未配置可用推送通道").outcomes(List.of()).build();
+        }
+        if (isWithinQuietHours(policy, now.toLocalTime())) {
+            return DispatchSummary.builder().skipped(true).message("当前处于免打扰时段").outcomes(List.of()).build();
+        }
+
+        List<BossJobDataEntity> limited = expiringJobs.stream().limit(SOE_DEADLINE_BATCH_SIZE).toList();
+        String title = String.format("央国企网申即将截止提醒（%d 岗 · ≤%d天）", limited.size(), remindDays);
+        StringBuilder md = new StringBuilder();
+        md.append("## 央国企网申截止倒计时提醒\n");
+        md.append("> 以下重点央国企岗位距官方报名截止不足 ").append(remindDays).append(" 天，请尽快前往官网完成网申：\n\n");
+        for (int i = 0; i < limited.size(); i++) {
+            BossJobDataEntity job = limited.get(i);
+            String ddl = job.getDeadlineAt() != null
+                    ? job.getDeadlineAt().format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+                    : "近期截止";
+            md.append(i + 1).append(". **").append(formatJobLink(job)).append("** `截止 ").append(ddl).append("`\n");
+            md.append("   > ").append(safe(job.getCompanyName()));
+            if (notBlank(job.getLocation())) md.append(" · ").append(job.getLocation().trim());
+            if (notBlank(job.getOfficialDomain())) md.append(" · 官网: `").append(job.getOfficialDomain().trim()).append("`");
+            md.append("\n");
+        }
+        String plain = String.format("择栖提醒：有 %d 个高匹配央国企岗位将在 %d 天内截止网申，请打开择栖「央国企招聘」查看官网原链。", limited.size(), remindDays);
+        NotificationMessage msg = NotificationMessage.builder()
+                .eventType(NotificationModels.EVENT_SOE_DEADLINE)
+                .eventScope(scope)
+                .title(title)
+                .markdown(md.toString())
+                .plainText(plain)
+                .stealthTitle("ZeQi · 待办事项提醒")
+                .stealthPlainText(String.format("有 %d 条待查看信息，请打开 ZeQi 查看。", limited.size()))
+                .build();
+        return dispatchService.dispatch(msg);
+    }
 
     public void onAiDeepEvaluationCompletedAsync(String platform, BossJobDataEntity job, JobEvaluationEntity eval, long trackId) {
         if (job == null || eval == null) return;

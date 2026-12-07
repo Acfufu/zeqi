@@ -87,7 +87,7 @@ public class ScoringController {
     @Autowired(required = false)
     private com.zeqi.application.scoring.service.MarketSampleSummaryService marketSampleSummaryService;
 
-    private static final String PLATFORM_REGEX = "{platform:boss|zhilian|liepin|job51}";
+    private static final String PLATFORM_REGEX = "{platform:boss|zhilian|liepin|job51|soe}";
 
     /**
      * 查询所有已接入平台的能力清单（供共享前端工作台按平台能力自适应渲染）
@@ -256,7 +256,8 @@ public class ScoringController {
                 recalculatedCount = summary.syncedNow();
                 deferredCount = summary.deferredCount();
                 asyncInProgress = summary.asyncInProgress();
-                for (String other : List.of(ScoringModels.PLATFORM_ZHILIAN, ScoringModels.PLATFORM_LIEPIN, ScoringModels.PLATFORM_JOB51)) {
+                for (String other : ScoringModels.ALL_PLATFORMS) {
+                    if (ScoringModels.PLATFORM_BOSS.equals(other)) continue;
                     if (adapterRegistry != null && adapterRegistry.find(other).isPresent()) {
                         recalculatedCount += preScreenScoringService.rescoreJobsConsistent(other, saved).syncedNow();
                     }
@@ -269,7 +270,8 @@ public class ScoringController {
             recalculatedCount = summary.syncedNow();
             deferredCount = summary.deferredCount();
             asyncInProgress = summary.asyncInProgress();
-            for (String other : List.of(ScoringModels.PLATFORM_ZHILIAN, ScoringModels.PLATFORM_LIEPIN, ScoringModels.PLATFORM_JOB51)) {
+            for (String other : ScoringModels.ALL_PLATFORMS) {
+                if (ScoringModels.PLATFORM_BOSS.equals(other)) continue;
                 if (adapterRegistry != null && adapterRegistry.find(other).isPresent()) {
                     recalculatedCount += preScreenScoringService.rescoreJobsConsistent(other, saved).syncedNow();
                 }
@@ -519,7 +521,11 @@ public class ScoringController {
             @RequestParam(value = "size", required = false, defaultValue = "20") Integer size,
             @RequestParam(value = "exportAll", defaultValue = "false") boolean exportAll,
             @RequestParam(value = "trackId", required = false) Long trackId,
-            @RequestParam(value = "sourceFilter", required = false) String sourceFilter
+            @RequestParam(value = "sourceFilter", required = false) String sourceFilter,
+            @RequestParam(value = "recruitmentType", required = false) String recruitmentType,
+            @RequestParam(value = "entryType", required = false) String entryType,
+            @RequestParam(value = "major", required = false) String major,
+            @RequestParam(value = "unexpiredOnly", required = false, defaultValue = "false") Boolean unexpiredOnly
     ) {
         return bossRecommendationService.listPlatformRecommendations(
                 platform,
@@ -539,7 +545,8 @@ public class ScoringController {
                 Boolean.TRUE.equals(freshOnly),
                 sortBy,
                 exportAll ? 1 : page,
-                exportAll ? Integer.MAX_VALUE : size, industry, sourceKeyword, trackerFilter, trackId, sourceFilter
+                exportAll ? Integer.MAX_VALUE : size, industry, sourceKeyword, trackerFilter, trackId, sourceFilter,
+                recruitmentType, entryType, major, Boolean.TRUE.equals(unexpiredOnly)
         );
     }
 

@@ -43,4 +43,10 @@ public class PlatformCapabilities {
     private boolean supportsMonitor;
     /** 是否已启用 9/10 维决策评分与洞察引擎 */
     private boolean scoringEnabled;
+    /** 是否需要登录个人招聘平台账号（前 4 商业平台为 true，央国企公开源为 false） */
+    @Builder.Default
+    private boolean requiresLogin = true;
+    /** 是否支持平台账号自选期望推荐流与收藏夹同步（前 4 商业平台为 true，央国企公开源为 false） */
+    @Builder.Default
+    private boolean supportsExpectationsSync = true;
 }

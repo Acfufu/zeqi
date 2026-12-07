@@ -356,6 +356,15 @@ export default function Sidebar({
       label: '51job',
       activeStyle: 'bg-primary/10 text-primary shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]',
       indicatorColor: 'bg-primary',
+      requiresLogin: true,
+    },
+    {
+      code: 'soe',
+      href: '/soe',
+      label: '央国企招聘',
+      activeStyle: 'bg-primary/10 text-primary shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]',
+      indicatorColor: 'bg-primary',
+      requiresLogin: false,
     },
   ]
 
@@ -629,27 +638,30 @@ export default function Sidebar({
 
           {platformItems.map((item) => {
             const isActive = pathname === item.href || pathname.startsWith(item.href + '/')
+            const loginRequired = item.requiresLogin !== false
             const login = loginMap[item.code]
 
-            const dotClass =
-              login?.isLoggedIn
-                ? 'bg-emerald-500'
-                : login && !login.checked
-                ? 'bg-sky-400 animate-pulse'
-                : login?.savedSession
-                ? 'bg-teal-500'
-                : 'bg-slate-300 dark:bg-slate-600'
+            const dotClass = !loginRequired
+              ? 'bg-teal-500'
+              : login?.isLoggedIn
+              ? 'bg-emerald-500'
+              : login && !login.checked
+              ? 'bg-sky-400 animate-pulse'
+              : login?.savedSession
+              ? 'bg-teal-500'
+              : 'bg-slate-300 dark:bg-slate-600'
 
-            const statusTip =
-              login?.isLoggedIn
-                ? `${item.label}：已登录`
-                : login && !login.checked
-                ? `${item.label}：正在检测登录状态`
-                : login?.savedSession
-                ? `${item.label}：已缓存登录凭证（抓岗浏览器待命，按需唤醒）`
-                : `${item.label}：未登录`
+            const statusTip = !loginRequired
+              ? `${item.label}：公开官方源，免登录开箱即用`
+              : login?.isLoggedIn
+              ? `${item.label}：已登录`
+              : login && !login.checked
+              ? `${item.label}：正在检测登录状态`
+              : login?.savedSession
+              ? `${item.label}：已缓存登录凭证（抓岗浏览器待命，按需唤醒）`
+              : `${item.label}：未登录`
 
-            const showPill = Boolean(login?.isLoggedIn || login?.savedSession || (login && !login.checked))
+            const showPill = !loginRequired || Boolean(login?.isLoggedIn || login?.savedSession || (login && !login.checked))
 
             return (
               <Tooltip
@@ -687,7 +699,9 @@ export default function Sidebar({
                         <Tooltip content={statusTip} side="right">
                           <span
                             className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium shrink-0 ${
-                              login?.isLoggedIn
+                              !loginRequired
+                                ? 'bg-teal-500/12 text-teal-700 dark:text-teal-300'
+                                : login?.isLoggedIn
                                 ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
                                 : login?.savedSession
                                 ? 'bg-teal-500/12 text-teal-700 dark:text-teal-300'
@@ -695,7 +709,7 @@ export default function Sidebar({
                             }`}
                           >
                             <span className={`h-1.5 w-1.5 rounded-full ${dotClass}`} />
-                            {login?.isLoggedIn ? '在线' : login && !login.checked ? '检测' : '待命'}
+                            {!loginRequired ? '免登录' : login?.isLoggedIn ? '在线' : login && !login.checked ? '检测' : '待命'}
                           </span>
                         </Tooltip>
                       ) : null}

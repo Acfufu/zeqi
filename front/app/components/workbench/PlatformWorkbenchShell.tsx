@@ -1,6 +1,7 @@
 'use client'
 
 import { ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import Link from 'next/link'
 import { createPortal } from 'react-dom'
 import {
   BiBarChart,
@@ -14,13 +15,14 @@ import {
   BiRadar,
   BiStop,
 } from 'react-icons/bi'
-import { ExternalLink, Loader2 } from 'lucide-react'
+import { ExternalLink, Loader2, MapPin } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Tooltip } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { API_BASE } from '@/lib/api'
 import { effectiveDetailClickLimit, formatScanQuotaPhrase } from '@/lib/collection-limits'
 import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from '@/lib/platforms'
+import { resolveWorkbenchLocation } from '@/lib/track-location'
 import { createSSEWithBackoff } from '@/lib/sse'
 import AnalysisContent, {
   type BossFilterState,
@@ -32,6 +34,7 @@ import BossMissionControlBar, { type MonitorStatus } from '@/app/boss/components
 import TrackFilterBar from '@/app/components/TrackFilterBar'
 import PlatformBoundTracksCard from '@/app/components/PlatformBoundTracksCard'
 import PlatformExpectationsCard from '@/app/components/PlatformExpectationsCard'
+import CommercialPlatformTour from '@/app/components/workbench/CommercialPlatformTour'
 import {
   FloatingTabBar,
   FloatingTopBar,
@@ -80,6 +83,17 @@ export interface PlatformWorkbenchShellProps {
   onOpenMonitorConfig?: () => void
   /** 嵌入「参与采集」吸顶条右侧的保存配置操作按钮（替代冗余的独立配置顶栏） */
   renderConfigSaveAction?: (ctx: { triggerMonitorRefresh: () => void }) => ReactNode
+  /** 平台级目标城市（如央国企采集城市，或商业平台在方向未设城市时的兜底城市） */
+  targetCities?: string[]
+  /** 手动拉取成功启动后的回调（供央国企在首次拉取自动开启定时巡检后同步配置态） */
+  onScanStarted?: (data: Record<string, unknown>) => void
+  /** 可选：挂载平台专属浮层（如央国企首次进入遮罩引导弹窗） */
+  renderOverlay?: (ctx: {
+    locationLabel: string
+    triggerScanNow: () => void
+    openConfig: () => void
+    openJobs: () => void
+  }) => ReactNode
   /** 配置面板渲染函数 */
   renderConfigPanel: (ctx: {
     monitorStatus: MonitorStatus | null
@@ -110,14 +124,17 @@ export default function PlatformWorkbenchShell({
   onExpectationsAutoEnabled,
   onOpenMonitorConfig,
   renderConfigSaveAction,
+  targetCities,
+  onScanStarted,
+  renderOverlay,
   renderConfigPanel,
 }: PlatformWorkbenchShellProps) {
   const desc = getPlatformDescriptor(platform)
 
-  const [activeView, setActiveView] = useState<WorkbenchView>('charts')
-  const [isLoggedIn, setIsLoggedIn] = useState(false)
+  const [activeView, setActiveView] = useState<WorkbenchView>(desc.requiresLogin ? 'charts' : 'jobs')
+  const [isLoggedIn, setIsLoggedIn] = useState(!desc.requiresLogin)
   const [hasSavedSession, setHasSavedSession] = useState(false)
-  const [checkingLogin, setCheckingLogin] = useState(true)
+  const [checkingLogin, setCheckingLogin] = useState(desc.requiresLogin)
   const [syncingPlatforms, setSyncingPlatforms] = useState<PlatformId[]>([])
   const onExpectationsAutoEnabledRef = useRef(onExpectationsAutoEnabled)
   onExpectationsAutoEnabledRef.current = onExpectationsAutoEnabled
@@ -149,6 +166,7 @@ export default function PlatformWorkbenchShell({
   const [sharedFilters, setSharedFilters] = useState<BossFilterState>(DEFAULT_BOSS_FILTER)
   const [platformTracks, setPlatformTracks] = useState<JobTrack[]>([])
   const [boundTracks, setBoundTracks] = useState<JobTrack[]>([])
+  const [inheritedDefaultTracks, setInheritedDefaultTracks] = useState(false)
   const [requestedTrackId, setSelectedTrackId] = useState<number | null>(null)
   const selectedTrackId = boundTracks.find((track) => track.id === requestedTrackId)?.id ?? null
   const trackStorageKey = `zeqi:selected-track:${platform}`
@@ -279,6 +297,7 @@ export default function PlatformWorkbenchShell({
         if (!cancelled && data?.success) {
           setPlatformTracks(Array.isArray(data.tracks) ? data.tracks : [])
           setBoundTracks(Array.isArray(data.boundTracks) ? data.boundTracks : [])
+          setInheritedDefaultTracks(Boolean(data.inheritedDefault))
         }
       })
       .catch(() => {})
@@ -307,8 +326,14 @@ export default function PlatformWorkbenchShell({
     }
   }, [platform, dataRefreshSeq, selectedTrackId])
 
-  // 订阅统一登录状态 SSE
+  // 订阅统一登录状态 SSE（免登录公开源跳过登录态拦截）
   useEffect(() => {
+    if (!desc.requiresLogin) {
+      setIsLoggedIn(true)
+      setHasSavedSession(false)
+      setCheckingLogin(false)
+      return
+    }
     if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
       setCheckingLogin(false)
       return
@@ -486,7 +511,7 @@ export default function PlatformWorkbenchShell({
         configSavedAtRef.current = 0
         setPreferFreshSavedConfig(false)
       }
-      if (requestStartedAt >= lastLoginSignalRef.current) {
+      if (desc.requiresLogin && requestStartedAt >= lastLoginSignalRef.current) {
         const logged = Boolean(status.isLoggedIn)
         const s = status as unknown as Record<string, unknown>
         const saved = Boolean(s.savedSession ?? s[`${desc.sseKey}SavedSession`])
@@ -577,7 +602,7 @@ export default function PlatformWorkbenchShell({
   const handleScanNow = async (explicitTrackId?: number | null) => {
     setShowRunMenu(false)
     const hasTrack = typeof explicitTrackId === 'number' && explicitTrackId > 0
-    if (!boundTracks.some((track) => track.enabled && (!hasTrack || track.id === explicitTrackId))) {
+    if (desc.requiresLogin && !boundTracks.some((track) => track.enabled && (!hasTrack || track.id === explicitTrackId))) {
       setNotice({
         success: false,
         text: `请先在「采集方向设置」为${desc.displayName}启用要采集的方向。`,
@@ -600,6 +625,7 @@ export default function PlatformWorkbenchShell({
         setStoppingTask(false)
         setNotice({ success: true, text: data.message || `已启动 ${desc.displayName} 增量快扫` })
         markTaskLaunched()
+        onScanStarted?.(data)
       } else {
         setNotice({ success: false, text: data.message || '启动增量快扫失败' })
       }
@@ -613,7 +639,7 @@ export default function PlatformWorkbenchShell({
   const handleStartFull = async (explicitTrackId?: number | null) => {
     setShowRunMenu(false)
     const hasTrack = typeof explicitTrackId === 'number' && explicitTrackId > 0
-    if (!boundTracks.some((track) => track.enabled && (!hasTrack || track.id === explicitTrackId))) {
+    if (desc.requiresLogin && !boundTracks.some((track) => track.enabled && (!hasTrack || track.id === explicitTrackId))) {
       setNotice({
         success: false,
         text: `请先在「采集方向设置」为${desc.displayName}启用要采集的方向。`,
@@ -638,6 +664,7 @@ export default function PlatformWorkbenchShell({
           text: data.message || `已启动 ${desc.displayName} ${effectiveAutoDeliver ? '全量采集并投递' : '全量纯采集'}`,
         })
         markTaskLaunched()
+        onScanStarted?.(data)
       } else {
         setIsDelivering(false)
         setNotice({ success: false, text: data.message || '启动全量任务失败' })
@@ -716,19 +743,35 @@ export default function PlatformWorkbenchShell({
     []
   )
 
+  const headerLocation = resolveWorkbenchLocation({
+    platform,
+    boundTracks,
+    selectedTrackId,
+    fallbackCities: targetCities,
+    isOpenPublicPlatform: !desc.requiresLogin,
+  })
+  const locationHref = selectedTrackId != null ? `/preferences?trackId=${selectedTrackId}` : '/preferences'
+
   return (
     <div className="space-y-3.5">
       {/* 无框通透顶栏：左 平台身份态 | 中 居中悬浮白底胶囊 4-Tab | 右 核心扫描操作 + 记录 */}
       <FloatingTopBar
         left={
-          <>
+          <div data-tour-anchor="platform-identity" className="inline-flex items-center gap-2 min-w-0">
             {brandIcon}
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h1 className="text-[17px] font-bold tracking-tight text-slate-900 dark:text-slate-100 leading-tight">
                   {desc.displayName}
                 </h1>
-                {checkingLogin ? (
+                {!desc.requiresLogin ? (
+                  <Tooltip content="公开官方招聘数据源，免登录、零账号风控，不占用浏览器槽位">
+                    <span className="inline-flex items-center gap-1.5 rounded-full border border-teal-500/35 bg-white/85 dark:bg-teal-500/15 px-2.5 py-0.5 text-[11px] font-medium text-teal-700 dark:text-teal-300">
+                      <span className="h-1.5 w-1.5 rounded-full bg-teal-500" />
+                      免登录 · 公开源
+                    </span>
+                  </Tooltip>
+                ) : checkingLogin ? (
                   <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 dark:border-white/10 bg-white/80 dark:bg-white/10 px-2.5 py-0.5 text-[11px] text-muted-foreground">
                     <span className="h-1.5 w-1.5 rounded-full bg-slate-400 animate-pulse" />
                     检查登录
@@ -838,6 +881,38 @@ export default function PlatformWorkbenchShell({
               </div>
 
               <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5 text-[11px] text-muted-foreground">
+                <Tooltip content={headerLocation.tooltip}>
+                  {!desc.requiresLogin ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveView('config')
+                        if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' })
+                      }}
+                      className={`inline-flex items-center gap-0.5 transition-colors cursor-pointer ${
+                        headerLocation.hasExplicitCity
+                          ? 'font-medium text-slate-700 dark:text-slate-200 hover:text-[#008483] dark:hover:text-[#2dd4bf]'
+                          : 'text-muted-foreground hover:text-[#008483] dark:hover:text-[#2dd4bf]'
+                      }`}
+                    >
+                      <MapPin className="h-3 w-3 text-[#008483] dark:text-[#2dd4bf] shrink-0" />
+                      <span className="max-w-[140px] truncate">{headerLocation.label}</span>
+                    </button>
+                  ) : (
+                    <Link
+                      href={locationHref}
+                      className={`inline-flex items-center gap-0.5 transition-colors ${
+                        headerLocation.hasExplicitCity
+                          ? 'font-medium text-slate-700 dark:text-slate-200 hover:text-[#008483] dark:hover:text-[#2dd4bf]'
+                          : 'text-muted-foreground hover:text-[#008483] dark:hover:text-[#2dd4bf]'
+                      }`}
+                    >
+                      <MapPin className="h-3 w-3 text-[#008483] dark:text-[#2dd4bf] shrink-0" />
+                      <span className="max-w-[140px] truncate">{headerLocation.label}</span>
+                    </Link>
+                  )}
+                </Tooltip>
+                <span className="opacity-40">·</span>
                 <span>{effectiveAutoDeliver ? `自动投递 (${effectiveDailyLimit}/日)` : '纯采集模式'}</span>
                 {desc.supportsMonitor && (
                   <>
@@ -888,7 +963,7 @@ export default function PlatformWorkbenchShell({
                 )}
               </div>
             </div>
-          </>
+          </div>
         }
         center={
           <FloatingTabBar ariaLabel={`${desc.displayName}主视图切换`}>
@@ -950,19 +1025,21 @@ export default function PlatformWorkbenchShell({
         }
         right={
           <>
-          {checkingLogin ? (
+          {desc.requiresLogin && checkingLogin ? (
             <Button size="sm" disabled className="h-9 rounded-full px-3.5 text-xs">
               <BiPlay className="mr-1" /> 检查登录…
             </Button>
-          ) : !isLoggedIn && !hasSavedSession ? (
-            <Button
-              onClick={handleOpenLogin}
-              disabled={openingLogin}
-              size="sm"
-              className="h-9 rounded-full bg-primary hover:bg-primary/90 text-primary-foreground px-4 text-xs shadow-sm"
-            >
-              <BiPlay className="mr-1 text-sm" /> {openingLogin ? '正在打开…' : `去登录 ${desc.shortLabel}`}
-            </Button>
+          ) : desc.requiresLogin && !isLoggedIn && !hasSavedSession ? (
+            <div data-tour-anchor="platform-fetch" className="inline-flex">
+              <Button
+                onClick={handleOpenLogin}
+                disabled={openingLogin}
+                size="sm"
+                className="h-9 rounded-full bg-primary hover:bg-primary/90 text-primary-foreground px-4 text-xs shadow-sm"
+              >
+                <BiPlay className="mr-1 text-sm" /> {openingLogin ? '正在打开…' : `去登录 ${desc.shortLabel}`}
+              </Button>
+            </div>
           ) : isDelivering ? (
             <Button
               onClick={handleStopTask}
@@ -997,10 +1074,15 @@ export default function PlatformWorkbenchShell({
             const todayDetailRemaining = Math.max(0, monitorDailyDetailLimit - todayDetailUsed)
             const monitorScanHint = formatScanQuotaPhrase(monitorMaxScan, activeTrackNames.length)
             const fullScanHint = formatScanQuotaPhrase(fullMaxScan, activeTrackNames.length)
+            const needsTrackSetup = desc.requiresLogin && activeTrackNames.length === 0
             const primaryLabel = scanningNow
               ? '启动中…'
-              : activeTrackNames.length === 0
+              : needsTrackSetup
               ? '设置采集方向'
+              : !desc.requiresLogin
+              ? effectiveRunMode === 'full'
+                ? '全量巡检'
+                : '立即拉取'
               : effectiveRunMode === 'single' && activeSelectedTrack
               ? `单扫 · ${activeSelectedTrack.name}`
               : effectiveRunMode === 'full'
@@ -1018,14 +1100,15 @@ export default function PlatformWorkbenchShell({
                 : activeTrackNames.length > 1
                 ? `轮转扫描 ${activeTrackNames.length} 轨：${activeTrackNames.join('、')} · `
                 : ''
-            const primaryTooltip =
-              activeTrackNames.length === 0
-                ? '前往平台配置启用采集方向'
-                : effectiveRunMode === 'full'
-                ? `${targetHint}点击开始${effectiveAutoDeliver ? '深度采集并投递' : '深度建库采集'} · ${fullScanHint} · 详情上限 ${effectiveFullDetail}/轮`
-                : `${targetHint}点击开始增量快扫 · ${monitorScanHint} · 自动去重刷新 · 低风控`
+            const primaryTooltip = needsTrackSetup
+              ? '前往平台配置启用采集方向'
+              : !desc.requiresLogin
+              ? '立即从已订阅的央国企公开数据源低频拉取最新岗位与公告（免登录、不占浏览器）'
+              : effectiveRunMode === 'full'
+              ? `${targetHint}点击开始${effectiveAutoDeliver ? '深度采集并投递' : '深度建库采集'} · ${fullScanHint} · 详情上限 ${effectiveFullDetail}/轮`
+              : `${targetHint}点击开始增量快扫 · ${monitorScanHint} · 自动去重刷新 · 低风控`
             const handlePrimaryClick = () => {
-              if (activeTrackNames.length === 0) {
+              if (needsTrackSetup) {
                 setActiveView('config')
               } else if (effectiveRunMode === 'full') {
                 void handleStartFull()
@@ -1036,7 +1119,7 @@ export default function PlatformWorkbenchShell({
               }
             }
             return (
-            <div ref={runMenuRef} className="relative inline-flex items-center">
+            <div ref={runMenuRef} data-tour-anchor="platform-fetch" className="relative inline-flex items-center">
               <div
                 className={`inline-flex h-9 items-stretch rounded-full shadow-sm overflow-hidden transition-colors ${
                   effectiveRunMode === 'full'
@@ -1075,6 +1158,70 @@ export default function PlatformWorkbenchShell({
               </div>
 
               {showRunMenu && runMenuPos && typeof document !== 'undefined' && createPortal(
+                !desc.requiresLogin ? (
+                  <div
+                    ref={runDropdownRef}
+                    style={{ top: `${runMenuPos.top}px`, right: `${runMenuPos.right}px` }}
+                    className="fixed z-[9999] w-80 origin-top-right rounded-2xl border border-[#d7e0ec] dark:border-white/[0.14] bg-white dark:bg-[#1a2130] shadow-2xl p-2 space-y-1.5 animate-in fade-in zoom-in-95 duration-150"
+                  >
+                    <div className="px-2.5 pt-0.5 pb-1 text-[11px] text-muted-foreground">
+                      免登录公开源 · 无需区分深度建库与增量快扫
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRunMode('monitor')
+                        setShowRunMenu(false)
+                        void handleScanNow()
+                      }}
+                      className="w-full text-left rounded-xl p-2.5 transition-colors border border-teal-500/50 bg-teal-500/[0.08] hover:bg-teal-500/15"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-semibold text-foreground flex items-center gap-1.5">
+                          <BiRadar className="text-teal-600 dark:text-teal-400" />
+                          立即巡检全部已订阅源
+                        </span>
+                        <span className="rounded-full bg-teal-600 text-white px-2 py-0.5 text-[10.5px] font-medium shrink-0">
+                          首次 / 日常通用
+                        </span>
+                      </div>
+                      <p className="mt-1 text-xs text-muted-foreground leading-relaxed">
+                        纯 HTTP 一次性拉全已勾选的央国企官网与省市国资委公告，自动去重、0-Key 评分并沉降过期岗位，不启动浏览器。
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleOpenScheduleConfig}
+                      className="w-full text-left rounded-xl p-2.5 transition-colors border border-transparent hover:bg-slate-100/80 dark:hover:bg-white/10"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-semibold text-foreground flex items-center gap-1.5">
+                          <BiCog className="text-slate-600 dark:text-slate-300" />
+                          配置关注城市、官方源与定时巡检
+                        </span>
+                      </div>
+                      <p className="mt-1 text-xs text-muted-foreground leading-relaxed">
+                        增选省国资委、央企银行官网、添加自定义源，或导入外部 Excel/CSV 招聘表。
+                      </p>
+                    </button>
+
+                    <div className="flex items-center justify-between pt-1.5 px-2.5 border-t border-slate-100 dark:border-white/10 text-[11px] text-muted-foreground">
+                      <span>
+                        已订阅源：{typeof monitorRecord?.subscribedSourceCount === 'number' ? Number(monitorRecord.subscribedSourceCount) : '-'} 个 · 定时：
+                        {monitorStatus?.monitorEnabled || monitorEnabled ? `每 ${Math.round((monitorStatus?.intervalMinutes ?? monitorIntervalMinutes) / 60)} 小时` : '未开启'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleOpenScheduleConfig}
+                        className="text-blue-600 dark:text-blue-400 hover:underline font-medium"
+                      >
+                        去配置 →
+                      </button>
+                    </div>
+                  </div>
+                ) : (
                 <div
                   ref={runDropdownRef}
                   style={{ top: `${runMenuPos.top}px`, right: `${runMenuPos.right}px` }}
@@ -1188,7 +1335,8 @@ export default function PlatformWorkbenchShell({
                       去配置 →
                     </button>
                   </div>
-                </div>,
+                </div>
+                ),
                 document.body
               )}
             </div>
@@ -1288,12 +1436,16 @@ export default function PlatformWorkbenchShell({
       {(() => {
         const visibleTracks = boundTracks.filter((t) => !t.baselineOnly)
         const directionBarProps = {
+          platform,
           tracks: boundTracks,
           selectedTrackId,
           onSelect: handleSelectTrack,
           activeScanningTrackId: monitorStatus?.activeTrackId ?? null,
           boundTrackIds: boundTracks.filter((t) => t.enabled).map((t) => t.id),
           alwaysShow: true,
+          emptyLabel: !desc.requiresLogin
+            ? '全城浏览（未限定方向，按默认简历打分；也可点右侧关联方向）'
+            : undefined,
           onOpenCollectionConfig: () => {
             setActiveView('config')
             if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' })
@@ -1334,6 +1486,16 @@ export default function PlatformWorkbenchShell({
                 externalRefreshSignal={dataRefreshSeq}
                 focusJobId={jobsFocusJobId}
                 onFocusJobConsumed={() => setJobsFocusJobId(null)}
+                onTriggerScanNow={!desc.requiresLogin ? () => void handleScanNow() : undefined}
+                onOpenConfig={
+                  !desc.requiresLogin
+                    ? () => {
+                        setActiveView('config')
+                        if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' })
+                      }
+                    : undefined
+                }
+                emptyLocationSummary={!desc.requiresLogin ? headerLocation.label : undefined}
               />
             )}
           </>
@@ -1392,12 +1554,15 @@ export default function PlatformWorkbenchShell({
               platformLabel={desc.displayName}
               allTracks={platformTracks}
               boundTracks={boundTracks}
+              inheritedDefault={inheritedDefaultTracks}
+              allowEmptySelection={!desc.requiresLogin}
               isRunning={isDelivering}
               sticky={Boolean(renderConfigSaveAction)}
               rightSlot={renderConfigSaveAction?.({ triggerMonitorRefresh })}
               onBindingsUpdated={(nextAll, nextBound) => {
                 setPlatformTracks(nextAll)
                 setBoundTracks(nextBound)
+                setInheritedDefaultTracks(false)
               }}
               onScanSingleTrack={desc.supportsMonitor ? (tid) => void handleScanNow(tid) : undefined}
             />
@@ -1425,6 +1590,31 @@ export default function PlatformWorkbenchShell({
         loading={loggingOut}
         loadingLabel="退出中..."
       />
+
+      {desc.requiresLogin && (
+        <CommercialPlatformTour
+          enabled={!checkingLogin && activeView !== 'config'}
+          platformName={desc.displayName}
+          isLoggedInOrSaved={isLoggedIn || hasSavedSession}
+          onOpenConfig={() => {
+            setActiveView('config')
+            if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' })
+          }}
+        />
+      )}
+
+      {renderOverlay?.({
+        locationLabel: headerLocation.label,
+        triggerScanNow: () => {
+          setActiveView('jobs')
+          void handleScanNow()
+        },
+        openConfig: () => {
+          setActiveView('config')
+          if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' })
+        },
+        openJobs: () => setActiveView('jobs'),
+      })}
     </div>
   )
 }

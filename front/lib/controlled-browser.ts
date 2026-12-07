@@ -67,6 +67,12 @@ export async function openInControlledBrowser(url?: string | null, platform?: st
   }
   if (target.protocol !== 'https:' && target.protocol !== 'http:') return
 
+  // 免登录公开招聘源（央国企招聘）直接交由常规系统浏览器打开官网原页，绝不启动 Playwright 受控浏览器
+  if (platform === 'soe') {
+    openInSystemBrowser(target)
+    return
+  }
+
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 8_000)
   try {

@@ -60,6 +60,7 @@ public class JobTrackService {
 
     private static final Pattern CONTROL_CHARS = Pattern.compile("[\\p{Cntrl}&&[^\\r\\n\\t]]");
     private static final String DEFAULT_TRACK_NAME = "默认求职岗位";
+    public static final String CFG_SOE_BINDINGS_CUSTOMIZED = "SOE_TRACK_BINDINGS_CUSTOMIZED";
     static final int AI_TRACK_MATCH_TIMEOUT_SECONDS = 90;
 
     private final JobTrackMapper jobTrackMapper;
@@ -103,6 +104,18 @@ public class JobTrackService {
 
     @Autowired(required = false)
     private AiService aiService;
+
+    @Autowired(required = false)
+    private com.zeqi.application.service.ConfigService configService;
+
+    /**
+     * 央国企招聘（soe）默认继承已有已启用的求职岗位，保持与商业四平台一致的操作惯性；
+     * 一旦用户在央国企「参与采集」中显式保存过选择，即严格按用户自定义配置生效。
+     */
+    public boolean isSoeUsingDefaultInheritedTracks() {
+        if (configService == null) return true;
+        return !"1".equals(configService.getConfigValue(CFG_SOE_BINDINGS_CUSTOMIZED));
+    }
 
     private ResumeParserService.LlmCaller llmCallerOverrideForTesting;
 
@@ -155,7 +168,7 @@ public class JobTrackService {
                     track.setQuotaWeight(1);
                     track.setResumeId(activeProfile.getActiveResumeId());
                     track.setProfileId(activeProfile.getId());
-                    track.setPlatformsJson(toJsonArray(keywords.isEmpty() ? List.of() : JobTrackModels.ALL_PLATFORMS));
+                    track.setPlatformsJson(toJsonArray(keywords.isEmpty() ? List.of() : JobTrackModels.DEFAULT_COMMERCIAL_PLATFORMS));
                     track.setSearchKeywordsJson(toJsonArray(keywords));
                     track.setSayHiOverride(null);
                     track.setAutoGreet(0);
@@ -183,7 +196,7 @@ public class JobTrackService {
             JobTrackEntity track = pickDefaultEntity(tracks);
             if (!Integer.valueOf(1).equals(track.getIsDefault()) || !demoKeywords.getFirst().equals(track.getName())
                     || !demoKeywords.equals(parseStringList(track.getSearchKeywordsJson()))
-                    || !JobTrackModels.ALL_PLATFORMS.equals(resolveStoredPlatforms(track.getPlatformsJson()))
+                    || !JobTrackModels.DEFAULT_COMMERCIAL_PLATFORMS.equals(resolveStoredPlatforms(track.getPlatformsJson()))
                     || track.getCreatedAt() == null || !track.getCreatedAt().equals(track.getUpdatedAt())
                     || track.getResumeId() != null || track.getLastRunAt() != null) {
                 return false;
@@ -430,6 +443,7 @@ public class JobTrackService {
                             .vetoHeadhunter(baseline.getHardVetoRules().isVetoHeadhunter())
                             .vetoBelowFloorSalary(baseline.getHardVetoRules().isVetoBelowFloorSalary())
                             .vetoSingleRest(baseline.getHardVetoRules().isVetoSingleRest())
+                            .vetoDegreeMismatch(baseline.getHardVetoRules().isVetoDegreeMismatch())
                             .build());
                 }
                 seed.setExcludeKeywords(baseline.getExcludeKeywords() != null
@@ -849,6 +863,13 @@ public class JobTrackService {
                     return null;
                 }
         );
+        if (ScoringModels.PLATFORM_SOE.equals(norm) && configService != null) {
+            try {
+                configService.updateConfig(CFG_SOE_BINDINGS_CUSTOMIZED, "1");
+            } catch (Exception e) {
+                log.debug("记录央国企岗位绑定自定义标记失败: {}", e.getMessage());
+            }
+        }
         return listTracks(norm);
     }
 
@@ -1554,6 +1575,10 @@ public class JobTrackService {
         return DEFAULT_TRACK_NAME.equals(track.getName()) && platforms.isEmpty() && keywords.isEmpty();
     }
 
+    public static boolean isBaselineOnly(JobTrackEntity track) {
+        return isBaselineOnly(track, resolveStoredPlatforms(track.getPlatformsJson()), parseStringList(track.getSearchKeywordsJson()));
+    }
+
     private boolean isRetirableBlankBaseline(JobTrackEntity track) {
         if (track == null || track.getId() == null || track.getProfileId() == null) return false;
         return isRetirableBlankBaseline(track, preferenceProfileService.getProfileById(track.getProfileId()));
@@ -1906,6 +1931,7 @@ public class JobTrackService {
                         .vetoHeadhunter(src.getHardVetoRules().isVetoHeadhunter())
                         .vetoBelowFloorSalary(src.getHardVetoRules().isVetoBelowFloorSalary())
                         .vetoSingleRest(src.getHardVetoRules().isVetoSingleRest())
+                        .vetoDegreeMismatch(src.getHardVetoRules().isVetoDegreeMismatch())
                         .build() : new HardVetoRules())
                 .unseenWarnDays(src.getUnseenWarnDays())
                 .unseenDemoteDays(src.getUnseenDemoteDays())
@@ -1950,7 +1976,7 @@ public class JobTrackService {
             }
         }
         if (set.isEmpty() && !allowEmpty) {
-            set.addAll(JobTrackModels.ALL_PLATFORMS);
+            set.addAll(JobTrackModels.DEFAULT_COMMERCIAL_PLATFORMS);
         }
         return new ArrayList<>(set);
     }
@@ -2440,6 +2466,7 @@ public class JobTrackService {
                         .vetoHeadhunter(r.isVetoHeadhunter())
                         .vetoBelowFloorSalary(r.isVetoBelowFloorSalary())
                         .vetoSingleRest(r.isVetoSingleRest())
+                        .vetoDegreeMismatch(r.isVetoDegreeMismatch())
                         .build());
             }
             if (req.getVetoPatch() != null) {

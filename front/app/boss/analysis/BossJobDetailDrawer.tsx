@@ -37,6 +37,12 @@ import type { SavedCompanyNotes } from "./CompanyResearchSection"
 import { getPlatformDescriptor, type PlatformId } from "@/lib/platforms"
 import { API_BASE } from "@/lib/api"
 import { getTrackColorStyle, type TrackScoreSummary } from "@/app/preferences/components/job-track-types"
+import SoeNoticeScreeningPanel from "@/app/soe/components/SoeNoticeScreeningPanel"
+import {
+  formatCompanyTierLabel,
+  formatDeadlineCountdown,
+  formatRecruitmentTypeLabel,
+} from "@/app/soe/components/soe-types"
 
 export type JobChangeItem = {
   id?: number
@@ -155,6 +161,16 @@ export type BossJob = {
   bestTrackName?: string | null
   bestTrackColor?: string | null
   trackScores?: TrackScoreSummary[]
+  // 央国企招聘（soe）专属可选元数据
+  deadlineAt?: string | null
+  recruitmentType?: string | null
+  majorRequirements?: string | null
+  sourceSubPlatform?: string | null
+  officialDomain?: string | null
+  entryType?: string | null
+  companyNature?: string | null
+  companyTier?: string | null
+  riskFlags?: string[]
 }
 
 export type UserPreferenceHint = {
@@ -352,6 +368,7 @@ export default function BossJobDetailDrawer({
   onReportNotice,
   onTrackerChanged,
   onCompanyNotesChanged,
+  onSoeJobsImported,
 }: {
   platform?: PlatformId
   job: BossJob | null
@@ -383,6 +400,7 @@ export default function BossJobDetailDrawer({
   onReportNotice?: (notice: { success: boolean; text: string }) => void
   onTrackerChanged?: (jobId: number, next: ApplicationTracker | null) => void
   onCompanyNotesChanged?: (jobId: number, notes: SavedCompanyNotes) => void
+  onSoeJobsImported?: () => void
 }) {
   const platformDesc = getPlatformDescriptor(platform)
   const [copiedField, setCopiedField] = useState<string | null>(null)
@@ -665,7 +683,7 @@ export default function BossJobDetailDrawer({
             </div>
           </div>
 
-          {/* 关键元信息徽章行（纯基础条件：地点 / 经验 / 学历 / HR） */}
+          {/* 关键元信息徽章行（商业平台展示地点/经验/学历/HR；央国企展示官网域名/招考类型/专业/截止倒计时） */}
           <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
             <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 dark:bg-white/10 px-2.5 py-0.5 text-foreground/85">
               <MapPin className="h-3 w-3 text-blue-500" />
@@ -681,23 +699,83 @@ export default function BossJobDetailDrawer({
                 {job.degree}
               </span>
             )}
-            <Tooltip
-              content={
-                job.hrActiveStatus
-                  ? `上次观测状态：${job.hrActiveStatus}${
-                      job.hrStatusObservedAt ? `（${formatDateTime(job.hrStatusObservedAt)}）` : ""
-                    }`
-                  : undefined
-              }
-            >
-              <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 dark:bg-white/10 px-2.5 py-0.5 text-foreground/85">
-                <User className="h-3 w-3 text-teal-500" />
-                {job.hrName || "HR"}
-                {job.hrPosition ? ` · ${job.hrPosition}` : ""}
-                {job.hrActiveStatus ? ` · ${job.hrActiveStatus}` : ""}
-              </span>
-            </Tooltip>
+            {platform === "soe" ? (
+              <>
+                {job.entryType === "NOTICE" && (
+                  <span className="rounded-full bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 px-2.5 py-0.5 font-medium">
+                    官方公告
+                  </span>
+                )}
+                {formatRecruitmentTypeLabel(job.recruitmentType) && (
+                  <span className="rounded-full bg-teal-500/15 text-teal-800 dark:text-teal-200 px-2.5 py-0.5 font-medium">
+                    {formatRecruitmentTypeLabel(job.recruitmentType)}
+                  </span>
+                )}
+                {(formatCompanyTierLabel(job.companyTier) || job.companyNature) && (
+                  <span className="rounded-full bg-slate-100 dark:bg-white/10 px-2.5 py-0.5 text-foreground/85">
+                    {formatCompanyTierLabel(job.companyTier) || job.companyNature}
+                  </span>
+                )}
+                {job.officialDomain && (
+                  <Tooltip content="防钓鱼官方核验域名，网申前请核对浏览器地址栏">
+                    <span className="rounded-full bg-emerald-500/12 text-emerald-800 dark:text-emerald-200 px-2.5 py-0.5 font-mono text-[10.5px]">
+                      官网: {job.officialDomain}
+                    </span>
+                  </Tooltip>
+                )}
+                {(() => {
+                  const ddl = formatDeadlineCountdown(job.deadlineAt)
+                  if (!ddl) return null
+                  return (
+                    <span
+                      className={`rounded-full px-2.5 py-0.5 font-medium ${
+                        ddl.expired
+                          ? "bg-slate-200 text-slate-600 dark:bg-white/10 dark:text-slate-300"
+                          : ddl.urgent
+                          ? "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                          : "bg-amber-500/12 text-amber-800 dark:text-amber-200"
+                      }`}
+                    >
+                      {ddl.label}（{ddl.dateStr}）
+                    </span>
+                  )
+                })()}
+                {job.majorRequirements && (
+                  <span className="rounded-full bg-blue-500/10 text-blue-800 dark:text-blue-200 px-2.5 py-0.5">
+                    专业：{job.majorRequirements}
+                  </span>
+                )}
+              </>
+            ) : (
+              <Tooltip
+                content={
+                  job.hrActiveStatus
+                    ? `上次观测状态：${job.hrActiveStatus}${
+                        job.hrStatusObservedAt ? `（${formatDateTime(job.hrStatusObservedAt)}）` : ""
+                      }`
+                    : undefined
+                }
+              >
+                <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 dark:bg-white/10 px-2.5 py-0.5 text-foreground/85">
+                  <User className="h-3 w-3 text-teal-500" />
+                  {job.hrName || "HR"}
+                  {job.hrPosition ? ` · ${job.hrPosition}` : ""}
+                  {job.hrActiveStatus ? ` · ${job.hrActiveStatus}` : ""}
+                </span>
+              </Tooltip>
+            )}
           </div>
+
+          {/* 央国企 0-Key 用工风险警示（劳务派遣 / 第三方签约 / 外包 / 收费字样） */}
+          {platform === "soe" && job.riskFlags && job.riskFlags.length > 0 && (
+            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300 flex items-start gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+              <div>
+                <span className="font-semibold">0-Key 用工风险提示：</span>
+                检测到「{job.riskFlags.join(" / ")}」字样，请仔细核对劳动合同签署主体与用工性质后再决定是否报名。
+              </div>
+            </div>
+          )}
 
           {/* 红线告警（如有） */}
           {pre?.vetoTriggered && (
@@ -852,6 +930,20 @@ export default function BossJobDetailDrawer({
                     </span>
                   ))}
                 </div>
+              )}
+
+              {/* 央国企公告拆岗 / 附件岗位表按简历一键筛岗 */}
+              {platform === "soe" && (
+                <SoeNoticeScreeningPanel
+                  key={`soe-screen:${job.id}:${effectiveTrackId ?? "default"}`}
+                  jobId={job.id}
+                  trackId={effectiveTrackId}
+                  isNotice={job.entryType === "NOTICE"}
+                  noticeTitle={job.jobName}
+                  noticeUrl={job.jobUrl}
+                  officialDomain={job.officialDomain ?? undefined}
+                  onImported={onSoeJobsImported}
+                />
               )}
 
               {/* JD 正文（顶部内置极简操作头，高亮图例收纳至 InfoTip） */}
@@ -1240,7 +1332,36 @@ export default function BossJobDetailDrawer({
         {/* 底部吸顶操作栏 */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/85 dark:border-white/10 bg-slate-50/90 dark:bg-neutral-900 px-5 py-3">
           <div className="flex items-center gap-2">
-            {onDeliver ? (
+            {platform === "soe" ? (
+              <>
+                {job.jobUrl && (
+                  <Button asChild size="sm" className="h-8 px-3.5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground">
+                    <a
+                      href={job.jobUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={(e) => handleControlledJobLinkClick(e, job.jobUrl, "soe")}
+                    >
+                      前往官网网申 <ExternalLink aria-hidden="true" className="ml-1 h-3.5 w-3.5" />
+                    </a>
+                  </Button>
+                )}
+                {onDeliver && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={loadingTrackView || deliveringId != null || isDelivered || isClosed}
+                    onClick={() => onDeliver(activeJob, undefined, effectiveTrackId)}
+                    className={`h-8 px-3 text-xs ${
+                      isDelivered ? "text-emerald-700 dark:text-emerald-300 border-emerald-500/40" : ""
+                    }`}
+                  >
+                    {deliveringId === job.id ? "标记中..." : isDelivered ? "✓ 已网申" : "标记已网申"}
+                  </Button>
+                )}
+              </>
+            ) : onDeliver ? (
               <Button
                 type="button"
                 size="sm"

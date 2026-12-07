@@ -325,6 +325,7 @@ public class PreferenceProfileService {
                                         .vetoHeadhunter(source.getHardVetoRules().isVetoHeadhunter())
                                         .vetoBelowFloorSalary(source.getHardVetoRules().isVetoBelowFloorSalary())
                                         .vetoSingleRest(source.getHardVetoRules().isVetoSingleRest())
+                                        .vetoDegreeMismatch(source.getHardVetoRules().isVetoDegreeMismatch())
                                         .build()
                                 : new HardVetoRules());
                         dto.setExcludeKeywords(source.getExcludeKeywords() != null
@@ -395,6 +396,7 @@ public class PreferenceProfileService {
                                     .vetoHeadhunter(inc.isVetoHeadhunter())
                                     .vetoBelowFloorSalary(curVeto.isVetoBelowFloorSalary())
                                     .vetoSingleRest(inc.isVetoSingleRest())
+                                    .vetoDegreeMismatch(inc.isVetoDegreeMismatch())
                                     .build());
                         }
                         if (req.getUnseenWarnDays() != null && req.getUnseenWarnDays() >= 1) {
@@ -1753,6 +1755,7 @@ public class PreferenceProfileService {
             canonical.put("vetoHeadhunter", v.isVetoHeadhunter());
             canonical.put("vetoBelowFloorSalary", v.isVetoBelowFloorSalary());
             canonical.put("vetoSingleRest", v.isVetoSingleRest());
+            canonical.put("vetoDegreeMismatch", v.isVetoDegreeMismatch());
             canonical.put("unseenDemoteDays", dto.getUnseenDemoteDays() != null ? dto.getUnseenDemoteDays() : 14);
 
             String json = MAPPER.writeValueAsString(canonical);

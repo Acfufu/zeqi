@@ -21,11 +21,19 @@ public final class JobTrackModels {
 
     public static final long DEFAULT_TRACK_ID = 1L;
     public static final List<String> VALID_COLORS = List.of("celadon", "indigo", "amber", "plum", "slate");
-    public static final List<String> ALL_PLATFORMS = List.of(
+    /** 默认自动引导与历史兼容的四家商业招聘平台（不强制将存量轨道自动勾选到央国企招聘）。 */
+    public static final List<String> DEFAULT_COMMERCIAL_PLATFORMS = List.of(
             ScoringModels.PLATFORM_BOSS,
             ScoringModels.PLATFORM_LIEPIN,
             ScoringModels.PLATFORM_JOB51,
             ScoringModels.PLATFORM_ZHILIAN
+    );
+    public static final List<String> ALL_PLATFORMS = List.of(
+            ScoringModels.PLATFORM_BOSS,
+            ScoringModels.PLATFORM_LIEPIN,
+            ScoringModels.PLATFORM_JOB51,
+            ScoringModels.PLATFORM_ZHILIAN,
+            ScoringModels.PLATFORM_SOE
     );
 
     @Data

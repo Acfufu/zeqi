@@ -159,7 +159,7 @@ public class ResumeTailorService {
         }
 
         List<String> platformsToScan = "all".equals(normPlatform)
-                ? List.of(ScoringModels.PLATFORM_BOSS, ScoringModels.PLATFORM_LIEPIN, ScoringModels.PLATFORM_ZHILIAN, ScoringModels.PLATFORM_JOB51)
+                ? ScoringModels.ALL_PLATFORMS
                 : List.of(normPlatform);
 
         Long defaultTrackId = jobTrackService != null ? jobTrackService.resolveTrackIdOrDefault(null) : null;

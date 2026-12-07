@@ -81,6 +81,12 @@ public class OverviewService {
     private Job51Service job51Service;
 
     @Autowired(required = false)
+    private com.zeqi.application.soe.service.SoeService soeService;
+
+    @Autowired(required = false)
+    private com.zeqi.application.soe.service.SoeMonitorScheduler soeMonitorScheduler;
+
+    @Autowired(required = false)
     private JobTrackService jobTrackService;
 
     @Autowired
@@ -161,7 +167,9 @@ public class OverviewService {
             new PlatformSpec(ScoringModels.PLATFORM_JOB51, "51job", "51job", "51job", "/51job",
                     "/51job?tab=config", "job51_data", "51job 触发安全验证，定时监控已暂停"),
             new PlatformSpec(ScoringModels.PLATFORM_ZHILIAN, "zhilian", "智联招聘", "智联", "/zhilian",
-                    "/zhilian?tab=config", "zhilian_data", "智联招聘触发安全验证，定时监控已暂停")
+                    "/zhilian?tab=config", "zhilian_data", "智联招聘触发安全验证，定时监控已暂停"),
+            new PlatformSpec(ScoringModels.PLATFORM_SOE, "soe", "央国企招聘", "央国企", "/soe",
+                    "/soe?tab=config", "soe_data", "央国企招聘部分数据源异常，请检查订阅源状态")
     );
 
     public record TaggedPriorityJob(
@@ -352,9 +360,11 @@ public class OverviewService {
                     .filter(j -> !BossService.isBaselineJob(j))
                     .count();
 
+            boolean isSoe = ScoringModels.PLATFORM_SOE.equals(spec.scoringPlatform());
+            boolean requiresLogin = !isSoe;
             int fallbackTodayDelivered = loadFallbackTodayDelivered(spec.scoringPlatform());
             int platformTodayDelivered = toInt(monitor.get("todayDeliveredCount"), fallbackTodayDelivered);
-            int platformDailyLimit = toInt(
+            int platformDailyLimit = isSoe ? 0 : toInt(
                     monitor.get("dailyDeliverLimit"),
                     toInt(monitor.get("dailyGreetLimit"), 30)
             );
@@ -362,35 +372,35 @@ public class OverviewService {
                 bossDailyLimitFallback = platformDailyLimit;
             }
 
-            boolean loggedIn = monitor.containsKey("isLoggedIn")
+            boolean loggedIn = !requiresLogin || (monitor.containsKey("isLoggedIn")
                     ? Boolean.TRUE.equals(monitor.get("isLoggedIn"))
-                    : isPlatformLoggedIn(spec.cardCode());
+                    : isPlatformLoggedIn(spec.cardCode()));
             boolean isRunning = Boolean.TRUE.equals(monitor.get("isRunning"));
             boolean monitorEnabled = Boolean.TRUE.equals(monitor.get("monitorEnabled"));
-            boolean autoDeliver = Boolean.TRUE.equals(monitor.get("autoDeliver"))
-                    || Boolean.TRUE.equals(monitor.get("autoGreet"));
+            boolean autoDeliver = !isSoe && (Boolean.TRUE.equals(monitor.get("autoDeliver"))
+                    || Boolean.TRUE.equals(monitor.get("autoGreet")));
             boolean pausedByRisk = Boolean.TRUE.equals(monitor.get("pausedByRisk"));
 
             totalAllPlatformActive += platformActiveJobs;
             totalAllPlatformJobs += platformTotalJobs;
             totalRecent7dNew += platformRecent7dNew;
-            totalTodayDelivered += platformTodayDelivered;
+            if (!isSoe) totalTodayDelivered += platformTodayDelivered;
             totalDeliveredAllPlatforms += platformDeliveredTotal;
             if (pGeo != null) {
                 totalGeoExact += pGeo.getExactCount();
                 totalGeoCount += pGeo.getTotalJobCount();
             }
-            if (loggedIn || monitorEnabled || platformTodayDelivered > 0 || platformTotalJobs > 0) {
+            if (!isSoe && (loggedIn || monitorEnabled || platformTodayDelivered > 0 || platformTotalJobs > 0)) {
                 activePlatformsDailyLimit += Math.max(1, platformDailyLimit);
             }
 
             platforms.add(buildPlatformCard(
                     spec.cardCode(), spec.displayName(), spec.href(), true,
-                    loggedIn, isRunning, monitorEnabled, autoDeliver,
+                    loggedIn, requiresLogin, isRunning, monitorEnabled, autoDeliver,
                     pausedByRisk, stringOrNull(monitor.get("pauseReason")),
                     platformTotalJobs, platformActiveJobs, pendingHighGrade,
                     platformTodayDelivered, platformDailyLimit,
-                    true, true,
+                    true, requiresLogin,
                     stringOrNull(monitor.get("currentTaskMode")),
                     stringOrNull(monitor.get("currentProgressMessage")),
                     monitor.get("currentProgressCurrent"),
@@ -434,8 +444,10 @@ public class OverviewService {
             recentRuns = new ArrayList<>(recentRuns.subList(0, RECENT_RUNS_LIMIT));
         }
 
-        // 4. 平台接入统计
-        int loggedInPlatformCount = (int) platforms.stream().filter(p -> Boolean.TRUE.equals(p.get("isLoggedIn"))).count();
+        // 4. 平台接入统计（仅统计需账号登录的商业平台登录态，免登录公开源不虚增账号已登录数）
+        int loggedInPlatformCount = (int) platforms.stream()
+                .filter(p -> Boolean.TRUE.equals(p.get("isLoggedIn")) && !Boolean.FALSE.equals(p.get("requiresLogin")))
+                .count();
         int scoringEnabledPlatformCount = (int) platforms.stream().filter(p -> Boolean.TRUE.equals(p.get("scoringEnabled"))).count();
         int effectiveDailyLimit = activePlatformsDailyLimit > 0 ? activePlatformsDailyLimit : bossDailyLimitFallback;
 
@@ -634,6 +646,7 @@ public class OverviewService {
                 case ScoringModels.PLATFORM_ZHILIAN -> zhilianService != null ? (int) zhilianService.countTodayDeliveredJobs() : 0;
                 case ScoringModels.PLATFORM_LIEPIN -> liepinService != null ? (int) liepinService.countTodayDeliveredJobs() : 0;
                 case ScoringModels.PLATFORM_JOB51 -> job51Service != null ? (int) job51Service.countTodayDeliveredJobs() : 0;
+                case ScoringModels.PLATFORM_SOE -> soeService != null ? (int) soeService.countTodayDeliveredJobs() : 0;
                 default -> 0;
             };
         } catch (Exception e) {
@@ -648,6 +661,7 @@ public class OverviewService {
                 case ScoringModels.PLATFORM_ZHILIAN -> zhilianMonitorScheduler != null ? zhilianMonitorScheduler.getStatusSnapshot() : null;
                 case ScoringModels.PLATFORM_LIEPIN -> liepinMonitorScheduler != null ? liepinMonitorScheduler.getStatusSnapshot() : null;
                 case ScoringModels.PLATFORM_JOB51 -> job51MonitorScheduler != null ? job51MonitorScheduler.getStatusSnapshot() : null;
+                case ScoringModels.PLATFORM_SOE -> soeMonitorScheduler != null ? soeMonitorScheduler.getStatusSnapshot() : null;
                 default -> null;
             };
             return snap != null ? snap : Collections.emptyMap();
@@ -696,6 +710,7 @@ public class OverviewService {
             String href,
             boolean scoringEnabled,
             boolean isLoggedIn,
+            boolean requiresLogin,
             boolean isRunning,
             boolean monitorEnabled,
             boolean autoGreet,
@@ -720,8 +735,9 @@ public class OverviewService {
         m.put("href", href);
         m.put("scoringEnabled", scoringEnabled);
         m.put("isLoggedIn", isLoggedIn);
-        m.put("loginChecked", isPlatformLoginChecked(code));
-        m.put("savedSession", isPlatformSavedSession(code));
+        m.put("requiresLogin", requiresLogin);
+        m.put("loginChecked", !requiresLogin || isPlatformLoginChecked(code));
+        m.put("savedSession", requiresLogin && isPlatformSavedSession(code));
         m.put("isRunning", isRunning);
         m.put("monitorEnabled", monitorEnabled);
         m.put("autoGreet", autoGreet);

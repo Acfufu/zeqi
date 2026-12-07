@@ -22,11 +22,13 @@ public final class ScoringModels {
     public static final String PLATFORM_ZHILIAN = "zhilian";
     public static final String PLATFORM_LIEPIN = "liepin";
     public static final String PLATFORM_JOB51 = "job51";
+    public static final String PLATFORM_SOE = "soe";
     public static final List<String> ALL_PLATFORMS = List.of(
             PLATFORM_BOSS,
             PLATFORM_ZHILIAN,
             PLATFORM_LIEPIN,
-            PLATFORM_JOB51
+            PLATFORM_JOB51,
+            PLATFORM_SOE
     );
 
     public static String normalizePlatform(String raw) {
@@ -39,6 +41,7 @@ public final class ScoringModels {
             case "zhilian", "智联", "智联招聘", "zhaopin" -> PLATFORM_ZHILIAN;
             case "liepin", "猎聘" -> PLATFORM_LIEPIN;
             case "job51", "51job", "前程无忧", "51" -> PLATFORM_JOB51;
+            case "soe", "央国企", "央国企招聘", "国企", "央企", "国央企" -> PLATFORM_SOE;
             default -> throw new IllegalArgumentException("不支持的招聘平台: " + raw);
         };
     }
@@ -50,6 +53,7 @@ public final class ScoringModels {
             case PLATFORM_ZHILIAN -> "智联招聘";
             case PLATFORM_LIEPIN -> "猎聘";
             case PLATFORM_JOB51 -> "51job";
+            case PLATFORM_SOE -> "央国企招聘";
             default -> p;
         };
     }
@@ -61,6 +65,7 @@ public final class ScoringModels {
             case PLATFORM_ZHILIAN -> "智联";
             case PLATFORM_LIEPIN -> "猎聘";
             case PLATFORM_JOB51 -> "51job";
+            case PLATFORM_SOE -> "央国企";
             default -> p;
         };
     }
@@ -179,6 +184,8 @@ public final class ScoringModels {
         private boolean vetoBelowFloorSalary = true;
         @Builder.Default
         private boolean vetoSingleRest = false;
+        @Builder.Default
+        private boolean vetoDegreeMismatch = false;
     }
 
     @Data
@@ -380,6 +387,18 @@ public final class ScoringModels {
         // Phase 5-C：跨平台同公司 / 同岗位关联提示（防重复投递、快速对照多平台薪资）
         @Builder.Default
         private List<CrossPlatformJobRef> crossPlatformMatches = new ArrayList<>();
+
+        // T-23：央国企招聘扩展字段（前 4 商业平台为 null / 空列表）
+        private LocalDateTime deadlineAt;
+        private String recruitmentType;    // CAMPUS / SOCIAL / INTERN / GENERAL
+        private String majorRequirements;
+        private String sourceSubPlatform;  // 如：国聘网·央国企专场 / 24365 / 通用技术集团官网 / 广西国资委
+        private String officialDomain;     // 原始官方域名（防钓鱼）
+        private String entryType;          // JOB / NOTICE
+        private String companyNature;      // 央企 / 省属国企 / 市属国企 / 国有银行 / 机关事业单位 / 高校科研院所
+        private String companyTier;        // CENTRAL_SOE / PROVINCIAL_SOE / MUNICIPAL_SOE / STATE_BANK / PUBLIC_INSTITUTION / OTHER
+        @Builder.Default
+        private List<String> riskFlags = new ArrayList<>();
     }
 
     @Data

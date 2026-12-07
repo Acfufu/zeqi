@@ -17,6 +17,10 @@ type Props = {
   platformLabel: string
   allTracks: JobTrack[]
   boundTracks: JobTrack[]
+  /** 是否正默认继承全站已启用方向（例如央国企首次进入未单独定制前） */
+  inheritedDefault?: boolean
+  /** 允许 0 选（如央国企支持全城浏览，取消全选时显示柔和说明而非告警） */
+  allowEmptySelection?: boolean
   isRunning?: boolean
   sticky?: boolean
   rightSlot?: ReactNode
@@ -35,6 +39,8 @@ export default function PlatformBoundTracksCard({
   platformLabel,
   allTracks,
   boundTracks,
+  inheritedDefault = false,
+  allowEmptySelection = false,
   isRunning = false,
   sticky = false,
   rightSlot,
@@ -51,6 +57,7 @@ export default function PlatformBoundTracksCard({
   const enabledSelectedCount = tracks.filter((t) => boundIdSet.has(t.id) && t.enabled).length
   const allSelected = tracks.length > 0 && selectedCount === tracks.length
   const hasNoneActive = tracks.length > 0 && enabledSelectedCount === 0
+  const showAmberWarning = hasNoneActive && !(allowEmptySelection && selectedCount === 0)
 
   const persistBindings = async (nextIds: number[]) => {
     setSaving(true)
@@ -109,7 +116,7 @@ export default function PlatformBoundTracksCard({
           ? 'sticky top-3 z-20 bg-white/95 dark:bg-[#171d29]/95 backdrop-blur-md shadow-[0_1px_2px_rgba(15,23,42,0.06),0_4px_12px_rgba(15,23,42,0.03)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)]'
           : 'bg-white/80 dark:bg-blacksection/80'
       } ${
-        hasNoneActive
+        showAmberWarning
           ? 'border-amber-400/60 dark:border-amber-500/40'
           : 'border-slate-200/80 dark:border-white/10'
       }`}
@@ -120,8 +127,17 @@ export default function PlatformBoundTracksCard({
           <span>参与采集</span>
           <InfoTip
             maxWidth={340}
-            content={`点亮的岗位会在 ${platformLabel} 定时监控与一键快扫时串行轮转，各用各的关键词与绑定简历；点击胶囊可自由多选、单选或取消，点击胶囊右侧 ▷ 可立即单扫该岗位。`}
+            content={
+              allowEmptySelection
+                ? `默认继承你在其他平台已启用的求职方向（保持一致操作惯性），拉取时会按方向逐轨打分并继承定位城市；点击胶囊可单独勾选或清空为全城浏览。`
+                : `点亮的岗位会在 ${platformLabel} 定时监控与一键快扫时串行轮转，各用各的关键词与绑定简历；点击胶囊可自由多选、单选或取消，点击胶囊右侧 ▷ 可立即单扫该岗位。`
+            }
           />
+          {inheritedDefault && (
+            <span className="rounded-full bg-teal-500/10 px-1.5 py-0.5 text-[10px] font-normal text-teal-700 dark:text-teal-300">
+              默认继承
+            </span>
+          )}
         </span>
 
         {tracks.length > 1 && (
@@ -277,14 +293,22 @@ export default function PlatformBoundTracksCard({
       </div>
 
       {hasNoneActive && (
-        <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-amber-500/20 pt-1.5 text-[11.5px] text-amber-800 dark:text-amber-200">
-          <AlertTriangle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-          <span>
-            {selectedCount === 0
-              ? `请勾选要在${platformLabel}采集的方向。`
-              : `当前勾选的岗位均处于暂停状态，请勾选其他启用岗位或前往「求职意向」恢复。`}
-          </span>
-        </div>
+        allowEmptySelection && selectedCount === 0 ? (
+          <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-slate-100 dark:border-white/10 pt-1.5 text-[11.5px] text-muted-foreground">
+            <span>
+              当前未限定求职方向，将按已选城市全量采集{platformLabel}公开岗位，并以默认简历打分。
+            </span>
+          </div>
+        ) : (
+          <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-amber-500/20 pt-1.5 text-[11.5px] text-amber-800 dark:text-amber-200">
+            <AlertTriangle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span>
+              {selectedCount === 0
+                ? `请勾选要在${platformLabel}采集的方向。`
+                : `当前勾选的岗位均处于暂停状态，请勾选其他启用岗位或前往「求职意向」恢复。`}
+            </span>
+          </div>
+        )
       )}
 
       {errorMsg && (

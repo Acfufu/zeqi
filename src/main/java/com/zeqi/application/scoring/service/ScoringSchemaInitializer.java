@@ -68,6 +68,7 @@ public class ScoringSchemaInitializer {
             ensurePlatformCommTables(stmt);
             ensurePlatformExpectationTables(stmt);
             ensureSkillCatalogTable(stmt);
+            ensureSoeTables(stmt);
         } catch (SQLException e) {
             throw new IllegalStateException("初始化评分与观测数据库表失败", e);
         }
@@ -1284,5 +1285,127 @@ public class ScoringSchemaInitializer {
                 )
                 """);
         stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_user_skill_catalog_cat ON user_skill_catalog_entry (category, enabled)");
+    }
+
+    /**
+     * T-23：央国企招聘（soe）第 5 免登录平台核心表：
+     * - soe_data：岗位与公告主表（不污染 updated_at，支持截止自动沉降）
+     * - soe_config：单行低频巡检与拉取配置表
+     * - soe_source_subscription：用户订阅勾选、自定义北森/大易/RSS 与单源健康熔断态
+     * - soe_catalog_override：在线刷新目录缓存（不覆盖用户订阅）
+     * 上述表均为个人业务表，不加入 BuildCleanTemplateDb 字典表白名单。
+     */
+    private void ensureSoeTables(Statement stmt) throws SQLException {
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS soe_data (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_key TEXT NOT NULL UNIQUE,
+                    source_id TEXT NOT NULL,
+                    source_engine TEXT NOT NULL,
+                    source_sub_platform TEXT NOT NULL,
+                    official_domain TEXT NOT NULL,
+                    entry_type TEXT NOT NULL DEFAULT 'JOB',
+                    company_name TEXT NOT NULL,
+                    group_name TEXT,
+                    company_nature TEXT,
+                    company_tier TEXT,
+                    job_name TEXT NOT NULL,
+                    recruitment_type TEXT,
+                    salary TEXT,
+                    location TEXT,
+                    experience TEXT,
+                    degree TEXT,
+                    major_requirements TEXT,
+                    job_description TEXT,
+                    job_labels TEXT,
+                    risk_flags_json TEXT,
+                    job_url TEXT NOT NULL,
+                    industry TEXT,
+                    company_scale TEXT,
+                    company_address TEXT,
+                    introduce TEXT,
+                    recruitment_status TEXT,
+                    published_at TEXT,
+                    deadline_at TEXT,
+                    delivery_status TEXT NOT NULL DEFAULT '未投递',
+                    delivered_at TEXT,
+                    delivered_at_unknown INTEGER NOT NULL DEFAULT 0,
+                    first_seen_at TEXT,
+                    last_seen_at TEXT,
+                    seen_count INTEGER NOT NULL DEFAULT 1,
+                    observation_status TEXT NOT NULL DEFAULT 'ACTIVE',
+                    user_ignored INTEGER NOT NULL DEFAULT 0,
+                    user_archived INTEGER NOT NULL DEFAULT 0,
+                    is_baseline INTEGER NOT NULL DEFAULT 0,
+                    closed_at TEXT,
+                    search_keywords TEXT,
+                    track_ids_json TEXT,
+                    source_type TEXT NOT NULL DEFAULT 'KEYWORD_SEARCH',
+                    longitude REAL,
+                    latitude REAL,
+                    business_district TEXT,
+                    geo_source TEXT,
+                    deadline_notified_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT
+                )
+                """);
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_soe_data_source ON soe_data (source_id)");
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_soe_data_obs_deadline ON soe_data (observation_status, deadline_at)");
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_soe_data_entry_recruit ON soe_data (entry_type, recruitment_type)");
+
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS soe_config (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    monitor_enabled INTEGER NOT NULL DEFAULT 0,
+                    monitor_interval_minutes INTEGER NOT NULL DEFAULT 360,
+                    monitor_active_hours TEXT NOT NULL DEFAULT '08:00-22:00',
+                    target_cities_json TEXT NOT NULL DEFAULT '[]',
+                    iguopin_city_wide_fetch INTEGER NOT NULL DEFAULT 1,
+                    iguopin_keyword_fetch INTEGER NOT NULL DEFAULT 0,
+                    ncss_include_unclassified INTEGER NOT NULL DEFAULT 1,
+                    ncss_include_private INTEGER NOT NULL DEFAULT 0,
+                    recruitment_types_json TEXT NOT NULL DEFAULT '["CAMPUS","SOCIAL","INTERN","GENERAL"]',
+                    iguopin_max_scan_per_city INTEGER NOT NULL DEFAULT 120,
+                    iguopin_max_scan_per_keyword INTEGER NOT NULL DEFAULT 60,
+                    ncss_max_scan_per_city INTEGER NOT NULL DEFAULT 80,
+                    ats_max_jobs_per_source INTEGER NOT NULL DEFAULT 200,
+                    deadline_remind_days INTEGER NOT NULL DEFAULT 3,
+                    auto_archive_expired INTEGER NOT NULL DEFAULT 1,
+                    catalog_remote_url TEXT,
+                    updated_at TEXT
+                )
+                """);
+
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS soe_source_subscription (
+                    source_id TEXT PRIMARY KEY,
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    is_custom INTEGER NOT NULL DEFAULT 0,
+                    custom_name TEXT,
+                    custom_engine TEXT,
+                    custom_tenant TEXT,
+                    custom_url TEXT,
+                    custom_industry TEXT,
+                    custom_province TEXT,
+                    last_attempt_at TEXT,
+                    last_success_at TEXT,
+                    last_fetched_count INTEGER NOT NULL DEFAULT 0,
+                    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                    auto_paused INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    updated_at TEXT
+                )
+                """);
+
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS soe_catalog_override (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    catalog_version TEXT NOT NULL,
+                    catalog_json TEXT NOT NULL,
+                    source_url TEXT,
+                    refreshed_at TEXT NOT NULL
+                )
+                """);
     }
 }
