@@ -1878,23 +1878,19 @@ public class MarketInsightService {
         Set<String> userCoreLower = toLowerSet(profile != null ? profile.getCoreSkills() : null);
         Set<String> userBonusLower = toLowerSet(profile != null ? profile.getBonusSkills() : null);
 
-        // 组合跨行业标准词典 + 用户自定义的额外核心/加分技能
-        List<CrossIndustrySkillCatalog.SkillDefinition> effectiveDict = new ArrayList<>(CrossIndustrySkillCatalog.ALL_SKILLS);
-        Set<String> coveredAliases = new HashSet<>();
-        for (CrossIndustrySkillCatalog.SkillDefinition entry : CrossIndustrySkillCatalog.ALL_SKILLS) {
-            coveredAliases.add(entry.canonical().toLowerCase(Locale.ROOT));
-            coveredAliases.addAll(entry.aliases());
-        }
+        // 组合跨行业当前生效词典（内置基准 + 用户覆盖/增量层）+ 用户自定义的额外核心/加分技能
+        CrossIndustrySkillCatalog.CatalogSnapshot catalog = CrossIndustrySkillCatalog.currentSnapshot();
+        List<CrossIndustrySkillCatalog.SkillDefinition> effectiveDict = new ArrayList<>(catalog.activeSkills());
+        Set<String> coveredAliases = new HashSet<>(catalog.coveredTermsLower());
         List<String> userCustomCandidates = new ArrayList<>();
         if (profile != null && profile.getCoreSkills() != null) userCustomCandidates.addAll(profile.getCoreSkills());
         if (profile != null && profile.getBonusSkills() != null) userCustomCandidates.addAll(profile.getBonusSkills());
         for (String skill : userCustomCandidates) {
             String trimmed = safe(skill);
             String lower = trimmed.toLowerCase(Locale.ROOT);
-            if (!trimmed.isEmpty() && !coveredAliases.contains(lower)) {
+            if (!trimmed.isEmpty() && !catalog.disabledTermsLower().contains(lower) && coveredAliases.add(lower)) {
                 effectiveDict.add(new CrossIndustrySkillCatalog.SkillDefinition(
                         trimmed, CrossIndustrySkillCatalog.CAT_USER_CUSTOM, List.of(lower)));
-                coveredAliases.add(lower);
             }
         }
 
@@ -1917,11 +1913,13 @@ public class MarketInsightService {
             String haystack = (safe(job.getJobName()) + " " + safe(job.getJobDescription()) + " " + String.join(" ", labels))
                     .toLowerCase(Locale.ROOT);
             for (CrossIndustrySkillCatalog.SkillDefinition entry : effectiveDict) {
-                boolean matched = false;
-                for (String alias : entry.aliases()) {
-                    if (PreScreenScoringService.matchesTerm(haystack, alias)) {
-                        matched = true;
-                        break;
+                boolean matched = PreScreenScoringService.matchesTerm(haystack, entry.canonical());
+                if (!matched) {
+                    for (String alias : entry.aliases()) {
+                        if (PreScreenScoringService.matchesTerm(haystack, alias)) {
+                            matched = true;
+                            break;
+                        }
                     }
                 }
                 if (matched) {

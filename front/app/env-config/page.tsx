@@ -6,7 +6,6 @@ import Link from 'next/link'
 import {
   BiSave,
   BiKey,
-  BiLinkExternal,
   BiCodeAlt,
   BiCog,
   BiMap,
@@ -17,6 +16,8 @@ import {
   BiBuilding,
   BiSlider,
   BiPalette,
+  BiBookOpen,
+  BiInfoCircle,
 } from 'react-icons/bi'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -32,11 +33,14 @@ import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { AiAdvisorPromptSettingsCard } from '@/app/boss/analysis/AiAdvisorPromptSettings'
 import AiAdvisorPolicyCard from './components/AiAdvisorPolicyCard'
 import GlobalBlacklistPanel from './components/GlobalBlacklistPanel'
+import SkillCatalogPanel from './components/SkillCatalogPanel'
 import AppearancePrivacyPanel from './components/AppearancePrivacyPanel'
+import AboutPanel from './components/AboutPanel'
 import { API_BASE } from '@/lib/api'
 import { gatewayOrigin, needsGatewayKeyConfirmation, resolveDraftKeySourceOrigin } from '@/lib/llm-gateway'
 
-type EnvTab = 'ai' | 'ai-policy' | 'blacklist' | 'services' | 'appearance'
+type EnvTab = 'ai' | 'ai-policy' | 'rules' | 'appearance' | 'about'
+type RulesSubTab = 'skills' | 'blacklist'
 
 const initialEnvConfig = {
   hookUrl: '',
@@ -85,6 +89,8 @@ async function saveConfig(path: string, changes: Record<string, string>) {
 export default function EnvConfig() {
   const { privacyMode } = usePrivacy()
   const [activeTab, setActiveTab] = useState<EnvTab>('ai')
+  const [rulesSubTab, setRulesSubTab] = useState<RulesSubTab>('skills')
+  const [scrollToAmap, setScrollToAmap] = useState(false)
 
   const [envConfig, setEnvConfig] = useState(initialEnvConfig)
   const [savedEnv, setSavedEnv] = useState<Record<string, string> | null>(null)
@@ -103,6 +109,10 @@ export default function EnvConfig() {
   const [enableAutoAiGreeting, setEnableAutoAiGreeting] = useState<number>(0)
   const [togglingEnableAi, setTogglingEnableAi] = useState(false)
   const [blacklistCount, setBlacklistCount] = useState<number | null>(null)
+  const [skillCatalogCount, setSkillCatalogCount] = useState<number | null>(null)
+  const [skillInitialDiscover, setSkillInitialDiscover] = useState(false)
+  const [skillInitialPlatform, setSkillInitialPlatform] = useState<string>('all')
+  const [skillInitialTrackId, setSkillInitialTrackId] = useState<number | null>(null)
 
   const [showApiKey, setShowApiKey] = useState(false)
   const [showAmapKey, setShowAmapKey] = useState(false)
@@ -146,23 +156,46 @@ export default function EnvConfig() {
   const modelComboRef = useRef<HTMLDivElement | null>(null)
   const modelDropdownPortalRef = useRef<HTMLDivElement | null>(null)
 
-  // 读取 URL ?tab= 参数（兼容从 /ai-config 及旧链接跳转）
+  // 读取 URL ?tab= 参数（兼容从 /ai-config、市场行情、地图与旧链接跳转）
   useEffect(() => {
     if (typeof window === 'undefined') return
     const params = new URLSearchParams(window.location.search)
     const t = params.get('tab')
     if (t === 'services' || t === 'notify' || t === 'map') {
-      setActiveTab('services')
+      setActiveTab('ai')
+      setScrollToAmap(true)
     } else if (t === 'ai-policy' || t === 'policy' || t === 'prompts') {
       setActiveTab('ai-policy')
     } else if (t === 'blacklist') {
-      setActiveTab('blacklist')
+      setActiveTab('rules')
+      setRulesSubTab('blacklist')
+    } else if (t === 'skills' || t === 'catalog' || t === 'skill-catalog' || t === 'rules') {
+      setActiveTab('rules')
+      setRulesSubTab('skills')
+      if (params.get('discover') === '1' || params.get('discover') === 'true') {
+        setSkillInitialDiscover(true)
+      }
+      const pf = params.get('platform')
+      if (pf) setSkillInitialPlatform(pf)
+      const tid = Number(params.get('trackId') || '')
+      if (Number.isFinite(tid) && tid > 0) setSkillInitialTrackId(tid)
     } else if (t === 'appearance' || t === 'privacy' || t === 'system') {
       setActiveTab('appearance')
+    } else if (t === 'about') {
+      setActiveTab('about')
     } else if (t === 'ai') {
       setActiveTab('ai')
     }
   }, [])
+
+  useEffect(() => {
+    if (!scrollToAmap || activeTab !== 'ai') return
+    const timer = window.setTimeout(() => {
+      document.getElementById('amap-key-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      setScrollToAmap(false)
+    }, 120)
+    return () => window.clearTimeout(timer)
+  }, [scrollToAmap, activeTab])
 
   // 计算 Portal 悬浮位置，彻底避免被相邻毛玻璃/动画 Card 的层叠上下文遮挡
   const updateModelDropdownPos = () => {
@@ -281,6 +314,15 @@ export default function EnvConfig() {
           }))
           setSampleJobs(list)
           setSelectedSampleJobId(String(list[0].id))
+        }
+      })
+      .catch(() => {})
+    // 静默拉取行业词库生效词条数供顶栏胶囊展示
+    fetch(`${API_BASE}/api/skill-catalog`, { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.summary?.enabledCount != null) {
+          setSkillCatalogCount(Number(data.summary.enabledCount))
         }
       })
       .catch(() => {})
@@ -651,12 +693,11 @@ export default function EnvConfig() {
     : legacyWebSearchName ? `${legacyWebSearchName} · ${searchConfigured ? '已启用' : '缺少搜索 Key'}`
     : nativeWebSearchEnabled ? `模型原生 · ${searchConfigured ? '已启用' : '待配置模型'}`
     : '已关闭网页搜索'
-  const servicesConfiguredCount =
-    (envConfig.botIsSend && envConfig.hookUrl.trim() ? 1 : 0) + (envConfig.amapWebKey.trim() ? 1 : 0)
+  const isInstantSaveTab = activeTab === 'rules' || activeTab === 'appearance' || activeTab === 'about'
 
   return (
     <div className="space-y-4">
-      {/* 二合一无框通透顶栏：左 设置 | 中 居中悬浮五分区胶囊 Tab | 右 保存全部配置 */}
+      {/* 二合一无框通透顶栏：左 设置 | 中 居中悬浮四分区胶囊 Tab | 右 保存状态/保存配置 */}
       <FloatingTopBar
         left={
           <>
@@ -670,7 +711,7 @@ export default function EnvConfig() {
               <InfoTip
                 maxWidth={360}
                 label="保存与安全脱敏说明"
-                content="大模型 API、打招呼模板与高德 Key 修改后点右上角「保存全部配置」持久化（测试按钮直接使用当前输入框内容验证）；黑名单、AI 入池策略与外观隐私切换均为即改即存。所有密钥仅保存在本地 SQLite，简历敏感信息（手机号/座机/邮箱/身份证）发往大模型前会自动脱敏。"
+                content="「模型与服务」中的大模型 API、高德 Key 与打招呼模板修改后点右上角「保存全部配置」持久化（测试按钮直接使用当前输入框内容验证）；「词库与黑名单」、AI 入池策略与「外观与隐私」均为即改即存。所有密钥仅保存在本地 SQLite，简历敏感信息发往大模型前自动脱敏。"
               />
             </div>
           </>
@@ -685,16 +726,7 @@ export default function EnvConfig() {
               className={floatingTabButtonClass(activeTab === 'ai', 'teal', true)}
             >
               <BiCodeAlt className="text-[15px] shrink-0" />
-              <span>大模型与联网</span>
-              <span
-                className={`rounded-full px-1.5 py-0.2 text-[10px] font-semibold ${
-                  llmConfigured
-                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                    : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                }`}
-              >
-                {llmConfigured ? (searchConfigured ? '就绪+联网' : '就绪') : '待配'}
-              </span>
+              <span>模型与服务</span>
             </button>
 
             <button
@@ -714,39 +746,15 @@ export default function EnvConfig() {
             <button
               type="button"
               role="tab"
-              aria-selected={activeTab === 'blacklist'}
+              aria-selected={activeTab === 'rules'}
               onClick={() => {
                 setModelDropdownOpen(false)
-                setActiveTab('blacklist')
+                setActiveTab('rules')
               }}
-              className={floatingTabButtonClass(activeTab === 'blacklist', 'teal', true)}
+              className={floatingTabButtonClass(activeTab === 'rules', 'teal', true)}
             >
-              <BiBuilding className="text-[15px] shrink-0" />
-              <span>黑名单</span>
-              {blacklistCount != null && (
-                <span className="rounded-full bg-orange-500/15 text-orange-700 dark:text-orange-300 px-1.5 py-0.2 text-[10px] font-semibold tabular-nums">
-                  {blacklistCount}
-                </span>
-              )}
-            </button>
-
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'services'}
-              onClick={() => {
-                setModelDropdownOpen(false)
-                setActiveTab('services')
-              }}
-              className={floatingTabButtonClass(activeTab === 'services', 'teal', true)}
-            >
-              <BiLinkExternal className="text-[15px] shrink-0" />
-              <span>外部服务</span>
-              {servicesConfiguredCount > 0 && (
-                <span className="rounded-full bg-blue-500/15 text-blue-700 dark:text-blue-300 px-1.5 py-0.2 text-[10px] font-semibold tabular-nums">
-                  {servicesConfiguredCount}
-                </span>
-              )}
+              <BiBookOpen className="text-[15px] shrink-0" />
+              <span>词库与黑名单</span>
             </button>
 
             <button
@@ -762,19 +770,42 @@ export default function EnvConfig() {
               <BiPalette className="text-[15px] shrink-0" />
               <span>外观与隐私</span>
             </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'about'}
+              onClick={() => {
+                setModelDropdownOpen(false)
+                setActiveTab('about')
+              }}
+              className={floatingTabButtonClass(activeTab === 'about', 'teal', true)}
+            >
+              <BiInfoCircle className="text-[15px] shrink-0" />
+              <span>关于</span>
+            </button>
           </FloatingTabBar>
         }
         right={
-          <Tooltip content="保存「大模型与联网」「AI 策略与模板」与「外部服务」中的表单修改（黑名单、AI 入池策略与外观切换即改即存）">
-            <Button
-              onClick={() => void handleSave()}
-              disabled={loading || saving || !hasChanges || needsKeyConfirmation}
-              size="sm"
-              className="h-9 rounded-full bg-primary hover:bg-primary/90 text-primary-foreground px-4 text-xs font-medium shadow-sm transition-colors"
-            >
-              <BiSave className="mr-1.5 text-sm" /> {saving ? '保存中...' : '保存全部配置'}
-            </Button>
-          </Tooltip>
+          isInstantSaveTab && !hasChanges ? (
+            activeTab === 'about' ? null : (
+              <span className="inline-flex h-8 items-center gap-1.5 rounded-full border border-emerald-500/25 bg-emerald-500/[0.08] px-3 text-[11.5px] font-medium text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
+                <BiCheck className="text-sm shrink-0" />
+                本页即改即存
+              </span>
+            )
+          ) : (
+            <Tooltip content="保存「模型与服务」中的大模型/高德 Key 及「AI 策略」中的打招呼模板修改（词库、黑名单、入池策略与外观切换均即改即存）">
+              <Button
+                onClick={() => void handleSave()}
+                disabled={loading || saving || !hasChanges || needsKeyConfirmation}
+                size="sm"
+                className="h-9 rounded-full bg-primary hover:bg-primary/90 text-primary-foreground px-4 text-xs font-medium shadow-sm transition-colors"
+              >
+                <BiSave className="mr-1.5 text-sm" /> {saving ? '保存中...' : '保存全部配置'}
+              </Button>
+            </Tooltip>
+          )
         }
       />
 
@@ -1070,6 +1101,76 @@ export default function EnvConfig() {
               )}
             </CardContent>
           </Card>
+
+          {/* 2. 高德地图 Web 服务 Key（可选，与大模型 API 同属外部服务密钥） */}
+          <Card id="amap-key-card" className="animate-in fade-in slide-in-from-bottom-5 duration-300">
+            <CardHeader>
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                <CardTitle className="flex flex-wrap items-center gap-2">
+                  <BiMap className="text-primary shrink-0" />
+                  <span>高德地图 Web 服务 Key</span>
+                  <span className="rounded-full bg-muted px-2 py-0.5 text-xs font-normal text-muted-foreground">可选 · 免费额度增强</span>
+                  <InfoTip
+                    maxWidth={340}
+                    content="不填也可使用 0-Key 保底商圈地图；填入免费的「高德 Web 服务 Key」后，可一键将历史写字楼地址精准定位并永久缓存到本地 SQLite。"
+                  />
+                </CardTitle>
+                <a
+                  href="https://console.amap.com/dev/key/app"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-xs text-primary hover:underline shrink-0"
+                >
+                  去高德开放平台免费申请 →
+                </a>
+              </div>
+            </CardHeader>
+            <CardContent>
+              <div className="space-y-1.5">
+                <div className="flex h-5 items-center gap-1.5">
+                  <Label htmlFor="amapWebKey">AMAP_WEB_KEY</Label>
+                  <InfoTip content="请选择高德「Web服务」类型 Key；每条写字楼地址仅查询一次并永久写入本地缓存，重复查看零消耗。" />
+                </div>
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <div className="relative flex-1">
+                    <Input
+                      id="amapWebKey"
+                      type="text"
+                      autoComplete="off"
+                      spellCheck={false}
+                      data-lpignore="true"
+                      data-1p-ignore="true"
+                      data-form-type="other"
+                      value={envConfig.amapWebKey}
+                      onChange={(e) => setEnvConfig({ ...envConfig, amapWebKey: e.target.value })}
+                      placeholder="选填：如 a1b2c3d4e5f6...（个人开发者每天免费 5000 次）"
+                      className={`pr-14${showAmapKey && !privacyMode ? '' : ' secret-mask'}`}
+                    />
+                    <Button
+                      onClick={() => setShowAmapKey(!showAmapKey)}
+                      disabled={privacyMode}
+                      title={privacyMode ? '隐私模式下禁止明文显示密钥' : undefined}
+                      variant="ghost"
+                      size="sm"
+                      className="absolute right-1 top-1/2 -translate-y-1/2 h-7"
+                      type="button"
+                    >
+                      {privacyMode ? '已保护' : showAmapKey ? '隐藏' : '显示'}
+                    </Button>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={testingAmap || !envConfig.amapWebKey.trim()}
+                    onClick={handleTestAmapKey}
+                    className="min-w-[96px] justify-center shrink-0"
+                  >
+                    {testingAmap ? '验证中...' : '测试 Key'}
+                  </Button>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
           </fieldset>
         </div>
       )}
@@ -1278,90 +1379,90 @@ export default function EnvConfig() {
         </div>
       )}
 
-      {/* ==================== Tab 3：全局黑名单 ==================== */}
-      {activeTab === 'blacklist' && (
-        <GlobalBlacklistPanel onCountChange={setBlacklistCount} />
-      )}
-
-      {/* ==================== Tab 4：地图与外部服务 ==================== */}
-      {activeTab === 'services' && (
-        <div className="min-w-0 space-y-5">
-          <fieldset disabled={loading || saving || !savedEnv} className="min-w-0 space-y-5">
-          {/* 高德地图 Web 服务 Key（可选） */}
-          <Card className="animate-in fade-in slide-in-from-bottom-5 duration-300">
-            <CardHeader>
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                <CardTitle className="flex flex-wrap items-center gap-2">
-                  <BiMap className="text-primary shrink-0" />
-                  <span>高德地图 Web 服务 Key</span>
-                  <span className="rounded-full bg-muted px-2 py-0.5 text-xs font-normal text-muted-foreground">可选 · 免费额度增强</span>
-                  <InfoTip
-                    maxWidth={340}
-                    content="不填也可使用 0-Key 保底商圈地图；填入免费的「高德 Web 服务 Key」后，可一键将历史写字楼地址精准定位并永久缓存到本地 SQLite。"
-                  />
-                </CardTitle>
-                <a
-                  href="https://console.amap.com/dev/key/app"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-xs text-primary hover:underline shrink-0"
-                >
-                  去高德开放平台免费申请 →
-                </a>
-              </div>
-            </CardHeader>
-            <CardContent>
-              <div className="space-y-1.5">
-                <div className="flex h-5 items-center gap-1.5">
-                  <Label htmlFor="amapWebKey">AMAP_WEB_KEY</Label>
-                  <InfoTip content="请选择高德「Web服务」类型 Key；每条写字楼地址仅查询一次并永久写入本地缓存，重复查看零消耗。" />
-                </div>
-                <div className="flex flex-col gap-2 sm:flex-row">
-                  <div className="relative flex-1">
-                    <Input
-                      id="amapWebKey"
-                      type="text"
-                      autoComplete="off"
-                      spellCheck={false}
-                      data-lpignore="true"
-                      data-1p-ignore="true"
-                      data-form-type="other"
-                      value={envConfig.amapWebKey}
-                      onChange={(e) => setEnvConfig({ ...envConfig, amapWebKey: e.target.value })}
-                      placeholder="选填：如 a1b2c3d4e5f6...（个人开发者每天免费 5000 次）"
-                      className={`pr-14${showAmapKey && !privacyMode ? '' : ' secret-mask'}`}
-                    />
-                    <Button
-                      onClick={() => setShowAmapKey(!showAmapKey)}
-                      disabled={privacyMode}
-                      title={privacyMode ? '隐私模式下禁止明文显示密钥' : undefined}
-                      variant="ghost"
-                      size="sm"
-                      className="absolute right-1 top-1/2 -translate-y-1/2 h-7"
-                      type="button"
-                    >
-                      {privacyMode ? '已保护' : showAmapKey ? '隐藏' : '显示'}
-                    </Button>
-                  </div>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    disabled={testingAmap || !envConfig.amapWebKey.trim()}
-                    onClick={handleTestAmapKey}
-                    className="min-w-[96px] justify-center shrink-0"
+      {/* ==================== Tab 3：词库与黑名单（页内二级切换，全即改即存） ==================== */}
+      {activeTab === 'rules' && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div
+              role="tablist"
+              aria-label="词库与黑名单切换"
+              className="inline-flex items-center gap-1 rounded-xl border border-border/70 bg-white/85 dark:bg-[#1a2232]/85 p-1 shadow-xs"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rulesSubTab === 'skills'}
+                onClick={() => setRulesSubTab('skills')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                  rulesSubTab === 'skills'
+                    ? 'bg-teal-600 text-white shadow-xs'
+                    : 'text-muted-foreground hover:text-foreground hover:bg-slate-100/80 dark:hover:bg-white/[0.06]'
+                }`}
+              >
+                <BiBookOpen className="text-sm shrink-0" />
+                <span>行业技能词库</span>
+                {skillCatalogCount != null && (
+                  <span
+                    className={`rounded-full px-1.5 py-0.2 text-[10px] font-semibold tabular-nums ${
+                      rulesSubTab === 'skills'
+                        ? 'bg-white/20 text-white'
+                        : 'bg-teal-500/12 text-teal-700 dark:text-teal-300'
+                    }`}
                   >
-                    {testingAmap ? '验证中...' : '测试 Key'}
-                  </Button>
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-          </fieldset>
+                    {skillCatalogCount}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rulesSubTab === 'blacklist'}
+                onClick={() => setRulesSubTab('blacklist')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                  rulesSubTab === 'blacklist'
+                    ? 'bg-orange-600 text-white shadow-xs'
+                    : 'text-muted-foreground hover:text-foreground hover:bg-slate-100/80 dark:hover:bg-white/[0.06]'
+                }`}
+              >
+                <BiBuilding className="text-sm shrink-0" />
+                <span>全局黑名单</span>
+                {blacklistCount != null && (
+                  <span
+                    className={`rounded-full px-1.5 py-0.2 text-[10px] font-semibold tabular-nums ${
+                      rulesSubTab === 'blacklist'
+                        ? 'bg-white/20 text-white'
+                        : 'bg-orange-500/12 text-orange-700 dark:text-orange-300'
+                    }`}
+                  >
+                    {blacklistCount}
+                  </span>
+                )}
+              </button>
+            </div>
+            <span className="text-[11.5px] text-muted-foreground">
+              全 4 平台与评分/行情引擎共享，修改后自动落库生效
+            </span>
+          </div>
+
+          {rulesSubTab === 'skills' ? (
+            <SkillCatalogPanel
+              onCountChange={setSkillCatalogCount}
+              initialDiscoverOpen={skillInitialDiscover}
+              initialPlatform={skillInitialPlatform}
+              initialTrackId={skillInitialTrackId}
+            />
+          ) : (
+            <GlobalBlacklistPanel onCountChange={setBlacklistCount} />
+          )}
         </div>
       )}
 
-      {/* ==================== Tab 5：外观、隐私与本机 ==================== */}
+      {/* ==================== Tab 4：外观与隐私 ==================== */}
       {activeTab === 'appearance' && <AppearancePrivacyPanel />}
+
+      {/* ==================== Tab 5：关于择栖 ==================== */}
+      {activeTab === 'about' && <AboutPanel />}
 
       {/* Portal：可用模型悬浮下拉菜单（脱离 Card 层叠上下文，绝不被下方卡片遮挡） */}
       {modelDropdownOpen && availableModels.length > 0 && modelMenuPos && typeof document !== 'undefined' &&

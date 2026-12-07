@@ -16,6 +16,7 @@ import {
   AlertTriangle,
   ArrowRight,
   BarChart3,
+  BookOpen,
   Building2,
   ChevronDown,
   Layers,
@@ -667,6 +668,20 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
   onMetaSnapshot?: (snapshot: MarketInsightsMetaSnapshot) => void
   onChangeSourceFilter?: (nextSourceFilter: string) => void
 }) {
+  const skillCatalogHref = useMemo(() => {
+    const sp = new URLSearchParams({ tab: "skills" })
+    if (platform && platform !== "all") sp.set("platform", platform)
+    if (selectedTrackId && selectedTrackId > 0) sp.set("trackId", String(selectedTrackId))
+    return `/env-config?${sp.toString()}`
+  }, [platform, selectedTrackId])
+
+  const skillDiscoverHref = useMemo(() => {
+    const sp = new URLSearchParams({ tab: "skills", discover: "1" })
+    if (platform && platform !== "all") sp.set("platform", platform)
+    if (selectedTrackId && selectedTrackId > 0) sp.set("trackId", String(selectedTrackId))
+    return `/env-config?${sp.toString()}`
+  }, [platform, selectedTrackId])
+
   const { privacyMode } = usePrivacy()
   const [mixedScopeHintDismissed, setMixedScopeHintDismissed] = useState(false)
   const [seniorityView, setSeniorityView] = useState<"salary" | "experience" | "histogram" | "share">("salary")
@@ -2009,14 +2024,25 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
                     }
                   />
                 </CardTitle>
-                <SegmentedSwitch
-                  value={skillSortMode}
-                  onChange={setSkillSortMode}
-                  options={[
-                    { value: "coverage", label: "按出现率", title: "按 JD 出现率排序（市场刚需）" },
-                    { value: "salary", label: "按均薪", title: "按挂牌均薪排序（薪资溢价）" },
-                  ]}
-                />
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <Tooltip content="查看、编辑或停用行业技能词条与同义简称，或从已采 JD 发现本行业新词">
+                    <Link
+                      href={skillCatalogHref}
+                      className="inline-flex items-center gap-1 rounded-full border border-slate-200 dark:border-white/15 bg-slate-50/80 dark:bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:border-teal-500/40 hover:text-teal-700 dark:hover:text-teal-300 transition-colors"
+                    >
+                      <BookOpen className="h-3 w-3" />
+                      <span>行业词库</span>
+                    </Link>
+                  </Tooltip>
+                  <SegmentedSwitch
+                    value={skillSortMode}
+                    onChange={setSkillSortMode}
+                    options={[
+                      { value: "coverage", label: "按出现率", title: "按 JD 出现率排序（市场刚需）" },
+                      { value: "salary", label: "按均薪", title: "按挂牌均薪排序（薪资溢价）" },
+                    ]}
+                  />
+                </div>
               </div>
             </CardHeader>
             <CardContent className="flex-1 flex flex-col gap-2.5 min-w-0 overflow-hidden">
@@ -2058,7 +2084,16 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
                   heightClass={topRowChartHeight}
                 />
               ) : (
-                <EmptyChartBox text="当前样本暂无可解析的 JD 技能词" />
+                <div className="flex flex-1 flex-col items-center justify-center gap-2 py-8 text-center">
+                  <p className="text-xs text-muted-foreground">当前样本暂无可解析的 JD 技能词</p>
+                  <Link
+                    href={skillDiscoverHref}
+                    className="inline-flex items-center gap-1 rounded-full border border-teal-500/35 bg-teal-500/10 px-3 py-1 text-xs font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-500/15 transition-colors"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    去行业词库发现本行业新词
+                  </Link>
+                </div>
               )}
             </CardContent>
           </Card>

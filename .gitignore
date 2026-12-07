@@ -71,6 +71,7 @@ dist/
 browser-data/
 # 独立应用窗口 UI profile 与本地便携运行时目录
 browser-ui-data/
+.updater/
 runtime/
 # Tauri 2 桌面壳构建缓存与便携分发输出目录
 desktop/src-tauri/target/

@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import Link from 'next/link'
+import { useRouter } from 'next/navigation'
 import {
   Save,
   ShieldAlert,
@@ -660,7 +661,11 @@ function buildTrackDraft(track: JobTrack): TrackMetaDraft {
   }
 }
 
+const SKILL_CATALOG_HREF = '/env-config?tab=skills'
+
 export default function PreferencesPage() {
+  const router = useRouter()
+  const [confirmSkillCatalogNavigation, setConfirmSkillCatalogNavigation] = useState(false)
   const { privacyMode } = usePrivacy()
   const [activeTab, setActiveTab] = useState<TabId>('profile')
   const [loading, setLoading] = useState(true)
@@ -1993,13 +1998,29 @@ export default function PreferencesPage() {
 
           <Card>
             <CardHeader className="pb-3">
-              <CardTitle className="text-base flex items-center gap-1.5">
-                <span>技能栈与简历背景</span>
-                <InfoTip
-                  maxWidth={340}
-                  content="点击技能输入框可切换行业词库快捷点选；简历背景供 AI 研判与打招呼使用，外发大模型前自动脱敏。"
-                />
-              </CardTitle>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <CardTitle className="text-base flex items-center gap-1.5">
+                  <span>技能栈与简历背景</span>
+                  <InfoTip
+                    maxWidth={340}
+                    content="点击技能输入框可切换行业词库快捷点选；简历背景供 AI 研判与打招呼使用，外发大模型前自动脱敏。"
+                  />
+                </CardTitle>
+                <Tooltip content="查看跨行业同义别名规则、补充自定义技能或从已采集 JD 发现本行业高频新词">
+                  <Link
+                    href={SKILL_CATALOG_HREF}
+                    onNavigate={(event) => {
+                      if (!hasUnsavedChanges) return
+                      event.preventDefault()
+                      setConfirmSkillCatalogNavigation(true)
+                    }}
+                    className="inline-flex items-center gap-1 rounded-full border border-slate-200 dark:border-white/15 bg-slate-50/80 dark:bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:border-teal-500/40 hover:text-teal-700 dark:hover:text-teal-300 transition-colors"
+                  >
+                    <span>管理行业技能词库</span>
+                    <ArrowRight className="h-3 w-3" />
+                  </Link>
+                </Tooltip>
+              </div>
             </CardHeader>
             <CardContent className="space-y-4">
               {profile.coreSkills.length === 0 && (
@@ -2749,6 +2770,20 @@ export default function PreferencesPage() {
           const data = await res.json()
           if (Array.isArray(data.tracks)) setTracks(data.tracks)
         }}
+      />
+
+      <ConfirmDialog
+        open={confirmSkillCatalogNavigation}
+        onClose={() => setConfirmSkillCatalogNavigation(false)}
+        onConfirm={() => {
+          setConfirmSkillCatalogNavigation(false)
+          router.push(SKILL_CATALOG_HREF)
+        }}
+        tone="warning"
+        title="离开求职意向？"
+        description="当前有尚未保存的修改。打开行业技能词库会放弃这些修改。"
+        confirmLabel="放弃修改并打开词库"
+        cancelLabel="继续编辑"
       />
 
       <ConfirmDialog

@@ -1,26 +1,41 @@
 package com.zeqi.application.scoring.service;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * M2-A：跨行业岗位技能与能力要求统一词库（Single Source of Truth）。
+ * 跨行业岗位技能与能力要求统一词库（Single Source of Truth）。
  * <p>
- * 同时服务于：
- * 1. {@link MarketInsightService} 的 JD 高频技能需求与薪资溢价统计（支持按行业大类分组与个人技能缺口对比）；
- * 2. {@link PreferenceProfileService} 与 {@link ResumeParserService} 的 0-Key 本地简历技能提取。
+ * 分层架构：
+ * 1. 内置基准层：从 classpath 只读资源 {@code skill-catalog-builtin.json} 加载，随版本可持续扩充；
+ * 2. 用户覆盖/增量层：由 {@link SkillCatalogService} 读取 SQLite {@code user_skill_catalog_entry}
+ *    与内置基准层合成不可变 {@link CatalogSnapshot} 并原子切换运行时快照；
+ * 3. 无 Spring 容器的纯单元测试自动使用内置基准快照，保持零副作用与 100% 向后兼容。
  * <p>
- * 词条匹配严格复用 {@link PreScreenScoringService#matchesTerm(String, String)} 词边界规则，
- * 避免 "AI" 误命中 "email/detail"、"Go" 误命中 "good"、"PS" 误命中 "https" 等跨语言误匹配。
+ * 统一服务于：
+ * - {@link MarketInsightService} 的 JD 高频技能需求、挂牌均薪溢价与个人缺口对比；
+ * - {@link PreScreenScoringService} 的核心/加分技能同义别名规则评分；
+ * - {@link ResumeParserService} 与 {@link PreferenceProfileService} 的 0-Key 本地简历技能提取；
+ * - {@link UserResumeService} 在线简历体检与 {@link JobTrackService} AI 零编造技能回源核验。
  */
 public final class CrossIndustrySkillCatalog {
 
     private CrossIndustrySkillCatalog() {}
+
+    public static final String BUILTIN_RESOURCE_PATH = "/skill-catalog-builtin.json";
 
     public static final String CAT_TECH_AI = "TECH_AI";
     public static final String CAT_PRODUCT_OPS = "PRODUCT_OPS";
@@ -29,202 +44,306 @@ public final class CrossIndustrySkillCatalog {
     public static final String CAT_FINANCE_LEGAL = "FINANCE_LEGAL";
     public static final String CAT_HR_ADMIN = "HR_ADMIN";
     public static final String CAT_ENGINEERING_SUPPLY = "ENGINEERING_SUPPLY";
+    public static final String CAT_MEDICAL_HEALTH = "MEDICAL_HEALTH";
+    public static final String CAT_EDUCATION_CONTENT = "EDUCATION_CONTENT";
+    public static final String CAT_TRADE_SERVICE = "TRADE_SERVICE";
     public static final String CAT_GENERAL = "GENERAL";
     public static final String CAT_USER_CUSTOM = "USER_CUSTOM";
 
+    public static final String SOURCE_BUILTIN = "BUILTIN";
+    public static final String SOURCE_BUILTIN_OVERRIDE = "BUILTIN_OVERRIDE";
+    public static final String SOURCE_USER_ADDED = "USER_ADDED";
+    public static final String SOURCE_JD_DISCOVERED = "JD_DISCOVERED";
+
     public static final Map<String, String> CATEGORY_LABELS;
+    public static final List<String> ORDERED_CATEGORIES;
+    public static final List<SkillDefinition> ALL_SKILLS;
+    private static final Map<String, SkillDefinition> BUILTIN_BY_KEY;
+    private static final CatalogSnapshot BUILTIN_SNAPSHOT;
+
+    private static volatile CatalogSnapshot runtimeSnapshot;
 
     static {
-        Map<String, String> labels = new LinkedHashMap<>();
-        labels.put(CAT_GENERAL, "通用职场");
-        labels.put(CAT_PRODUCT_OPS, "产品 / 运营 / 电商");
-        labels.put(CAT_DESIGN_MEDIA, "设计 / 视觉 / 传媒");
-        labels.put(CAT_MARKETING_SALES, "市场 / 品牌 / 商务");
-        labels.put(CAT_FINANCE_LEGAL, "财务 / 金融 / 法务");
-        labels.put(CAT_HR_ADMIN, "人力 / 行政");
-        labels.put(CAT_ENGINEERING_SUPPLY, "制造 / 供应链 / 硬件");
-        labels.put(CAT_TECH_AI, "技术研发 / AI");
-        labels.put(CAT_USER_CUSTOM, "个人自填技能");
-        CATEGORY_LABELS = Map.copyOf(labels);
+        BuiltinCatalogData loaded = loadBuiltinResource();
+        CATEGORY_LABELS = loaded.categoryLabels();
+        ORDERED_CATEGORIES = loaded.orderedCategories();
+        ALL_SKILLS = loaded.skills();
+
+        Map<String, SkillDefinition> byKey = new LinkedHashMap<>();
+        for (SkillDefinition def : ALL_SKILLS) {
+            if (def.skillKey() != null && !def.skillKey().isBlank()) {
+                byKey.put(def.skillKey(), def);
+            }
+        }
+        BUILTIN_BY_KEY = Collections.unmodifiableMap(byKey);
+        BUILTIN_SNAPSHOT = CatalogSnapshot.of(ALL_SKILLS);
+        runtimeSnapshot = BUILTIN_SNAPSHOT;
     }
 
     public record SkillDefinition(
+            String skillKey,
             String canonical,
             String category,
-            List<String> aliases
+            List<String> aliases,
+            String source,
+            boolean enabled
     ) {
+        /** 向后兼容的三参构造（用于临时自定义技能等场景） */
+        public SkillDefinition(String canonical, String category, List<String> aliases) {
+            this(null, canonical, category, aliases, SOURCE_USER_ADDED, true);
+        }
+
         public String categoryLabel() {
             return CATEGORY_LABELS.getOrDefault(category, "综合能力");
         }
     }
 
-    private static SkillDefinition def(String canonical, String category, String... aliases) {
-        LinkedHashSet<String> normalized = new LinkedHashSet<>();
-        for (String a : aliases) {
-            if (a != null && !a.isBlank()) {
-                normalized.add(a.trim().toLowerCase(Locale.ROOT));
+    /**
+     * 线程安全、不可变的运行时词库快照（读路径零锁）。
+     */
+    public static final class CatalogSnapshot {
+        private final List<SkillDefinition> activeSkills;
+        private final Map<String, List<String>> aliasesByCanonicalLower;
+        private final Set<String> coveredTermsLower;
+        private final Set<String> disabledTermsLower;
+
+        private CatalogSnapshot(
+                List<SkillDefinition> activeSkills,
+                Map<String, List<String>> aliasesByCanonicalLower,
+                Set<String> coveredTermsLower,
+                Set<String> disabledTermsLower
+        ) {
+            this.activeSkills = activeSkills;
+            this.aliasesByCanonicalLower = aliasesByCanonicalLower;
+            this.coveredTermsLower = coveredTermsLower;
+            this.disabledTermsLower = disabledTermsLower;
+        }
+
+        public static CatalogSnapshot of(List<SkillDefinition> definitions) {
+            List<SkillDefinition> active = new ArrayList<>();
+            Map<String, List<String>> byName = new LinkedHashMap<>();
+            Set<String> covered = new LinkedHashSet<>();
+            Set<String> disabled = new LinkedHashSet<>();
+            if (definitions != null) {
+                for (SkillDefinition def : definitions) {
+                    if (def == null) continue;
+                    String canon = def.canonical() != null ? def.canonical().trim() : "";
+                    if (canon.isEmpty()) continue;
+                    String canonLower = canon.toLowerCase(Locale.ROOT);
+                    List<String> normAliases = normalizeAliases(def.aliases(), canon);
+                    if (!def.enabled()) {
+                        disabled.add(canonLower);
+                        disabled.addAll(normAliases);
+                        SkillDefinition builtin = BUILTIN_BY_KEY.get(def.skillKey());
+                        if (builtin != null) disabled.add(builtin.canonical().toLowerCase(Locale.ROOT));
+                        continue;
+                    }
+                    SkillDefinition clean = new SkillDefinition(
+                            def.skillKey(),
+                            canon,
+                            normalizeCategory(def.category()),
+                            normAliases,
+                            def.source() != null ? def.source() : SOURCE_BUILTIN,
+                            true
+                    );
+                    active.add(clean);
+                    byName.put(canonLower, normAliases);
+                    covered.add(canonLower);
+                    covered.addAll(normAliases);
+                }
             }
+            for (SkillDefinition def : active) {
+                SkillDefinition builtin = BUILTIN_BY_KEY.get(def.skillKey());
+                if (builtin == null || builtin.canonical().equalsIgnoreCase(def.canonical())) continue;
+                List<String> terms = new ArrayList<>(def.aliases());
+                terms.add(def.canonical().toLowerCase(Locale.ROOT));
+                byName.putIfAbsent(builtin.canonical().toLowerCase(Locale.ROOT), List.copyOf(terms));
+            }
+            return new CatalogSnapshot(
+                    List.copyOf(active),
+                    Collections.unmodifiableMap(byName),
+                    Collections.unmodifiableSet(covered),
+                    Collections.unmodifiableSet(disabled)
+            );
         }
-        if (normalized.isEmpty() && canonical != null && !canonical.isBlank()) {
-            normalized.add(canonical.trim().toLowerCase(Locale.ROOT));
+
+        public List<SkillDefinition> activeSkills() {
+            return activeSkills;
         }
-        return new SkillDefinition(canonical, category, List.copyOf(normalized));
+
+        public Map<String, List<String>> aliasesByCanonicalLower() {
+            return aliasesByCanonicalLower;
+        }
+
+        public Set<String> coveredTermsLower() {
+            return coveredTermsLower;
+        }
+
+        public Set<String> disabledTermsLower() {
+            return disabledTermsLower;
+        }
     }
 
-    /**
-     * 全行业标准技能与能力词条（保留技术研发全量兼容词条，同时深度覆盖非技术行业与通用职场能力）。
-     */
-    public static final List<SkillDefinition> ALL_SKILLS = List.of(
-            // ==================== 1. 技术研发 / 数据 / AI ====================
-            def("Java", CAT_TECH_AI, "java"),
-            def("Spring Boot", CAT_TECH_AI, "spring boot", "springboot"),
-            def("Spring Cloud", CAT_TECH_AI, "spring cloud", "springcloud"),
-            def("Python", CAT_TECH_AI, "python"),
-            def("Golang", CAT_TECH_AI, "golang", "go"),
-            def("C++", CAT_TECH_AI, "c++"),
-            def("C#", CAT_TECH_AI, "c#", ".net", "dotnet"),
-            def("Rust", CAT_TECH_AI, "rust"),
-            def("JavaScript", CAT_TECH_AI, "javascript"),
-            def("TypeScript", CAT_TECH_AI, "typescript"),
-            def("Node.js", CAT_TECH_AI, "node.js", "nodejs"),
-            def("React", CAT_TECH_AI, "react"),
-            def("Vue", CAT_TECH_AI, "vue", "vue3", "vue2"),
-            def("Next.js", CAT_TECH_AI, "next.js", "nextjs"),
-            def("Flutter", CAT_TECH_AI, "flutter"),
-            def("uni-app/小程序", CAT_TECH_AI, "uni-app", "uniapp", "微信小程序", "小程序"),
-            def("Android/Kotlin", CAT_TECH_AI, "android", "kotlin"),
-            def("iOS/Swift", CAT_TECH_AI, "ios", "swift", "objective-c"),
-            def("PHP", CAT_TECH_AI, "php"),
-            def("MySQL", CAT_TECH_AI, "mysql"),
-            def("PostgreSQL", CAT_TECH_AI, "postgresql", "postgres"),
-            def("Oracle", CAT_TECH_AI, "oracle"),
-            def("MongoDB", CAT_TECH_AI, "mongodb"),
-            def("Redis", CAT_TECH_AI, "redis"),
-            def("Elasticsearch", CAT_TECH_AI, "elasticsearch"),
-            def("Kafka", CAT_TECH_AI, "kafka"),
-            def("RabbitMQ", CAT_TECH_AI, "rabbitmq"),
-            def("RocketMQ", CAT_TECH_AI, "rocketmq"),
-            def("Docker", CAT_TECH_AI, "docker"),
-            def("Kubernetes", CAT_TECH_AI, "kubernetes", "k8s"),
-            def("Linux", CAT_TECH_AI, "linux"),
-            def("Nginx", CAT_TECH_AI, "nginx"),
-            def("CI/CD", CAT_TECH_AI, "ci/cd", "jenkins", "gitlab ci", "devops"),
-            def("微服务", CAT_TECH_AI, "微服务"),
-            def("分布式", CAT_TECH_AI, "分布式"),
-            def("高并发", CAT_TECH_AI, "高并发"),
-            def("Netty", CAT_TECH_AI, "netty"),
-            def("WebSocket", CAT_TECH_AI, "websocket"),
-            def("自动化测试", CAT_TECH_AI, "自动化测试", "性能测试", "selenium", "playwright", "jmeter", "pytest"),
-            def("网络安全", CAT_TECH_AI, "网络安全", "渗透测试", "信息安全", "等保", "安全审计"),
-            def("大模型/LLM", CAT_TECH_AI, "大模型", "llm", "大语言模型", "aigc"),
-            def("Agent/智能体", CAT_TECH_AI, "agent", "智能体", "multi-agent"),
-            def("RAG", CAT_TECH_AI, "rag", "检索增强"),
-            def("Prompt工程", CAT_TECH_AI, "prompt", "提示词"),
-            def("LangChain", CAT_TECH_AI, "langchain", "langgraph"),
-            def("Dify/Coze", CAT_TECH_AI, "dify", "coze", "扣子"),
-            def("PyTorch", CAT_TECH_AI, "pytorch"),
-            def("TensorFlow", CAT_TECH_AI, "tensorflow"),
-            def("模型微调/SFT", CAT_TECH_AI, "微调", "lora", "sft", "fine-tuning", "vllm"),
-            def("机器学习", CAT_TECH_AI, "机器学习"),
-            def("深度学习", CAT_TECH_AI, "深度学习"),
-            def("NLP", CAT_TECH_AI, "nlp", "自然语言处理"),
-            def("CV/视觉", CAT_TECH_AI, "计算机视觉", "opencv", "yolo"),
-            def("AI应用", CAT_TECH_AI, "ai", "人工智能"),
-            def("FastAPI", CAT_TECH_AI, "fastapi"),
-            def("Django", CAT_TECH_AI, "django"),
-            def("SQL/数仓", CAT_TECH_AI, "sql", "hive", "数据仓库", "etl"),
-            def("Spark/Flink", CAT_TECH_AI, "spark", "flink", "hadoop"),
-            def("ClickHouse", CAT_TECH_AI, "clickhouse"),
-            def("云原生/云平台", CAT_TECH_AI, "云原生", "aws", "阿里云", "腾讯云", "华为云"),
+    private record BuiltinCatalogData(
+            Map<String, String> categoryLabels,
+            List<String> orderedCategories,
+            List<SkillDefinition> skills
+    ) {}
 
-            // ==================== 2. 产品 / 运营 / 电商 ====================
-            def("产品规划/PRD", CAT_PRODUCT_OPS, "产品规划", "prd", "需求分析", "原型设计", "axure", "产品设计", "产品迭代"),
-            def("B端/SaaS产品", CAT_PRODUCT_OPS, "b端产品", "saas产品", "中台产品", "erp产品", "crm产品", "工作流设计"),
-            def("AI产品/大模型应用", CAT_PRODUCT_OPS, "ai产品", "大模型产品", "aigc产品", "智能体产品", "prompt设计"),
-            def("用户增长/留存", CAT_PRODUCT_OPS, "用户增长", "拉新", "留存", "促活", "裂变", "转化率", "转化漏斗", "a/b测试", "ab测试"),
-            def("电商运营/投流", CAT_PRODUCT_OPS, "电商运营", "店铺运营", "千川", "巨量", "直通车", "万相台", "roi", "gmv", "淘宝", "天猫", "京东", "抖音电商", "拼多多", "小红书电商"),
-            def("跨境电商/独立站", CAT_PRODUCT_OPS, "跨境电商", "亚马逊", "amazon", "tiktok shop", "shopify", "独立站", "temu", "shein", "shopee"),
-            def("直播/短视频运营", CAT_PRODUCT_OPS, "直播运营", "直播带货", "短视频", "抖音", "小红书", "视频号", "内容运营", "达人合作", "达人投放"),
-            def("私域/社群运营", CAT_PRODUCT_OPS, "私域", "企微", "企业微信", "社群运营", "会员运营", "用户运营", "复购"),
-            def("活动策划/执行", CAT_PRODUCT_OPS, "活动策划", "营销活动", "大促", "品牌活动", "节点营销", "落地执行"),
-            def("商品企划/选品", CAT_PRODUCT_OPS, "选品", "商品企划", "货盘", "品类管理", "爆品打造", "定价策略"),
-            def("客户成功/体验管理", CAT_PRODUCT_OPS, "客户成功", "续费", "客情维护", "客户满意度", "nps", "售后体系"),
+    private static BuiltinCatalogData loadBuiltinResource() {
+        Map<String, String> labels = new LinkedHashMap<>();
+        List<String> order = new ArrayList<>();
+        List<SkillDefinition> skills = new ArrayList<>();
 
-            // ==================== 3. 设计 / 视觉 / 传媒 ====================
-            def("UI/UX设计", CAT_DESIGN_MEDIA, "figma", "sketch", "ui设计", "ux", "交互设计", "视觉设计", "设计规范", "设计系统"),
-            def("平面/品牌设计", CAT_DESIGN_MEDIA, "photoshop", "illustrator", "品牌视觉", "vi设计", "包装设计", "海报设计", "平面设计", "版式设计"),
-            def("电商视觉/详情页", CAT_DESIGN_MEDIA, "详情页", "主图设计", "电商设计", "店铺装修", "视觉营销"),
-            def("视频剪辑/后期", CAT_DESIGN_MEDIA, "剪映", "premiere", "after effects", "视频剪辑", "后期制作", "达芬奇", "动效设计"),
-            def("三维/C4D/建模", CAT_DESIGN_MEDIA, "c4d", "blender", "3dmax", "maya", "三维设计", "渲染", "ue5"),
-            def("AIGC视觉/绘图", CAT_DESIGN_MEDIA, "midjourney", "stable diffusion", "comfyui", "ai绘图", "aigc设计", "ai生图"),
-            def("编导脚本/文案", CAT_DESIGN_MEDIA, "编导", "脚本撰写", "分镜", "文案策划", "内容创作", "爆款文案"),
+        try (InputStream in = CrossIndustrySkillCatalog.class.getResourceAsStream(BUILTIN_RESOURCE_PATH)) {
+            if (in == null) {
+                throw new IllegalStateException("找不到内置技能词库资源文件: " + BUILTIN_RESOURCE_PATH);
+            }
+            ObjectMapper mapper = new ObjectMapper();
+            JsonNode root = mapper.readTree(in);
 
-            // ==================== 4. 市场 / 品牌 / 商务销售 ====================
-            def("市场推广/投放", CAT_MARKETING_SALES, "市场推广", "信息流", "sem", "seo", "投放优化", "新媒体矩阵", "获客成本", "cac"),
-            def("品牌公关/传播", CAT_MARKETING_SALES, "品牌策划", "品牌公关", "媒介投放", "pr", "舆情管理", "kol", "koc", "种草"),
-            def("商务拓展/B端销售", CAT_MARKETING_SALES, "商务拓展", "大客户销售", "b端销售", "saas销售", "商务谈判", "大客户开发", "ka客户"),
-            def("渠道拓展/招商", CAT_MARKETING_SALES, "渠道拓展", "渠道管理", "代理商", "经销商", "招商加盟", "生态合作"),
-            def("解决方案/售前支持", CAT_MARKETING_SALES, "售前支持", "解决方案", "方案宣讲", "招投标", "标书撰写", "政企项目", "poc"),
-            def("CRM/销售管理", CAT_MARKETING_SALES, "crm", "salesforce", "纷享销客", "销售漏斗", "业绩达成", "商机管理"),
+            JsonNode catsNode = root.path("categories");
+            if (catsNode.isArray()) {
+                for (JsonNode c : catsNode) {
+                    String code = c.path("code").asText("").trim();
+                    String label = c.path("label").asText("").trim();
+                    if (!code.isEmpty() && !label.isEmpty()) {
+                        labels.put(code, label);
+                        order.add(code);
+                    }
+                }
+            }
+            if (!labels.containsKey(CAT_USER_CUSTOM)) {
+                labels.put(CAT_USER_CUSTOM, "个人自填技能");
+                order.add(CAT_USER_CUSTOM);
+            }
 
-            // ==================== 5. 财务 / 金融 / 法务风控 ====================
-            def("财务核算/总账", CAT_FINANCE_LEGAL, "总账", "财务核算", "全盘账务", "成本核算", "往来核算", "应收应付", "账务处理"),
-            def("财务分析/预算", CAT_FINANCE_LEGAL, "财务分析", "预算管理", "经营分析", "业财融合", "现金流管理", "资金管理", "降本增效"),
-            def("税务筹划/合并报表", CAT_FINANCE_LEGAL, "税务筹划", "纳税申报", "合并报表", "出口退税", "高新审计", "财税合规"),
-            def("审计/CPA/会计职称", CAT_FINANCE_LEGAL, "cpa", "注册会计师", "中级会计", "acca", "内审", "审计", "财务尽调"),
-            def("ERP/SAP/金蝶用友", CAT_FINANCE_LEGAL, "sap", "用友", "金蝶", "erp", "财务软件", "nc系统"),
-            def("金融风控/投研", CAT_FINANCE_LEGAL, "风控", "信用风险", "投研", "行业研究", "估值建模", "尽职调查", "cfa", "资产管理"),
-            def("法务合规/合同审查", CAT_FINANCE_LEGAL, "法务合规", "合同审查", "法律职业资格", "知识产权", "争议解决", "合规管理", "诉讼仲裁"),
+            JsonNode skillsNode = root.path("skills");
+            if (skillsNode.isArray()) {
+                for (JsonNode s : skillsNode) {
+                    String key = s.path("key").asText("").trim();
+                    String canonical = s.path("canonical").asText("").trim();
+                    String category = s.path("category").asText(CAT_GENERAL).trim();
+                    if (canonical.isEmpty()) continue;
+                    List<String> aliases = new ArrayList<>();
+                    JsonNode aliasesNode = s.path("aliases");
+                    if (aliasesNode.isArray()) {
+                        for (JsonNode a : aliasesNode) {
+                            String v = a.asText("").trim();
+                            if (!v.isEmpty()) aliases.add(v);
+                        }
+                    }
+                    skills.add(new SkillDefinition(
+                            key.isEmpty() ? ("builtin:" + canonical.toLowerCase(Locale.ROOT)) : key,
+                            canonical,
+                            labels.containsKey(category) ? category : CAT_GENERAL,
+                            normalizeAliases(aliases, canonical),
+                            SOURCE_BUILTIN,
+                            true
+                    ));
+                }
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("解析内置技能词库资源失败: " + BUILTIN_RESOURCE_PATH, e);
+        }
 
-            // ==================== 6. 人力 / 行政 ====================
-            def("HRBP/组织发展", CAT_HR_ADMIN, "hrbp", "组织发展", "人才盘点", "干部培养", "组织诊断", "人力规划"),
-            def("招聘配置/雇主品牌", CAT_HR_ADMIN, "招聘配置", "猎头渠道", "校招", "社招", "人才寻访", "雇主品牌", "面试评估"),
-            def("薪酬绩效", CAT_HR_ADMIN, "薪酬绩效", "薪酬体系", "绩效考核", "kpi", "okr", "股权激励", "薪资核算"),
-            def("员工关系/劳动法", CAT_HR_ADMIN, "员工关系", "劳动法", "社保公积金", "入离职", "劳资纠纷", "劳动仲裁"),
-            def("培训体系/企业文化", CAT_HR_ADMIN, "培训体系", "课程开发", "新人培训", "企业文化", "学习发展"),
-            def("行政统筹/资产管理", CAT_HR_ADMIN, "行政统筹", "行政管理", "资产管理", "固定资产", "采购行政", "会务接待", "资质申报"),
+        return new BuiltinCatalogData(
+                Collections.unmodifiableMap(labels),
+                List.copyOf(order),
+                List.copyOf(skills)
+        );
+    }
 
-            // ==================== 7. 制造 / 供应链 / 硬件工程 ====================
-            def("供应链/采购管理", CAT_ENGINEERING_SUPPLY, "供应链", "采购管理", "供应商管理", "供应商开发", "srm", "询比价", "降本采购"),
-            def("仓储物流/计划排产", CAT_ENGINEERING_SUPPLY, "仓储物流", "wms", "库存管理", "pmc", "生产计划", "排产", "交期管理", "进出口报关"),
-            def("质量管理/ISO体系", CAT_ENGINEERING_SUPPLY, "质量管理", "iso9001", "iatf16949", "qc", "qa体系", "六西格玛", "8d报告", "品控"),
-            def("精益生产/工艺工程", CAT_ENGINEERING_SUPPLY, "精益生产", "工业工程", "工艺优化", "产线改善", "mes", "sop工艺"),
-            def("机械/CAD/结构设计", CAT_ENGINEERING_SUPPLY, "autocad", "solidworks", "proe", "catia", "ug", "结构设计", "机械设计", "制图"),
-            def("嵌入式/硬件/自动化", CAT_ENGINEERING_SUPPLY, "嵌入式", "单片机", "stm32", "rtos", "fpga", "pcb", "plc", "电气自动化", "硬件设计"),
+    public static List<String> normalizeAliases(List<String> rawAliases, String fallbackCanonical) {
+        LinkedHashSet<String> normalized = new LinkedHashSet<>();
+        if (rawAliases != null) {
+            for (String a : rawAliases) {
+                if (a != null && !a.isBlank()) {
+                    normalized.add(a.trim().toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+        if (normalized.isEmpty() && fallbackCanonical != null && !fallbackCanonical.isBlank()) {
+            normalized.add(fallbackCanonical.trim().toLowerCase(Locale.ROOT));
+        }
+        return List.copyOf(normalized);
+    }
 
-            // ==================== 8. 通用职场能力 ====================
-            def("数据分析/BI", CAT_GENERAL, "数据分析", "tableau", "powerbi", "power bi", "数据复盘", "指标体系", "商业分析", "bi看板"),
-            def("Excel/Office办公", CAT_GENERAL, "excel", "数据透视表", "vlookup", "vba", "ppt", "office", "wps", "演示汇报"),
-            def("项目管理/跨部门协作", CAT_GENERAL, "项目管理", "pmp", "跨部门协作", "跨部门沟通", "项目推进", "里程碑管理", "敏捷管理", "scrum"),
-            def("SOP/流程体系搭建", CAT_GENERAL, "sop", "流程搭建", "流程优化", "制度建设", "标准化管理", "体系搭建"),
-            def("方案撰写/汇报表达", CAT_GENERAL, "方案撰写", "汇报能力", "逻辑清晰", "文档撰写", "商业计划书", "调研报告"),
-            def("AI工具提效", CAT_GENERAL, "ai工具", "chatgpt", "deepseek", "ai提效", "ai办公", "自动化工作流"),
-            def("英语/外语能力", CAT_GENERAL, "英语六级", "cet-6", "cet6", "英语四级", "雅思", "托福", "英语读写", "英语流利", "日语", "小语种")
-    );
+    public static String normalizeCategory(String categoryCode) {
+        if (categoryCode == null || categoryCode.isBlank()) {
+            return CAT_GENERAL;
+        }
+        String clean = categoryCode.trim().toUpperCase(Locale.ROOT);
+        return CATEGORY_LABELS.containsKey(clean) ? clean : CAT_GENERAL;
+    }
+
+    public static boolean isManagedCategory(String categoryCode) {
+        if (categoryCode == null || categoryCode.isBlank()) return false;
+        String clean = categoryCode.trim().toUpperCase(Locale.ROOT);
+        return CATEGORY_LABELS.containsKey(clean) && !CAT_USER_CUSTOM.equals(clean);
+    }
 
     public static String categoryLabel(String categoryCode) {
         return CATEGORY_LABELS.getOrDefault(categoryCode, "综合能力");
     }
 
-    private static final Map<String, List<String>> ALIASES_BY_NAME = buildAliasesByName();
-
-    private static Map<String, List<String>> buildAliasesByName() {
-        Map<String, List<String>> aliases = new LinkedHashMap<>();
-        for (SkillDefinition skill : ALL_SKILLS) {
-            aliases.put(skill.canonical().toLowerCase(Locale.ROOT), skill.aliases());
-        }
-        return Map.copyOf(aliases);
+    public static List<String> orderedCategories() {
+        return ORDERED_CATEGORIES;
     }
 
-    static boolean matchesProfileSkill(String textLower, String skill) {
-        if (PreScreenScoringService.matchesTerm(textLower, skill)) return true;
-        if (skill == null) return false;
-        return ALIASES_BY_NAME.getOrDefault(skill.trim().toLowerCase(Locale.ROOT), List.of()).stream()
-                .anyMatch(alias -> PreScreenScoringService.matchesTerm(textLower, alias));
+    public static List<String> managedCategories() {
+        return ORDERED_CATEGORIES.stream().filter(c -> !CAT_USER_CUSTOM.equals(c)).toList();
+    }
+
+    public static Set<String> allCategoryCodes() {
+        return CATEGORY_LABELS.keySet();
+    }
+
+    public static List<SkillDefinition> builtinSkills() {
+        return ALL_SKILLS;
+    }
+
+    public static Map<String, SkillDefinition> builtinByKey() {
+        return BUILTIN_BY_KEY;
+    }
+
+    /** 当前运行时生效词条列表（内置基准 + 用户覆盖/增量层合成，已过滤停用词条） */
+    public static List<SkillDefinition> activeSkills() {
+        return runtimeSnapshot.activeSkills();
+    }
+
+    public static CatalogSnapshot currentSnapshot() {
+        return runtimeSnapshot;
+    }
+
+    /** 由 SkillCatalogService 在启动及增删改时原子刷新 */
+    public static void installRuntimeSnapshot(CatalogSnapshot snapshot) {
+        runtimeSnapshot = snapshot != null ? snapshot : BUILTIN_SNAPSHOT;
+    }
+
+    /** 重置回纯净内置基线（主要供单元测试清理使用） */
+    public static void resetRuntimeSnapshot() {
+        runtimeSnapshot = BUILTIN_SNAPSHOT;
     }
 
     /**
-     * 从简历或个人简介正文按词边界提取跨行业技能（0-Key 本地兜底用）。
+     * 判断文本（需已转小写）是否命中用户配置的某项技能或其生效词库中的任意同义别名。
+     */
+    public static boolean matchesProfileSkill(String textLower, String skill) {
+        if (PreScreenScoringService.matchesTerm(textLower, skill)) return true;
+        if (skill == null || skill.isBlank()) return false;
+        List<String> aliases = runtimeSnapshot.aliasesByCanonicalLower()
+                .getOrDefault(skill.trim().toLowerCase(Locale.ROOT), List.of());
+        for (String alias : aliases) {
+            if (PreScreenScoringService.matchesTerm(textLower, alias)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 从简历或个人简介正文按词边界提取标准跨行业技能名（用于偏好画像与兼容抽取）。
      */
     public static List<String> extractSkillsFromText(String text, int limit) {
         if (text == null || text.isBlank() || limit <= 0) {
@@ -232,38 +351,90 @@ public final class CrossIndustrySkillCatalog {
         }
         String lower = text.toLowerCase(Locale.ROOT);
         LinkedHashSet<String> found = new LinkedHashSet<>();
-        for (SkillDefinition def : ALL_SKILLS) {
-            for (String alias : def.aliases()) {
-                if (PreScreenScoringService.matchesTerm(lower, alias)) {
-                    found.add(def.canonical());
-                    break;
+        for (SkillDefinition def : runtimeSnapshot.activeSkills()) {
+            boolean hit = PreScreenScoringService.matchesTerm(lower, def.canonical());
+            if (!hit) {
+                for (String alias : def.aliases()) {
+                    if (PreScreenScoringService.matchesTerm(lower, alias)) {
+                        hit = true;
+                        break;
+                    }
                 }
             }
-            if (found.size() >= limit) {
-                break;
+            if (hit) {
+                found.add(def.canonical());
+                if (found.size() >= limit) {
+                    break;
+                }
             }
         }
         return new ArrayList<>(found);
     }
 
     /**
-     * 供前端或测试查询词库覆盖的行业大类顺序。
+     * 从简历正文按当前生效词库提取细粒度技能标签（0-Key 本地解析专用）：
+     * - 保留原文中自然大小写形式（如 "Figma"、"SQL"、"Tableau"、"数据分析"），避免把用户具体工具改写成聚合长标签；
+     * - 同步响应用户自定义词条（优先保留自建标准名）与已停用词条（已停用词绝不再被提取）；
+     * - 严格执行词边界匹配（避免 Google 误命中 Go、email 误命中 AI）。
      */
-    public static List<String> orderedCategories() {
-        return List.of(
-                CAT_GENERAL,
-                CAT_PRODUCT_OPS,
-                CAT_DESIGN_MEDIA,
-                CAT_MARKETING_SALES,
-                CAT_FINANCE_LEGAL,
-                CAT_HR_ADMIN,
-                CAT_ENGINEERING_SUPPLY,
-                CAT_TECH_AI,
-                CAT_USER_CUSTOM
-        );
+    public static List<String> extractResumeTermsFromText(String text, int limit) {
+        if (text == null || text.isBlank() || limit <= 0) {
+            return List.of();
+        }
+        String lower = text.toLowerCase(Locale.ROOT);
+        LinkedHashMap<String, String> foundByLower = new LinkedHashMap<>();
+
+        for (SkillDefinition def : runtimeSnapshot.activeSkills()) {
+            if (foundByLower.size() >= limit) break;
+            boolean isUserCustom = SOURCE_USER_ADDED.equals(def.source())
+                    || SOURCE_JD_DISCOVERED.equals(def.source());
+
+            if (PreScreenScoringService.matchesTerm(lower, def.canonical())) {
+                String key = def.canonical().toLowerCase(Locale.ROOT);
+                foundByLower.putIfAbsent(key, def.canonical());
+                if (foundByLower.size() >= limit) break;
+                if (isUserCustom) continue;
+            }
+
+            boolean aliasMatched = false;
+            for (String alias : def.aliases()) {
+                if (foundByLower.size() >= limit) break;
+                if (!PreScreenScoringService.matchesTerm(lower, alias)) continue;
+                aliasMatched = true;
+                if (isUserCustom) {
+                    String canonKey = def.canonical().toLowerCase(Locale.ROOT);
+                    foundByLower.putIfAbsent(canonKey, def.canonical());
+                    break;
+                }
+                String display = extractOriginalSurface(text, alias);
+                String key = display.toLowerCase(Locale.ROOT);
+                foundByLower.putIfAbsent(key, display);
+            }
+            if (aliasMatched && foundByLower.size() >= limit) {
+                break;
+            }
+        }
+        return new ArrayList<>(foundByLower.values());
     }
 
-    public static Set<String> allCategoryCodes() {
-        return CATEGORY_LABELS.keySet();
+    static String extractOriginalSurface(String originalText, String aliasLower) {
+        if (originalText == null || aliasLower == null || aliasLower.isBlank()) {
+            return aliasLower != null ? aliasLower : "";
+        }
+        boolean asciiStart = isAsciiAlphaNum(aliasLower.charAt(0));
+        char last = aliasLower.charAt(aliasLower.length() - 1);
+        boolean asciiEnd = isAsciiAlphaNum(last) || last == '+' || last == '#';
+        String left = asciiStart ? "(?<![A-Za-z0-9])" : "";
+        String right = asciiEnd ? "(?![A-Za-z0-9+#])" : "";
+        Pattern pattern = Pattern.compile(left + Pattern.quote(aliasLower) + right, Pattern.CASE_INSENSITIVE);
+        Matcher matcher = pattern.matcher(originalText);
+        if (matcher.find()) {
+            return matcher.group();
+        }
+        return aliasLower;
+    }
+
+    private static boolean isAsciiAlphaNum(char ch) {
+        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9');
     }
 }

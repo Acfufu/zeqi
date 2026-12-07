@@ -67,6 +67,7 @@ public class ScoringSchemaInitializer {
             ensureM3IntelAndHistoryTables(stmt);
             ensurePlatformCommTables(stmt);
             ensurePlatformExpectationTables(stmt);
+            ensureSkillCatalogTable(stmt);
         } catch (SQLException e) {
             throw new IllegalStateException("初始化评分与观测数据库表失败", e);
         }
@@ -1261,5 +1262,27 @@ public class ScoringSchemaInitializer {
                     updated_at TEXT NOT NULL
                 )
                 """);
+    }
+
+    /**
+     * T-20：跨行业技能词库用户增量/覆盖层表（user_skill_catalog_entry）。
+     * 仅存个人新增、对内置词的别名微调或停用标记；内置基准层位于 skill-catalog-builtin.json，
+     * 本表属个人偏好表，BuildCleanTemplateDb 白名单机制会自动清零，模板库天然纯净。
+     */
+    private void ensureSkillCatalogTable(Statement stmt) throws SQLException {
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS user_skill_catalog_entry (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    skill_key TEXT NOT NULL UNIQUE,
+                    canonical TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    aliases_json TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'USER_ADDED',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """);
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_user_skill_catalog_cat ON user_skill_catalog_entry (category, enabled)");
     }
 }

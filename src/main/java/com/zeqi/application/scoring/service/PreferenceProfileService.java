@@ -52,13 +52,7 @@ public class PreferenceProfileService {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final Pattern DISTRICT_EXTRACT_PATTERN = Pattern.compile("([\\p{IsHan}]{2,6}(?:区|新区|高新区|开发区|商务区|科技园|软件园|CBD))");
 
-    private static final List<String> KNOWN_SKILL_DICTIONARY = List.of(
-            "Java", "Spring Boot", "Spring Cloud", "Python", "Golang", "Go", "C++", "Rust", "Node.js", "TypeScript",
-            "JavaScript", "React", "Vue", "Next.js", "MySQL", "PostgreSQL", "Oracle", "Redis", "MongoDB", "Kafka",
-            "Elasticsearch", "Docker", "Kubernetes", "K8s", "Linux", "Netty", "WebSocket", "MyBatis", "Django",
-            "大模型", "LLM", "AI", "AIGC", "Agent", "RAG", "LangChain", "PyTorch", "机器学习", "深度学习",
-            "分布式", "高并发", "微服务", "数据分析", "算法", "前端", "后端", "全栈", "测试", "运维", "产品经理"
-    );
+    // 技能提取已统一收口至 CrossIndustrySkillCatalog（含用户自定义与停用词条）
 
     private static final Map<String, List<String>> BUILTIN_CITY_DISTRICTS = Map.ofEntries(
             Map.entry("南宁", List.of("青秀区", "良庆区", "五象新区", "西乡塘区", "兴宁区", "江南区", "邕宁区", "高新区", "东盟商务区", "琅东", "航洋城", "万象城")),
@@ -1906,16 +1900,9 @@ public class PreferenceProfileService {
             }
         }
         if (introduce != null && !introduce.isBlank()) {
-            // M2-A：统一复用跨行业技能词库（按词边界匹配，同时覆盖技术、产品、运营、设计、市场、财务、人力、制造与通用职场）
+            // T-20：统一复用当前生效的跨行业技能词库（含用户自定义、别名微调与停用状态）
             for (String skill : CrossIndustrySkillCatalog.extractSkillsFromText(introduce, 24)) {
                 found.add(skill);
-            }
-            // 兼容保留旧词典中偏口语/简写的词项（如「前端」「后端」「全栈」「测试」「运维」「产品经理」）
-            String lower = introduce.toLowerCase(Locale.ROOT);
-            for (String skill : KNOWN_SKILL_DICTIONARY) {
-                if (PreScreenScoringService.matchesTerm(lower, skill.toLowerCase(Locale.ROOT))) {
-                    found.add(skill);
-                }
             }
         }
         return new ArrayList<>(found).subList(0, Math.min(found.size(), 12));

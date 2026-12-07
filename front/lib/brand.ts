@@ -12,6 +12,11 @@ export const BRAND = {
   slogan: process.env.APP_SLOGAN || '良禽择善木而栖',
   subtitle: 'AI 求职决策工作台',
   version: process.env.APP_VERSION || '1.1.5',
+  author: 'banbanzhige',
+  contactEmail: 'banbanzhige@gmail.com',
+  repoUrl: 'https://github.com/banbanzhige/zeqi',
+  bilibiliVideoUrl: 'https://www.bilibili.com/video/BV1L3CVzsEFK/',
+  licenseName: 'PolyForm Noncommercial 1.0.0',
 } as const
 
 export const SEEN_CHANGELOG_VERSION_KEY = 'zeqi_seen_changelog_version_v1'

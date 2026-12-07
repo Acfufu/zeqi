@@ -1,0 +1,526 @@
+package com.zeqi.application.scoring;
+
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
+import com.zeqi.application.entity.AiEntity;
+import com.zeqi.application.entity.BossJobDataEntity;
+import com.zeqi.application.scoring.controller.SkillCatalogController;
+import com.zeqi.application.scoring.dto.MarketInsightModels.MarketInsightResponse;
+import com.zeqi.application.scoring.dto.MarketInsightModels.SkillFrequencyItem;
+import com.zeqi.application.scoring.dto.ScoringModels.PreferenceProfileDto;
+import com.zeqi.application.scoring.dto.SkillCatalogModels.*;
+import com.zeqi.application.scoring.mapper.UserPreferenceProfileMapper;
+import com.zeqi.application.scoring.mapper.UserSkillCatalogEntryMapper;
+import com.zeqi.application.scoring.service.*;
+import com.zeqi.application.service.AiService;
+import com.zeqi.application.service.BossService;
+import org.apache.ibatis.mapping.Environment;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.mybatis.spring.SqlSessionTemplate;
+import org.mybatis.spring.transaction.SpringManagedTransactionFactory;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.TransactionSystemException;
+import org.springframework.transaction.support.DefaultTransactionStatus;
+import org.sqlite.SQLiteDataSource;
+
+import java.nio.file.Path;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+/**
+ * T-20：跨行业技能词库外置扩充、分层覆盖管理、三处词典收口、JSON 词包导入导出及本地 JD 新词发现单测。
+ */
+class SkillCatalogServiceTest {
+
+    @TempDir
+    Path tempDir;
+
+    @AfterEach
+    void cleanupRuntimeSnapshot() {
+        CrossIndustrySkillCatalog.resetRuntimeSnapshot();
+    }
+
+    private record CatalogFixture(SkillCatalogService service, UserSkillCatalogEntryMapper mapper, SQLiteDataSource dataSource) {}
+
+    private SkillCatalogService createCatalogService(String dbName) {
+        return createCatalogFixture(dbName).service();
+    }
+
+    private CatalogFixture createCatalogFixture(String dbName) {
+        Path dbFile = tempDir.resolve(dbName);
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + dbFile);
+
+        ScoringSchemaInitializer initializer = new ScoringSchemaInitializer(ds);
+        initializer.ensureSchema();
+        initializer.ensureSchema(); // 幂等
+
+        MybatisConfiguration cfg = new MybatisConfiguration();
+        cfg.setMapUnderscoreToCamelCase(true);
+        cfg.addMapper(UserSkillCatalogEntryMapper.class);
+        cfg.setEnvironment(new Environment("test", new SpringManagedTransactionFactory(), ds));
+        var sessionFactory = new MybatisSqlSessionFactoryBuilder().build(cfg);
+        SqlSessionTemplate sqlSessionTemplate = new SqlSessionTemplate(sessionFactory);
+        UserSkillCatalogEntryMapper mapper = sqlSessionTemplate.getMapper(UserSkillCatalogEntryMapper.class);
+
+        SkillCatalogService service = new SkillCatalogService(mapper, new DataSourceTransactionManager(ds), null);
+        service.initRuntimeSnapshot();
+        return new CatalogFixture(service, mapper, ds);
+    }
+
+    private static BossJobDataEntity sampleJob(
+            long id, String title, String industry, String labelsJson, String jd
+    ) {
+        BossJobDataEntity e = new BossJobDataEntity();
+        e.setId(id);
+        e.setEncryptId("j-" + id);
+        e.setEncryptUserId("u-" + id);
+        e.setCompanyName("测试企业" + id);
+        e.setJobName(title);
+        e.setIndustry(industry);
+        e.setSalary("12-18K");
+        e.setExperience("3-5年");
+        e.setJobLabels(labelsJson);
+        e.setJobDescription(jd);
+        e.setObservationStatus("ACTIVE");
+        e.setDeliveryStatus("未投递");
+        e.setFirstSeenAt(LocalDateTime.of(2026, 12, 6, 10, 0));
+        e.setLastSeenAt(LocalDateTime.of(2026, 12, 6, 12, 0));
+        return e;
+    }
+
+    @Test
+    void builtinJsonLoadsExpandedNonTechCatalogAndProtectsWordBoundaries() {
+        List<CrossIndustrySkillCatalog.SkillDefinition> builtin = CrossIndustrySkillCatalog.builtinSkills();
+        assertTrue(builtin.size() >= 165, "扩充后内置词库应不少于 165 条");
+        assertTrue(CrossIndustrySkillCatalog.managedCategories().contains(CrossIndustrySkillCatalog.CAT_MEDICAL_HEALTH));
+        assertTrue(CrossIndustrySkillCatalog.managedCategories().contains(CrossIndustrySkillCatalog.CAT_EDUCATION_CONTENT));
+        assertTrue(CrossIndustrySkillCatalog.managedCategories().contains(CrossIndustrySkillCatalog.CAT_TRADE_SERVICE));
+
+        // 医疗、教育、外贸、建筑等非技术领域均可直接提取
+        List<String> extracted = CrossIndustrySkillCatalog.extractSkillsFromText(
+                "熟悉临床试验CRA监查与GMP合规，了解Revit BIM建模、一级建造师、外贸单证信用证与教师资格证。", 12);
+        assertTrue(extracted.contains("临床试验/CRA/CRC"));
+        assertTrue(extracted.contains("医药注册/GMP质量"));
+        assertTrue(extracted.contains("建筑/土木/BIM工程"));
+        assertTrue(extracted.contains("外贸单证/报关结汇"));
+        assertTrue(extracted.contains("学科教学/教师资格"));
+
+        // 严格词边界保护：Google 不应命中 Golang，email 不应命中 AI应用
+        List<String> safeExtracted = CrossIndustrySkillCatalog.extractSkillsFromText(
+                "Please email Google support via https://example.com for good details.", 10);
+        assertFalse(safeExtracted.contains("Golang"));
+        assertFalse(safeExtracted.contains("AI应用"));
+    }
+
+    @Test
+    void builtinCatalogSeparatesDistinctSkillsAndPreservesLegacyResumeAndIntroductionTerms() {
+        Map<String, String> distinctSkills = Map.of(
+                "SQL Server", "Oracle", "Git", "Linux", "HTML5", "JavaScript", "CSS3", "JavaScript",
+                "MyBatis", "Spring Boot", "Flask", "FastAPI", "GraphQL", "微服务", "Tailwind CSS", "Next.js");
+        distinctSkills.forEach((term, unrelatedSkill) -> {
+            String jd = "熟悉 " + term.toLowerCase(java.util.Locale.ROOT);
+            assertTrue(CrossIndustrySkillCatalog.extractSkillsFromText(jd, 10).contains(term));
+            assertFalse(CrossIndustrySkillCatalog.matchesProfileSkill(jd, unrelatedSkill));
+        });
+
+        String intro = "使用 SQLite 和 Angular，有会计和招聘经验，了解前端、后端、全栈、运维、测试、算法及产品经理岗位。";
+        List<String> legacy = List.of("SQLite", "Angular", "会计", "招聘", "前端", "后端", "全栈", "运维", "测试", "算法", "产品经理");
+        var resume = new ResumeParserService(null, null).parse(intro, false).draft();
+        List<String> resumeSkills = new ArrayList<>(resume.getCoreSkills());
+        resumeSkills.addAll(resume.getBonusSkills());
+        assertTrue(resumeSkills.containsAll(legacy), resumeSkills::toString);
+
+        AiEntity aiConfig = new AiEntity();
+        aiConfig.setIntroduce(intro);
+        AiService ai = mock(AiService.class);
+        when(ai.getAiConfig()).thenReturn(aiConfig);
+        var preferences = new PreferenceProfileService(mock(UserPreferenceProfileMapper.class), ai, null);
+        List<String> profileSkills = preferences.getOrCreateActiveProfile().getCoreSkills();
+        assertTrue(profileSkills.containsAll(legacy), profileSkills::toString);
+    }
+
+    @Test
+    void layeredCrudToggleResetAndLivePropagationAcrossMarketScoringAndResumeParser() {
+        SkillCatalogService catalogService = createCatalogService("catalog_crud.db");
+        SkillCatalogResponse initial = catalogService.getCatalog(null, null, null);
+        assertTrue(initial.isSuccess());
+        int builtinCount = initial.getSummary().getBuiltinCount();
+        assertEquals(builtinCount, initial.getSummary().getEnabledCount());
+
+        // 1. 新增细分行业自定义词条
+        SkillCatalogEntryDto custom = catalogService.upsertEntry(UpsertSkillRequest.builder()
+                .canonical("宠物营养配方")
+                .category(CrossIndustrySkillCatalog.CAT_MEDICAL_HEALTH)
+                .aliases(List.of("宠物营养, 宠物食品研发、AAFCO标准"))
+                .build());
+        assertFalse(custom.isBuiltin());
+        assertEquals(CrossIndustrySkillCatalog.SOURCE_USER_ADDED, custom.getSource());
+        assertTrue(custom.getAliases().contains("aafco标准"));
+
+        // 校验重名冲突拦截
+        assertThrows(IllegalArgumentException.class, () -> catalogService.upsertEntry(UpsertSkillRequest.builder()
+                .canonical("宠物营养配方")
+                .category(CrossIndustrySkillCatalog.CAT_GENERAL)
+                .build()));
+
+        // 2. 联动验证：规则匹配 + 市场行情 + 0-Key 本地简历提取全部即时生效
+        assertTrue(CrossIndustrySkillCatalog.matchesProfileSkill("熟悉aafco标准和犬猫粮配比", "宠物营养配方"));
+
+        ResumeParserService parser = new ResumeParserService(null, null);
+        var parsed = parser.parse("5年经验，精通 AAFCO标准 与宠物食品研发，同时熟练使用 Excel。", false);
+        assertTrue(parsed.draft().getCoreSkills().contains("宠物营养配方"));
+        assertTrue(parsed.draft().getCoreSkills().stream().anyMatch(s -> s.equalsIgnoreCase("Excel")));
+
+        // 3. 停用内置词条 Excel/Office办公，验证行情与简历提取同步剔除
+        SkillCatalogEntryDto disabledOffice = catalogService.toggleEntry("builtin:gen_office", false);
+        assertFalse(disabledOffice.isEnabled());
+        assertTrue(disabledOffice.isModified());
+        assertEquals(CrossIndustrySkillCatalog.SOURCE_BUILTIN_OVERRIDE, disabledOffice.getSource());
+
+        var parsedAfterDisable = parser.parse("5年经验，精通 AAFCO标准 与 Excel 透视表。", false);
+        assertTrue(parsedAfterDisable.draft().getCoreSkills().contains("宠物营养配方"));
+        assertFalse(parsedAfterDisable.draft().getCoreSkills().stream().anyMatch(s -> s.equalsIgnoreCase("Excel")));
+
+        MarketInsightService marketService = new MarketInsightService(null, null);
+        BossJobDataEntity petJob = sampleJob(1L, "高级宠物食品研发", "消费品", "[]",
+                "负责犬猫主粮研发，熟悉 AAFCO标准 与宠物营养配方，熟练使用 Excel 做成本表。");
+        MarketInsightResponse insight = marketService.analyzeJobs(
+                List.of(petJob), PreferenceProfileDto.builder().coreSkills(List.of("Excel")).build(),
+                null, null, null, null, null, null, null, false, 0, false, LocalDateTime.of(2026, 12, 6, 14, 0)
+        );
+        Map<String, SkillFrequencyItem> skillMap = insight.getTopSkills().stream()
+                .collect(Collectors.toMap(SkillFrequencyItem::getSkill, s -> s));
+        assertTrue(skillMap.containsKey("宠物营养配方"));
+        assertFalse(skillMap.containsKey("Excel/Office办公"), "停用内置词后市场行情不应继续统计");
+        assertFalse(skillMap.containsKey("Excel"), "个人偏好不应重新加入已停用词条的别名");
+
+        // 4. 合并别名至内置词并验证一键恢复默认（保留自定义词）
+        SkillCatalogEntryDto merged = catalogService.mergeAliases(MergeAliasesRequest.builder()
+                .targetSkillKey("builtin:po_ecommerce")
+                .aliases(List.of("全域推广", "星图达人"))
+                .build());
+        assertTrue(merged.getAliases().contains("全域推广"));
+        assertTrue(merged.isModified());
+
+        SkillCatalogSummaryDto afterKeepCustomReset = catalogService.resetAll(true);
+        assertEquals(0, afterKeepCustomReset.getModifiedBuiltinCount());
+        assertEquals(0, afterKeepCustomReset.getDisabledCount());
+        assertEquals(1, afterKeepCustomReset.getCustomCount(), "keepCustom=true 应保留个人自定义词条");
+
+        // 5. 物理删除自定义词条
+        SkillCatalogSummaryDto afterDelete = catalogService.deleteOrResetEntry(custom.getSkillKey());
+        assertEquals(0, afterDelete.getCustomCount());
+    }
+
+    @Test
+    void skillPackExportAndImportSupportsDryRunMergeAndOverwrite() {
+        SkillCatalogService catalogService = createCatalogService("catalog_pack.db");
+
+        // 构造个人定制：1 条自建 + 1 条内置微调
+        catalogService.upsertEntry(UpsertSkillRequest.builder()
+                .canonical("低空经济/无人机测绘")
+                .category(CrossIndustrySkillCatalog.CAT_ENGINEERING_SUPPLY)
+                .aliases(List.of("无人机测绘", "倾斜摄影"))
+                .build());
+        catalogService.mergeAliases(MergeAliasesRequest.builder()
+                .targetSkillKey("builtin:po_ecommerce")
+                .aliases(List.of("全域推"))
+                .build());
+
+        SkillPackDto exported = catalogService.exportPack("custom", null, "我的测绘与电商词包");
+        assertEquals(2, exported.getEntries().size());
+        assertEquals("我的测绘与电商词包", exported.getPackName());
+
+        // 切到另一份干净数据库模拟跨设备/好友导入
+        SkillCatalogService friendService = createCatalogService("catalog_pack_friend.db");
+
+        // 1. 预览导入（dryRun=true 不写库）
+        SkillPackImportResponse dryResp = friendService.importPack(SkillPackImportRequest.builder()
+                .pack(exported)
+                .mode("MERGE")
+                .dryRun(true)
+                .build());
+        assertTrue(dryResp.isDryRun());
+        assertEquals(1, dryResp.getAddedCount());
+        assertEquals(1, dryResp.getMergedAliasCount());
+        assertEquals(0, friendService.getCatalog(null, null, null).getSummary().getCustomCount());
+
+        // 2. 正式 MERGE 导入
+        SkillPackImportResponse applyResp = friendService.importPack(SkillPackImportRequest.builder()
+                .pack(exported)
+                .mode("MERGE")
+                .dryRun(false)
+                .build());
+        assertFalse(applyResp.isDryRun());
+        assertEquals(1, applyResp.getAddedCount());
+        assertEquals(1, applyResp.getMergedAliasCount());
+        assertTrue(CrossIndustrySkillCatalog.matchesProfileSkill("负责全域推投放优化", "电商运营/投流"));
+        assertTrue(CrossIndustrySkillCatalog.matchesProfileSkill("具备倾斜摄影实操经验", "低空经济/无人机测绘"));
+
+        // 3. 再次导入相同词包 -> 全部跳过幂等
+        SkillPackImportResponse dupResp = friendService.importPack(SkillPackImportRequest.builder()
+                .pack(exported)
+                .mode("MERGE")
+                .dryRun(false)
+                .build());
+        assertEquals(0, dupResp.getAddedCount());
+        assertEquals(0, dupResp.getMergedAliasCount());
+        assertEquals(2, dupResp.getSkippedCount());
+    }
+
+    @Test
+    void catalogReadsNeverPublishAndFailedCommitKeepsThePreviousSnapshot() {
+        var fixture = createCatalogFixture("catalog_commit.db");
+        var snapshot = CrossIndustrySkillCatalog.currentSnapshot();
+        fixture.service().getCatalog(null, null, null);
+        fixture.service().exportPack("all", null, null);
+        new SkillDiscoveryService(fixture.service(), null, null, null, null, null)
+                .discoverFromJobs(List.of(), false, 10);
+        assertSame(snapshot, CrossIndustrySkillCatalog.currentSnapshot());
+
+        var transactionManager = new DataSourceTransactionManager(fixture.dataSource()) {
+            @Override
+            protected void doCommit(DefaultTransactionStatus status) {
+                assertSame(snapshot, CrossIndustrySkillCatalog.currentSnapshot(), "提交前读者仍应看到旧快照");
+                throw new TransactionSystemException("模拟提交失败");
+            }
+        };
+        transactionManager.setRollbackOnCommitFailure(true);
+        var service = new SkillCatalogService(fixture.mapper(), transactionManager, null);
+        assertThrows(TransactionSystemException.class, () -> service.toggleEntry("builtin:gen_office", false));
+        assertSame(snapshot, CrossIndustrySkillCatalog.currentSnapshot());
+        assertEquals(0, fixture.service().getCatalog(null, null, null).getSummary().getDisabledCount());
+    }
+
+    @Test
+    void renamedBuiltinKeepsLegacyMatchingAndRejectsConflictingRestoresAndImports() {
+        var service = createCatalogService("catalog_names.db");
+        String officeKey = "builtin:gen_office";
+        var builtin = CrossIndustrySkillCatalog.builtinByKey().get(officeKey);
+        var rename = UpsertSkillRequest.builder().skillKey(officeKey).canonical("办公表格工具")
+                .aliases(builtin.aliases()).category(builtin.category()).build();
+        service.upsertEntry(rename);
+        assertTrue(CrossIndustrySkillCatalog.matchesProfileSkill("熟练使用 excel", builtin.canonical()));
+        assertTrue(CrossIndustrySkillCatalog.matchesProfileSkill("熟练使用办公表格工具", builtin.canonical()));
+
+        service.upsertEntry(UpsertSkillRequest.builder().canonical(builtin.canonical())
+                .category(builtin.category()).aliases(List.of("数据汇总")).build());
+        var snapshot = CrossIndustrySkillCatalog.currentSnapshot();
+        assertThrows(IllegalArgumentException.class, () -> service.deleteOrResetEntry(officeKey));
+        assertThrows(IllegalArgumentException.class, () -> service.resetAll(true));
+
+        var conflictingPack = SkillPackDto.builder().entries(List.of(SkillPackEntryDto.builder()
+                .skillKey(officeKey).canonical(builtin.canonical()).category(builtin.category()).build())).build();
+        for (boolean dryRun : List.of(true, false)) {
+            assertThrows(IllegalArgumentException.class, () -> service.importPack(SkillPackImportRequest.builder()
+                    .pack(conflictingPack).mode("OVERWRITE_CONFLICT").dryRun(dryRun).build()));
+        }
+        assertSame(snapshot, CrossIndustrySkillCatalog.currentSnapshot());
+        assertEquals(1, service.getCatalog(null, null, null).getSummary().getCustomCount());
+
+        var recipient = createCatalogService("catalog_names_recipient.db");
+        var imported = recipient.importPack(SkillPackImportRequest.builder()
+                .pack(service.exportPack("custom", null, null)).mode("OVERWRITE_CONFLICT").dryRun(false).build());
+        assertEquals(1, imported.getAddedCount());
+        assertEquals(1, imported.getUpdatedCount());
+        assertTrue(CrossIndustrySkillCatalog.matchesProfileSkill("数据汇总", builtin.canonical()));
+        assertTrue(CrossIndustrySkillCatalog.matchesProfileSkill("excel", "办公表格工具"));
+    }
+
+    @Test
+    void mergePreviewAndApplyAgreeOnRemainingAliasCapacity() {
+        var service = createCatalogService("catalog_alias_limit.db");
+        service.upsertEntry(UpsertSkillRequest.builder().canonical("示例工具").category("GENERAL")
+                .aliases(IntStream.range(0, 59).mapToObj(i -> "alias" + i).toList()).build());
+        var pack = SkillPackDto.builder().entries(List.of(SkillPackEntryDto.builder()
+                .canonical("示例工具").category("GENERAL").aliases(List.of("first", "second")).build())).build();
+        var preview = service.importPack(SkillPackImportRequest.builder().pack(pack).dryRun(true).build());
+        var applied = service.importPack(SkillPackImportRequest.builder().pack(pack).dryRun(false).build());
+        assertEquals(List.of("first"), preview.getItems().getFirst().getAddedAliases());
+        assertEquals(preview.getItems().getFirst().getAddedAliases(), applied.getItems().getFirst().getAddedAliases());
+        assertEquals(preview.getItems().getFirst().getNote(), applied.getItems().getFirst().getNote());
+
+        var full = service.importPack(SkillPackImportRequest.builder().pack(pack).dryRun(true).build());
+        assertEquals(0, full.getMergedAliasCount());
+        assertEquals(1, full.getSkippedCount());
+        assertTrue(full.getItems().getFirst().getNote().contains("上限"));
+        assertFalse(CrossIndustrySkillCatalog.matchesProfileSkill("second", "示例工具"));
+    }
+
+    @Test
+    void aiDiscoveryRedactsTheCompleteRequestAndKeepsOnlyGroundedCandidateNames() {
+        var catalog = createCatalogService("catalog_privacy.db");
+        catalog.upsertEntry(UpsertSkillRequest.builder().canonical("词条 catalog@example.test")
+                .category("GENERAL").build());
+        var discovery = new SkillDiscoveryService(catalog, null, null, null, null, null);
+        var job = sampleJob(1L, "商品运营 title@example.test", "电子商务 13900139000",
+                "[\"labels@a.test\",\"13700137000\",\"https://example.test/private-label\"]",
+                "负责独立站商品更新与投放。熟悉 Keepa，招聘邮箱 hr@a.test，网址 https://example.test/private-jd。");
+        var forbidden = List.of("catalog@example.test", "title@example.test", "13900139000", "labels@a.test",
+                "13700137000", "hr@a.test", "example.test/private-label", "example.test/private-jd");
+        var local = discovery.discoverFromJobs(List.of(job), false, 20);
+        assertTrue(local.getCandidates().stream().anyMatch(candidate -> candidate.getTerm().equals("Keepa")));
+        assertTrue(local.getCandidates().stream().noneMatch(candidate ->
+                forbidden.stream().anyMatch(value -> candidate.getTerm().contains(value))));
+
+        List<String> prompts = new ArrayList<>();
+        discovery.setLlmCallerForTesting((system, user, expectJson, timeout) -> {
+            prompts.add(user);
+            String json = prompts.size() == 1 ? "格式错误 repair@a.test 13600136000" : """
+                    {"candidates":[{"term":"仓库托盘检验师","category":"PRODUCT_OPS","aliases":["keepa","missingtool"]}]}
+                    """;
+            return new AiService.AiChatResult(json, "mock", "mock", 0, 0, 0, 0L);
+        });
+        var ai = discovery.discoverFromJobs(List.of(job), true, 20);
+        assertTrue(ai.isAiUsed());
+        assertEquals(2, prompts.size());
+        assertTrue(prompts.getFirst().contains("Keepa"));
+        for (String prompt : prompts) {
+            forbidden.forEach(value -> assertFalse(prompt.contains(value)));
+            assertFalse(prompt.contains("repair@a.test"));
+            assertFalse(prompt.contains("13600136000"));
+        }
+        assertEquals("Keepa", ai.getCandidates().getFirst().getTerm());
+        assertEquals(List.of("keepa"), ai.getCandidates().getFirst().getSuggestedAliases());
+    }
+
+    @Test
+    void expiredDiscoveryTrackReturnsBadRequestWithoutLoadingJobs() {
+        var tracks = mock(JobTrackService.class);
+        var jobs = mock(BossService.class);
+        var discovery = new SkillDiscoveryService(null, null, jobs, tracks, null, null);
+        var controller = new SkillCatalogController(null, discovery, null, null);
+        var response = controller.discover(SkillDiscoveryRequest.builder().platform("boss").trackId(42L)
+                .useAi(true).build());
+        assertEquals(HttpStatus.BAD_REQUEST, response.getStatusCode());
+        assertFalse(response.getBody().isSuccess());
+        assertTrue(response.getBody().getMessage().contains("重新选择"));
+        verifyNoInteractions(jobs);
+    }
+
+    @Test
+    void localRuleAndAiDiscoveryFilterNoiseGroundAgainstRealJobsAndBatchApply() {
+        SkillCatalogService catalogService = createCatalogService("catalog_discovery.db");
+        SkillDiscoveryService discoveryService = new SkillDiscoveryService(catalogService, null, null, null, null, null);
+
+        List<BossJobDataEntity> jobs = List.of(
+                sampleJob(1L, "跨境电商运营主管", "电子商务",
+                        "[\"五险一金\",\"双休\",\"3-5年\",\"易仓ERP\",\"站外Deal\"]",
+                        "负责亚马逊运营，熟练使用 易仓ERP、氦10、Keepa 选品，联系HR手机 13800138000，持有跨境电商运营师资格证。"),
+                sampleJob(2L, "高级亚马逊运营", "跨境电商",
+                        "[\"带薪年假\",\"年终奖\",\"易仓ERP\",\"站外Deal\"]",
+                        "熟悉 易仓ERP、Keepa 选品分析、千川随心推投放优化，具备良好沟通能力。"),
+                sampleJob(3L, "出海运营专员", "互联网电商",
+                        "[\"易仓ERP\",\"海外众筹\"]",
+                        "精通 易仓ERP、Keepa 与海外众筹项目落地，接受出差。")
+        );
+
+        // 1. 0-Key 本机规则发现
+        SkillDiscoveryResponse localResp = discoveryService.discoverFromJobs(jobs, false, 20);
+        assertTrue(localResp.isSuccess());
+        assertEquals("LOCAL_RULE", localResp.getMode());
+        assertEquals(3, localResp.getScannedJobCount());
+
+        List<String> localTerms = localResp.getCandidates().stream().map(SkillDiscoveryCandidateDto::getTerm).toList();
+        assertTrue(localTerms.stream().anyMatch(t -> t.equalsIgnoreCase("易仓ERP")));
+        assertTrue(localTerms.stream().anyMatch(t -> t.equalsIgnoreCase("Keepa")));
+        // 严禁把福利/工时/年限噪声词推荐给用户
+        assertFalse(localTerms.contains("五险一金"));
+        assertFalse(localTerms.contains("双休"));
+        assertFalse(localTerms.contains("3-5年"));
+        assertFalse(localTerms.contains("带薪年假"));
+        assertFalse(localTerms.contains("沟通能力"));
+
+        // 2. AI 提炼：验证脱敏 + 零编造本地回源核验（拦截模型臆造词）
+        AtomicReference<String> capturedUserPrompt = new AtomicReference<>();
+        discoveryService.setLlmCallerForTesting((sys, user, expectJson, timeout) -> {
+            capturedUserPrompt.set(user);
+            String json = """
+                    {
+                      "candidates": [
+                        {
+                          "term": "易仓ERP",
+                          "category": "PRODUCT_OPS",
+                          "suggestedAction": "NEW_SKILL",
+                          "targetSkillKey": "",
+                          "aliases": ["易仓erp"],
+                          "reason": "跨境电商高频仓配订单管理工具"
+                        },
+                        {
+                          "term": "站外Deal推广",
+                          "category": "PRODUCT_OPS",
+                          "suggestedAction": "MERGE_ALIAS",
+                          "targetSkillKey": "builtin:po_crossborder",
+                          "aliases": ["站外deal"],
+                          "reason": "跨境站外促销常用手法，可归并入跨境电商"
+                        },
+                        {
+                          "term": "宇宙飞船驾驶",
+                          "category": "TECH_AI",
+                          "suggestedAction": "NEW_SKILL",
+                          "targetSkillKey": "",
+                          "aliases": ["飞船驾驶"],
+                          "reason": "模拟大模型编造的不存在词"
+                        }
+                      ]
+                    }
+                    """;
+            return new AiService.AiChatResult(json, "mock-model", "https://mock", 100, 120, 220, 50L);
+        });
+
+        SkillDiscoveryResponse aiResp = discoveryService.discoverFromJobs(jobs, true, 20);
+        assertTrue(aiResp.isAiUsed());
+        assertEquals("AI_ASSISTED", aiResp.getMode());
+        assertFalse(capturedUserPrompt.get().contains("13800138000"), "外发给 AI 的 JD 样本必须先脱敏手机号");
+
+        List<String> aiTerms = aiResp.getCandidates().stream().map(SkillDiscoveryCandidateDto::getTerm).toList();
+        assertTrue(aiTerms.contains("易仓ERP"));
+        assertTrue(aiTerms.contains("站外Deal"));
+        assertFalse(aiTerms.contains("站外Deal推广"));
+        assertFalse(aiTerms.contains("宇宙飞船驾驶"), "未在本地岗位中真实命中的编造词必须被拦截");
+
+        // 3. 批量收录（1 条新词 + 1 条合并别名）
+        BatchApplyDiscoveryResponse applyRes = catalogService.batchApplyDiscoveries(BatchApplyDiscoveryRequest.builder()
+                .items(List.of(
+                        BatchApplyDiscoveryItem.builder()
+                                .action("NEW_SKILL")
+                                .canonical("易仓ERP")
+                                .category(CrossIndustrySkillCatalog.CAT_PRODUCT_OPS)
+                                .aliases(List.of("易仓erp", "易仓"))
+                                .build(),
+                        BatchApplyDiscoveryItem.builder()
+                                .action("MERGE_ALIAS")
+                                .canonical("站外Deal")
+                                .targetSkillKey("builtin:po_crossborder")
+                                .aliases(List.of("站外deal"))
+                                .build()
+                ))
+                .build());
+        assertEquals(1, applyRes.getAddedCount());
+        assertEquals(1, applyRes.getMergedCount());
+        assertTrue(CrossIndustrySkillCatalog.matchesProfileSkill("熟练操作易仓系统", "易仓ERP"));
+        assertTrue(CrossIndustrySkillCatalog.matchesProfileSkill("擅长站外deal放量", "跨境电商/独立站"));
+
+        // 4. AI 异常时优雅降级为本机规则
+        discoveryService.setLlmCallerForTesting((sys, user, expectJson, timeout) -> {
+            throw new RuntimeException("simulated timeout");
+        });
+        SkillDiscoveryResponse fallbackResp = discoveryService.discoverFromJobs(jobs, true, 20);
+        assertTrue(fallbackResp.isSuccess());
+        assertFalse(fallbackResp.isAiUsed());
+        assertEquals("LOCAL_RULE", fallbackResp.getMode());
+        assertNotNull(fallbackResp.getAiFallbackReason());
+    }
+}

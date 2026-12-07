@@ -53,38 +53,7 @@ public class ResumeParserService {
     public static final Set<String> ALLOWED_DEGREES = Set.of("大专", "本科", "硕士", "博士");
     public static final Set<String> ALLOWED_TARGET_LEVELS = Set.of("JUNIOR", "MID", "SENIOR", "STAFF_EXPERT", "MANAGER");
 
-    // 跨行业 + 技术/产品/运营/设计/财务/人力/供应链通用技能字典（面向全行业求职者与应届生）
-    private static final List<String> EXPANDED_SKILL_DICTIONARY = List.of(
-            // 后端 / 系统 / 编程语言
-            "Java", "Spring Boot", "Spring Cloud", "Python", "Golang", "Go", "C++", "C#", ".NET", "Rust", "PHP",
-            "Node.js", "TypeScript", "JavaScript", "SQL", "MySQL", "PostgreSQL", "Oracle", "SQL Server", "SQLite",
-            "Redis", "MongoDB", "ClickHouse", "Kafka", "RabbitMQ", "RocketMQ", "Elasticsearch",
-            "Docker", "Kubernetes", "K8s", "Linux", "Nginx", "Git", "CI/CD", "Jenkins", "Netty", "WebSocket",
-            "MyBatis", "Django", "FastAPI", "Flask", "GraphQL", "gRPC", "分布式", "高并发", "微服务",
-            // 前端 / 移动端
-            "React", "Vue", "Next.js", "Nuxt", "Angular", "HTML5", "CSS3", "Tailwind CSS", "小程序",
-            "Flutter", "React Native", "Android", "iOS", "Swift", "Kotlin", "前端", "后端", "全栈",
-            // AI / 数据 / 算法
-            "大模型", "LLM", "AI", "AIGC", "Agent", "RAG", "LangChain", "Prompt", "PyTorch", "TensorFlow",
-            "机器学习", "深度学习", "NLP", "CV", "算法", "Spark", "Flink", "Hadoop", "Hive", "ETL",
-            "Tableau", "Power BI", "数据分析", "数据挖掘", "商业分析",
-            // 测试 / 运维 / 安全 / 硬件
-            "自动化测试", "性能测试", "Selenium", "Playwright", "JMeter", "Postman", "测试", "运维", "DevOps",
-            "网络安全", "嵌入式", "RTOS", "FPGA", "AutoCAD", "SolidWorks", "MATLAB",
-            // 产品 / 设计 / 项目管理
-            "产品经理", "需求分析", "原型设计", "Axure", "Figma", "Sketch", "Photoshop", "Illustrator",
-            "UI设计", "UX设计", "交互设计", "视觉设计", "视频剪辑", "Premiere", "After Effects",
-            "项目管理", "PMP", "敏捷开发", "Scrum",
-            // 运营 / 市场 / 销售 / 电商
-            "用户运营", "内容运营", "活动运营", "社群运营", "新媒体运营", "私域运营", "电商运营", "跨境电商",
-            "直播运营", "小红书", "抖音", "微信公众号", "SEO", "SEM", "信息流投放", "品牌策划", "市场营销",
-            "文案策划", "售前支持", "解决方案", "客户成功", "大客户销售", "商务拓展", "BD", "招投标",
-            // 财务 / 人力 / 供应链 / 法务 / 通用办公与语言
-            "财务分析", "会计", "审计", "税务筹划", "CPA", "ERP", "SAP", "金蝶", "用友", "Excel", "VBA", "PPT",
-            "人力资源", "招聘", "薪酬绩效", "员工关系", "培训发展",
-            "供应链管理", "采购管理", "物流管理", "质量管理", "ISO9001", "法务合规",
-            "英语六级", "CET-6", "雅思", "托福", "日语N1"
-    );
+    // 简历本地提取已统一收口至 CrossIndustrySkillCatalog（含用户自建/微调与停用状态实时联动）
 
     private static final List<String> KNOWN_CITIES = List.of(
             "南宁", "上海", "北京", "深圳", "广州", "杭州", "成都", "武汉", "南京", "苏州", "西安", "重庆",
@@ -465,30 +434,7 @@ public class ResumeParserService {
     }
 
     private static List<String> extractSkillsLocal(String text) {
-        List<String> matched = new ArrayList<>();
-        Set<String> seenLower = new LinkedHashSet<>();
-        for (String skill : EXPANDED_SKILL_DICTIONARY) {
-            if (matchesSkillToken(text, skill)) {
-                String key = skill.toLowerCase(Locale.ROOT);
-                if (seenLower.add(key)) {
-                    matched.add(skill);
-                }
-            }
-        }
-        return matched;
-    }
-
-    private static boolean matchesSkillToken(String text, String skill) {
-        if (containsHan(skill)) {
-            return text.contains(skill);
-        }
-        // 纯英文/符号技能按词边界匹配，避免 "Go" 误命中 "Google"、"AI" 误命中 "email"
-        String escaped = Pattern.quote(skill);
-        String prefix = Character.isLetterOrDigit(skill.charAt(0)) ? "(?<![A-Za-z0-9_])" : "";
-        char lastChar = skill.charAt(skill.length() - 1);
-        String suffix = Character.isLetterOrDigit(lastChar) ? "(?![A-Za-z0-9_+#.])" : "";
-        Pattern p = Pattern.compile("(?i)" + prefix + escaped + suffix);
-        return p.matcher(text).find();
+        return CrossIndustrySkillCatalog.extractResumeTermsFromText(text, 24);
     }
 
     private static List<String> extractTargetRolesLocal(String text) {

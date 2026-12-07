@@ -7,26 +7,22 @@ import {
   Database,
   Eye,
   EyeOff,
-  History,
   Loader2,
   Minimize2,
   Monitor,
   Palette,
   Power,
-  Server,
   ShieldCheck,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Switch } from '@/components/ui/switch'
-import ChangelogModal from '@/app/components/ChangelogModal'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import {
   SteamingRiceBowlIcon,
   triggerWhaleRiceFeast,
   useWhaleRiceCounter,
 } from '@/app/components/WhaleThemeArt'
-import { API_BASE } from '@/lib/api'
 import {
   CLOSE_BEHAVIOR_CHANGED_EVENT,
   type DesktopCloseBehavior,
@@ -34,8 +30,6 @@ import {
   isTauriDesktop,
   setDesktopCloseBehavior,
 } from '@/lib/desktop-bridge'
-import { createTimeoutSignal } from '@/lib/utils'
-import { BRAND, CHANGELOG, formatVersionTag } from '@/lib/brand'
 
 const THEME_CARDS = [
   {
@@ -116,10 +110,6 @@ export default function AppearancePrivacyPanel() {
   const { privacyMode, setPrivacyMode } = usePrivacy()
   const { count: whaleRiceCount, feedRice, rankLabel } = useWhaleRiceCounter()
   const mounted = useSyncExternalStore(emptySubscribe, () => true, () => false)
-  const [changelogOpen, setChangelogOpen] = useState(false)
-  const [health, setHealth] = useState<'up' | 'degraded' | 'down' | 'unknown'>('unknown')
-  const [backendVersion, setBackendVersion] = useState<string | null>(null)
-  const [backendBuildTime, setBackendBuildTime] = useState<string | null>(null)
   const [inDesktopApp, setInDesktopApp] = useState(false)
   const [closeBehavior, setCloseBehaviorState] = useState<DesktopCloseBehavior>('ask')
   const [closeBehaviorReady, setCloseBehaviorReady] = useState(false)
@@ -191,38 +181,7 @@ export default function AppearancePrivacyPanel() {
     }
   }
 
-  useEffect(() => {
-    const controller = new AbortController()
-    const { signal, cleanup } = createTimeoutSignal(controller.signal, 3000)
-    fetch(`${API_BASE}/api/health`, { signal, cache: 'no-store' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (!data) return
-        const s = String(data.status || data.state || '').toUpperCase()
-        setHealth(s === 'UP' || s === 'HEALTHY' ? 'up' : s === 'DEGRADED' || s === 'WARN' ? 'degraded' : 'down')
-        if (typeof data.version === 'string' && data.version.trim()) setBackendVersion(data.version.trim())
-        if (typeof data.buildTime === 'string' && data.buildTime.trim()) setBackendBuildTime(data.buildTime.trim())
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setHealth('unknown')
-      })
-      .finally(cleanup)
-    return () => {
-      cleanup()
-      controller.abort()
-    }
-  }, [])
-
   const currentTheme = mounted ? theme || 'celadon' : 'celadon'
-  const displayVersion = formatVersionTag(backendVersion || BRAND.version)
-  const healthBadge =
-    health === 'up'
-      ? { label: '本地服务运行正常', cls: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300', dot: 'bg-emerald-500' }
-      : health === 'degraded'
-      ? { label: '服务部分降级', cls: 'bg-amber-500/15 text-amber-800 dark:text-amber-300', dot: 'bg-amber-500' }
-      : health === 'down'
-      ? { label: '服务异常', cls: 'bg-rose-500/15 text-rose-700 dark:text-rose-300', dot: 'bg-rose-500' }
-      : { label: '状态检测中', cls: 'bg-slate-200/80 dark:bg-white/10 text-muted-foreground', dot: 'bg-slate-400' }
 
   return (
     <div className="space-y-5 animate-in fade-in slide-in-from-bottom-4 duration-300">
@@ -504,56 +463,6 @@ export default function AppearancePrivacyPanel() {
           )}
         </CardContent>
       </Card>
-
-      {/* 4. 本机运行状态与版本信息 */}
-      <Card>
-        <CardHeader className="pb-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <CardTitle className="flex items-center gap-2 text-base">
-              <Server className="h-4 w-4 text-primary" />
-              <span>本机服务与版本信息</span>
-            </CardTitle>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => setChangelogOpen(true)}
-              className="h-8 rounded-xl text-xs"
-            >
-              <History className="mr-1.5 h-3.5 w-3.5" />
-              查看版本更新日志
-            </Button>
-          </div>
-        </CardHeader>
-        <CardContent>
-          <div className="flex flex-wrap items-center gap-3 text-xs">
-            <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium ${healthBadge.cls}`}>
-              <span className={`h-2 w-2 rounded-full ${healthBadge.dot}`} />
-              {healthBadge.label}
-            </span>
-            <span className="rounded-full border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-white/5 px-2.5 py-1 font-mono text-[11.5px] text-foreground tabular-nums">
-              {BRAND.name} {displayVersion}
-            </span>
-            {CHANGELOG[0]?.title && (
-              <span className="text-muted-foreground">最新特性：{CHANGELOG[0].title}</span>
-            )}
-            {backendBuildTime && (
-              <span className="text-muted-foreground tabular-nums ml-auto">构建时间：{backendBuildTime}</span>
-            )}
-          </div>
-        </CardContent>
-      </Card>
-
-      <ChangelogModal
-        open={changelogOpen}
-        onClose={() => setChangelogOpen(false)}
-        backendMeta={{
-          statusLabel: healthBadge.label,
-          statusKey: health,
-          version: backendVersion,
-          buildTime: backendBuildTime,
-        }}
-      />
     </div>
   )
 }
