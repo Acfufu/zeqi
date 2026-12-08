@@ -15,9 +15,10 @@
 - 操作系统：
 - 验证范围（如 Boss 直聘 / 智联 / 猎聘 / 51job / AI 参谋 / 桌面端）：
 - 自动化测试：
-  - [ ] 后端单测通过（`./gradlew test -x buildFrontend`）
-  - [ ] 前端类型检查与构建通过（`tsc --noEmit` / `next build`）
-  - [ ] 桌面壳检查通过（如涉及 `desktop/`）
+  - [ ] 后端单测通过（`./gradlew test -x buildFrontend --no-daemon`）
+  - [ ] 前端类型检查与静态构建通过（`tsc --noEmit` + `next build`）
+  - [ ] 桌面壳单测通过（如涉及 `desktop/`，CI 命令：`cd desktop/src-tauri && cargo test`）
+  - [ ] （可选）前端 Lint 自查通过（`eslint .`，CI 当前未启用）
 
 ## 提交前自查
 

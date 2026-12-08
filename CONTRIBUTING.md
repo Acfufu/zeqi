@@ -9,12 +9,16 @@
 1. **反馈问题与建议（Issue）**：
    - 如遇平台页面改版导致采集/解析异常，请附上脱敏后的日志片段（切勿包含个人简历、Cookie、手机号或 API Key）。
 2. **提交代码改进（Pull Request）**：
-   - Fork 本仓库并基于 `main` 创建特性/修复分支；
-   - 保持改动聚焦，遵守仓库根目录 `AGENTS.md` 中的产品原则与架构不变量（包括默认纯采集、先脱敏再外发、不提交数据库/Cookie/简历等敏感文件）；
+   - Fork 本仓库并基于 `main` 创建特性/修复分支，Pull Request 请提交到官方仓库 `banbanzhige/zeqi` 的 `main` 分支（个人 Fork 默认关闭 Issues，因此也无法向其提交 Pull Request，提到 Fork 上不会有人接收）；
+   - 保持改动聚焦，并遵守择栖的三条产品原则与架构不变量：
+     1. **默认纯采集不乱投**：不新增未经用户确认的自动投递、自动沟通或任何平台账号写操作；对招聘平台一律单向只读同步，不改动用户原账号数据；
+     2. **先脱敏再外发**：简历、薪资底线与面试记录仅存本机，调用外部大模型或推送 Webhook 前必须先经过本地脱敏；
+     3. **敏感文件不入库**：数据库（`db/`、`*.db`）、浏览器登录态（`browser-data/`、`browser-ui-data/`）、Cookie、API Key、简历原文与本机绝对路径一律不得提交。
    - 提交前运行最小验证清单：
-     - 后端单测：`.\gradlew.bat test -x buildFrontend --offline --no-daemon`（Linux/macOS 用 `./gradlew`）
-     - 前端类型与 Lint 检查：`cd front && node node_modules/typescript/bin/tsc --noEmit && node node_modules/eslint/bin/eslint.js .`
-     - 桌面壳单测（如涉及 `desktop/`）：`cd desktop/src-tauri && cargo test --offline`
+     - 后端单测：`.\gradlew.bat test -x buildFrontend --offline --no-daemon`（Linux/macOS 用 `./gradlew`；CI 不带 `--offline`，以拉取依赖）
+     - 前端类型检查与静态构建（CI 门禁）：`cd front && node node_modules/typescript/bin/tsc --noEmit && node node_modules/next/dist/bin/next build`
+     - 前端 Lint（建议自查，CI 当前未启用）：`cd front && node node_modules/eslint/bin/eslint.js .`
+     - 桌面壳单测（如涉及 `desktop/`）：`cd desktop/src-tauri && cargo test --offline`（CI 在 Windows runner 上执行 `cargo test`）
 
 ---
 
