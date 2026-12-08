@@ -410,6 +410,8 @@ class MarketInsightServiceTest {
                 "精通Figma、交互设计与视觉规范，了解AIGC绘图和Photoshop，有电商详情页设计经验。");
         BossJobDataEntity supply = job(104L, "sup1", "u4", "精工科技", "供应链采购主管", "10-16K", "3-5年",
                 "负责供应商开发、采购管理、仓储物流排产及ISO9001质量体系跟进，需跨部门协作和项目管理能力。");
+        BossJobDataEntity pm = job(105L, "pm1", "u5", "星尘软件", "高级项目经理", "20-30K", "5-10年",
+                "负责软件交付的项目管理与跨部门协作，编制项目进度计划并跟踪关键路径，参与供应商 sourcing 比选与总体规划评审。");
 
         PreferenceProfileDto profile = PreferenceProfileDto.builder()
                 .coreSkills(List.of("电商运营/投流", "数据分析/BI"))
@@ -417,7 +419,7 @@ class MarketInsightServiceTest {
                 .build();
 
         MarketInsightResponse resp = service.analyzeJobs(
-                List.of(ops, fin, design, supply), profile,
+                List.of(ops, fin, design, supply, pm), profile,
                 null, null, null, null, null, null, null, false, 0, false, now
         );
 
@@ -437,6 +439,11 @@ class MarketInsightServiceTest {
         assertEquals(CrossIndustrySkillCatalog.CAT_ENGINEERING_SUPPLY, skillMap.get("供应链/采购管理").getCategory());
         assertTrue(skillMap.containsKey("项目管理/跨部门协作"));
         assertEquals(CrossIndustrySkillCatalog.CAT_GENERAL, skillMap.get("项目管理/跨部门协作").getCategory());
+
+        // 通用管理文案不应把软件 PM 岗标成建筑施工或外贸细分技能
+        for (String niche : List.of("建筑/规划设计", "施工组织/进度管理", "外贸寻源/验货")) {
+            assertFalse(skillMap.containsKey(niche), "行情技能榜单不应出现细分词条 " + niche);
+        }
         assertFalse(resp.getSkillCategoryBreakdown().isEmpty());
 
         // 0-Key 跨行业本地文本技能抽取验证
