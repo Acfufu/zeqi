@@ -20,7 +20,10 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Switch } from '@/components/ui/switch'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { API_BASE } from '@/lib/api'
-import { notifyOptionalPlatformsChanged } from '@/lib/platforms'
+import {
+  PLATFORM_VISIBILITY_CHANGED_EVENT,
+  notifyPlatformVisibilityChanged,
+} from '@/lib/platforms'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import {
   SteamingRiceBowlIcon,
@@ -112,11 +115,19 @@ const emptySubscribe = () => () => {}
 export default function AppearancePrivacyPanel() {
   const { theme, setTheme } = useTheme()
   const { privacyMode, setPrivacyMode } = usePrivacy()
-  const [optionalPlatforms, setOptionalPlatforms] = useState<
-    Array<{ platform: string; displayName: string; shortLabel: string; overseas?: boolean; enabled: boolean }>
+  const [sidebarPlatforms, setSidebarPlatforms] = useState<
+    Array<{
+      platform: string
+      displayName: string
+      shortLabel: string
+      overseas?: boolean
+      requiresLogin?: boolean
+      hidden: boolean
+      enabled: boolean
+    }>
   >([])
-  const [togglingOptional, setTogglingOptional] = useState<string | null>(null)
-  const [optionalNotice, setOptionalNotice] = useState<string | null>(null)
+  const [togglingPlatform, setTogglingPlatform] = useState<string | null>(null)
+  const [visibilityNotice, setVisibilityNotice] = useState<string | null>(null)
 
   useEffect(() => {
     let active = true
@@ -125,41 +136,58 @@ export default function AppearancePrivacyPanel() {
         const res = await fetch(`${API_BASE}/api/scoring/platforms/visibility`, { cache: 'no-store' })
         if (!res.ok) return
         const data = await res.json().catch(() => ({}))
-        if (active && Array.isArray(data.optionalPlatforms)) {
-          setOptionalPlatforms(data.optionalPlatforms)
+        const list = Array.isArray(data.platforms) ? data.platforms : data.optionalPlatforms
+        if (active && Array.isArray(list)) {
+          setSidebarPlatforms(list)
         }
       } catch {
         // 静默忽略
       }
     }
     void load()
+    const onChanged = () => {
+      void load()
+    }
+    window.addEventListener(PLATFORM_VISIBILITY_CHANGED_EVENT, onChanged)
     return () => {
       active = false
+      window.removeEventListener(PLATFORM_VISIBILITY_CHANGED_EVENT, onChanged)
     }
   }, [])
 
-  const handleToggleOptionalPlatform = async (platform: string, nextEnabled: boolean) => {
-    if (togglingOptional) return
-    setTogglingOptional(platform)
-    setOptionalNotice(null)
+  const visiblePlatformCount = sidebarPlatforms.filter((item) => !item.hidden).length
+
+  const handleTogglePlatformVisibility = async (platform: string, showInMainList: boolean) => {
+    if (togglingPlatform) return
+    if (!showInMainList && visiblePlatformCount <= 1) {
+      setVisibilityNotice('至少保留 1 个主显招聘平台，不能全部收进隐藏分组')
+      return
+    }
+    setTogglingPlatform(platform)
+    setVisibilityNotice(null)
     try {
       const res = await fetch(`${API_BASE}/api/scoring/platforms/visibility`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ platform, enabled: nextEnabled }),
+        body: JSON.stringify({ platform, hidden: !showInMainList }),
       })
       const data = await res.json().catch(() => ({}))
       if (res.ok && data.success) {
-        if (Array.isArray(data.optionalPlatforms)) setOptionalPlatforms(data.optionalPlatforms)
-        notifyOptionalPlatformsChanged(
-          Array.isArray(data.enabledOptionalPlatforms) ? data.enabledOptionalPlatforms : undefined
+        const list = Array.isArray(data.platforms) ? data.platforms : data.optionalPlatforms
+        if (Array.isArray(list)) setSidebarPlatforms(list)
+        notifyPlatformVisibilityChanged(
+          Array.isArray(data.hiddenPlatforms) ? data.hiddenPlatforms : undefined
         )
-        setOptionalNotice(nextEnabled ? '已固定到左侧「招聘平台」栏，刷新后持久保留' : '已从主侧栏收起到「拓展平台」折叠区')
+        setVisibilityNotice(
+          showInMainList ? '已恢复到左侧「招聘平台」主列表' : '已收纳到侧栏「已隐藏平台」折叠分组，首页将静默该平台'
+        )
+      } else if (data?.message) {
+        setVisibilityNotice(data.message)
       }
     } catch {
-      setOptionalNotice('保存平台显示设置失败，请检查后端连接')
+      setVisibilityNotice('保存平台显示设置失败，请检查后端连接')
     } finally {
-      setTogglingOptional(null)
+      setTogglingPlatform(null)
     }
   }
   const { count: whaleRiceCount, feedRice, rankLabel } = useWhaleRiceCounter()
@@ -518,52 +546,63 @@ export default function AppearancePrivacyPanel() {
         </CardContent>
       </Card>
 
-      {/* M5：拓展与海外平台管理（按需显隐，零打扰国内主流程） */}
+      {/* 招聘平台侧栏管理（6 平台默认全显，任意不常用平台可收进隐藏折叠分组） */}
       <Card className="border-border/80 bg-card/85 shadow-sm">
         <CardHeader className="pb-3">
           <div className="flex items-center gap-2">
             <Globe className="h-4 w-4 text-primary" />
-            <CardTitle className="text-base">拓展与海外平台管理</CardTitle>
+            <CardTitle className="text-base">招聘平台侧栏管理</CardTitle>
           </div>
           <p className="text-xs text-muted-foreground mt-1">
-            跨境/海外及细分招聘平台默认收纳在侧栏底部「拓展平台」中，不占用国内主侧栏与首页告警视线；需要看海外/驻外岗位时可随时一键开启。
+            全部 6 个招聘平台默认展示在左侧「招聘平台」栏；关闭开关即可将其收纳进侧栏「已隐藏平台」折叠分组并在首页静默（也可直接在侧栏悬停一键收纳或移回）。
           </p>
         </CardHeader>
-        <CardContent className="space-y-3">
-          {optionalPlatforms.length === 0 ? (
-            <div className="text-xs text-muted-foreground">正在加载拓展平台列表...</div>
+        <CardContent className="space-y-2.5">
+          {sidebarPlatforms.length === 0 ? (
+            <div className="text-xs text-muted-foreground">正在加载平台列表...</div>
           ) : (
-            optionalPlatforms.map((item) => (
-              <div
-                key={item.platform}
-                className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-background/70 px-4 py-3"
-              >
-                <div className="flex items-center gap-3 min-w-0">
-                  <PlatformBrandLogo platform={item.platform} className="h-8 w-8 rounded-lg shrink-0" />
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="text-sm font-semibold text-foreground">{item.displayName}</span>
-                      {item.overseas && (
-                        <span className="rounded-full bg-indigo-500/12 px-2 py-0.5 text-[10.5px] font-medium text-indigo-700 dark:text-indigo-300">
-                          海外/驻外 · 免登录
-                        </span>
-                      )}
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              {sidebarPlatforms.map((item) => {
+                const isLastVisible = !item.hidden && visiblePlatformCount <= 1
+                return (
+                  <div
+                    key={item.platform}
+                    className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-background/70 px-3.5 py-2.5"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <PlatformBrandLogo platform={item.platform} className="h-7 w-7 rounded-lg shrink-0" />
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-sm font-semibold text-foreground truncate">{item.displayName}</span>
+                          {item.overseas && (
+                            <span className="rounded-full bg-indigo-500/12 px-1.5 py-0.2 text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
+                              出海/海外
+                            </span>
+                          )}
+                          {item.requiresLogin === false && (
+                            <span className="rounded-full bg-teal-500/12 px-1.5 py-0.2 text-[10px] font-medium text-teal-700 dark:text-teal-300">
+                              免登录
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-muted-foreground mt-0.5 truncate">
+                          {item.hidden ? '已收纳在「已隐藏平台」折叠分组' : '显示在主侧栏与首页总览'}
+                        </p>
+                      </div>
                     </div>
-                    <p className="text-xs text-muted-foreground mt-0.5">
-                      中资企业出海与驻外岗位（外链投递），外币薪资与海外地点已与国内行情大盘/地图自动隔离。
-                    </p>
+                    <Switch
+                      aria-label={`显示或隐藏 ${item.displayName}`}
+                      checked={!item.hidden}
+                      disabled={togglingPlatform === item.platform || isLastVisible}
+                      onCheckedChange={(checked) => void handleTogglePlatformVisibility(item.platform, checked)}
+                    />
                   </div>
-                </div>
-                <Switch
-                  checked={item.enabled}
-                  disabled={togglingOptional === item.platform}
-                  onCheckedChange={(checked) => void handleToggleOptionalPlatform(item.platform, checked)}
-                />
-              </div>
-            ))
+                )
+              })}
+            </div>
           )}
-          {optionalNotice && (
-            <p className="text-xs text-primary">{optionalNotice}</p>
+          {visibilityNotice && (
+            <p className="text-xs text-primary">{visibilityNotice}</p>
           )}
         </CardContent>
       </Card>

@@ -11,7 +11,8 @@ import { Switch } from '@/components/ui/switch'
 import { Tooltip } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
-import { FloatingTopBar } from '@/app/components/FloatingTopBar'
+import { FloatingTabBar, FloatingTopBar, floatingTabButtonClass } from '@/app/components/FloatingTopBar'
+import DigestMarkdownView from '@/app/env-config/components/DigestMarkdownView'
 import { API_BASE } from '@/lib/api'
 import {
   Bell,
@@ -19,18 +20,25 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  Clock,
+  Copy,
   Eye,
   EyeOff,
+  FileText,
+  History,
   Loader2,
   Mail,
   MessageSquare,
   Pencil,
   Plus,
+  Radio,
   RefreshCw,
   Send,
   Shield,
+  ShieldAlert,
   SlidersHorizontal,
   Smartphone,
+  Sparkles,
   Trash2,
   Webhook,
   X,
@@ -50,6 +58,8 @@ type ChannelType =
 type EventScope = 'INSTANT_HIGH_SCORE' | 'DAILY_DIGEST' | 'SYSTEM_ALERT'
 type PrivacyMode = 'FULL' | 'STEALTH'
 type SaveState = 'idle' | 'saving' | 'saved' | 'error'
+type NotificationTab = 'digest' | 'rules' | 'channels' | 'logs'
+type LogStatusFilter = 'ALL' | 'SENT' | 'FAILED' | 'SKIPPED'
 
 interface NotificationPolicy {
   enabled: boolean
@@ -353,9 +363,14 @@ export default function NotificationCenterPanel() {
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const savedBadgeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
-  // 高级防打扰折叠 & 推送记录折叠
+  // 消息中心 2.0 主视图 Tab & 记录筛选
+  const [activeTab, setActiveTab] = useState<NotificationTab>('digest')
+  const [logFilter, setLogFilter] = useState<LogStatusFilter>('ALL')
+  const [showRawDigest, setShowRawDigest] = useState(false)
+  const [copiedDigest, setCopiedDigest] = useState(false)
+  const digestAutoLoadedRef = useRef(false)
+  // 高级防打扰折叠
   const [showAdvanced, setShowAdvanced] = useState(false)
-  const [showLogs, setShowLogs] = useState(false)
 
   // 单通道操作状态
   const [testingChannelId, setTestingChannelId] = useState<number | null>(null)
@@ -541,6 +556,7 @@ export default function NotificationCenterPanel() {
   }, [loadOverview])
 
   const enabledCount = useMemo(() => channels.filter((c) => c.enabled).length, [channels])
+  const digestChannels = channels.filter((channel) => channel.enabled && channel.eventScopes.includes('DAILY_DIGEST'))
 
   const closeChannelModal = useCallback(() => {
     modalTestRequestId.current++
@@ -808,7 +824,7 @@ export default function NotificationCenterPanel() {
   }
 
   const handleSendDigestNow = async () => {
-    if (sendingDigest) return
+    if (sendingDigest || digestChannels.length === 0) return
     try {
       setSendingDigest(true)
       if (!await flushPendingPolicySave()) return
@@ -861,6 +877,38 @@ export default function NotificationCenterPanel() {
 
   const activeSmtpPreset = SMTP_PRESETS.find((p) => p.id === draftSmtpPreset)
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const tab = new URLSearchParams(window.location.search).get('tab')
+    if (tab === 'digest' || tab === 'rules' || tab === 'channels' || tab === 'logs') {
+      setActiveTab(tab)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (policyReady && activeTab === 'digest' && !digestAutoLoadedRef.current && !digestPreview && !loadingDigest) {
+      digestAutoLoadedRef.current = true
+      void handlePreviewDigest()
+    }
+  }, [policyReady, activeTab, digestPreview, loadingDigest])
+
+  const filteredLogs = useMemo(() => {
+    if (logFilter === 'ALL') return logs
+    return logs.filter((item) => item.status === logFilter)
+  }, [logs, logFilter])
+
+  const handleCopyDigest = async () => {
+    if (!digestPreview) return
+    const content = digestPreviewMode === 'STEALTH' ? digestPreview.stealthMarkdown : digestPreview.markdown
+    try {
+      await navigator.clipboard.writeText(content || '')
+      setCopiedDigest(true)
+      window.setTimeout(() => setCopiedDigest(false), 1800)
+    } catch {
+      setNotice({ success: false, text: '复制简报内容失败，请手动选中复制' })
+    }
+  }
+
   const statusMeta = !policyReady
     ? { dot: 'bg-slate-400', text: loading ? '正在加载' : '加载失败', tone: 'bg-slate-100 dark:bg-white/10 text-muted-foreground' }
     : policy.enabled !== savedEnabled
@@ -868,40 +916,123 @@ export default function NotificationCenterPanel() {
     : !policy.enabled
     ? { dot: 'bg-slate-400', text: '已静音', tone: 'bg-slate-100 dark:bg-white/10 text-muted-foreground' }
     : enabledCount > 0
-    ? { dot: 'bg-emerald-500', text: `运行中 · ${enabledCount} 个通道`, tone: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300' }
-    : { dot: 'bg-amber-500/80', text: '待绑定通道', tone: 'bg-slate-100 dark:bg-white/10 text-muted-foreground' }
+    ? { dot: 'bg-emerald-500', text: `运行中 · ${enabledCount} 通道`, tone: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300' }
+    : { dot: 'bg-amber-500/80', text: '仅站内简报', tone: 'bg-slate-100 dark:bg-white/10 text-muted-foreground' }
+
+  const followReminderTotal =
+    (digestPreview?.replyOverdueCount ?? 0) +
+    (digestPreview?.hrSilentCount ?? 0) +
+    (digestPreview?.trackerStaleCount ?? 0)
 
   return (
     <div className="space-y-4 min-w-0">
-      {/* 无框通透顶栏：左 图标 + 标题与运行态胶囊 | 右 悬浮白底全局推送开关胶囊 */}
+      {/* 消息中心 2.0 顶栏：左 品牌与运行态 | 中 4 职责分段胶囊 Tab | 右 全局开关 */}
       <FloatingTopBar
         left={
           <>
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-primary/12 dark:bg-primary/20 text-primary shadow-xs shrink-0">
               {!policyReady || policy.enabled ? <Bell className="h-5 w-5" /> : <BellOff className="h-5 w-5 text-muted-foreground" />}
             </div>
-            <div className="flex flex-wrap items-center gap-2 min-w-0">
-              <h1 className="text-[17px] font-bold tracking-tight text-slate-900 dark:text-slate-100 leading-tight whitespace-nowrap">
-                消息推送
-              </h1>
-              <span className={`inline-flex items-center gap-1.5 rounded-full border border-[#d7e0ec]/80 dark:border-white/10 px-2.5 py-0.5 text-[11px] font-medium ${statusMeta.tone}`}>
-                <span className={`h-1.5 w-1.5 rounded-full ${statusMeta.dot}`} />
-                {statusMeta.text}
-              </span>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h1 className="text-[17px] font-bold tracking-tight text-slate-900 dark:text-slate-100 leading-tight whitespace-nowrap">
+                  消息推送
+                </h1>
+                <span className={`inline-flex items-center gap-1.5 rounded-full border border-[#d7e0ec]/80 dark:border-white/10 px-2.5 py-0.5 text-[11px] font-medium ${statusMeta.tone}`}>
+                  <span className={`h-1.5 w-1.5 rounded-full ${statusMeta.dot}`} />
+                  {statusMeta.text}
+                </span>
+              </div>
+              <p className="text-[11px] text-muted-foreground mt-0.5 truncate">
+                站内每日简报 · 规则节奏 · 多通道触达
+              </p>
             </div>
           </>
         }
+        center={
+          <FloatingTabBar ariaLabel="消息推送视图切换">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'digest'}
+              onClick={() => setActiveTab('digest')}
+              className={floatingTabButtonClass(activeTab === 'digest', 'teal')}
+            >
+              <FileText className="h-4 w-4 shrink-0" />
+              <span>今日简报</span>
+              {followReminderTotal > 0 && (
+                <span className="rounded-full bg-primary/15 px-1.5 py-0.2 text-[10.5px] font-bold text-primary tabular-nums">
+                  {followReminderTotal}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'rules'}
+              onClick={() => setActiveTab('rules')}
+              className={floatingTabButtonClass(activeTab === 'rules', 'teal')}
+            >
+              <SlidersHorizontal className="h-4 w-4 shrink-0" />
+              <span>提醒规则</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'channels'}
+              onClick={() => setActiveTab('channels')}
+              className={floatingTabButtonClass(activeTab === 'channels', 'teal')}
+            >
+              <Radio className="h-4 w-4 shrink-0" />
+              <span>接收通道</span>
+              {channels.length > 0 && (
+                <span className="rounded-full bg-slate-200/80 dark:bg-white/10 px-1.5 py-0.2 text-[10.5px] font-semibold text-foreground/80 tabular-nums">
+                  {enabledCount}/{channels.length}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'logs'}
+              onClick={() => setActiveTab('logs')}
+              className={floatingTabButtonClass(activeTab === 'logs', 'teal')}
+            >
+              <History className="h-4 w-4 shrink-0" />
+              <span>发送记录</span>
+              {logs.length > 0 && (
+                <span className="rounded-full bg-slate-200/80 dark:bg-white/10 px-1.5 py-0.2 text-[10.5px] font-semibold text-muted-foreground tabular-nums">
+                  {logs.length}
+                </span>
+              )}
+            </button>
+          </FloatingTabBar>
+        }
         right={
-          <label className="inline-flex h-9 items-center gap-2.5 rounded-full border border-[#d7e0ec]/90 dark:border-white/[0.12] bg-white/90 dark:bg-[#1a2232]/90 shadow-xs px-3.5 text-xs font-medium text-foreground/85 cursor-pointer select-none">
-            <span>全局推送</span>
-            <Switch
-              size="sm"
-              checked={policyReady && policy.enabled}
-              disabled={!policyReady}
-              onCheckedChange={(checked) => updatePolicy('enabled', checked, true)}
-              aria-label="全局推送总开关"
-            />
-          </label>
+          <div className="flex items-center gap-2">
+            {saveState === 'saving' && (
+              <span className="hidden lg:inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                保存中
+              </span>
+            )}
+            {saveState === 'saved' && (
+              <span className="hidden lg:inline-flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-400">
+                <Check className="h-3 w-3" />
+                已保存
+              </span>
+            )}
+            <label className="inline-flex h-9 items-center gap-2.5 rounded-full border border-[#d7e0ec]/90 dark:border-white/[0.12] bg-white/90 dark:bg-[#1a2232]/90 shadow-xs px-3.5 text-xs font-medium text-foreground/85 cursor-pointer select-none">
+              <span>全局推送</span>
+              <Switch
+                size="sm"
+                checked={policyReady && policy.enabled}
+                disabled={!policyReady}
+                onCheckedChange={(checked) => updatePolicy('enabled', checked, true)}
+                aria-label="全局推送总开关"
+              />
+            </label>
+          </div>
         }
       />
 
@@ -921,230 +1052,412 @@ export default function NotificationCenterPanel() {
         </div>
       )}
 
-      {/* 区块 1：接收通道（空态与已绑定态全页唯一入口） */}
-      <section className="space-y-2 min-w-0">
-        <div className="flex items-center justify-between gap-2 px-1">
-          <div className="flex items-center gap-2">
-            <h2 className="text-[13px] font-semibold text-foreground">接收通道</h2>
-            {channels.length > 0 && (
-              <span className="text-xs text-muted-foreground tabular-nums">
-                {enabledCount} / {channels.length} 已启用
-              </span>
-            )}
-          </div>
-          {channels.length > 0 && (
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => openAddModal('EMAIL_SMTP')}
-              className="h-7 px-2.5 text-xs"
-            >
-              <Plus className="mr-1 h-3.5 w-3.5" />
-              添加通道
-            </Button>
-          )}
+      {saveState === 'error' && (
+        <div role="alert" className="flex items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-700 dark:text-rose-300">
+          <span>{saveError || '规则保存失败'}</span>
+          <button type="button" onClick={() => void flushPendingPolicySave()} className="underline font-medium">
+            重试保存
+          </button>
         </div>
+      )}
 
-        <Card className="min-w-0 overflow-hidden">
-          {loading ? (
-            <div role="status" className="py-8 text-center text-xs text-muted-foreground">正在加载推送配置...</div>
-          ) : !policyReady ? (
-            <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
-              <span role="alert" className="text-xs text-muted-foreground">加载推送配置失败，请确认后端运行正常。</span>
-              <Button type="button" size="sm" variant="outline" onClick={() => void loadOverview()}>
-                重试加载
-              </Button>
-            </div>
-          ) : channels.length === 0 ? (
-            <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
-              <div className="flex items-center gap-3 min-w-0">
-                <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-100 dark:bg-white/[0.06] text-muted-foreground">
-                  <Send className="h-4 w-4" />
+      {loading ? (
+        <Card className="py-12 text-center text-xs text-muted-foreground">正在加载消息中心...</Card>
+      ) : !policyReady ? (
+        <Card className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
+          <span role="alert" className="text-xs text-muted-foreground">加载消息推送配置失败，请确认后端运行正常。</span>
+          <Button type="button" size="sm" variant="outline" onClick={() => void loadOverview()}>
+            重试加载
+          </Button>
+        </Card>
+      ) : activeTab === 'digest' ? (
+        /* ==================== 视图 1：今日简报（站内日报工作台，0 通道亦可直接使用） ==================== */
+        <div className="space-y-4 min-w-0">
+          {/* 4 格核心指标概览条 */}
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <Card className="px-4 py-3">
+              <div className="text-[11px] text-muted-foreground">今日新发现 / 高分岗</div>
+              <div className="mt-1 flex items-baseline gap-2 tabular-nums">
+                <span className="text-xl font-bold text-foreground">{digestPreview?.newJobCount ?? 0}</span>
+                <span className="text-xs text-primary font-medium">S/A 级 {digestPreview?.highScoreCount ?? 0} 岗</span>
+              </div>
+            </Card>
+            <Card className="px-4 py-3">
+              <div className="text-[11px] text-muted-foreground">沟通待跟进提醒</div>
+              <div className="mt-1 flex items-baseline gap-2 tabular-nums">
+                <span className="text-xl font-bold text-foreground">
+                  {(digestPreview?.replyOverdueCount ?? 0) + (digestPreview?.hrSilentCount ?? 0)}
                 </span>
-                <div className="min-w-0">
-                  <div className="text-[13px] font-medium text-foreground">暂未绑定接收通道</div>
-                  <div className="text-xs text-muted-foreground mt-0.5">
-                    支持个人邮箱、Bark、PushPlus、Server酱及企微 / 飞书 / 钉钉
-                  </div>
+                <span className="text-xs text-muted-foreground">
+                  待回 {digestPreview?.replyOverdueCount ?? 0} · 沉默 {digestPreview?.hrSilentCount ?? 0}
+                </span>
+              </div>
+            </Card>
+            <Card className="px-4 py-3">
+              <div className="text-[11px] text-muted-foreground">投后停滞 / 到期计划</div>
+              <div className="mt-1 flex items-baseline gap-2 tabular-nums">
+                <span className="text-xl font-bold text-foreground">{digestPreview?.trackerStaleCount ?? 0}</span>
+                <span className="text-xs text-muted-foreground">异动 {digestPreview?.changeCount ?? 0} 条</span>
+              </div>
+            </Card>
+            <Card className="px-4 py-3">
+              <div className="text-[11px] text-muted-foreground">定时触达与通道</div>
+              <div className="mt-1 flex items-baseline gap-2">
+                <span className="text-sm font-semibold text-foreground tabular-nums">
+                  {policy.digestEnabled ? policy.digestTimes.join(' / ') : '已暂停定时'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab(enabledCount === 0 ? 'channels' : 'rules')}
+                  className="text-[11px] text-primary hover:underline cursor-pointer"
+                >
+                  {enabledCount === 0 ? '去绑定通道' : '调整规则'}
+                </button>
+              </div>
+            </Card>
+          </div>
+
+          {/* 排版化今日简报主体 */}
+          <Card className="overflow-hidden">
+            {/* 固定两段式卡片头：标题行与操作条分离，切换完整版/在岗隐身版时按钮位置零抖动 */}
+            <div className="border-b border-slate-100/80 dark:border-white/[0.06] px-5 py-3.5">
+              <div className="flex items-center justify-between gap-3 min-w-0">
+                <h2 className="text-sm font-semibold text-foreground truncate privacy-mask">
+                  {digestPreview
+                    ? digestPreviewMode === 'STEALTH'
+                      ? digestPreview.stealthTitle
+                      : digestPreview.title
+                    : '今日求职简报'}
+                </h2>
+                {digestPreview?.windowLabel && (
+                  <span className="rounded-full bg-slate-100 dark:bg-white/10 px-2.5 py-0.5 text-[10.5px] text-muted-foreground whitespace-nowrap shrink-0 tabular-nums">
+                    {digestPreview.windowLabel}
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-muted-foreground mt-1">
+                点击岗位名可直接跳转对应平台聊天页或原页；未绑定外部通道时，这里就是你的站内每日日报。
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 dark:border-white/[0.07] bg-slate-50/70 dark:bg-white/[0.025] px-5 py-2.5">
+              <div className="flex items-center gap-2 shrink-0">
+                <div className="inline-flex rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setDigestPreviewMode('FULL')}
+                    className={`rounded-md px-2.5 py-1 font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                      digestPreviewMode === 'FULL' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    完整版
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDigestPreviewMode('STEALTH')}
+                    className={`rounded-md px-2.5 py-1 font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                      digestPreviewMode === 'STEALTH' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    在岗隐身版
+                  </button>
                 </div>
+
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setShowRawDigest((v) => !v)}
+                  className="h-8 min-w-[68px] px-2.5 text-xs text-muted-foreground hover:text-foreground whitespace-nowrap"
+                >
+                  {showRawDigest ? '排版视图' : '纯文本'}
+                </Button>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  disabled={!digestPreview}
+                  onClick={() => void handleCopyDigest()}
+                  className="h-8 px-2.5 text-xs text-muted-foreground hover:text-foreground whitespace-nowrap"
+                >
+                  {copiedDigest ? <Check className="mr-1 h-3.5 w-3.5 text-emerald-600" /> : <Copy className="mr-1 h-3.5 w-3.5" />}
+                  {copiedDigest ? '已复制' : '复制'}
+                </Button>
+
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={loadingDigest}
+                  onClick={() => void handlePreviewDigest()}
+                  className="h-8 px-2.5 text-xs whitespace-nowrap"
+                >
+                  <RefreshCw className={`mr-1 h-3.5 w-3.5 ${loadingDigest ? 'animate-spin' : ''}`} />
+                  刷新
+                </Button>
+
+                <Tooltip content={digestChannels.length === 0 ? '请先启用订阅「每日简报」的通道' : '按各通道的隐私模式发送简报'}>
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={sendingDigest || digestChannels.length === 0}
+                    aria-describedby="digest-recipient-versions"
+                    onClick={() => void handleSendDigestNow()}
+                    className="h-8 px-3 text-xs bg-primary hover:bg-primary/90 text-primary-foreground whitespace-nowrap"
+                  >
+                    <Send className="mr-1 h-3.5 w-3.5" />
+                    {sendingDigest ? '发送中...' : '立即推送'}
+                  </Button>
+                </Tooltip>
+              </div>
+            </div>
+
+            <div id="digest-recipient-versions" className="px-4 py-2.5 sm:px-5 text-xs text-muted-foreground">
+              {digestChannels.length > 0 ? (
+                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                  <span>本次发送版本</span>
+                  <ul className="flex flex-wrap gap-x-3 gap-y-1">
+                    {digestChannels.map((channel) => (
+                      <li key={channel.id} className="break-all">
+                        <span className="privacy-mask">{channel.name}</span>
+                        <span> · {channel.privacyMode === 'STEALTH' ? '隐身版' : '完整版'}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : (
+                <span>暂无已启用且订阅「每日简报」的通道</span>
+              )}
+            </div>
+
+            <div className="bg-slate-50/50 dark:bg-white/[0.015] p-4 sm:p-5 min-h-[340px]">
+              {loadingDigest && !digestPreview ? (
+                <div className="py-12 text-center text-xs text-muted-foreground">正在汇总今日岗位与跟进提醒...</div>
+              ) : !digestPreview ? (
+                <div className="py-10 text-center space-y-2">
+                  <div className="text-xs text-muted-foreground">点击上方「刷新」生成最新今日简报</div>
+                </div>
+              ) : showRawDigest ? (
+                <pre
+                  className={`max-h-[420px] overflow-y-auto whitespace-pre-wrap break-words rounded-xl border border-slate-200/80 dark:border-white/10 bg-white dark:bg-[#151c28] p-4 text-xs leading-6 font-mono ${
+                    digestPreviewMode === 'FULL' ? 'privacy-mask' : ''
+                  }`}
+                >
+                  {digestPreviewMode === 'STEALTH' ? digestPreview.stealthMarkdown : digestPreview.markdown}
+                </pre>
+              ) : (
+                <DigestMarkdownView
+                  markdown={digestPreviewMode === 'STEALTH' ? digestPreview.stealthMarkdown : digestPreview.markdown}
+                  privacyMask={digestPreviewMode === 'FULL'}
+                />
+              )}
+            </div>
+          </Card>
+
+          {enabledCount === 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/25 bg-primary/[0.04] px-4 py-3 text-xs">
+              <div className="flex items-center gap-2 text-foreground/90">
+                <Sparkles className="h-4 w-4 text-primary shrink-0" />
+                <span>想在手机或邮箱自动接收每日简报与高分岗？前往「接收通道」绑定个人邮箱、Bark、PushPlus 或飞书/企微即可。</span>
               </div>
               <Button
                 type="button"
                 size="sm"
-                onClick={() => openAddModal('EMAIL_SMTP')}
-                className="h-8 px-3.5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground shrink-0"
+                variant="outline"
+                onClick={() => {
+                  setActiveTab('channels')
+                  openAddModal('EMAIL_SMTP')
+                }}
+                className="h-7 px-3 text-xs border-primary/35 text-primary hover:bg-primary/10 shrink-0"
               >
                 <Plus className="mr-1 h-3.5 w-3.5" />
-                添加通道
+                去添加接收通道
               </Button>
             </div>
-          ) : (
-            <div className="divide-y divide-slate-100 dark:divide-white/[0.07]">
-              {channels.map((ch) => (
-                <div
-                  key={ch.id}
-                  className={`flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 transition-opacity ${
-                    ch.enabled ? '' : 'opacity-60'
-                  }`}
-                >
-                  <div className="flex items-center gap-3 min-w-0 flex-1">
-                    <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary/10 dark:bg-primary/15 text-primary">
-                      {renderChannelIcon(ch.channelType, 'h-4 w-4')}
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-semibold text-foreground truncate">{ch.name}</span>
-                        <span className="text-[11px] text-muted-foreground shrink-0">{ch.channelTypeLabel}</span>
-                        {ch.privacyMode === 'STEALTH' && (
-                          <Tooltip content="在岗隐身脱敏：隐藏具体薪资与公司全称">
-                            <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300 shrink-0">
-                              <Shield className="h-2.5 w-2.5" />
-                              隐身
-                            </span>
-                          </Tooltip>
-                        )}
-                        {ch.lastTestStatus && (
-                          <Tooltip
-                            content={
-                              privacyMode
-                                ? ch.lastTestStatus === 'SENT'
-                                  ? '最近一次测试成功'
-                                  : '最近一次测试失败'
-                                : `${ch.lastTestAt || ''} · ${ch.lastTestMessage || ''}`
-                            }
-                          >
-                            <span
-                              className={`inline-flex items-center gap-0.5 text-[11px] font-medium shrink-0 ${
-                                ch.lastTestStatus === 'SENT'
-                                  ? 'text-emerald-600 dark:text-emerald-400'
-                                  : 'text-rose-600 dark:text-rose-400'
-                              }`}
-                            >
-                              {ch.lastTestStatus === 'SENT' ? (
-                                <CheckCircle2 className="h-3 w-3" />
-                              ) : (
-                                <XCircle className="h-3 w-3" />
-                              )}
-                              {ch.lastTestStatus === 'SENT' ? '已验证' : '测试失败'}
-                            </span>
-                          </Tooltip>
-                        )}
-                      </div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
-                        <span className={`truncate max-w-[280px] ${privacyMode ? 'privacy-mask-strong' : ''}`}>
-                          {channelConfigSummary(ch)}
-                        </span>
-                        <span className="opacity-40" aria-hidden="true">
-                          ·
-                        </span>
-                        <span className="truncate">
-                          {ch.eventScopes.map((s) => SCOPE_META[s]?.label || s).join(' / ')}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-1 shrink-0">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={testingChannelId === ch.id}
-                      onClick={() => void handleQuickTestChannel(ch)}
-                      className="h-7 px-2.5 text-xs"
-                    >
-                      <Send className="mr-1 h-3 w-3" />
-                      {testingChannelId === ch.id ? '发送中' : '测试'}
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => openEditModal(ch)}
-                      aria-label={`编辑通道 ${ch.name}`}
-                      className="h-7 w-7 p-0 text-muted-foreground hover:text-foreground"
-                    >
-                      <Pencil className="h-3.5 w-3.5" />
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      disabled={deletingChannelId === ch.id}
-                      onClick={() => void handleDeleteChannel(ch)}
-                      aria-label={`删除通道 ${ch.name}`}
-                      className="h-7 w-7 p-0 text-muted-foreground hover:text-rose-600 hover:bg-rose-500/10"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
-                    <span className="mx-1.5 h-4 w-px bg-slate-200 dark:bg-white/10" aria-hidden="true" />
-                    <Switch
-                      size="sm"
-                      checked={ch.enabled}
-                      disabled={togglingChannelId === ch.id}
-                      onCheckedChange={(checked) => void handleToggleChannel(ch, checked)}
-                      aria-label={`启停通道 ${ch.name}`}
-                    />
+          )}
+        </div>
+      ) : activeTab === 'rules' ? (
+        /* ==================== 视图 2：提醒规则（按事件领域分卡，为消息 2.0 规则扩展预留骨架） ==================== */
+        <fieldset
+          disabled={!policyReady}
+          aria-label="提醒规则"
+          className={`space-y-4 min-w-0 transition-opacity ${policy.enabled ? '' : 'opacity-65'}`}
+        >
+          {/* 规则卡 1：每日定时简报与跟进提醒（沟通沉默/投后停滞直接常显！） */}
+          <Card className="overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-white/[0.07] px-5 py-3.5">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-primary/10 text-primary shrink-0">
+                  <Clock className="h-4 w-4" />
+                </span>
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-foreground">每日定时简报与跟进提醒</div>
+                  <div className="text-xs text-muted-foreground mt-0.5">
+                    汇总高分新岗、条件异动，以及「待我回复 / 对方沉默 / 投后停滞」提醒
                   </div>
                 </div>
-              ))}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <Input
+                  type="time"
+                  value={digestSlot1}
+                  disabled={!policy.digestEnabled}
+                  onChange={(e) => setDigestSlot1(e.target.value)}
+                  aria-label="简报发送时间"
+                  className="h-8 w-[96px] text-xs tabular-nums"
+                />
+                {digestSlot2 ? (
+                  <div className="inline-flex items-center gap-1">
+                    <Input
+                      type="time"
+                      value={digestSlot2}
+                      disabled={!policy.digestEnabled}
+                      onChange={(e) => setDigestSlot2(e.target.value)}
+                      aria-label="第二简报时间"
+                      className="h-8 w-[96px] text-xs tabular-nums"
+                    />
+                    <button
+                      type="button"
+                      disabled={!policy.digestEnabled}
+                      onClick={removeSecondDigestSlot}
+                      aria-label="移除第二简报时段"
+                      className="rounded-md p-1 text-muted-foreground hover:bg-slate-100 dark:hover:bg-white/10 hover:text-foreground disabled:opacity-40"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ) : (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    disabled={!policy.digestEnabled}
+                    onClick={addSecondDigestSlot}
+                    className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground"
+                  >
+                    <Plus className="mr-0.5 h-3 w-3" />
+                    添时段
+                  </Button>
+                )}
+                <Switch
+                  size="sm"
+                  checked={policy.digestEnabled}
+                  onCheckedChange={(checked) => updatePolicy('digestEnabled', checked)}
+                  aria-label="开启每日定时简报"
+                />
+              </div>
             </div>
-          )}
-        </Card>
-      </section>
 
-      {/* 区块 2：提醒节奏（统一列表行 + 自动保存 + 低频项折叠） */}
-      <section className="space-y-2 min-w-0">
-        <div className="flex items-center justify-between gap-2 px-1">
-          <div className="flex items-center gap-2">
-            <h2 className="text-[13px] font-semibold text-foreground">提醒节奏</h2>
-            {savedEnabled === false && !policy.enabled && (
-              <span className="rounded-full bg-slate-100 dark:bg-white/10 px-2 py-0.5 text-[10.5px] text-muted-foreground">
-                全局已静音
-              </span>
-            )}
-          </div>
-          <div role="status" className="flex flex-wrap items-center justify-end gap-1.5 text-xs min-h-[18px]">
-            {saveState === 'saving' && (
-              <span className="inline-flex items-center gap-1 text-muted-foreground">
-                <Loader2 className="h-3 w-3 animate-spin" />
-                保存中...
-              </span>
-            )}
-            {saveState === 'saved' && (
-              <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
-                <Check className="h-3 w-3" />
-                已自动保存
-              </span>
-            )}
-            {saveState === 'error' && (
-              <>
-                <span className="text-rose-600 dark:text-rose-400">{saveError}</span>
-                <button
-                  type="button"
-                  onClick={() => void flushPendingPolicySave()}
-                  className="text-rose-600 dark:text-rose-400 underline"
-                >
-                  重试保存
-                </button>
-              </>
-            )}
-          </div>
-        </div>
+            <div className="divide-y divide-slate-100 dark:divide-white/[0.07]">
+              <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
+                <div>
+                  <div className="text-xs font-medium text-foreground">汇总「待我回复 / 对方沉默」沟通提醒</div>
+                  <div className="text-[11px] text-muted-foreground mt-0.5">
+                    纯本地按沟通快照统计，点击链接直达平台聊天页；在岗隐身版仅展示条数
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground shrink-0">
+                  <span>待回超</span>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={14}
+                    value={policy.digestReplyOverdueDays}
+                    disabled={!policy.digestEnabled || !policy.digestIncludeCommReminders}
+                    onChange={(e) =>
+                      updatePolicy('digestReplyOverdueDays', Math.max(1, Math.min(14, Number(e.target.value) || 2)))
+                    }
+                    aria-label="待我回复超时天数"
+                    className="h-7 w-14 px-2 text-xs tabular-nums text-center"
+                  />
+                  <span>天 · 沉默超</span>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={30}
+                    value={policy.digestHrSilentDays}
+                    disabled={!policy.digestEnabled || !policy.digestIncludeCommReminders}
+                    onChange={(e) =>
+                      updatePolicy('digestHrSilentDays', Math.max(1, Math.min(30, Number(e.target.value) || 3)))
+                    }
+                    aria-label="对方沉默提醒天数"
+                    className="h-7 w-14 px-2 text-xs tabular-nums text-center"
+                  />
+                  <span>天</span>
+                  <Switch
+                    size="sm"
+                    checked={policy.digestIncludeCommReminders}
+                    disabled={!policy.digestEnabled}
+                    onCheckedChange={(checked) => updatePolicy('digestIncludeCommReminders', checked)}
+                    aria-label="简报包含沟通沉默提醒"
+                  />
+                </div>
+              </div>
 
-        <Card className="min-w-0 overflow-hidden">
-          <fieldset
-            disabled={!policyReady}
-            aria-label="提醒节奏"
-            aria-busy={loading}
-            className={`min-w-0 divide-y divide-slate-100 dark:divide-white/[0.07] transition-opacity ${policyReady && policy.enabled ? '' : 'opacity-60'}`}
-          >
-            {/* 行 1：高分即时推送 */}
-            <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
-              <div className="min-w-0">
-                <div className="text-[13px] font-medium text-foreground">高分即时推送</div>
-                <div className="text-xs text-muted-foreground mt-0.5">发现高匹配新岗时立刻通知</div>
+              <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
+                <div>
+                  <div className="text-xs font-medium text-foreground">汇总「投后停滞 / 计划到期」提醒</div>
+                  <div className="text-[11px] text-muted-foreground mt-0.5">
+                    提醒久未推进的投递/面试阶段，以及已到具体时间点的下一步计划
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground shrink-0">
+                  <span>停滞超</span>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={30}
+                    value={policy.digestTrackerStaleDays}
+                    disabled={!policy.digestEnabled || !policy.digestIncludeTrackerStale}
+                    onChange={(e) =>
+                      updatePolicy('digestTrackerStaleDays', Math.max(1, Math.min(30, Number(e.target.value) || 5)))
+                    }
+                    aria-label="投后阶段停滞天数"
+                    className="h-7 w-14 px-2 text-xs tabular-nums text-center"
+                  />
+                  <span>天</span>
+                  <Switch
+                    size="sm"
+                    checked={policy.digestIncludeTrackerStale}
+                    disabled={!policy.digestEnabled}
+                    onCheckedChange={(checked) => updatePolicy('digestIncludeTrackerStale', checked)}
+                    aria-label="简报包含投后停滞提醒"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 px-5 py-3">
+                <div>
+                  <div className="text-xs font-medium text-foreground">无新内容时不发空简报</div>
+                  <div className="text-[11px] text-muted-foreground mt-0.5">
+                    本时段无新增岗位、异动、待跟进提醒或异常时静默跳过
+                  </div>
+                </div>
+                <Switch
+                  size="sm"
+                  checked={policy.digestSkipWhenEmpty}
+                  disabled={!policy.digestEnabled}
+                  onCheckedChange={(checked) => updatePolicy('digestSkipWhenEmpty', checked)}
+                  aria-label="无新内容时不发空简报"
+                />
+              </div>
+            </div>
+          </Card>
+
+          {/* 规则卡 2：高分新岗即时推送 */}
+          <Card className="overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-white/[0.07] px-5 py-3.5">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 shrink-0">
+                  <Sparkles className="h-4 w-4" />
+                </span>
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-foreground">高分新岗即时推送</div>
+                  <div className="text-xs text-muted-foreground mt-0.5">采集发现高匹配岗位时第一时间触达</div>
+                </div>
               </div>
               <div className="flex flex-wrap items-center gap-2.5 shrink-0">
                 <Select
@@ -1186,425 +1499,370 @@ export default function NotificationCenterPanel() {
               </div>
             </div>
 
-            {/* 行 2：每日定时简报 */}
-            <div className="px-5 py-3.5 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="divide-y divide-slate-100 dark:divide-white/[0.07]">
+              <div className="flex items-center justify-between gap-3 px-5 py-3">
+                <div>
+                  <div className="text-xs font-medium text-foreground">排除触发红线的岗位</div>
+                  <div className="text-[11px] text-muted-foreground">命中评分一票否决项时不推送</div>
+                </div>
+                <Switch
+                  size="sm"
+                  checked={policy.instantExcludeVeto}
+                  disabled={!policy.instantEnabled}
+                  onCheckedChange={(checked) => updatePolicy('instantExcludeVeto', checked)}
+                  aria-label="排除触发红线的岗位"
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-3 px-5 py-3">
+                <div>
+                  <div className="text-xs font-medium text-foreground">AI 深度研判升档补推</div>
+                  <div className="text-[11px] text-muted-foreground">初筛未达标但 AI 复评达标时同步推送</div>
+                </div>
+                <Switch
+                  size="sm"
+                  checked={policy.instantIncludeAiUpgrade}
+                  disabled={!policy.instantEnabled}
+                  onCheckedChange={(checked) => updatePolicy('instantIncludeAiUpgrade', checked)}
+                  aria-label="AI 深度研判升档补推"
+                />
+              </div>
+            </div>
+          </Card>
+
+          {/* 规则卡 3：平台异常告警、夜间免打扰与频控上限 */}
+          <Card className="overflow-hidden">
+            <div className="flex items-center gap-2.5 border-b border-slate-100 dark:border-white/[0.07] px-5 py-3.5">
+              <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-amber-500/12 text-amber-700 dark:text-amber-300 shrink-0">
+                <ShieldAlert className="h-4 w-4" />
+              </span>
+              <div>
+                <div className="text-sm font-semibold text-foreground">告警护栏与免打扰</div>
+                <div className="text-xs text-muted-foreground mt-0.5">控制异常提醒、夜间静默与防刷屏频控</div>
+              </div>
+            </div>
+
+            <div className="divide-y divide-slate-100 dark:divide-white/[0.07]">
+              <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
                 <div className="min-w-0">
-                  <div className="text-[13px] font-medium text-foreground">每日定时简报</div>
-                  <div className="text-xs text-muted-foreground mt-0.5">按设定时刻汇总新岗、涨薪异动及沟通/投后待跟进提醒</div>
+                  <div className="text-xs font-medium text-foreground">平台异常告警</div>
+                  <div className="text-[11px] text-muted-foreground mt-0.5">登录失效或触发滑块暂停监控时提醒</div>
+                </div>
+                <Switch
+                  size="sm"
+                  checked={policy.alertEnabled}
+                  onCheckedChange={(checked) => updatePolicy('alertEnabled', checked)}
+                  aria-label="开启平台异常告警"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-foreground">夜间免打扰</div>
+                  <div className="text-[11px] text-muted-foreground mt-0.5">暂停即时推送与告警，不影响定时简报</div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <Input
                     type="time"
-                    value={digestSlot1}
-                    disabled={!policy.digestEnabled}
-                    onChange={(e) => setDigestSlot1(e.target.value)}
-                    aria-label="简报发送时间"
+                    value={policy.quietHoursStart}
+                    disabled={!policy.quietHoursEnabled}
+                    onChange={(e) => updatePolicy('quietHoursStart', e.target.value || '22:30')}
+                    aria-label="免打扰开始时间"
                     className="h-8 w-[96px] text-xs tabular-nums"
                   />
-                  {digestSlot2 ? (
-                    <div className="inline-flex items-center gap-1">
-                      <Input
-                        type="time"
-                        value={digestSlot2}
-                        disabled={!policy.digestEnabled}
-                        onChange={(e) => setDigestSlot2(e.target.value)}
-                        aria-label="第二简报时间"
-                        className="h-8 w-[96px] text-xs tabular-nums"
-                      />
-                      <button
-                        type="button"
-                        disabled={!policy.digestEnabled}
-                        onClick={removeSecondDigestSlot}
-                        aria-label="移除第二简报时段"
-                        className="rounded-md p-1 text-muted-foreground hover:bg-slate-100 dark:hover:bg-white/10 hover:text-foreground disabled:opacity-40"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  ) : (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      disabled={!policy.digestEnabled}
-                      onClick={addSecondDigestSlot}
-                      className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground"
-                    >
-                      <Plus className="mr-0.5 h-3 w-3" />
-                      添时段
-                    </Button>
-                  )}
-
-                  <span className="hidden sm:block h-4 w-px bg-slate-200 dark:bg-white/10 mx-0.5" aria-hidden="true" />
-
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    disabled={loadingDigest}
-                    onClick={() => void handlePreviewDigest()}
-                    className="h-8 px-2.5 text-xs text-muted-foreground hover:text-foreground"
-                  >
-                    <Eye className="mr-1 h-3.5 w-3.5" />
-                    {loadingDigest ? '生成中' : '预览'}
-                  </Button>
-                  <Tooltip content={enabledCount === 0 ? '请先添加并启用至少 1 个通道' : '立即生成并发送当前简报'}>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={sendingDigest || enabledCount === 0}
-                      onClick={() => void handleSendDigestNow()}
-                      className="h-8 px-2.5 text-xs"
-                    >
-                      <Send className="mr-1 h-3 w-3" />
-                      {sendingDigest ? '发送中' : '发送'}
-                    </Button>
-                  </Tooltip>
-
+                  <span className="text-xs text-muted-foreground">—</span>
+                  <Input
+                    type="time"
+                    value={policy.quietHoursEnd}
+                    disabled={!policy.quietHoursEnabled}
+                    onChange={(e) => updatePolicy('quietHoursEnd', e.target.value || '08:30')}
+                    aria-label="免打扰结束时间"
+                    className="h-8 w-[96px] text-xs tabular-nums"
+                  />
                   <Switch
                     size="sm"
-                    checked={policy.digestEnabled}
-                    onCheckedChange={(checked) => updatePolicy('digestEnabled', checked)}
-                    aria-label="开启每日定时简报"
+                    checked={policy.quietHoursEnabled}
+                    onCheckedChange={(checked) => updatePolicy('quietHoursEnabled', checked)}
+                    aria-label="开启夜间免打扰"
                   />
                 </div>
               </div>
 
-              {/* 按需展开的简报预览区 */}
-              {digestPreview && (
-                <div className="rounded-xl border border-primary/25 bg-primary/[0.04] dark:bg-primary/[0.08] p-3.5 space-y-2.5 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-semibold text-foreground">今日简报预览</span>
-                      <span className="rounded-full bg-white/90 dark:bg-white/10 px-2 py-0.5 text-[10.5px] text-muted-foreground tabular-nums">
-                        新增 {digestPreview.newJobCount} 岗 · S/A {digestPreview.highScoreCount} 岗 · 异动 {digestPreview.changeCount} 条
-                        {(digestPreview.replyOverdueCount ?? 0) > 0 ? ` · 待回复 ${digestPreview.replyOverdueCount}` : ''}
-                        {(digestPreview.hrSilentCount ?? 0) > 0 ? ` · 对方沉默 ${digestPreview.hrSilentCount}` : ''}
-                        {(digestPreview.trackerStaleCount ?? 0) > 0 ? ` · 投后停滞 ${digestPreview.trackerStaleCount}` : ''}
-                        {digestPreview.unhealthyPlatformCount > 0 ? ` · 异常平台 ${digestPreview.unhealthyPlatformCount}` : ''}
+              <div>
+                <button
+                  type="button"
+                  aria-expanded={showAdvanced}
+                  onClick={() => setShowAdvanced((v) => !v)}
+                  className="flex w-full items-center justify-between gap-3 bg-slate-50/55 dark:bg-white/[0.015] hover:bg-slate-50 dark:hover:bg-white/[0.03] px-5 py-3 text-left transition-colors cursor-pointer"
+                >
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <SlidersHorizontal className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                    <span className="text-xs font-medium text-foreground">频控上限与冷却参数</span>
+                    {!showAdvanced && (
+                      <span className="text-[11px] text-muted-foreground tabular-nums truncate">
+                        单日上限 {policy.instantDailyMaxBatches} 批 · 告警冷却 {policy.alertCooldownMinutes} 分钟
                       </span>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <div className="inline-flex rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] p-0.5 text-[11px]">
-                        <button
-                          type="button"
-                          onClick={() => setDigestPreviewMode('FULL')}
-                          className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
-                            digestPreviewMode === 'FULL' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground'
-                          }`}
-                        >
-                          完整版
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setDigestPreviewMode('STEALTH')}
-                          className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
-                            digestPreviewMode === 'STEALTH' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground'
-                          }`}
-                        >
-                          隐身版
-                        </button>
+                    )}
+                  </div>
+                  <ChevronDown
+                    className={`h-4 w-4 text-muted-foreground shrink-0 transition-transform ${showAdvanced ? 'rotate-180' : ''}`}
+                  />
+                </button>
+                {showAdvanced && (
+                  <div className="divide-y divide-slate-100/90 dark:divide-white/[0.06] border-t border-slate-100 dark:border-white/[0.07] bg-slate-50/35 dark:bg-white/[0.01]">
+                    <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
+                      <div>
+                        <div className="text-xs font-medium text-foreground">即时推送单日上限</div>
+                        <div className="text-[11px] text-muted-foreground">同轮多岗自动合并，超限后转入每日简报</div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => setDigestPreview(null)}
-                        aria-label="关闭简报预览"
-                        className="rounded-md p-1 text-muted-foreground hover:text-foreground"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
+                      <div className="inline-flex items-center gap-1.5 text-xs text-muted-foreground shrink-0">
+                        <Input
+                          type="number"
+                          min={1}
+                          max={50}
+                          value={policy.instantDailyMaxBatches}
+                          disabled={!policy.instantEnabled}
+                          onChange={(e) =>
+                            updatePolicy('instantDailyMaxBatches', Math.max(1, Math.min(50, Number(e.target.value) || 5)))
+                          }
+                          aria-label="即时推送单日上限"
+                          className="h-7 w-16 px-2 text-xs tabular-nums text-center"
+                        />
+                        <span>批 / 天</span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
+                      <div>
+                        <div className="text-xs font-medium text-foreground">同平台告警冷却</div>
+                        <div className="text-[11px] text-muted-foreground">冷却期内同一平台不重复发送异常提醒</div>
+                      </div>
+                      <div className="inline-flex items-center gap-1.5 text-xs text-muted-foreground shrink-0">
+                        <Input
+                          type="number"
+                          min={5}
+                          max={720}
+                          value={policy.alertCooldownMinutes}
+                          disabled={!policy.alertEnabled}
+                          onChange={(e) =>
+                            updatePolicy('alertCooldownMinutes', Math.max(5, Math.min(720, Number(e.target.value) || 60)))
+                          }
+                          aria-label="同平台告警冷却分钟"
+                          className="h-7 w-16 px-2 text-xs tabular-nums text-center"
+                        />
+                        <span>分钟</span>
+                      </div>
                     </div>
                   </div>
-                  <div className="font-semibold text-primary privacy-mask">
-                    {digestPreviewMode === 'STEALTH' ? digestPreview.stealthTitle : digestPreview.title}
-                  </div>
-                  <pre
-                    className={`max-h-56 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-slate-200/80 dark:border-white/10 bg-white dark:bg-[#171d29] p-3 text-xs leading-5 font-sans ${
-                      digestPreviewMode === 'FULL' ? 'privacy-mask' : ''
-                    }`}
-                  >
-                    {digestPreviewMode === 'STEALTH' ? digestPreview.stealthMarkdown : digestPreview.markdown}
-                  </pre>
-                </div>
-              )}
-            </div>
-
-            {/* 行 3：夜间免打扰 */}
-            <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
-              <div className="min-w-0">
-                <div className="text-[13px] font-medium text-foreground">夜间免打扰</div>
-                <div className="text-xs text-muted-foreground mt-0.5">暂停即时推送与告警，不影响定时简报</div>
-              </div>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <Input
-                  type="time"
-                  value={policy.quietHoursStart}
-                  disabled={!policy.quietHoursEnabled}
-                  onChange={(e) => updatePolicy('quietHoursStart', e.target.value || '22:30')}
-                  aria-label="免打扰开始时间"
-                  className="h-8 w-[96px] text-xs tabular-nums"
-                />
-                <span className="text-xs text-muted-foreground">—</span>
-                <Input
-                  type="time"
-                  value={policy.quietHoursEnd}
-                  disabled={!policy.quietHoursEnabled}
-                  onChange={(e) => updatePolicy('quietHoursEnd', e.target.value || '08:30')}
-                  aria-label="免打扰结束时间"
-                  className="h-8 w-[96px] text-xs tabular-nums"
-                />
-                <Switch
-                  size="sm"
-                  checked={policy.quietHoursEnabled}
-                  onCheckedChange={(checked) => updatePolicy('quietHoursEnabled', checked)}
-                  aria-label="开启夜间免打扰"
-                />
+                )}
               </div>
             </div>
-
-            {/* 行 4：平台异常告警 */}
-            <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
-              <div className="min-w-0">
-                <div className="text-[13px] font-medium text-foreground">平台异常告警</div>
-                <div className="text-xs text-muted-foreground mt-0.5">登录失效或触发滑块暂停监控时提醒</div>
-              </div>
-              <Switch
-                size="sm"
-                checked={policy.alertEnabled}
-                onCheckedChange={(checked) => updatePolicy('alertEnabled', checked)}
-                aria-label="开启平台异常告警"
-              />
-            </div>
-
-            {/* 行 5：高级防打扰细节（默认收起） */}
+          </Card>
+        </fieldset>
+      ) : activeTab === 'channels' ? (
+        /* ==================== 视图 3：接收通道（独立管理、订阅路由与隐身脱敏） ==================== */
+        <section className="space-y-3 min-w-0">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
             <div>
-              <button
-                type="button"
-                onClick={() => setShowAdvanced((v) => !v)}
-                className="flex w-full items-center justify-between gap-3 bg-slate-50/55 dark:bg-white/[0.015] hover:bg-slate-50 dark:hover:bg-white/[0.03] px-5 py-3 text-left transition-colors"
-              >
-                <div className="flex flex-wrap items-center gap-2 min-w-0">
-                  <SlidersHorizontal className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                  <span className="text-xs font-medium text-foreground">高级防打扰细节</span>
-                  {policyReady && !showAdvanced && (
-                    <span className="text-[11px] text-muted-foreground tabular-nums truncate">
-                      单日上限 {policy.instantDailyMaxBatches} 批 · 冷却 {policy.alertCooldownMinutes} 分钟
-                      {policy.digestSkipWhenEmpty ? ' · 不发空报' : ''}
-                    </span>
-                  )}
-                </div>
-                <ChevronDown
-                  className={`h-4 w-4 text-muted-foreground shrink-0 transition-transform ${showAdvanced ? 'rotate-180' : ''}`}
-                />
-              </button>
-
-              {showAdvanced && (
-                <div className="divide-y divide-slate-100/90 dark:divide-white/[0.06] border-t border-slate-100 dark:border-white/[0.07] bg-slate-50/35 dark:bg-white/[0.01]">
-                  <div className="flex items-center justify-between gap-3 px-5 py-3">
-                    <div>
-                      <div className="text-xs font-medium text-foreground">排除触发红线的岗位</div>
-                      <div className="text-[11px] text-muted-foreground">命中评分一票否决项时不推送</div>
-                    </div>
-                    <Switch
-                      size="sm"
-                      checked={policy.instantExcludeVeto}
-                      disabled={!policy.instantEnabled}
-                      onCheckedChange={(checked) => updatePolicy('instantExcludeVeto', checked)}
-                      aria-label="排除触发红线的岗位"
-                    />
-                  </div>
-
-                  <div className="flex items-center justify-between gap-3 px-5 py-3">
-                    <div>
-                      <div className="text-xs font-medium text-foreground">AI 深度研判升档补推</div>
-                      <div className="text-[11px] text-muted-foreground">初筛未达标但 AI 复评达标时同步推送</div>
-                    </div>
-                    <Switch
-                      size="sm"
-                      checked={policy.instantIncludeAiUpgrade}
-                      disabled={!policy.instantEnabled}
-                      onCheckedChange={(checked) => updatePolicy('instantIncludeAiUpgrade', checked)}
-                      aria-label="AI 深度研判升档补推"
-                    />
-                  </div>
-
-                  <div className="flex items-center justify-between gap-3 px-5 py-3">
-                    <div>
-                      <div className="text-xs font-medium text-foreground">无新内容时不发空简报</div>
-                      <div className="text-[11px] text-muted-foreground">本时段无新增岗位、异动、待跟进提醒或异常时静默跳过</div>
-                    </div>
-                    <Switch
-                      size="sm"
-                      checked={policy.digestSkipWhenEmpty}
-                      disabled={!policy.digestEnabled}
-                      onCheckedChange={(checked) => updatePolicy('digestSkipWhenEmpty', checked)}
-                      aria-label="无新内容时不发空简报"
-                    />
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
-                    <div>
-                      <div className="text-xs font-medium text-foreground">简报汇总「待回复 / 对方沉默」沟通提醒</div>
-                      <div className="text-[11px] text-muted-foreground">纯本地按沟通快照统计，隐身模式下仅输出条数</div>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground shrink-0">
-                      <span>待回超</span>
-                      <Input
-                        type="number"
-                        min={1}
-                        max={14}
-                        value={policy.digestReplyOverdueDays}
-                        disabled={!policy.digestEnabled || !policy.digestIncludeCommReminders}
-                        onChange={(e) =>
-                          updatePolicy('digestReplyOverdueDays', Math.max(1, Math.min(14, Number(e.target.value) || 2)))
-                        }
-                        aria-label="待我回复超时天数"
-                        className="h-7 w-14 px-2 text-xs tabular-nums text-center"
-                      />
-                      <span>天 · 沉默超</span>
-                      <Input
-                        type="number"
-                        min={1}
-                        max={30}
-                        value={policy.digestHrSilentDays}
-                        disabled={!policy.digestEnabled || !policy.digestIncludeCommReminders}
-                        onChange={(e) =>
-                          updatePolicy('digestHrSilentDays', Math.max(1, Math.min(30, Number(e.target.value) || 3)))
-                        }
-                        aria-label="对方沉默提醒天数"
-                        className="h-7 w-14 px-2 text-xs tabular-nums text-center"
-                      />
-                      <span>天</span>
-                      <Switch
-                        size="sm"
-                        checked={policy.digestIncludeCommReminders}
-                        disabled={!policy.digestEnabled}
-                        onCheckedChange={(checked) => updatePolicy('digestIncludeCommReminders', checked)}
-                        aria-label="简报包含沟通沉默提醒"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
-                    <div>
-                      <div className="text-xs font-medium text-foreground">简报汇总「投后停滞 / 计划到期」提醒</div>
-                      <div className="text-[11px] text-muted-foreground">提醒久未推进的投递/面试阶段以及已到期的下一步计划</div>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground shrink-0">
-                      <span>停滞超</span>
-                      <Input
-                        type="number"
-                        min={1}
-                        max={30}
-                        value={policy.digestTrackerStaleDays}
-                        disabled={!policy.digestEnabled || !policy.digestIncludeTrackerStale}
-                        onChange={(e) =>
-                          updatePolicy('digestTrackerStaleDays', Math.max(1, Math.min(30, Number(e.target.value) || 5)))
-                        }
-                        aria-label="投后阶段停滞天数"
-                        className="h-7 w-14 px-2 text-xs tabular-nums text-center"
-                      />
-                      <span>天</span>
-                      <Switch
-                        size="sm"
-                        checked={policy.digestIncludeTrackerStale}
-                        disabled={!policy.digestEnabled}
-                        onCheckedChange={(checked) => updatePolicy('digestIncludeTrackerStale', checked)}
-                        aria-label="简报包含投后停滞提醒"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
-                    <div>
-                      <div className="text-xs font-medium text-foreground">即时推送单日上限</div>
-                      <div className="text-[11px] text-muted-foreground">同轮多岗自动合并，超限后转入每日简报</div>
-                    </div>
-                    <div className="inline-flex items-center gap-1.5 text-xs text-muted-foreground shrink-0">
-                      <Input
-                        type="number"
-                        min={1}
-                        max={50}
-                        value={policy.instantDailyMaxBatches}
-                        disabled={!policy.instantEnabled}
-                        onChange={(e) =>
-                          updatePolicy('instantDailyMaxBatches', Math.max(1, Math.min(50, Number(e.target.value) || 5)))
-                        }
-                        aria-label="即时推送单日上限"
-                        className="h-7 w-16 px-2 text-xs tabular-nums text-center"
-                      />
-                      <span>批 / 天</span>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
-                    <div>
-                      <div className="text-xs font-medium text-foreground">同平台告警冷却</div>
-                      <div className="text-[11px] text-muted-foreground">冷却期内同一平台不重复发送异常提醒</div>
-                    </div>
-                    <div className="inline-flex items-center gap-1.5 text-xs text-muted-foreground shrink-0">
-                      <Input
-                        type="number"
-                        min={5}
-                        max={720}
-                        value={policy.alertCooldownMinutes}
-                        disabled={!policy.alertEnabled}
-                        onChange={(e) =>
-                          updatePolicy('alertCooldownMinutes', Math.max(5, Math.min(720, Number(e.target.value) || 60)))
-                        }
-                        aria-label="同平台告警冷却分钟"
-                        className="h-7 w-16 px-2 text-xs tabular-nums text-center"
-                      />
-                      <span>分钟</span>
-                    </div>
-                  </div>
-                </div>
-              )}
+              <h2 className="text-sm font-semibold text-foreground">外部接收通道</h2>
+              <p className="text-xs text-muted-foreground mt-0.5">
+                支持独立勾选每个通道接收的事件类型（高分新岗 / 每日简报 / 平台告警）与在岗隐身脱敏模式
+              </p>
             </div>
-          </fieldset>
-        </Card>
-      </section>
-
-      {/* 区块 3：最近推送记录（默认收起） */}
-      <Card className="min-w-0 overflow-hidden">
-        <div className="flex items-center justify-between gap-2 px-5 py-3">
-          <button
-            type="button"
-            onClick={() => setShowLogs((v) => !v)}
-            className="flex flex-1 items-center gap-2 text-left"
-          >
-            <span className="text-[13px] font-semibold text-foreground">最近推送记录</span>
-            <span className="rounded-full bg-slate-100 dark:bg-white/10 px-2 py-0.5 text-[11px] text-muted-foreground tabular-nums">
-              {logs.length} 条
-            </span>
-            <ChevronDown
-              className={`ml-auto h-4 w-4 text-muted-foreground transition-transform ${showLogs ? 'rotate-180' : ''}`}
-            />
-          </button>
-          {showLogs && (
             <Button
               type="button"
               size="sm"
-              variant="ghost"
-              onClick={() => void loadOverview()}
-              aria-label="刷新推送记录"
-              className="h-7 w-7 p-0 text-muted-foreground hover:text-foreground"
+              onClick={() => openAddModal('EMAIL_SMTP')}
+              className="h-8 px-3.5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground shrink-0"
             >
-              <RefreshCw className="h-3.5 w-3.5" />
+              <Plus className="mr-1 h-3.5 w-3.5" />
+              添加通道
             </Button>
-          )}
-        </div>
+          </div>
 
-        {showLogs && (
-          <div className="border-t border-slate-100 dark:border-white/[0.07]">
-            {logs.length === 0 ? (
-              <div className="py-6 text-center text-xs text-muted-foreground">暂无推送历史记录</div>
+          <Card className="min-w-0 overflow-hidden">
+            {channels.length === 0 ? (
+              <div className="flex flex-col items-center justify-center gap-3 px-5 py-10 text-center">
+                <span className="inline-flex h-11 w-11 items-center justify-center rounded-2xl bg-primary/10 text-primary">
+                  <Send className="h-5 w-5" />
+                </span>
+                <div className="space-y-1">
+                  <div className="text-sm font-semibold text-foreground">暂未绑定外部接收通道</div>
+                  <div className="text-xs text-muted-foreground max-w-md">
+                    支持个人邮箱（QQ / 163 / Gmail 等）、Bark、PushPlus、Server酱及企微 / 飞书 / 钉钉。绑定后即可把每日简报与高分岗自动推到手机。
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => openAddModal('EMAIL_SMTP')}
+                  className="h-8 px-4 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
+                >
+                  <Plus className="mr-1 h-3.5 w-3.5" />
+                  立即添加第一个通道
+                </Button>
+              </div>
             ) : (
-              <div className="max-h-64 overflow-y-auto divide-y divide-slate-100 dark:divide-white/[0.07]">
-                {logs.map((item) => (
-                  <div key={item.id} className="px-5 py-2.5 text-xs flex flex-wrap items-start justify-between gap-2">
+              <div className="divide-y divide-slate-100 dark:divide-white/[0.07]">
+                {channels.map((ch) => (
+                  <div
+                    key={ch.id}
+                    className={`flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 transition-opacity ${
+                      ch.enabled ? '' : 'opacity-60'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary/10 dark:bg-primary/15 text-primary">
+                        {renderChannelIcon(ch.channelType, 'h-4 w-4')}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-semibold text-foreground truncate">{ch.name}</span>
+                          <span className="text-[11px] text-muted-foreground shrink-0">{ch.channelTypeLabel}</span>
+                          {ch.privacyMode === 'STEALTH' && (
+                            <Tooltip content="在岗隐身脱敏：隐藏具体薪资与公司全称">
+                              <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300 shrink-0">
+                                <Shield className="h-2.5 w-2.5" />
+                                隐身
+                              </span>
+                            </Tooltip>
+                          )}
+                          {ch.lastTestStatus && (
+                            <Tooltip
+                              content={
+                                privacyMode
+                                  ? ch.lastTestStatus === 'SENT'
+                                    ? '最近一次测试成功'
+                                    : '最近一次测试失败'
+                                  : `${ch.lastTestAt || ''} · ${ch.lastTestMessage || ''}`
+                              }
+                            >
+                              <span
+                                className={`inline-flex items-center gap-0.5 text-[11px] font-medium shrink-0 ${
+                                  ch.lastTestStatus === 'SENT'
+                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                    : 'text-rose-600 dark:text-rose-400'
+                                }`}
+                              >
+                                {ch.lastTestStatus === 'SENT' ? (
+                                  <CheckCircle2 className="h-3 w-3" />
+                                ) : (
+                                  <XCircle className="h-3 w-3" />
+                                )}
+                                {ch.lastTestStatus === 'SENT' ? '已验证' : '测试失败'}
+                              </span>
+                            </Tooltip>
+                          )}
+                        </div>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+                          <span className={`truncate max-w-[280px] ${privacyMode ? 'privacy-mask-strong' : ''}`}>
+                            {channelConfigSummary(ch)}
+                          </span>
+                          <span className="opacity-40" aria-hidden="true">·</span>
+                          <span className="truncate">
+                            {ch.eventScopes.map((s) => SCOPE_META[s]?.label || s).join(' / ')}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={testingChannelId === ch.id}
+                        onClick={() => void handleQuickTestChannel(ch)}
+                        className="h-7 px-2.5 text-xs"
+                      >
+                        <Send className="mr-1 h-3 w-3" />
+                        {testingChannelId === ch.id ? '发送中' : '测试'}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => openEditModal(ch)}
+                        aria-label={`编辑通道 ${ch.name}`}
+                        className="h-7 w-7 p-0 text-muted-foreground hover:text-foreground"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={deletingChannelId === ch.id}
+                        onClick={() => void handleDeleteChannel(ch)}
+                        aria-label={`删除通道 ${ch.name}`}
+                        className="h-7 w-7 p-0 text-muted-foreground hover:text-rose-600 hover:bg-rose-500/10"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                      <span className="mx-1.5 h-4 w-px bg-slate-200 dark:bg-white/10" aria-hidden="true" />
+                      <Switch
+                        size="sm"
+                        checked={ch.enabled}
+                        disabled={togglingChannelId === ch.id}
+                        onCheckedChange={(checked) => void handleToggleChannel(ch, checked)}
+                        aria-label={`启停通道 ${ch.name}`}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </Card>
+        </section>
+      ) : (
+        /* ==================== 视图 4：发送记录（独立可筛选审计日志） ==================== */
+        <section className="space-y-3 min-w-0">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { key: 'ALL', label: '全部', count: logs.length },
+                  { key: 'SENT', label: '已发送', count: logs.filter((l) => l.status === 'SENT').length },
+                  { key: 'FAILED', label: '失败', count: logs.filter((l) => l.status === 'FAILED').length },
+                  { key: 'SKIPPED', label: '已跳过', count: logs.filter((l) => l.status === 'SKIPPED').length },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={() => setLogFilter(tab.key)}
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                    logFilter === tab.key
+                      ? 'border-primary/45 bg-primary/12 text-primary font-semibold'
+                      : 'border-slate-200/90 dark:border-white/12 bg-white dark:bg-[#171d29] text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  <span>{tab.label}</span>
+                  <span className="text-[10.5px] tabular-nums opacity-80">{tab.count}</span>
+                </button>
+              ))}
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => void loadOverview()}
+              className="h-8 px-3 text-xs"
+            >
+              <RefreshCw className="mr-1 h-3.5 w-3.5" />
+              刷新记录
+            </Button>
+          </div>
+
+          <Card className="min-w-0 overflow-hidden">
+            {filteredLogs.length === 0 ? (
+              <div className="py-10 text-center text-xs text-muted-foreground">
+                {logs.length === 0 ? '暂无推送历史记录' : '当前筛选状态下暂无记录'}
+              </div>
+            ) : (
+              <div className="max-h-[520px] overflow-y-auto divide-y divide-slate-100 dark:divide-white/[0.07]">
+                {filteredLogs.map((item) => (
+                  <div key={item.id} className="px-5 py-3 text-xs flex flex-wrap items-start justify-between gap-2">
                     <div className="min-w-0 flex-1 space-y-0.5">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span
@@ -1636,9 +1894,9 @@ export default function NotificationCenterPanel() {
                 ))}
               </div>
             )}
-          </div>
-        )}
-      </Card>
+          </Card>
+        </section>
+      )}
 
       {/* 弹窗：新增 / 编辑通道 */}
       {modalOpen &&

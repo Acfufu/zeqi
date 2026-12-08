@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { BiRadar, BiSave } from 'react-icons/bi'
-import { ExternalLink, Globe, Pin, Play, ShieldAlert } from 'lucide-react'
+import { ExternalLink, Globe, Play, ShieldAlert } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -10,9 +10,9 @@ import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { API_BASE } from '@/lib/api'
 import { openInControlledBrowser } from '@/lib/controlled-browser'
-import { notifyOptionalPlatformsChanged } from '@/lib/platforms'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import PendingQueueWaterlineControl from '@/app/components/PendingQueueWaterlineControl'
+import ManualBatchDeliverLimitCard from '@/app/components/ManualBatchDeliverLimitCard'
 import { PlatformWorkbenchShell } from '@/app/components/workbench'
 
 interface WpinConfig {
@@ -28,6 +28,11 @@ interface WpinConfig {
   dailyDetailDate?: string | null
   pendingQueueLimit: number
   pendingQueueResumeLimit: number
+  enableExpectFeed: boolean
+  enableKeywordSearch: boolean
+  monitorMaxScan: number
+  fullMaxScan: number
+  manualBatchDeliverLimit: number
 }
 
 const DEFAULT_WPIN_CONFIG: WpinConfig = {
@@ -36,13 +41,18 @@ const DEFAULT_WPIN_CONFIG: WpinConfig = {
   monitorActiveHours: '08:00-23:00',
   keywords: [],
   targetRegions: [],
-  maxJobsPerKeyword: 40,
-  detailBudgetPerRun: 15,
-  dailyDetailBudget: 60,
+  maxJobsPerKeyword: 60,
+  detailBudgetPerRun: 30,
+  dailyDetailBudget: 150,
   dailyDetailUsed: 0,
   dailyDetailDate: null,
   pendingQueueLimit: 0,
   pendingQueueResumeLimit: 0,
+  enableExpectFeed: false,
+  enableKeywordSearch: true,
+  monitorMaxScan: 40,
+  fullMaxScan: 100,
+  manualBatchDeliverLimit: 10,
 }
 
 const QUICK_CONTINENTS = ['东南亚', '非洲', '中东', '欧洲', '美洲', '中亚', '日韩澳新']
@@ -72,10 +82,6 @@ export default function WpinPage() {
   const [saveNotice, setSaveNotice] = useState<{ ok: boolean; text: string } | null>(null)
   const [configSavedSeq, setConfigSavedSeq] = useState(0)
 
-  // 拓展平台固定到侧栏状态
-  const [pinnedToSidebar, setPinnedToSidebar] = useState<boolean | null>(null)
-  const [pinning, setPinning] = useState(false)
-
   // 阿里云 WAF 滑块暂停状态
   const [resumeError, setResumeError] = useState<string | null>(null)
   const [resuming, setResuming] = useState(false)
@@ -95,22 +101,9 @@ export default function WpinPage() {
     }
   }, [])
 
-  const loadSidebarVisibility = useCallback(async () => {
-    try {
-      const res = await fetch(`${API_BASE}/api/scoring/platforms/visibility`, { cache: 'no-store' })
-      const data = await res.json().catch(() => null)
-      if (res.ok && data?.success && Array.isArray(data.enabledOptionalPlatforms)) {
-        setPinnedToSidebar(data.enabledOptionalPlatforms.includes('wpin'))
-      }
-    } catch {
-      // 静默忽略
-    }
-  }, [])
-
   useEffect(() => {
     void loadConfig()
-    void loadSidebarVisibility()
-  }, [loadConfig, loadSidebarVisibility])
+  }, [loadConfig])
 
   const parsedRegions = useMemo(() => parseTokens(regionsInput), [regionsInput])
   const parsedKeywords = useMemo(() => parseTokens(keywordsInput), [keywordsInput])
@@ -119,27 +112,6 @@ export default function WpinPage() {
     const exists = parsedRegions.includes(region)
     const next = exists ? parsedRegions.filter((r) => r !== region) : [...parsedRegions, region]
     setRegionsInput(next.join('、'))
-  }
-
-  const handlePinToSidebar = async () => {
-    if (pinning) return
-    setPinning(true)
-    try {
-      const res = await fetch(`${API_BASE}/api/scoring/platforms/visibility`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ platform: 'wpin', enabled: true }),
-      })
-      const data = await res.json().catch(() => null)
-      if (res.ok && data?.success) {
-        setPinnedToSidebar(true)
-        notifyOptionalPlatformsChanged(
-          Array.isArray(data.enabledOptionalPlatforms) ? data.enabledOptionalPlatforms : undefined
-        )
-      }
-    } finally {
-      setPinning(false)
-    }
   }
 
   const handleResumeAfterWaf = async (triggerMonitorRefresh: () => void) => {
@@ -203,10 +175,22 @@ export default function WpinPage() {
       dailyDeliverLimit={0}
       monitorEnabled={config.monitorEnabled}
       monitorIntervalMinutes={config.monitorIntervalMinutes}
-      monitorMaxScan={config.maxJobsPerKeyword}
-      fullMaxScan={config.maxJobsPerKeyword}
+      monitorMaxScan={config.monitorMaxScan}
+      fullMaxScan={config.fullMaxScan}
+      monitorDetailClickLimit={config.detailBudgetPerRun}
+      fullDetailClickLimit={config.detailBudgetPerRun}
+      monitorDailyDetailLimit={config.dailyDetailBudget}
       targetCities={parsedRegions}
       configSavedSeq={configSavedSeq}
+      enableExpectFeed={config.enableExpectFeed}
+      enableKeywordSearch={config.enableKeywordSearch}
+      hasPlatformKeywords={config.keywords?.some((keyword) => keyword.trim().length > 0)}
+      onChangeEnableExpectFeed={(enabled) => setConfig((prev) => ({ ...prev, enableExpectFeed: enabled }))}
+      onChangeEnableKeywordSearch={(enabled) => setConfig((prev) => ({ ...prev, enableKeywordSearch: enabled }))}
+      onExpectationsAutoEnabled={() => {
+        setConfig((prev) => ({ ...prev, enableExpectFeed: true }))
+        void loadConfig()
+      }}
       renderConfigSaveAction={({ triggerMonitorRefresh }) => (
         <Button
           size="sm"
@@ -258,36 +242,13 @@ export default function WpinPage() {
       </div>      ) : null}
       renderConfigPanel={({ triggerMonitorRefresh }) => (
         <div className="space-y-4">
-          {/* 未固定到主侧栏时的一键固定引导 */}
-          {pinnedToSidebar === false && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-500/25 bg-indigo-500/[0.06] px-4 py-2.5 text-xs">
-              <div className="flex items-center gap-2 text-indigo-900 dark:text-indigo-200">
-                <Globe className="h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-300" />
-                <span>
-                  外聘网当前收纳在侧栏底部「拓展平台」中，如果你近期常看海外/驻外岗位，可一键固定到左侧「招聘平台」栏。
-                </span>
-              </div>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={pinning}
-                onClick={() => void handlePinToSidebar()}
-                className="h-7 rounded-full border-indigo-500/40 text-indigo-700 dark:text-indigo-200 hover:bg-indigo-500/12 text-xs"
-              >
-                <Pin className="mr-1 h-3 w-3" />
-                {pinning ? '固定中...' : '固定到侧栏'}
-              </Button>
-            </div>
-          )}
-
           {/* 0-Key 驻外/出国求职防坑红线提示（零系统 Emoji） */}
           <div className="rounded-xl border border-amber-500/30 bg-amber-500/[0.06] px-4 py-3 text-xs leading-relaxed text-amber-950/90 dark:text-amber-200/90">
             <div className="flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-300 mb-1">
               <ShieldAlert className="h-4 w-4 shrink-0" />
               驻外与出国求职核实提示（0-Key 自动扫描防坑红线）
             </div>
-            外聘网岗位均为外链直达投递，免登录即可浏览采集；外币薪资与海外地点已自动与国内行情大盘、国内商圈地图隔离。
+            请先在顶栏登录外聘网账号（支持账号密码、手机验证码或微信扫码），已与 Boss / 智联 / 猎聘 / 51job 统一支持自选期望同步、在线简历同步、一键单岗/勾选批量投递及「面试与 Offer」进展同步；外币薪资与海外地点已自动与国内行情大盘、国内商圈地图隔离。
             出境务工前请务必核实国内/境外签约主体工商资质与正规工作签证（切勿持旅游签务工），凡要求预交办签费/押金或扣押护照的岗位，系统将在卡片自动标红，建议直接规避。
           </div>
 
@@ -439,6 +400,43 @@ export default function WpinPage() {
                   </div>
                 </div>
 
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <Label htmlFor="wpin-monitor-max" className="text-xs">快扫每词上限</Label>
+                    <Input
+                      id="wpin-monitor-max"
+                      type="number"
+                      min={10}
+                      max={200}
+                      value={config.monitorMaxScan}
+                      onChange={(e) =>
+                        setConfig((prev) => ({
+                          ...prev,
+                          monitorMaxScan: Math.max(10, Number(e.target.value) || 40),
+                        }))
+                      }
+                      className="h-9 text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="wpin-full-max" className="text-xs">深度全量每词上限</Label>
+                    <Input
+                      id="wpin-full-max"
+                      type="number"
+                      min={10}
+                      max={300}
+                      value={config.fullMaxScan}
+                      onChange={(e) =>
+                        setConfig((prev) => ({
+                          ...prev,
+                          fullMaxScan: Math.max(10, Number(e.target.value) || 100),
+                        }))
+                      }
+                      className="h-9 text-xs"
+                    />
+                  </div>
+                </div>
+
                 <div className="grid grid-cols-3 gap-2.5">
                   <div className="space-y-1">
                     <Label htmlFor="wpin-max-kw" className="text-xs">每词扫描上限</Label>
@@ -463,7 +461,7 @@ export default function WpinPage() {
                       id="wpin-per-run"
                       type="number"
                       min={0}
-                      max={60}
+                      max={100}
                       value={config.detailBudgetPerRun}
                       onChange={(e) =>
                         setConfig((prev) => ({
@@ -482,7 +480,7 @@ export default function WpinPage() {
                       id="wpin-daily"
                       type="number"
                       min={0}
-                      max={200}
+                      max={300}
                       value={config.dailyDetailBudget}
                       onChange={(e) =>
                         setConfig((prev) => ({
@@ -495,7 +493,7 @@ export default function WpinPage() {
                   </div>
                 </div>
                 <p className="text-[11px] text-muted-foreground">
-                  老岗位已有完整 JD 时仅做列表层观测刷新（0 详情点击），调低单轮详情预算可显著减少阿里云滑块验证频率。
+                  列表与详情已采用同源轻量化批量读取（不加载图片/脚本，速度提升 5~8 倍）；老岗位已有完整 JD 时仅做列表层观测刷新（0 详情请求）。
                 </p>
 
                 <PendingQueueWaterlineControl
@@ -526,6 +524,13 @@ export default function WpinPage() {
               </CardContent>
             </Card>
           </div>
+
+          <ManualBatchDeliverLimitCard
+            actionLabel="投递"
+            value={config.manualBatchDeliverLimit}
+            inputId="wpin-manual-batch-deliver-limit"
+            onChange={(next) => setConfig((prev) => ({ ...prev, manualBatchDeliverLimit: next }))}
+          />
         </div>
       )}
     />

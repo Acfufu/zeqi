@@ -28,7 +28,7 @@ export default function RootLayout({
   };
 
   return (
-    <html lang="zh-CN" suppressHydrationWarning>
+    <html lang="zh-CN" suppressHydrationWarning className="[scrollbar-gutter:stable]">
       <head>
         <title>择栖 ZeQi · AI 求职决策工作台</title>
         <meta name="description" content="择栖 (ZeQi) — 良禽择善木而栖：跨平台岗位监控、10 维量化评分、市场情报大盘、AI 深度背调与零编造简历精修" />

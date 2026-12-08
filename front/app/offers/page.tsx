@@ -19,7 +19,7 @@ import { handleControlledJobLinkClick } from '@/lib/controlled-browser'
 import { isImeSafeEnter } from '@/lib/utils'
 import { enqueueAnalysisGroups } from '@/lib/analysis-tasks'
 import { getPlatformDescriptor, type PlatformId } from '@/lib/platforms'
-import { notifyOffersBadgeRefresh, type CommAutoSyncConfig } from '@/lib/offers-badge'
+import { OFFERS_BADGE_REFRESH_EVENT, notifyOffersBadgeRefresh, type CommAutoSyncConfig } from '@/lib/offers-badge'
 import CommAutoSyncPopover from './components/CommAutoSyncPopover'
 import CommReplyAdvisorModal, { type CommReplySnapshotRef } from './components/CommReplyAdvisorModal'
 import { trackerStageMeta, TRACKER_STAGES, type ApplicationStage, type ApplicationTracker } from '@/app/boss/analysis/ApplicationTrackerBar'
@@ -109,6 +109,7 @@ type PlatformCommSyncState = {
   lastMessage?: string | null
   fetchedCount: number
   unreadTotal: number
+  unreadThreadCount?: number
   autoAdvancedCount: number
   pendingInboxCount: number
   cooldownRemainingSeconds: number
@@ -266,6 +267,7 @@ type CommFeedData = {
   platformCounts: Record<string, number>
   platformStates: PlatformCommSyncState[]
   totalUnreadCount: number
+  urgentCommCount: number
   syncRunning: boolean
 }
 
@@ -443,6 +445,7 @@ function OffersWorkbenchInner() {
   const [commPlatformFilter, setCommPlatformFilter] = useState<'ALL' | PlatformId>('ALL')
   const commFiltersRef = useRef({ platform: commPlatformFilter, claimStatus: commClaimFilter })
   const [commFeed, setCommFeed] = useState<CommFeedData | null>(null)
+  const [upcomingInterviewCount, setUpcomingInterviewCount] = useState(0)
   const [commClock, setCommClock] = useState(0)
   const [commLoading, setCommLoading] = useState(false)
   const commReqSeq = useRef(0)
@@ -592,6 +595,33 @@ function OffersWorkbenchInner() {
     void loadWorkspace(stageFilter)
     return () => { workspaceReqSeq.current++ }
   }, [loadWorkspace, stageFilter])
+
+  useEffect(() => {
+    let latestRequest = 0
+    const refreshInterviewCount = async () => {
+      const request = ++latestRequest
+      try {
+        const res = await fetch(`${API_BASE}/api/scoring/offers/badge-summary`, {
+          cache: 'no-store',
+          signal: AbortSignal.timeout(3000),
+        })
+        if (!res.ok) return
+        const data = await res.json()
+        const count = data.badge?.upcomingInterviewCount
+        if (request === latestRequest && data.success && typeof count === 'number') {
+          setUpcomingInterviewCount(count)
+        }
+      } catch {
+        // 网络波动时保留最近一次可用的排期计数。
+      }
+    }
+    void refreshInterviewCount()
+    window.addEventListener(OFFERS_BADGE_REFRESH_EVENT, refreshInterviewCount)
+    return () => {
+      latestRequest++
+      window.removeEventListener(OFFERS_BADGE_REFRESH_EVENT, refreshInterviewCount)
+    }
+  }, [])
 
   const selectedItem = useMemo(() => {
     if (!workspace || !selectedKey) return null
@@ -745,6 +775,7 @@ function OffersWorkbenchInner() {
         platformCounts: data.platformCounts ?? {},
         platformStates: data.platformStates ?? [],
         totalUnreadCount: data.totalUnreadCount ?? 0,
+        urgentCommCount: data.urgentCommCount ?? data.totalUnreadCount ?? 0,
         syncRunning: Boolean(data.syncRunning),
       })
       setSelectedPendingIds((prev) => {
@@ -1372,7 +1403,7 @@ function OffersWorkbenchInner() {
   }, [comparison])
 
   const pendingCommCount = commFeed?.statusCounts?.PENDING ?? workspace?.pendingCommItems?.length ?? 0
-  const totalUnreadCommCount = commFeed?.totalUnreadCount ?? workspace?.totalUnreadCommCount ?? 0
+  const totalUnreadCommCount = commFeed?.urgentCommCount ?? commFeed?.totalUnreadCount ?? workspace?.totalUnreadCommCount ?? 0
   const elapsedSeconds = commFeed ? Math.max(0, Math.floor((commClock - commFeed.receivedAt) / 1000)) : 0
   const effectiveCommStates = (commFeed?.platformStates ?? workspace?.commSyncStates ?? []).map((state) => ({
     ...state,
@@ -1417,11 +1448,17 @@ function OffersWorkbenchInner() {
               <Inbox className="h-4 w-4 shrink-0" />
               <span>平台动态</span>
               {totalUnreadCommCount > 0 ? (
-                <span className="rounded-full bg-rose-500 px-1.5 py-0.2 text-[10.5px] font-bold text-white tabular-nums">
+                <span
+                  title={`当前有 ${totalUnreadCommCount} 个未读会话或待处理面试邀请`}
+                  className="rounded-full bg-rose-500 px-1.5 py-0.2 text-[10.5px] font-bold text-white tabular-nums"
+                >
                   {totalUnreadCommCount}
                 </span>
               ) : pendingCommCount > 0 ? (
-                <span className="rounded-full bg-amber-500/18 text-amber-800 dark:text-amber-300 px-1.5 py-0.2 text-[10.5px] font-bold tabular-nums">
+                <span
+                  title={`当前有 ${pendingCommCount} 条待认领平台动态`}
+                  className="rounded-full bg-amber-500/18 text-amber-800 dark:text-amber-300 px-1.5 py-0.2 text-[10.5px] font-bold tabular-nums"
+                >
                   {pendingCommCount}
                 </span>
               ) : null}
@@ -1435,6 +1472,14 @@ function OffersWorkbenchInner() {
             >
               <MessageSquarePlus className="h-4 w-4 shrink-0" />
               <span>跟进与情报</span>
+              {upcomingInterviewCount > 0 && (
+                <span
+                  title={`未来 72 小时内有 ${upcomingInterviewCount} 场已排期面试`}
+                  className="rounded-full bg-rose-500 px-1.5 py-0.2 text-[10.5px] font-bold text-white tabular-nums"
+                >
+                  {upcomingInterviewCount}
+                </span>
+              )}
             </button>
             <button
               type="button"
@@ -2126,22 +2171,36 @@ function OffersWorkbenchInner() {
       {/* ==================== 视图 2：平台动态（四平台只读沟通与投递收件箱） ==================== */}
       {mainTab === 'comm' && (
         <div className="space-y-4">
-          {/* 1. 四平台同步状态卡片网格（支持按平台单独同步与冷却提示） */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+          {/* 1. 五平台同步状态卡片网格（窄窗口 2 列、常规桌屏 3 列、超宽屏 5 列，避免标题截断与标签折行） */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5 gap-3">
             {effectiveCommStates.map((st) => {
               const ready = st.loggedIn || st.savedSession
               const cooling = st.cooldownRemainingSeconds > 0
               const isThisSyncing = syncingComm && (syncingTarget === st.platform || syncingTarget === 'ALL')
               const hasWarn = st.lastStatus === 'ERROR' || st.lastStatus === 'RISK_PAUSED' || st.lastStatus === 'SKIPPED_NOT_LOGGED_IN'
               const isPlatformFiltered = commPlatformFilter === st.platform
-              const isEmptyPlatform = st.fetchedCount === 0 && st.pendingInboxCount === 0 && st.unreadTotal === 0
+              const unreadThreads = st.unreadThreadCount ?? 0
+              const isEmptyPlatform = st.fetchedCount === 0 && st.pendingInboxCount === 0 && unreadThreads === 0
               const descriptor = getPlatformDescriptor(st.platform)
               const statusText = st.loggedIn ? '在线' : st.savedSession ? '待命（已存会话）' : '未登录'
+              const rawMsg = (st.lastMessage || '').trim()
+              const isRedundantCountMsg = /^(?:读取|已读|已同步|同步)\s*\d+\s*条$/.test(rawMsg)
+              const subtitleText = hasWarn
+                ? rawMsg || '同步异常，请稍后重试'
+                : !ready
+                ? '未登录 · 请先前往对应平台页登录'
+                : rawMsg && !isRedundantCountMsg
+                ? rawMsg
+                : unreadThreads > 0
+                ? `有 ${unreadThreads} 个会话含未读消息，点击可筛选`
+                : st.fetchedCount > 0
+                ? '同步正常 · 点击卡片可筛选该平台动态'
+                : '会话已就绪，可手动同步'
               return (
                 <Card
                   key={st.platform}
                   style={
-                    isPlatformFiltered || st.pendingInboxCount > 0 || st.unreadTotal > 0
+                    isPlatformFiltered || st.pendingInboxCount > 0 || unreadThreads > 0
                       ? { borderTopColor: descriptor.accentHex }
                       : undefined
                   }
@@ -2150,7 +2209,7 @@ function OffersWorkbenchInner() {
                       ? 'border-t-2 ring-1 ring-primary/35 border-primary/45 bg-primary/[0.04]'
                       : commPlatformFilter !== 'ALL'
                       ? 'opacity-55 hover:opacity-100 hover:border-slate-300 dark:hover:border-white/20'
-                      : st.unreadTotal > 0
+                      : unreadThreads > 0
                       ? 'border-t-2 border-sky-500/35 bg-sky-500/[0.03] hover:border-primary/40'
                       : st.pendingInboxCount > 0
                       ? 'border-t-2 hover:border-primary/35'
@@ -2167,7 +2226,7 @@ function OffersWorkbenchInner() {
                       aria-pressed={isPlatformFiltered}
                       aria-label={isPlatformFiltered ? `取消筛选 ${st.platformLabel} 动态` : `仅查看 ${st.platformLabel} 动态`}
                       onClick={() => selectCommPlatformFilter(isPlatformFiltered ? 'ALL' : st.platform)}
-                      className="flex items-center gap-2 min-w-0 text-left cursor-pointer before:absolute before:inset-0 before:rounded-2xl focus-visible:outline-none focus-visible:before:ring-2 focus-visible:before:ring-primary"
+                      className="flex items-center gap-1.5 min-w-0 text-left cursor-pointer before:absolute before:inset-0 before:rounded-2xl focus-visible:outline-none focus-visible:before:ring-2 focus-visible:before:ring-primary"
                     >
                       <span className="relative inline-flex shrink-0" title={`${st.platformLabel} · ${statusText}`}>
                         <PlatformBrandLogo
@@ -2185,15 +2244,18 @@ function OffersWorkbenchInner() {
                           }`}
                         />
                       </span>
-                      <span className="text-xs font-semibold text-foreground truncate">{st.platformLabel}</span>
+                      <span className="text-xs font-semibold text-foreground whitespace-nowrap truncate">{st.platformLabel}</span>
                       {isPlatformFiltered && (
-                        <span className="rounded-full bg-primary/12 px-1.5 py-0 text-[9.5px] font-medium text-primary shrink-0">
+                        <span className="rounded-full bg-primary/12 px-1.5 py-0.5 text-[10px] leading-none font-medium text-primary whitespace-nowrap shrink-0">
                           筛选中
                         </span>
                       )}
-                      {st.unreadTotal > 0 && (
-                        <span className="rounded-full bg-rose-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-rose-600 dark:text-rose-400 tabular-nums">
-                          未读 {st.unreadTotal}
+                      {unreadThreads > 0 && (
+                        <span
+                          title={`该平台当前有 ${unreadThreads} 个未读会话`}
+                          className="rounded-full bg-rose-500/15 px-1.5 py-0.5 text-[10px] leading-none font-semibold text-rose-600 dark:text-rose-400 tabular-nums whitespace-nowrap shrink-0"
+                        >
+                          未读 {unreadThreads}
                         </span>
                       )}
                     </button>
@@ -2208,7 +2270,7 @@ function OffersWorkbenchInner() {
                           ? `防风控冷却中，约 ${st.cooldownRemainingSeconds} 秒后可再次同步`
                           : `仅同步 ${st.platformLabel} 只读进展`
                       }
-                      className="relative z-10 inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] px-2 py-0.5 text-[11px] font-medium text-foreground/85 hover:border-primary/40 hover:text-primary disabled:opacity-50 disabled:cursor-not-allowed transition-colors shrink-0"
+                      className="relative z-10 inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] px-2 py-0.5 text-[11px] font-medium text-foreground/85 hover:border-primary/40 hover:text-primary disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
                     >
                       {isThisSyncing ? (
                         <Loader2 className="h-3 w-3 animate-spin" />
@@ -2219,20 +2281,23 @@ function OffersWorkbenchInner() {
                     </button>
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-muted-foreground">
-                    <span className="truncate" title={st.lastMessage || undefined}>
-                      {st.lastMessage || (ready ? '会话已就绪，可手动同步' : '未登录')}
+                  <div className="flex items-center justify-between gap-1 text-[11px]">
+                    <span
+                      className={`truncate ${hasWarn ? 'text-amber-700 dark:text-amber-300' : 'text-muted-foreground'}`}
+                      title={subtitleText}
+                    >
+                      {subtitleText}
                     </span>
                   </div>
 
-                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-white/[0.06] text-[10.5px] text-muted-foreground/85 tabular-nums">
-                    <span>
-                      已读 {st.fetchedCount} 条 ·{' '}
+                  <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-100 dark:border-white/[0.06] text-[10.5px] text-muted-foreground/85 tabular-nums">
+                    <span className="whitespace-nowrap">
+                      共 {st.fetchedCount} 条 ·{' '}
                       <span className={st.pendingInboxCount > 0 ? 'font-semibold text-foreground' : ''}>
                         待认领 {st.pendingInboxCount}
                       </span>
                     </span>
-                    <span>{st.lastSyncedAt ? st.lastSyncedAt.slice(5) : '尚未同步'}</span>
+                    <span className="whitespace-nowrap">{st.lastSyncedAt ? st.lastSyncedAt.slice(5) : '尚未同步'}</span>
                   </div>
                 </Card>
               )

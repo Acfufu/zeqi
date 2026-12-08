@@ -1000,6 +1000,24 @@ html.privacy-mode .privacy-mask-strong {
 }
 
 /* ============================================================================
+   原生 <dialog> 模态弹窗滚轮隔离与背景遮罩（遵循 Modern Web Guidance）
+   ============================================================================ */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(15, 23, 42, 0.48);
+  backdrop-filter: blur(2px);
+}
+
+.dark dialog::backdrop {
+  background: rgba(0, 0, 0, 0.68);
+}
+
+/* ============================================================================
    减弱动态效果（prefers-reduced-motion: reduce）：
    统一屏蔽 tailwindcss-animate 的空间位移/缩放/旋转入退场，保留柔和淡入并不破坏动效事件
    ============================================================================ */

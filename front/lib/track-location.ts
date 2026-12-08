@@ -36,10 +36,10 @@ export interface WorkbenchLocationDisplay {
   hasExplicitCity: boolean
 }
 
-function formatCitiesCompact(cities: string[]): string {
+function formatCitiesCompact(cities: string[], unit = '城'): string {
   if (cities.length === 0) return ''
   if (cities.length <= 2) return cities.join(' · ')
-  return `${cities.slice(0, 2).join(' · ')} 等${cities.length}城`
+  return `${cities.slice(0, 2).join(' · ')} 等${cities.length}${unit}`
 }
 
 function cleanCityList(raw?: string[]): string[] {
@@ -72,6 +72,7 @@ export function resolveWorkbenchLocation(params: {
   fallbackCities?: string[]
   syncedMetaByTrackId?: Record<number, SyncedDirectionMeta>
   isOpenPublicPlatform?: boolean
+  isOverseasPlatform?: boolean
 }): WorkbenchLocationDisplay {
   const {
     platform,
@@ -80,9 +81,28 @@ export function resolveWorkbenchLocation(params: {
     fallbackCities,
     syncedMetaByTrackId,
     isOpenPublicPlatform = false,
+    isOverseasPlatform = false,
   } = params
 
   const explicitPlatformCities = cleanCityList(fallbackCities)
+
+  // 海外/出海平台（如外聘网）严禁继承国内常驻城市，仅展示已选海外大洲/国家或「海外全部地区」
+  if (isOverseasPlatform) {
+    if (explicitPlatformCities.length > 0) {
+      return {
+        label: formatCitiesCompact(explicitPlatformCities, '地'),
+        cities: explicitPlatformCities,
+        tooltip: `当前海外筛选地区：${explicitPlatformCities.join('、')}（点击前往平台配置调整大洲或国家）`,
+        hasExplicitCity: true,
+      }
+    }
+    return {
+      label: '海外全部地区',
+      cities: [],
+      tooltip: '未限定目标国家/地区，默认采集全部海外出海岗位（点击前往平台配置筛选）',
+      hasExplicitCity: false,
+    }
+  }
   const visibleTracks = boundTracks.filter((t) => !t.baselineOnly)
   const activeTracks = visibleTracks.filter((t) => t.enabled)
   const effectiveTracks = activeTracks.length > 0 ? activeTracks : visibleTracks

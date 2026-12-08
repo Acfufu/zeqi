@@ -73,6 +73,8 @@ export interface PlatformWorkbenchShellProps {
   enableExpectFeed?: boolean
   /** 是否开启辅助关键词补搜 */
   enableKeywordSearch?: boolean
+  /** 已保存平台级关键词，可独立于求职方向采集 */
+  hasPlatformKeywords?: boolean
   /** 切换平台自选期望推荐流 */
   onChangeEnableExpectFeed?: (enabled: boolean) => void
   /** 切换辅助关键词补搜 */
@@ -123,6 +125,7 @@ export default function PlatformWorkbenchShell({
   configSavedSeq = 0,
   enableExpectFeed = false,
   enableKeywordSearch = true,
+  hasPlatformKeywords = false,
   onChangeEnableExpectFeed,
   onChangeEnableKeywordSearch,
   onExpectationsAutoEnabled,
@@ -604,14 +607,21 @@ export default function PlatformWorkbenchShell({
       ? Number(monitorRecord.dailyDeliverLimit)
       : dailyDeliverLimit
 
+  const canStartScan = (trackId?: number | null) => {
+    if (!desc.requiresLogin) return true
+    const hasEnabledTrack = boundTracks.some((track) => track.enabled && (trackId == null || track.id === trackId))
+    if (!desc.overseas) return hasEnabledTrack
+    return enableExpectFeed || (enableKeywordSearch && (hasEnabledTrack || (trackId == null && hasPlatformKeywords)))
+  }
+  const scanSetupNotice = desc.overseas
+    ? '请先在平台配置开启采集来源，并配置关键词或同步平台自选期望。'
+    : `请先在「采集方向设置」为${desc.displayName}启用要采集的方向。`
+
   const handleScanNow = async (explicitTrackId?: number | null) => {
     setShowRunMenu(false)
     const hasTrack = typeof explicitTrackId === 'number' && explicitTrackId > 0
-    if (desc.requiresLogin && !boundTracks.some((track) => track.enabled && (!hasTrack || track.id === explicitTrackId))) {
-      setNotice({
-        success: false,
-        text: `请先在「采集方向设置」为${desc.displayName}启用要采集的方向。`,
-      })
+    if (!canStartScan(hasTrack ? explicitTrackId : null)) {
+      setNotice({ success: false, text: scanSetupNotice })
       return
     }
     try {
@@ -644,11 +654,8 @@ export default function PlatformWorkbenchShell({
   const handleStartFull = async (explicitTrackId?: number | null) => {
     setShowRunMenu(false)
     const hasTrack = typeof explicitTrackId === 'number' && explicitTrackId > 0
-    if (desc.requiresLogin && !boundTracks.some((track) => track.enabled && (!hasTrack || track.id === explicitTrackId))) {
-      setNotice({
-        success: false,
-        text: `请先在「采集方向设置」为${desc.displayName}启用要采集的方向。`,
-      })
+    if (!canStartScan(hasTrack ? explicitTrackId : null)) {
+      setNotice({ success: false, text: scanSetupNotice })
       return
     }
     try {
@@ -754,6 +761,7 @@ export default function PlatformWorkbenchShell({
     selectedTrackId,
     fallbackCities: targetCities,
     isOpenPublicPlatform: !desc.requiresLogin,
+    isOverseasPlatform: Boolean(desc.overseas),
   })
   const locationHref = selectedTrackId != null ? `/preferences?trackId=${selectedTrackId}` : '/preferences'
 
@@ -893,7 +901,7 @@ export default function PlatformWorkbenchShell({
 
               <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5 text-[11px] text-muted-foreground">
                 <Tooltip content={headerLocation.tooltip}>
-                  {!desc.requiresLogin ? (
+                  {!desc.requiresLogin || desc.overseas ? (
                     <button
                       type="button"
                       onClick={() => {
@@ -1092,17 +1100,19 @@ export default function PlatformWorkbenchShell({
             const todayDetailRemaining = Math.max(0, monitorDailyDetailLimit - todayDetailUsed)
             const monitorScanHint = formatScanQuotaPhrase(monitorMaxScan, activeTrackNames.length)
             const fullScanHint = formatScanQuotaPhrase(fullMaxScan, activeTrackNames.length)
-            const needsTrackSetup = desc.requiresLogin && activeTrackNames.length === 0
+            const needsTrackSetup = !canStartScan(effectiveRunMode === 'single' ? activeSelectedTrack?.id : null)
             const primaryLabel = scanningNow
               ? '启动中…'
               : needsTrackSetup
-              ? '设置采集方向'
+              ? desc.overseas ? '设置采集来源' : '设置采集方向'
               : !desc.requiresLogin
               ? effectiveRunMode === 'full'
                 ? '全量巡检'
                 : '立即拉取'
               : effectiveRunMode === 'single' && activeSelectedTrack
               ? `单扫 · ${activeSelectedTrack.name}`
+              : activeTrackNames.length === 0
+              ? effectiveRunMode === 'full' ? fullActionShort : '增量快扫'
               : effectiveRunMode === 'full'
               ? activeTrackNames.length === 1
                 ? `${effectiveAutoDeliver ? '深投' : '深度'} · ${activeTrackNames[0]}`
@@ -1119,7 +1129,7 @@ export default function PlatformWorkbenchShell({
                 ? `轮转扫描 ${activeTrackNames.length} 轨：${activeTrackNames.join('、')} · `
                 : ''
             const primaryTooltip = needsTrackSetup
-              ? '前往平台配置启用采集方向'
+              ? scanSetupNotice
               : !desc.requiresLogin
               ? '立即从已订阅的央国企公开数据源低频拉取最新岗位与公告（免登录、不占浏览器）'
               : effectiveRunMode === 'full'
@@ -1575,7 +1585,7 @@ export default function PlatformWorkbenchShell({
               allTracks={platformTracks}
               boundTracks={boundTracks}
               inheritedDefault={inheritedDefaultTracks}
-              allowEmptySelection={!desc.requiresLogin}
+              allowEmptySelection={!desc.requiresLogin || Boolean(desc.overseas)}
               isRunning={isDelivering}
               sticky={Boolean(renderConfigSaveAction)}
               rightSlot={renderConfigSaveAction?.({ triggerMonitorRefresh })}

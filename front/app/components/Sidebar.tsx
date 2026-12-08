@@ -40,7 +40,11 @@ import {
 } from '@/lib/brand'
 import { createSSEWithBackoff } from '@/lib/sse'
 import { OFFERS_BADGE_REFRESH_EVENT, type OffersBadgeSummary } from '@/lib/offers-badge'
-import { OPTIONAL_PLATFORMS_CHANGED_EVENT } from '@/lib/platforms'
+import {
+  PLATFORM_VISIBILITY_CHANGED_EVENT,
+  normalizePlatformId,
+  notifyPlatformVisibilityChanged,
+} from '@/lib/platforms'
 import { fetchUpdateStatus, latestUpdateStatus, type UpdateStatusDto } from '@/lib/updater'
 
 type LoginInfo = { isLoggedIn: boolean; checked: boolean; savedSession?: boolean }
@@ -118,34 +122,56 @@ export default function Sidebar({
 
   // 面试与 Offer 双色分级气泡（纯本地 SQLite 毫秒聚合，随 30 秒心跳与前端事件即时刷新）
   const [offersBadge, setOffersBadge] = useState<OffersBadgeSummary | null>(null)
-  // M5：拓展/海外平台按需显隐状态（默认空，不打扰国内主流程）
-  const [enabledOptionalPlatforms, setEnabledOptionalPlatforms] = useState<string[]>([])
-  const [optionalExpanded, setOptionalExpanded] = useState(false)
-  const fetchOptionalPlatforms = useCallback(async () => {
+  // 招聘平台侧栏显隐状态（默认 6 平台全显，用户可将不常用平台收纳至「已隐藏平台」折叠分组）
+  const [hiddenPlatforms, setHiddenPlatforms] = useState<string[]>([])
+  const [hiddenGroupExpanded, setHiddenGroupExpanded] = useState(false)
+  const [togglingPlatformCode, setTogglingPlatformCode] = useState<string | null>(null)
+  const fetchHiddenPlatforms = useCallback(async () => {
     try {
       const res = await fetch(`${API_BASE}/api/scoring/platforms/visibility`, { cache: 'no-store' })
       if (!res.ok) return
       const data = await res.json().catch(() => ({}))
-      if (Array.isArray(data.enabledOptionalPlatforms)) {
-        setEnabledOptionalPlatforms(data.enabledOptionalPlatforms)
+      if (Array.isArray(data.hiddenPlatforms)) {
+        setHiddenPlatforms(data.hiddenPlatforms.map((p: string) => normalizePlatformId(p)))
       }
     } catch {
       // 忽略启动期瞬时连接失败
     }
   }, [])
   useEffect(() => {
-    void fetchOptionalPlatforms()
+    void fetchHiddenPlatforms()
     const onChanged = (ev: Event) => {
       const custom = ev as CustomEvent<string[] | null>
       if (Array.isArray(custom.detail)) {
-        setEnabledOptionalPlatforms(custom.detail)
+        setHiddenPlatforms(custom.detail.map((p) => normalizePlatformId(p)))
       } else {
-        void fetchOptionalPlatforms()
+        void fetchHiddenPlatforms()
       }
     }
-    window.addEventListener(OPTIONAL_PLATFORMS_CHANGED_EVENT, onChanged)
-    return () => window.removeEventListener(OPTIONAL_PLATFORMS_CHANGED_EVENT, onChanged)
-  }, [fetchOptionalPlatforms])
+    window.addEventListener(PLATFORM_VISIBILITY_CHANGED_EVENT, onChanged)
+    return () => window.removeEventListener(PLATFORM_VISIBILITY_CHANGED_EVENT, onChanged)
+  }, [fetchHiddenPlatforms])
+  const toggleSidebarPlatformHidden = useCallback(async (platformCode: string, nextHidden: boolean) => {
+    const norm = normalizePlatformId(platformCode)
+    setTogglingPlatformCode(norm)
+    try {
+      const res = await fetch(`${API_BASE}/api/scoring/platforms/visibility`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ platform: norm, hidden: nextHidden }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success && Array.isArray(data.hiddenPlatforms)) {
+        const updated = data.hiddenPlatforms.map((p: string) => normalizePlatformId(p))
+        setHiddenPlatforms(updated)
+        notifyPlatformVisibilityChanged(updated)
+      }
+    } catch {
+      // 忽略瞬时连接失败
+    } finally {
+      setTogglingPlatformCode(null)
+    }
+  }, [])
   const fetchOffersBadge = useCallback(async () => {
     try {
       const res = await fetch(`${API_BASE}/api/scoring/offers/badge-summary`, {
@@ -283,6 +309,11 @@ export default function Sidebar({
                   checked: Boolean(p.zhilianChecked ?? p.zhilianLoggedIn),
                   savedSession: Boolean(p.zhilianSavedSession),
                 },
+                wpin: {
+                  isLoggedIn: Boolean(p.wpinLoggedIn),
+                  checked: Boolean(p.wpinChecked ?? p.wpinLoggedIn),
+                  savedSession: Boolean(p.wpinSavedSession),
+                },
               })
             } catch {}
           },
@@ -398,20 +429,28 @@ export default function Sidebar({
       indicatorColor: 'bg-primary',
       requiresLogin: false,
     },
-    ...(enabledOptionalPlatforms.includes('wpin')
-      ? [
-          {
-            code: 'wpin',
-            href: '/wpin',
-            label: '外聘网',
-            activeStyle: 'bg-primary/10 text-primary shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]',
-            indicatorColor: 'bg-primary',
-            requiresLogin: false,
-            overseas: true,
-          },
-        ]
-      : []),
+    {
+      code: 'wpin',
+      href: '/wpin',
+      label: '外聘网',
+      activeStyle: 'bg-primary/10 text-primary shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]',
+      indicatorColor: 'bg-primary',
+      requiresLogin: true,
+      overseas: true,
+    },
   ]
+  const visiblePlatformItems = platformItems.filter(
+    (item) => !hiddenPlatforms.includes(normalizePlatformId(item.code))
+  )
+  const hiddenPlatformItems = platformItems.filter((item) =>
+    hiddenPlatforms.includes(normalizePlatformId(item.code))
+  )
+  const effectiveVisiblePlatformItems =
+    visiblePlatformItems.length > 0 ? visiblePlatformItems : platformItems
+  const isCurrentPathInHidden = hiddenPlatformItems.some(
+    (item) => pathname === item.href || pathname.startsWith(item.href + '/')
+  )
+  const showHiddenList = hiddenGroupExpanded || isCurrentPathInHidden
 
   const settingsItems = [
     {
@@ -561,7 +600,7 @@ export default function Sidebar({
                 <div aria-hidden="true" className="whale-only sidebar-whale-backdrop" />
               </>
             )}
-            <div className="relative z-10 space-y-3">
+            <div className="relative z-10 space-y-2.5">
         {/* 总览主页、市场行情（查）与面试 Offer 决策（研） */}
         <div className="space-y-0.5">
           <Tooltip content={collapsed ? '总览主页' : undefined} side="right" asBlock>
@@ -672,7 +711,7 @@ export default function Sidebar({
         </div>
 
         {/* 招聘平台分组 */}
-        <div className="space-y-1">
+        <div className="space-y-0.5">
           {!collapsed ? (
             <div className="px-3 pb-1 text-[11px] font-semibold tracking-wider text-slate-400 dark:text-slate-500">
               招聘平台
@@ -681,10 +720,13 @@ export default function Sidebar({
             <div className="mx-auto my-1 h-px w-6 bg-slate-200/80 dark:bg-white/10" />
           )}
 
-          {platformItems.map((item) => {
+          {effectiveVisiblePlatformItems.map((item) => {
             const isActive = pathname === item.href || pathname.startsWith(item.href + '/')
             const loginRequired = item.requiresLogin !== false
             const login = loginMap[item.code]
+            const normCode = normalizePlatformId(item.code)
+            const canHide = !collapsed && effectiveVisiblePlatformItems.length > 1
+            const isToggling = togglingPlatformCode === normCode
 
             const dotClass = !loginRequired
               ? 'bg-teal-500'
@@ -709,101 +751,151 @@ export default function Sidebar({
             const showPill = !loginRequired || Boolean(login?.isLoggedIn || login?.savedSession || (login && !login.checked))
 
             return (
-              <Tooltip
-                key={item.href}
-                side="right"
-                asBlock
-                content={collapsed ? statusTip : undefined}
-              >
-                <Link
-                  href={item.href}
-                  aria-label={collapsed ? statusTip : undefined}
-                  className={`group relative flex items-center rounded-xl transition-all duration-150 ${
-                    collapsed ? 'justify-center h-10 w-full' : 'gap-2.5 px-3 py-2'
-                  } ${
-                    isActive
-                      ? `${item.activeStyle} font-semibold`
-                      : 'text-slate-800 dark:text-slate-100 hover:bg-slate-100/90 dark:hover:bg-white/[0.06] font-medium'
-                  }`}
+              <div key={item.href} className="group/row relative">
+                <Tooltip
+                  side="right"
+                  asBlock
+                  content={collapsed ? statusTip : undefined}
                 >
-                  {isActive && !collapsed && (
-                    <span
-                      className={`celadon-nav-bar absolute left-0 top-1/2 -translate-y-1/2 h-5 w-[3px] rounded-r-full ${item.indicatorColor}`}
+                  <Link
+                    href={item.href}
+                    aria-label={collapsed ? statusTip : undefined}
+                    className={`group relative flex items-center rounded-xl transition-all duration-150 ${
+                      collapsed ? 'justify-center h-10 w-full' : 'gap-2.5 px-3 py-[7px]'
+                    } ${
+                      isActive
+                        ? `${item.activeStyle} font-semibold`
+                        : 'text-slate-800 dark:text-slate-100 hover:bg-slate-100/90 dark:hover:bg-white/[0.06] font-medium'
+                    }`}
+                  >
+                    {isActive && !collapsed && (
+                      <span
+                        className={`celadon-nav-bar absolute left-0 top-1/2 -translate-y-1/2 h-5 w-[3px] rounded-r-full ${item.indicatorColor}`}
+                      />
+                    )}
+
+                    <PlatformBrandLogo
+                      platform={item.code}
+                      className="h-[22px] w-[22px] rounded-[6px] shrink-0 transition-transform group-hover:scale-105"
                     />
-                  )}
 
-                  <PlatformBrandLogo
-                    platform={item.code}
-                    className="h-[22px] w-[22px] rounded-[6px] shrink-0 transition-transform group-hover:scale-105"
-                  />
+                    {!collapsed && (
+                      <>
+                        <span className="truncate text-[13.5px] flex-1">{item.label}</span>
+                        {showPill ? (
+                          <Tooltip content={statusTip} side="right">
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium shrink-0 transition-opacity ${
+                                canHide ? 'group-hover/row:opacity-0' : ''
+                              } ${
+                                !loginRequired
+                                  ? 'bg-teal-500/12 text-teal-700 dark:text-teal-300'
+                                  : login?.isLoggedIn
+                                  ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                                  : login?.savedSession
+                                  ? 'bg-teal-500/12 text-teal-700 dark:text-teal-300'
+                                  : 'bg-slate-100/90 dark:bg-white/[0.08] text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              <span className={`h-1.5 w-1.5 rounded-full ${dotClass}`} />
+                              {!loginRequired ? '免登录' : login?.isLoggedIn ? '在线' : login && !login.checked ? '检测' : '待命'}
+                            </span>
+                          </Tooltip>
+                        ) : null}
+                      </>
+                    )}
 
-                  {!collapsed && (
-                    <>
-                      <span className="truncate text-[13.5px] flex-1">{item.label}</span>
-                      {showPill ? (
-                        <Tooltip content={statusTip} side="right">
-                          <span
-                            className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium shrink-0 ${
-                              !loginRequired
-                                ? 'bg-teal-500/12 text-teal-700 dark:text-teal-300'
-                                : login?.isLoggedIn
-                                ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-                                : login?.savedSession
-                                ? 'bg-teal-500/12 text-teal-700 dark:text-teal-300'
-                                : 'bg-slate-100/90 dark:bg-white/[0.08] text-slate-600 dark:text-slate-300'
-                            }`}
-                          >
-                            <span className={`h-1.5 w-1.5 rounded-full ${dotClass}`} />
-                            {!loginRequired ? '免登录' : login?.isLoggedIn ? '在线' : login && !login.checked ? '检测' : '待命'}
-                          </span>
-                        </Tooltip>
-                      ) : null}
-                    </>
-                  )}
+                    {collapsed && showPill && (
+                      <span
+                        className={`absolute right-2 top-2 h-2 w-2 rounded-full ring-2 ring-white dark:ring-neutral-950 ${dotClass}`}
+                      />
+                    )}
+                  </Link>
+                </Tooltip>
 
-                  {collapsed && showPill && (
-                    <span
-                      className={`absolute right-2 top-2 h-2 w-2 rounded-full ring-2 ring-white dark:ring-neutral-950 ${dotClass}`}
-                    />
-                  )}
-                </Link>
-              </Tooltip>
+                {canHide && (
+                  <div className="absolute right-2 top-1/2 -translate-y-1/2 z-10 opacity-0 group-hover/row:opacity-100 focus-within:opacity-100 transition-opacity">
+                    <Tooltip content={`将「${item.label}」收进已隐藏平台`} side="right">
+                      <button
+                        type="button"
+                        disabled={isToggling}
+                        aria-label={`收起 ${item.label}`}
+                        onClick={(e) => {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          void toggleSidebarPlatformHidden(item.code, true)
+                        }}
+                        className="inline-flex h-6 w-6 items-center justify-center rounded-md text-slate-400 hover:bg-slate-200/80 hover:text-slate-700 dark:hover:bg-white/10 dark:hover:text-slate-200 cursor-pointer"
+                      >
+                        <EyeOff className="h-3.5 w-3.5" />
+                      </button>
+                    </Tooltip>
+                  </div>
+                )}
+              </div>
             )
           })}
 
-          {!collapsed && !enabledOptionalPlatforms.includes('wpin') && (
+          {!collapsed && hiddenPlatformItems.length > 0 && (
             <div className="pt-1">
               <button
                 type="button"
-                onClick={() => setOptionalExpanded((v) => !v)}
-                className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-[11.5px] font-medium text-slate-400 hover:bg-slate-100/80 hover:text-slate-600 dark:text-slate-500 dark:hover:bg-white/[0.05] dark:hover:text-slate-300 transition-colors"
+                aria-expanded={showHiddenList}
+                onClick={() => setHiddenGroupExpanded((v) => !v)}
+                className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-[11.5px] font-medium text-slate-400 hover:bg-slate-100/80 hover:text-slate-600 dark:text-slate-500 dark:hover:bg-white/[0.05] dark:hover:text-slate-300 transition-colors cursor-pointer"
               >
                 <span className="inline-flex items-center gap-1.5">
-                  <Globe className="h-3.5 w-3.5" />
-                  拓展平台（出海/海外）
+                  <EyeOff className="h-3.5 w-3.5" />
+                  已隐藏平台（{hiddenPlatformItems.length}）
                 </span>
-                {optionalExpanded ? (
+                {showHiddenList ? (
                   <ChevronDown className="h-3.5 w-3.5" />
                 ) : (
                   <ChevronRight className="h-3.5 w-3.5" />
                 )}
               </button>
-              {optionalExpanded && (
-                <div className="mt-1 space-y-1 pl-2">
-                  <Link
-                    href="/wpin"
-                    className={`flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-xs transition-colors ${
-                      pathname === '/wpin' || pathname.startsWith('/wpin/')
-                        ? 'bg-primary/10 text-primary font-semibold'
-                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100/90 dark:hover:bg-white/[0.06]'
-                    }`}
-                  >
-                    <PlatformBrandLogo platform="wpin" className="h-[18px] w-[18px] rounded-[5px] shrink-0" />
-                    <span className="flex-1 truncate">外聘网</span>
-                    <span className="rounded-full bg-indigo-500/12 px-1.5 py-0.5 text-[9.5px] font-medium text-indigo-700 dark:text-indigo-300">
-                      海外
-                    </span>
-                  </Link>
+              {showHiddenList && (
+                <div className="mt-1 space-y-0.5 pl-2">
+                  {hiddenPlatformItems.map((item) => {
+                    const isActive = pathname === item.href || pathname.startsWith(item.href + '/')
+                    const normCode = normalizePlatformId(item.code)
+                    const isToggling = togglingPlatformCode === normCode
+                    return (
+                      <div key={item.href} className="group/hidden relative">
+                        <Link
+                          href={item.href}
+                          className={`flex items-center gap-2 rounded-xl px-2.5 py-1.5 pr-8 text-xs transition-colors ${
+                            isActive
+                              ? 'bg-primary/10 text-primary font-semibold'
+                              : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100/90 dark:hover:bg-white/[0.06] hover:text-slate-800 dark:hover:text-slate-200'
+                          }`}
+                        >
+                          <PlatformBrandLogo
+                            platform={item.code}
+                            className="h-[18px] w-[18px] rounded-[5px] shrink-0 opacity-85"
+                          />
+                          <span className="flex-1 truncate">{item.label}</span>
+                        </Link>
+                        <div className="absolute right-1.5 top-1/2 -translate-y-1/2 z-10 opacity-0 group-hover/hidden:opacity-100 focus-within:opacity-100 transition-opacity">
+                          <Tooltip content={`将「${item.label}」移回招聘平台列表`} side="right">
+                            <button
+                              type="button"
+                              disabled={isToggling}
+                              aria-label={`恢复显示 ${item.label}`}
+                              onClick={(e) => {
+                                e.preventDefault()
+                                e.stopPropagation()
+                                void toggleSidebarPlatformHidden(item.code, false)
+                              }}
+                              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-slate-400 hover:bg-slate-200/80 hover:text-primary dark:hover:bg-white/10 cursor-pointer"
+                            >
+                              <Eye className="h-3.5 w-3.5" />
+                            </button>
+                          </Tooltip>
+                        </div>
+                      </div>
+                    )
+                  })}
                 </div>
               )}
             </div>

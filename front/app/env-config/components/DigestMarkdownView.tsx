@@ -1,0 +1,230 @@
+'use client'
+
+import { Fragment, type ReactNode } from 'react'
+import { ExternalLink } from 'lucide-react'
+
+interface DigestMarkdownViewProps {
+  markdown: string
+  privacyMask?: boolean
+  emptyText?: string
+}
+
+const RECRUITMENT_DOMAINS = [
+  'zhipin.com', 'zhaopin.com', 'liepin.com', '51job.com', 'wpinjobs.com',
+  'iguopin.com', 'ncss.cn', 'zhiye.com', 'wecruit.hotjob.cn',
+]
+
+function trustedRecruitmentUrl(raw: string): string | null {
+  try {
+    const url = new URL(raw.trim())
+    if (url.protocol !== 'https:' || url.username || url.password || url.port) return null
+    const trusted = RECRUITMENT_DOMAINS.some((domain) =>
+      url.hostname === domain || url.hostname.endsWith(`.${domain}`),
+    )
+    return trusted ? url.href : null
+  } catch {
+    return null
+  }
+}
+
+function renderInline(text: string): ReactNode[] {
+  const nodes: ReactNode[] = []
+  // 匹配：[链接文本](url) | **粗体** | `代码`
+  const tokenRegex = /(\[[^\]]+\]\([^)]+\)|\*\*[^*]+\*\*|`[^`]+`)/g
+  let lastIndex = 0
+  let match: RegExpExecArray | null
+  let keySeq = 0
+
+  while ((match = tokenRegex.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(<Fragment key={`t-${keySeq++}`}>{text.slice(lastIndex, match.index)}</Fragment>)
+    }
+    const token = match[0]
+    if (token.startsWith('[')) {
+      const m = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token)
+      const href = m ? trustedRecruitmentUrl(m[2]) : null
+      if (m && href) {
+        nodes.push(
+          <a
+            key={`a-${keySeq++}`}
+            href={href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-0.5 font-medium text-primary underline decoration-primary/35 underline-offset-2 hover:decoration-primary transition-colors"
+          >
+            <span>{m[1]}</span>
+            <ExternalLink className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />
+          </a>
+        )
+      } else {
+        nodes.push(<Fragment key={`lt-${keySeq++}`}>{m ? m[1] : token}</Fragment>)
+      }
+    } else if (token.startsWith('**') && token.endsWith('**')) {
+      const inner = token.slice(2, -2)
+      const isTagLike = inner.startsWith('[') && inner.endsWith(']') && !inner.includes('](')
+      if (isTagLike) {
+        nodes.push(
+          <span
+            key={`tag-${keySeq++}`}
+            className="mr-1 inline-flex items-center rounded-md bg-primary/10 px-1.5 py-0.2 text-[11px] font-semibold text-primary"
+          >
+            {inner.slice(1, -1)}
+          </span>
+        )
+      } else {
+        nodes.push(
+          <strong key={`b-${keySeq++}`} className="font-semibold text-foreground">
+            {renderInline(inner)}
+          </strong>
+        )
+      }
+    } else if (token.startsWith('`') && token.endsWith('`')) {
+      nodes.push(
+        <code
+          key={`c-${keySeq++}`}
+          className="rounded bg-slate-100 dark:bg-white/10 px-1.5 py-0.2 text-[11px] font-mono text-foreground"
+        >
+          {token.slice(1, -1)}
+        </code>
+      )
+    }
+    lastIndex = match.index + token.length
+  }
+
+  if (lastIndex < text.length) {
+    nodes.push(<Fragment key={`e-${keySeq++}`}>{text.slice(lastIndex)}</Fragment>)
+  }
+  return nodes
+}
+
+interface DigestSection {
+  heading?: string
+  items: Array<{ type: 'bullet' | 'numbered' | 'quote' | 'paragraph'; index?: string; text: string }>
+}
+
+function parseSections(markdown: string): DigestSection[] {
+  const sections: DigestSection[] = []
+  let current: DigestSection = { items: [] }
+
+  for (const rawLine of markdown.replace(/\r\n/g, '\n').split('\n')) {
+    const line = rawLine.trim()
+    if (!line || line === '---' || line === '***') continue
+
+    if (line.startsWith('### ') || line.startsWith('## ') || line.startsWith('# ')) {
+      if (current.heading || current.items.length > 0) {
+        sections.push(current)
+      }
+      current = {
+        heading: line.replace(/^#{1,3}\s+/, '').trim(),
+        items: [],
+      }
+      continue
+    }
+
+    if (line.startsWith('- ') || line.startsWith('* ')) {
+      current.items.push({ type: 'bullet', text: line.slice(2).trim() })
+      continue
+    }
+
+    const numMatch = /^(\d+)\.\s+(.*)$/.exec(line)
+    if (numMatch) {
+      current.items.push({ type: 'numbered', index: numMatch[1], text: numMatch[2].trim() })
+      continue
+    }
+
+    if (line.startsWith('> ')) {
+      current.items.push({ type: 'quote', text: line.slice(2).trim() })
+      continue
+    }
+
+    current.items.push({ type: 'paragraph', text: line })
+  }
+
+  if (current.heading || current.items.length > 0) {
+    sections.push(current)
+  }
+  return sections
+}
+
+/**
+ * 面向普通求职者的每日简报结构化排版视图（0 dangerouslySetInnerHTML，链接直达受控/外部聊天与岗位页）。
+ */
+export default function DigestMarkdownView({
+  markdown,
+  privacyMask = false,
+  emptyText = '当前时段暂无新增岗位或待跟进提醒，保持节奏即可。',
+}: DigestMarkdownViewProps) {
+  const sections = parseSections(markdown || '')
+  if (sections.length === 0) {
+    return (
+      <div className="rounded-xl border border-dashed border-slate-200 dark:border-white/12 bg-slate-50/60 dark:bg-white/[0.02] px-4 py-8 text-center text-xs text-muted-foreground">
+        {emptyText}
+      </div>
+    )
+  }
+
+  return (
+    <div className={`space-y-3 ${privacyMask ? 'privacy-mask' : ''}`}>
+      {sections.map((section, idx) => (
+        <div
+          key={`${section.heading || 'intro'}-${idx}`}
+          className="rounded-xl border border-slate-200/80 dark:border-white/[0.09] bg-white/95 dark:bg-[#151c28] px-4 py-3 space-y-2"
+        >
+          {section.heading && (
+            <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
+              <span className="h-3.5 w-1 rounded-full bg-primary/80 shrink-0" />
+              <span>{section.heading}</span>
+            </div>
+          )}
+
+          <div className="space-y-1.5">
+            {section.items.map((item, itemIdx) => {
+              const prevItem = itemIdx > 0 ? section.items[itemIdx - 1] : null
+              if (item.type === 'quote') {
+                return (
+                  <div
+                    key={itemIdx}
+                    className={`rounded-lg border-l-2 border-primary/45 bg-primary/[0.04] px-3 py-1.5 text-xs text-muted-foreground leading-relaxed ${
+                      prevItem?.type === 'numbered' ? 'ml-6 -mt-0.5 mb-1.5' : ''
+                    }`}
+                  >
+                    {renderInline(item.text)}
+                  </div>
+                )
+              }
+              if (item.type === 'numbered') {
+                return (
+                  <div
+                    key={itemIdx}
+                    className="flex items-start gap-2 rounded-lg px-2 py-1 text-xs leading-5 text-foreground/95"
+                  >
+                    <span className="mt-0.5 inline-flex h-4 min-w-[18px] items-center justify-center rounded-full bg-primary/12 px-1 text-[10.5px] font-semibold text-primary tabular-nums shrink-0">
+                      {item.index}
+                    </span>
+                    <div className="min-w-0 flex-1 break-words">{renderInline(item.text)}</div>
+                  </div>
+                )
+              }
+              if (item.type === 'bullet') {
+                return (
+                  <div
+                    key={itemIdx}
+                    className="flex items-start gap-2 rounded-lg px-2 py-1 text-xs leading-5 text-foreground/90 hover:bg-slate-50/90 dark:hover:bg-white/[0.03] transition-colors"
+                  >
+                    <span className="mt-2 h-1.5 w-1.5 rounded-full bg-primary/60 shrink-0" />
+                    <div className="min-w-0 flex-1 break-words">{renderInline(item.text)}</div>
+                  </div>
+                )
+              }
+              return (
+                <p key={itemIdx} className="text-xs leading-relaxed text-muted-foreground break-words">
+                  {renderInline(item.text)}
+                </p>
+              )
+            })}
+          </div>
+        </div>
+      ))}
+    </div>
+  )
+}

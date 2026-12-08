@@ -127,6 +127,7 @@ export default function ResumesCenterPage() {
     'zhilian',
     'liepin',
     'job51',
+    'wpin',
   ])
   const [syncMenuOpen, setSyncMenuOpen] = useState(false)
   const syncMenuRef = useRef<HTMLDivElement | null>(null)

@@ -176,34 +176,39 @@ export const PLATFORM_DESCRIPTORS: Record<PlatformId, PlatformDescriptor> = {
     routePath: '/wpin',
     apiPrefix: 'wpin',
     sseKey: 'wpin',
-    accentHex: '#3730A3',
-    badgeClassName: 'bg-indigo-600/12 text-indigo-800 dark:text-indigo-300 border-indigo-600/25',
-    deliveryMode: 'EXTERNAL_LINK_ONLY',
-    deliverActionLabel: '前往外聘网投递',
+    accentHex: '#FF5B34',
+    badgeClassName: 'bg-[#FF5B34]/12 text-[#D9431F] dark:text-[#FF8566] border-[#FF5B34]/25',
+    deliveryMode: 'ONE_CLICK_APPLY',
+    deliverActionLabel: '投递简历',
     deliverDoneLabel: '已投递',
     externalLinkFallbackLabel: '前往外聘网原页',
-    hasHrActiveStatus: false,
+    hasHrActiveStatus: true,
     hasNativeGeoCoords: false,
     supportsDetailFetch: true,
     supportsImageResume: false,
     supportsAutoDeliver: false,
-    supportsSingleDeliver: false,
+    supportsSingleDeliver: true,
     supportsMonitor: true,
     scoringEnabled: true,
-    requiresLogin: false,
-    supportsExpectationsSync: false,
+    requiresLogin: true,
+    supportsExpectationsSync: true,
     overseas: true,
-    optInByDefault: true,
+    optInByDefault: false,
   },
 }
 
-export const OPTIONAL_PLATFORMS_CHANGED_EVENT = 'zeqi:optional-platforms-changed'
+export const PLATFORM_VISIBILITY_CHANGED_EVENT = 'zeqi:platform-visibility-changed'
+export const OPTIONAL_PLATFORMS_CHANGED_EVENT = PLATFORM_VISIBILITY_CHANGED_EVENT
 
-export function notifyOptionalPlatformsChanged(enabledPlatforms?: string[]): void {
+export function notifyPlatformVisibilityChanged(hiddenPlatforms?: string[]): void {
   if (typeof window === 'undefined') return
   window.dispatchEvent(
-    new CustomEvent(OPTIONAL_PLATFORMS_CHANGED_EVENT, { detail: enabledPlatforms ?? null })
+    new CustomEvent(PLATFORM_VISIBILITY_CHANGED_EVENT, { detail: hiddenPlatforms ?? null })
   )
+}
+
+export function notifyOptionalPlatformsChanged(hiddenPlatforms?: string[]): void {
+  notifyPlatformVisibilityChanged(hiddenPlatforms)
 }
 
 export function normalizePlatformId(platform?: string | null): PlatformId {
