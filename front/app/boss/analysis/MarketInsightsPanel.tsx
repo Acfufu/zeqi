@@ -1,6 +1,6 @@
 "use client"
 
-import { memo, useEffect, useMemo, useRef, useState } from "react"
+import { memo, useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import Link from "next/link"
 import Chart, { type ChartConfiguration, type Plugin } from "chart.js/auto"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -8,6 +8,10 @@ import { Button } from "@/components/ui/button"
 import { InfoTip, Tooltip } from "@/components/ui/tooltip"
 import { usePrivacy } from "@/app/components/PrivacyProvider"
 import { API_BASE } from "@/lib/api"
+import {
+  isChartMotionReduced,
+  syncChartMotionAttribute,
+} from "@/lib/motion"
 import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from "@/lib/platforms"
 import type { BossFilterState } from "./AnalysisContent"
 import BossJobMapCard, { type GeoMapData } from "./BossJobMapCard"
@@ -426,6 +430,69 @@ function createDynamicOverlayPlugin(dataRef: { current?: LocalChartPluginData })
   }
 }
 
+function AnimatedNumber({
+  value,
+  decimals = 0,
+  suffix = "",
+  fallback = "-",
+}: {
+  value: number | null | undefined
+  decimals?: number
+  suffix?: string
+  fallback?: string
+}) {
+  const [display, setDisplay] = useState<number | null>(value ?? null)
+  const prevRef = useRef<number | null>(value ?? null)
+
+  useEffect(() => {
+    if (value == null || !Number.isFinite(value)) {
+      prevRef.current = null
+      setDisplay(null)
+      return
+    }
+    const from = prevRef.current
+    prevRef.current = value
+    if (from == null || from === value || isChartMotionReduced()) {
+      setDisplay(value)
+      return
+    }
+    let rafId = 0
+    const duration = 380
+    const start = performance.now()
+    const tick = (now: number) => {
+      const t = Math.min(1, (now - start) / duration)
+      const eased = 1 - Math.pow(1 - t, 3)
+      setDisplay(from + (value - from) * eased)
+      if (t < 1) {
+        rafId = requestAnimationFrame(tick)
+      } else {
+        setDisplay(value)
+      }
+    }
+    rafId = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(rafId)
+  }, [value])
+
+  if (display == null) return <>{fallback}</>
+  const formatted =
+    decimals > 0
+      ? Number(display.toFixed(decimals)).toString()
+      : String(Math.round(display))
+  return (
+    <>
+      {formatted}
+      {suffix}
+    </>
+  )
+}
+
+function cloneDataset(ds: ChartConfiguration["data"]["datasets"][number]) {
+  return {
+    ...ds,
+    data: Array.isArray(ds.data) ? [...ds.data] : ds.data,
+  }
+}
+
 const LocalChart = memo(function LocalChart({
   config,
   pluginData,
@@ -446,12 +513,52 @@ const LocalChart = memo(function LocalChart({
     pluginDataRef.current = pluginData
     const nextAxis = (config.options as { indexAxis?: string } | undefined)?.indexAxis ?? "x"
     const nextSig = `${config.type}:${nextAxis}`
+    const reducedMotion = isChartMotionReduced()
+    const isHorizontal = nextAxis === "y"
+    const animationOption = reducedMotion
+      ? (false as const)
+      : {
+          duration: 480,
+          easing: "easeOutCubic" as const,
+          delay: (ctx: { type?: string; dataIndex?: number; datasetIndex?: number }) => {
+            if (ctx.type !== "data") return 0
+            if (isHorizontal) {
+              return Math.min((ctx.dataIndex ?? 0) * 14, 160)
+            }
+            return Math.min((ctx.dataIndex ?? 0) * 20 + (ctx.datasetIndex ?? 0) * 22, 130)
+          },
+        }
+    const mergedOptions = {
+      ...config.options,
+      animation: animationOption,
+      transitions: {
+        ...(config.options?.transitions ?? {}),
+        default: {
+          animation: animationOption,
+        },
+      },
+    }
 
-    // 同类型、同轴向图表原地静默 update('none')，杜绝重建销毁带来的闪屏与从零重绘
+    // Chart.js 4 原地更新：保留 datasets 引用并将 options 写入 chart.config.options，让柱子/横条/坐标轴平滑变形插值
     if (chartRef.current && chartSigRef.current === nextSig) {
-      chartRef.current.data = config.data
-      chartRef.current.options = config.options ?? {}
-      chartRef.current.update("none")
+      const chart = chartRef.current
+      chart.data.labels = config.data.labels ? [...config.data.labels] : []
+      const nextDatasets = config.data.datasets ?? []
+      const currDatasets = chart.data.datasets
+      const overlap = Math.min(currDatasets.length, nextDatasets.length)
+      for (let i = 0; i < overlap; i++) {
+        Object.assign(currDatasets[i], cloneDataset(nextDatasets[i]))
+      }
+      if (nextDatasets.length > currDatasets.length) {
+        for (let i = currDatasets.length; i < nextDatasets.length; i++) {
+          currDatasets.push(cloneDataset(nextDatasets[i]))
+        }
+      } else if (nextDatasets.length < currDatasets.length) {
+        currDatasets.splice(nextDatasets.length)
+      }
+
+      chart.config.options = mergedOptions as ChartConfiguration["options"]
+      chart.update(reducedMotion ? "none" : undefined)
       return
     }
 
@@ -462,10 +569,12 @@ const LocalChart = memo(function LocalChart({
     chartSigRef.current = nextSig
     chartRef.current = new Chart(canvas, {
       ...config,
-      options: {
-        animation: { duration: 260 },
-        ...config.options,
+      data: {
+        ...config.data,
+        labels: config.data.labels ? [...config.data.labels] : [],
+        datasets: (config.data.datasets ?? []).map(cloneDataset),
       },
+      options: mergedOptions as ChartConfiguration["options"],
       plugins: [createDynamicOverlayPlugin(pluginDataRef)],
     })
   }, [config, pluginData])
@@ -691,20 +800,36 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
   const [showMoreCharts, setShowMoreCharts] = useState<boolean>(false)
 
   const [loading, setLoading] = useState<boolean>(true)
-  const [error, setError] = useState<string | null>(null)
-  const [data, setData] = useState<MarketInsightResponse | null>(null)
+  const [showRefreshingBar, setShowRefreshingBar] = useState<boolean>(false)
+  const [failedQuery, setFailedQuery] = useState<string | null>(null)
+  const [result, setResult] = useState<{ query: string; data: MarketInsightResponse } | null>(null)
+  const data = result?.data ?? null
   const [aiSummary, setAiSummary] = useState<AiMarketSummaryDto | null>(null)
   const [aiSummaryLoading, setAiSummaryLoading] = useState<boolean>(false)
   const [aiSummaryOpen, setAiSummaryOpen] = useState<boolean>(false)
   const [geoRefreshTick, setGeoRefreshTick] = useState(0)
   const reqSeqRef = useRef(0)
+  const insightsAbortRef = useRef<AbortController | null>(null)
   const aiSummaryReqSeqRef = useRef(0)
   const aiSummaryAbortRef = useRef<AbortController | null>(null)
   const lastAiTriggerSeqRef = useRef(aiSummaryTriggerSeq)
-  const lastPayloadTextRef = useRef<string>("")
+  const lastPayloadTextRef = useRef<string | null>(null)
   const lastQueryRef = useRef("")
 
-  const filtersSignature = JSON.stringify(filters)
+  useEffect(() => {
+    syncChartMotionAttribute()
+  }, [])
+
+  // 快速本地刷新（<120ms）不闪进度条，仅较慢刷新时柔和展示顶部细进度条
+  useEffect(() => {
+    if (!loading || !data) {
+      setShowRefreshingBar(false)
+      return
+    }
+    const timer = setTimeout(() => setShowRefreshingBar(true), 120)
+    return () => clearTimeout(timer)
+  }, [loading, data])
+
   const platformsKey =
     platform === "all" && selectedPlatforms && selectedPlatforms.length > 0
       ? [...selectedPlatforms].sort().join(",")
@@ -731,14 +856,19 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
     return params
   }
 
+  const queryParams = buildQueryParams().toString()
+  const querySig = `${platform}?${queryParams}`
+  const queryFailed = failedQuery === querySig
+
   const loadInsights = async () => {
     const reqId = ++reqSeqRef.current
-    const params = buildQueryParams()
-    const querySig = `${platform}?${params.toString()}`
+    const controller = new AbortController()
+    insightsAbortRef.current?.abort()
+    insightsAbortRef.current = controller
     if (lastQueryRef.current !== querySig) {
       lastQueryRef.current = querySig
-      lastPayloadTextRef.current = ""
-      setData(null)
+      lastPayloadTextRef.current = null
+      // 保留上一份统计以衔接图表过渡，切换口径时清理对应的 AI 摘要。
       aiSummaryReqSeqRef.current++
       aiSummaryAbortRef.current?.abort()
       aiSummaryAbortRef.current = null
@@ -749,28 +879,27 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
 
     const endpoint =
       platform === "all"
-        ? `${API_BASE}/api/scoring/market-insights?${params.toString()}`
-        : `${API_BASE}/api/scoring/${platform}/market-insights?${params.toString()}`
+        ? `${API_BASE}/api/scoring/market-insights?${queryParams}`
+        : `${API_BASE}/api/scoring/${platform}/market-insights?${queryParams}`
 
     try {
       setLoading(true)
-      setError(null)
-      const res = await fetch(endpoint)
+      setFailedQuery(null)
+      const res = await fetch(endpoint, { signal: controller.signal })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const rawText = await res.text()
-      if (reqId !== reqSeqRef.current) return
-      // 返回内容未发生变化时直接跳过 setData，彻底避免无效重绘与闪屏
+      if (controller.signal.aborted || reqId !== reqSeqRef.current) return
+      // 同一查询的响应内容未变化时沿用上次结果。
       if (rawText === lastPayloadTextRef.current) return
-      lastPayloadTextRef.current = rawText
       const payload: MarketInsightResponse = JSON.parse(rawText)
-      setData(payload)
+      lastPayloadTextRef.current = rawText
+      setResult({ query: querySig, data: payload })
       onSourceKeywordsLoaded?.(payload.sourceKeywordCounts ?? [])
     } catch (e) {
+      if (controller.signal.aborted) return
       if (reqId === reqSeqRef.current) {
         console.error("load market insights failed:", e)
-        setError("无法加载市场洞察大盘数据，请确认后端服务运行正常")
-        lastPayloadTextRef.current = ""
-        setData(null)
+        setFailedQuery(querySig)
       }
     } finally {
       if (reqId === reqSeqRef.current) {
@@ -819,10 +948,11 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
   useEffect(() => {
     loadInsights()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [platform, platformsKey, filtersSignature, windowDays, includeInactive, includeFiltered, refreshSignal, selectedTrackId, geoRefreshTick])
+  }, [querySig, refreshSignal, geoRefreshTick])
 
   useEffect(() => () => {
     reqSeqRef.current++
+    insightsAbortRef.current?.abort()
     aiSummaryReqSeqRef.current++
     aiSummaryAbortRef.current?.abort()
   }, [])
@@ -1002,18 +1132,23 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
     return [...map.values()].sort((a, b) => b.count - a.count)
   }, [data])
 
+  const effectiveSkillCategory =
+    skillCategoryFilter !== "ALL" && skillCategories.some((c) => c.code === skillCategoryFilter)
+      ? skillCategoryFilter
+      : "ALL"
+
   useEffect(() => {
-    if (skillCategoryFilter !== "ALL" && !skillCategories.some((c) => c.code === skillCategoryFilter)) {
-      setSkillCategoryFilter("ALL")
+    if (skillCategoryFilter !== effectiveSkillCategory) {
+      setSkillCategoryFilter(effectiveSkillCategory)
     }
-  }, [skillCategories, skillCategoryFilter])
+  }, [effectiveSkillCategory, skillCategoryFilter])
 
   const displayedSkills = useMemo<SkillFrequencyItem[]>(() => {
     if (!data || data.topSkills.length === 0) return []
     const scoped =
-      skillCategoryFilter === "ALL"
+      effectiveSkillCategory === "ALL"
         ? data.topSkills
-        : data.topSkills.filter((s) => (s.category || "GENERAL") === skillCategoryFilter)
+        : data.topSkills.filter((s) => (s.category || "GENERAL") === effectiveSkillCategory)
     if (scoped.length === 0) return []
     if (skillSortMode === "coverage") {
       return scoped.slice(0, 20)
@@ -1026,7 +1161,7 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
     return [...pool]
       .sort((a, b) => (b.avgSalaryMedianK ?? 0) - (a.avgSalaryMedianK ?? 0))
       .slice(0, 20)
-  }, [data, skillSortMode, skillCategoryFilter])
+  }, [data, skillSortMode, effectiveSkillCategory])
 
   const topSkillsPluginData = useMemo<LocalChartPluginData>(() => {
     const isSalaryMode = skillSortMode === "salary"
@@ -1389,13 +1524,13 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
     }
   }, [data])
 
-  if (error && !data) {
+  if (queryFailed && !data) {
     return (
       <Card>
         <CardContent className="py-12 flex flex-col items-center gap-3 text-center">
-          <div className="flex items-center gap-2 text-sm text-red-600 dark:text-red-400">
-            <AlertCircle className="h-4 w-4" />
-            <span>{error}</span>
+          <div role="alert" className="flex items-center gap-2 text-sm text-red-600 dark:text-red-400">
+            <AlertCircle className="h-4 w-4" aria-hidden="true" />
+            <span>无法加载市场洞察大盘数据，请确认后端服务运行正常</span>
           </div>
           <Button size="sm" variant="outline" onClick={loadInsights}>
             <RefreshCw className="mr-1.5 h-3.5 w-3.5" /> 重新加载
@@ -1467,6 +1602,19 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
 
   return (
     <div className="market-cq-root space-y-4">
+      {queryFailed && result && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-50 px-3.5 py-2 text-xs text-rose-900 dark:bg-rose-950/25 dark:text-rose-200">
+          <p role="alert" className="flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+            {result.query === querySig
+              ? "行情刷新失败，下方暂为上次加载的结果"
+              : "当前筛选加载失败，下方暂为上一口径结果"}
+          </p>
+          <Button type="button" size="sm" variant="outline" onClick={loadInsights}>
+            重新加载
+          </Button>
+        </div>
+      )}
       {/* 顶部极简状态与快捷条：低样本温和提醒（仅此一处，不与 KPI 重复） + 单平台页跨平台/AI 轻入口 */}
       {(confidence?.lowSampleWarning || shouldShowCrossLink || !hideInlineAiTrigger) && (
         <div
@@ -1652,7 +1800,17 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
         )}
 
       {/* 4 张去噪核心 KPI（严格遵守「1 标题 + 1 主数 + 1 副行」，容器查询自适应 1 → 2 → 4 列） */}
-      <div className="market-kpi-grid">
+      <div className="relative">
+        {showRefreshingBar && (
+          <div
+            role="progressbar"
+            aria-label="正在刷新统计口径"
+            className="pointer-events-none absolute -top-2 inset-x-0 h-0.5 overflow-hidden rounded-full bg-teal-500/15"
+          >
+            <div className="h-full w-1/3 rounded-full bg-teal-500/75 motion-safe:animate-pulse" />
+          </div>
+        )}
+      <div className={`market-kpi-grid transition-opacity duration-150 ${showRefreshingBar ? "opacity-90" : "opacity-100"}`}>
         {/* KPI 1：市场挂牌月薪中位数（最核心「查」指标放第 1 位） */}
         <Card className="min-w-0">
           <CardHeader className="pb-1.5">
@@ -1670,13 +1828,18 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
               )}
             </CardDescription>
             <CardTitle className="text-2xl tabular-nums text-blue-600 dark:text-blue-400">
-              {kpi?.salaryMedianK != null ? `${kpi.salaryMedianK}K` : "-"}
+              <AnimatedNumber value={kpi?.salaryMedianK} decimals={1} suffix="K" />
             </CardTitle>
           </CardHeader>
           <CardContent className="text-xs text-muted-foreground truncate tabular-nums">
-            {kpi?.salaryP25K != null && kpi?.salaryP75K != null
-              ? `P25 ${kpi.salaryP25K}K – P75 ${kpi.salaryP75K}K`
-              : "暂无可解析薪资样本"}
+            {kpi?.salaryP25K != null && kpi?.salaryP75K != null ? (
+              <>
+                P25 <AnimatedNumber value={kpi.salaryP25K} decimals={1} suffix="K" /> – P75{" "}
+                <AnimatedNumber value={kpi.salaryP75K} decimals={1} suffix="K" />
+              </>
+            ) : (
+              "暂无可解析薪资样本"
+            )}
           </CardContent>
         </Card>
 
@@ -1687,16 +1850,16 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
               <span className="inline-flex items-center gap-1.5 min-w-0">
                 <span className="truncate">有效去重样本</span>
                 <InfoTip content={scopeTooltip} label="统计样本口径" maxWidth={340} />
-                {loading && <span className="text-[10px] text-blue-600 dark:text-blue-400 shrink-0">更新中</span>}
+                {showRefreshingBar && <span className="text-[10px] text-teal-600 dark:text-teal-400 shrink-0">更新中</span>}
               </span>
               {kpi?.highGradeRatioPct != null && (
                 <span className="rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 text-[10.5px] font-semibold tabular-nums shrink-0 whitespace-nowrap">
-                  S/A {kpi.highGradeRatioPct}%
+                  S/A <AnimatedNumber value={kpi.highGradeRatioPct} decimals={1} suffix="%" />
                 </span>
               )}
             </CardDescription>
             <CardTitle className="text-2xl tabular-nums">
-              {kpi ? `${kpi.uniqueJobs}` : "-"}
+              <AnimatedNumber value={kpi?.uniqueJobs} decimals={0} />
               <span className="ml-1 text-xs font-normal text-muted-foreground">岗</span>
             </CardTitle>
           </CardHeader>
@@ -1769,9 +1932,11 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
                 />
               </CardDescription>
               <CardTitle className="text-2xl tabular-nums text-emerald-600 dark:text-emerald-400">
-                {kpi && kpi.uniqueJobs > 0
-                  ? `${Math.round((kpi.activeJobs * 100) / kpi.uniqueJobs)}%`
-                  : "-"}
+                <AnimatedNumber
+                  value={kpi && kpi.uniqueJobs > 0 ? Math.round((kpi.activeJobs * 100) / kpi.uniqueJobs) : null}
+                  decimals={0}
+                  suffix="%"
+                />
               </CardTitle>
             </CardHeader>
             <CardContent className="text-xs text-muted-foreground flex items-center justify-between gap-2 min-w-0">
@@ -1801,7 +1966,7 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
                     : "text-amber-600 dark:text-amber-400"
                 }`}
               >
-                {kpi?.activeHrRatioPct != null ? `${kpi.activeHrRatioPct}%` : "-"}
+                <AnimatedNumber value={kpi?.activeHrRatioPct} decimals={1} suffix="%" />
               </CardTitle>
             </CardHeader>
             <CardContent className="text-xs text-muted-foreground flex items-center justify-between gap-2 min-w-0">
@@ -1820,6 +1985,7 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
             </CardContent>
           </Card>
         )}
+      </div>
       </div>
 
       {/* 方案 A：AI 行情速读与议价要点结论卡（平时完全隐身，仅在用户主动点击「AI 解读行情」后展开在 KPI 下方、图表上方） */}
@@ -2209,10 +2375,10 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
                     const barWidth = Math.max(8, Math.round((comp.activeJobCount / maxJobs) * 100))
                     return (
                       <button
-                        key={`${comp.companyName}-${idx}`}
+                        key={comp.companyName}
                         type="button"
                         onClick={() => onNavigateToJobs?.({ keyword: comp.companyName, grades: [] })}
-                        className="group w-full text-left rounded-lg border border-slate-200/80 dark:border-white/10 px-3 py-2 space-y-1.5 transition-all hover:border-teal-500/60 hover:bg-teal-500/5 cursor-pointer"
+                        className="zeqi-row-reveal group w-full text-left rounded-lg border border-slate-200/80 dark:border-white/10 px-3 py-2 space-y-1.5 transition-colors hover:border-teal-500/60 hover:bg-teal-500/5 cursor-pointer"
                       >
                         <div className="flex items-center justify-between gap-2 text-xs min-w-0">
                           <div className="flex items-center gap-2 min-w-0">
@@ -2245,8 +2411,8 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
                         </div>
                         <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-white/10 overflow-hidden">
                           <div
-                            className="h-full rounded-full bg-gradient-to-r from-teal-500 to-emerald-500"
-                            style={{ width: `${barWidth}%` }}
+                            className="zeqi-bar-fill h-full rounded-full bg-gradient-to-r from-teal-500 to-emerald-500"
+                            style={{ "--bar-w": `${barWidth}%` } as CSSProperties}
                           />
                         </div>
                       </button>
@@ -2267,7 +2433,7 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
         geoMap={data?.geoMap ?? null}
         loading={loading}
         onGeoBackfilled={() => {
-          lastPayloadTextRef.current = ""
+          lastPayloadTextRef.current = null
           setGeoRefreshTick((tick) => tick + 1)
         }}
         onOpenJobDetail={onOpenJobDetail}

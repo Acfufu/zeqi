@@ -36,9 +36,36 @@ import {
   BiSearch,
   BiX,
 } from 'react-icons/bi'
-import { Layers, Loader2, SlidersHorizontal, TrendingUp, Wand2 } from 'lucide-react'
+import { Check, Layers, Loader2, SlidersHorizontal, TrendingUp, Wand2 } from 'lucide-react'
 
 const ALL_PLATFORMS: PlatformId[] = ['boss', 'liepin', 'job51', 'zhilian']
+
+const PLATFORM_PILL_ACTIVE_STYLE: Record<PlatformId, { pill: string; check: string }> = {
+  boss: {
+    pill: 'border-emerald-600/80 dark:border-emerald-400/75 bg-emerald-600/16 dark:bg-emerald-500/24 text-emerald-950 dark:text-emerald-100 ring-1 ring-emerald-500/25 shadow-2xs',
+    check: 'bg-emerald-600 text-white dark:bg-emerald-400 dark:text-emerald-950',
+  },
+  zhilian: {
+    pill: 'border-blue-600/80 dark:border-blue-400/75 bg-blue-600/16 dark:bg-blue-500/24 text-blue-950 dark:text-blue-100 ring-1 ring-blue-500/25 shadow-2xs',
+    check: 'bg-blue-600 text-white dark:bg-blue-400 dark:text-blue-950',
+  },
+  liepin: {
+    pill: 'border-rose-600/80 dark:border-rose-400/75 bg-rose-600/16 dark:bg-rose-500/24 text-rose-950 dark:text-rose-100 ring-1 ring-rose-500/25 shadow-2xs',
+    check: 'bg-rose-600 text-white dark:bg-rose-400 dark:text-rose-950',
+  },
+  job51: {
+    pill: 'border-orange-600/80 dark:border-orange-400/75 bg-orange-600/16 dark:bg-orange-500/24 text-orange-950 dark:text-orange-100 ring-1 ring-orange-500/25 shadow-2xs',
+    check: 'bg-orange-600 text-white dark:bg-orange-400 dark:text-orange-950',
+  },
+  soe: {
+    pill: 'border-amber-600/80 dark:border-amber-400/75 bg-amber-600/16 dark:bg-amber-500/24 text-amber-950 dark:text-amber-100 ring-1 ring-amber-500/25 shadow-2xs',
+    check: 'bg-amber-600 text-white dark:bg-amber-400 dark:text-amber-950',
+  },
+  wpin: {
+    pill: 'border-[#FF5B34]/85 dark:border-[#FF7D5C]/80 bg-[#FF5B34]/16 dark:bg-[#FF5B34]/24 text-[#9A270C] dark:text-[#FFD6CC] ring-1 ring-[#FF5B34]/25 shadow-2xs',
+    check: 'bg-[#FF5B34] text-white',
+  },
+}
 
 const DEFAULT_PREF_HINT: UserPreferenceHint = {
   homeCity: null,
@@ -482,16 +509,17 @@ export default function CrossPlatformMarketPage() {
         <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 border-b border-slate-100 dark:border-white/[0.07]">
           <div className="flex flex-wrap items-center gap-1.5 text-xs min-w-0">
             <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-muted-foreground mr-0.5 shrink-0">
-              <Layers className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+              <Layers className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" aria-hidden="true" />
               数据平台
             </span>
             <button
               type="button"
+              aria-pressed={allPlatformsSelected}
               onClick={() => setSelectedPlatforms(ALL_PLATFORMS)}
-              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium border transition-colors cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium border transition-colors cursor-pointer shrink-0 ${
                 allPlatformsSelected
                   ? 'border-teal-600 bg-teal-600 text-white shadow-xs'
-                  : 'border-slate-200 dark:border-white/15 bg-slate-50/80 dark:bg-white/5 text-muted-foreground hover:text-foreground'
+                  : 'border-slate-200 dark:border-white/15 bg-slate-50/90 dark:bg-white/[0.04] text-muted-foreground hover:text-foreground hover:border-slate-300'
               }`}
             >
               <span>全部 4 平台</span>
@@ -504,6 +532,7 @@ export default function CrossPlatformMarketPage() {
             {ALL_PLATFORMS.map((pf) => {
               const desc = getPlatformDescriptor(pf)
               const active = selectedPlatforms.includes(pf)
+              const activeStyle = PLATFORM_PILL_ACTIVE_STYLE[pf]
               const stats = platformBreakdownMap.get(pf)
               const count = stats?.uniqueJobCount ?? 0
               const hasJobs = count > 0
@@ -517,39 +546,49 @@ export default function CrossPlatformMarketPage() {
                         }`
                       : ' · 暂无可解析薪资'
                   } · 占比 ${stats.sharePct}%（点击切换纳入/排除）`
-                : `${desc.displayName}（点击切换纳入/排除）`
+                : `${desc.displayName}（${active ? '已纳入统计，点击排除' : '已排除，点击纳入统计'}）`
 
               return (
                 <Tooltip key={pf} content={tipText} maxWidth={320}>
                   <button
                     type="button"
+                    aria-pressed={active}
                     onClick={() => togglePlatform(pf)}
-                    className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs border transition-colors tabular-nums cursor-pointer ${
-                      active && hasJobs
-                        ? `${desc.badgeClassName} font-semibold`
-                        : active
-                        ? 'border-slate-200/90 dark:border-white/15 bg-slate-50/70 dark:bg-white/[0.04] text-muted-foreground font-medium'
-                        : 'border-dashed border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground opacity-55 hover:opacity-100'
+                    className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs border transition-all duration-150 tabular-nums cursor-pointer shrink-0 ${
+                      active
+                        ? `${activeStyle.pill} font-semibold`
+                        : 'border-dashed border-slate-300/90 dark:border-white/15 bg-slate-100/65 dark:bg-white/[0.02] text-slate-400 dark:text-slate-500 hover:text-foreground hover:border-slate-400/70 hover:bg-slate-100 dark:hover:bg-white/[0.06]'
                     }`}
                   >
-                    <PlatformBrandLogo platform={pf} className="h-3.5 w-3.5 shrink-0" />
+                    <PlatformBrandLogo
+                      platform={pf}
+                      className={`h-3.5 w-3.5 shrink-0 transition-opacity ${active ? 'opacity-100' : 'grayscale opacity-45'}`}
+                    />
                     <span>{desc.shortLabel}</span>
                     {stats ? (
                       hasJobs ? (
-                        <span className="text-[10.5px] opacity-85 font-normal">
+                        <span className={`text-[10.5px] font-normal ${active ? 'opacity-90' : 'opacity-70'}`}>
                           {count}岗{stats.salaryMedianK != null ? `·${stats.salaryMedianK}K` : ''}
                         </span>
                       ) : (
-                        <span className="text-[10.5px] opacity-60 font-normal">0</span>
+                        <span className="text-[10.5px] opacity-65 font-normal">0岗</span>
                       )
                     ) : null}
+                    {active && !allPlatformsSelected && (
+                      <span
+                        className={`inline-flex h-3.5 w-3.5 items-center justify-center rounded-full shrink-0 ${activeStyle.check}`}
+                        aria-hidden="true"
+                      >
+                        <Check className="h-2.5 w-2.5 stroke-[3]" />
+                      </span>
+                    )}
                   </button>
                 </Tooltip>
               )
             })}
             {insightsMeta.crossPlatformMergedCount > 0 && (
               <Tooltip content="同一公司、同一城市且同一岗位标题在不同平台重复发布时，已自动去重合并并互补缺失的 JD/坐标字段">
-                <span className="inline-flex items-center rounded-full bg-teal-500/12 px-2 py-0.5 text-[10.5px] font-medium text-teal-700 dark:text-teal-300 tabular-nums">
+                <span className="inline-flex items-center rounded-full bg-teal-500/12 px-2 py-0.5 text-[10.5px] font-medium text-teal-700 dark:text-teal-300 tabular-nums shrink-0 whitespace-nowrap">
                   跨平台去重 -{insightsMeta.crossPlatformMergedCount}
                 </span>
               </Tooltip>

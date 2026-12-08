@@ -21,6 +21,12 @@ import { Switch } from '@/components/ui/switch'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { API_BASE } from '@/lib/api'
 import {
+  CHART_MOTION_CHANGED_EVENT,
+  isChartMotionReduced,
+  setChartMotionReduced,
+  syncChartMotionAttribute,
+} from '@/lib/motion'
+import {
   PLATFORM_VISIBILITY_CHANGED_EVENT,
   notifyPlatformVisibilityChanged,
 } from '@/lib/platforms'
@@ -265,6 +271,16 @@ export default function AppearancePrivacyPanel() {
 
   const currentTheme = mounted ? theme || 'celadon' : 'celadon'
 
+  const [reduceChartMotion, setReduceChartMotionState] = useState(false)
+
+  useEffect(() => {
+    syncChartMotionAttribute()
+    setReduceChartMotionState(isChartMotionReduced())
+    const onMotionChanged = () => setReduceChartMotionState(isChartMotionReduced())
+    window.addEventListener(CHART_MOTION_CHANGED_EVENT, onMotionChanged)
+    return () => window.removeEventListener(CHART_MOTION_CHANGED_EVENT, onMotionChanged)
+  }, [])
+
   return (
     <div className="space-y-5 animate-in fade-in slide-in-from-bottom-4 duration-300">
       {/* 1. 界面皮肤 */}
@@ -390,6 +406,24 @@ export default function AppearancePrivacyPanel() {
               </Button>
             </div>
           )}
+
+          {/* 应用内图表与数据过渡动效控制（独立于 Windows 性能模式的全局窗口动画开关） */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/60 dark:bg-white/[0.02] px-3.5 py-2.5">
+            <div className="min-w-0 space-y-0.5">
+              <div className="text-xs font-semibold text-foreground">减弱图表与数据过渡动效</div>
+              <p className="text-[11px] text-muted-foreground leading-5">
+                默认关闭（切换平台/岗位方向时保留温和的柱形变形与数字滚动，不受 Windows 关闭系统动画的影响）；开启后全部统计图表立即秒切。
+              </p>
+            </div>
+            <Switch
+              checked={reduceChartMotion}
+              onCheckedChange={(checked) => {
+                setReduceChartMotionState(checked)
+                setChartMotionReduced(checked)
+              }}
+              aria-label="减弱图表与数据过渡动效"
+            />
+          </div>
         </CardContent>
       </Card>
 

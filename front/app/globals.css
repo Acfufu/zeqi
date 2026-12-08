@@ -1036,3 +1036,35 @@ dialog::backdrop {
     --tw-exit-rotate: 0deg;
   }
 }
+
+/* ============================================================================
+   行情大盘进度条与排行行平滑过渡（默认柔和启用，支持应用内「减弱图表动效」开关关闭）
+   ============================================================================ */
+.zeqi-bar-fill {
+  width: var(--bar-w, 0%);
+  transition: width 460ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@starting-style {
+  .zeqi-bar-fill {
+    width: 0%;
+  }
+}
+
+.zeqi-row-reveal {
+  transition:
+    opacity 280ms ease-out,
+    transform 300ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@starting-style {
+  .zeqi-row-reveal {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+html[data-reduce-chart-motion="true"] .zeqi-bar-fill,
+html[data-reduce-chart-motion="true"] .zeqi-row-reveal {
+  transition: none !important;
+}
