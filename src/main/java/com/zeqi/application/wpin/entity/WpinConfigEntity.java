@@ -53,6 +53,21 @@ public class WpinConfigEntity {
     @TableField("pending_queue_resume_limit")
     private Integer pendingQueueResumeLimit;
 
+    @TableField("enable_expect_feed")
+    private Integer enableExpectFeed;
+
+    @TableField("enable_keyword_search")
+    private Integer enableKeywordSearch;
+
+    @TableField("monitor_max_scan")
+    private Integer monitorMaxScan;
+
+    @TableField("full_max_scan")
+    private Integer fullMaxScan;
+
+    @TableField("manual_batch_deliver_limit")
+    private Integer manualBatchDeliverLimit;
+
     @TableField("updated_at")
     private LocalDateTime updatedAt;
 }

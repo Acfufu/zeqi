@@ -51,6 +51,9 @@ public class WpinJobEntity {
     @TableField("company_scale")
     private String companyScale;
 
+    @TableField("company_nature")
+    private String companyNature;
+
     @TableField("company_address")
     private String companyAddress;
 
@@ -77,6 +80,21 @@ public class WpinJobEntity {
 
     @TableField("recruitment_status")
     private String recruitmentStatus;
+
+    @TableField("hr_active_status")
+    private String hrActiveStatus;
+
+    @TableField("hr_status_observed_at")
+    private LocalDateTime hrStatusObservedAt;
+
+    @TableField("is_platform_favorite")
+    private Integer isPlatformFavorite;
+
+    @TableField("source_expect_id")
+    private String sourceExpectId;
+
+    @TableField("source_expect_label")
+    private String sourceExpectLabel;
 
     @TableField("delivery_status")
     private String deliveryStatus;

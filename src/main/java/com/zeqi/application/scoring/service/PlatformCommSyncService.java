@@ -32,6 +32,8 @@ import com.zeqi.application.service.Job51Service;
 import com.zeqi.application.service.LiepinService;
 import com.zeqi.application.service.PlatformRiskCooldown;
 import com.zeqi.application.service.ZhilianService;
+import com.zeqi.application.wpin.entity.WpinJobEntity;
+import com.zeqi.application.wpin.service.WpinService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.DependsOn;
@@ -92,7 +94,8 @@ public class PlatformCommSyncService {
             ScoringModels.PLATFORM_BOSS,
             ScoringModels.PLATFORM_ZHILIAN,
             ScoringModels.PLATFORM_LIEPIN,
-            ScoringModels.PLATFORM_JOB51
+            ScoringModels.PLATFORM_JOB51,
+            ScoringModels.PLATFORM_WPIN
     );
 
     public static final long DEFAULT_COOLDOWN_SECONDS = 180L;
@@ -137,6 +140,9 @@ public class PlatformCommSyncService {
 
     @Autowired(required = false)
     private Job51Service job51Service;
+
+    @Autowired(required = false)
+    private WpinService wpinService;
 
     @Autowired(required = false)
     private PreScreenScoringService preScreenScoringService;
@@ -586,7 +592,8 @@ public class PlatformCommSyncService {
     }
 
     private static boolean hasNewHrMessage(FetchedCommItem item, PlatformCommSnapshotEntity existing) {
-        if (!item.lastMessageFromHr() || existing == null || isOlderActivity(item, existing)) return false;
+        if (!item.lastMessageFromHr() || isPassiveWpinSource(item.rawSource())
+                || existing == null || isOlderActivity(item, existing)) return false;
         LocalDateTime activityAt = item.lastActivityAt();
         if (activityAt != null && (existing.getLastActivityAt() == null
                 || activityAt.isAfter(existing.getLastActivityAt()))) return true;
@@ -984,6 +991,34 @@ public class PlatformCommSyncService {
             return res != null && res.entity() != null && res.entity().getJobId() != null
                     ? new PersistedJobRef(res.entity().getJobId(), String.valueOf(res.entity().getJobId())) : null;
         }
+
+        if (ScoringModels.PLATFORM_WPIN.equals(platform)) {
+            if (wpinService == null) return null;
+            String cleanExtId = wpinExternalJobId(extKey);
+            if (cleanExtId == null) return null;
+            WpinJobEntity entity = new WpinJobEntity();
+            entity.setExternalJobId(cleanExtId);
+            entity.setJobKey("wpin:" + cleanExtId);
+            entity.setJobName(jobName);
+            entity.setCompanyName(companyName);
+            entity.setSalary(salary);
+            entity.setLocation(detail.location());
+            entity.setExperience(detail.experience());
+            entity.setDegree(detail.degree());
+            entity.setIndustry(detail.industry());
+            entity.setCompanyScale(detail.companyScale());
+            entity.setCompanyAddress(detail.companyAddress());
+            entity.setHrActiveStatus(detail.hrActiveStatus());
+            entity.setJobDescription(detail.jobDescription());
+            entity.setJobLabels(detail.jobLabels());
+            entity.setSourceUrl(firstNonBlank(detail.jobUrl(), snap.getExternalUrl(),
+                    "https://www.wpinjobs.com/jobs/jobs-show-" + cleanExtId + "-.htm"));
+            entity.setDeliveryStatus(("WPIN_APPLY".equals(snap.getRawSource()) || "WPIN_INTERVIEW".equals(snap.getRawSource()))
+                    ? "已投递" : "未投递");
+            var res = wpinService.upsertJob(entity, true, List.of(), null);
+            return res != null && res.entity() != null && res.entity().getId() != null
+                    ? new PersistedJobRef(res.entity().getId(), "wpin:" + cleanExtId) : null;
+        }
         return null;
     }
 
@@ -1080,13 +1115,19 @@ public class PlatformCommSyncService {
         });
     }
 
-    /**
-     * 侧边栏「面试与 Offer」双色分级气泡汇总（纯本地 SQLite 聚合，0 浏览器开销）：
-     * - urgent（朱砂/玫瑰红）：存在未读 HR 动态、面试邀请或未来 72 小时内已排期面试；
-     * - normal（天青/琥珀柔色）：无高优未读，但存在待认领动态；
-     * - none：全部已清空。
-     */
-    public OffersBadgeSummaryDto getBadgeSummary() {
+    private record ActiveCommCounts(
+            int unreadThreads,
+            int unreadMessages,
+            int interviewInvites,
+            int urgentSnapshots,
+            int pendingCount,
+            int suspectedNoiseCount,
+            int awaitingReplyCount,
+            Map<String, Integer> unreadThreadsByPlatform,
+            Map<String, Integer> pendingByPlatform
+    ) {}
+
+    private ActiveCommCounts computeActiveCommCounts() {
         int unreadThreads = 0;
         int unreadMessages = 0;
         int interviewInvites = 0;
@@ -1094,6 +1135,12 @@ public class PlatformCommSyncService {
         int pendingCount = 0;
         int suspectedNoiseCount = 0;
         int awaitingReplyCount = 0;
+        Map<String, Integer> unreadByPlatform = new LinkedHashMap<>();
+        Map<String, Integer> pendingByPlatform = new LinkedHashMap<>();
+        for (String p : ALL_PLATFORMS) {
+            unreadByPlatform.put(p, 0);
+            pendingByPlatform.put(p, 0);
+        }
 
         if (snapshotMapper != null) {
             LocalDateTime now = LocalDateTime.now();
@@ -1122,6 +1169,7 @@ public class PlatformCommSyncService {
                 boolean isPending = CLAIM_PENDING.equals(dto.getClaimStatus());
                 if (isPending) {
                     pendingCount++;
+                    pendingByPlatform.merge(p, 1, Integer::sum);
                     if (dto.isSuspectedNoise()) suspectedNoiseCount++;
                 }
 
@@ -1137,6 +1185,7 @@ public class PlatformCommSyncService {
                 }
                 if (hasUnread) {
                     unreadThreads++;
+                    unreadByPlatform.merge(p, 1, Integer::sum);
                     unreadMessages += dto.getUnreadCount();
                 }
                 if (isInvite) {
@@ -1147,6 +1196,28 @@ public class PlatformCommSyncService {
                 }
             }
         }
+        return new ActiveCommCounts(
+                unreadThreads, unreadMessages, interviewInvites, urgentSnapshots,
+                pendingCount, suspectedNoiseCount, awaitingReplyCount,
+                unreadByPlatform, pendingByPlatform
+        );
+    }
+
+    /**
+     * 侧边栏「面试与 Offer」双色分级气泡汇总（纯本地 SQLite 聚合，0 浏览器开销）：
+     * - urgent（朱砂/玫瑰红）：存在未读 HR 动态、面试邀请或未来 72 小时内已排期面试；
+     * - normal（天青/琥珀柔色）：无高优未读，但存在待认领动态；
+     * - none：全部已清空。
+     */
+    public OffersBadgeSummaryDto getBadgeSummary() {
+        ActiveCommCounts counts = computeActiveCommCounts();
+        int unreadThreads = counts.unreadThreads();
+        int unreadMessages = counts.unreadMessages();
+        int interviewInvites = counts.interviewInvites();
+        int urgentSnapshots = counts.urgentSnapshots();
+        int pendingCount = counts.pendingCount();
+        int suspectedNoiseCount = counts.suspectedNoiseCount();
+        int awaitingReplyCount = counts.awaitingReplyCount();
 
         int upcomingInterviews = trackerService != null ? trackerService.countUpcomingInterviews(72) : 0;
         int highPriority = urgentSnapshots + upcomingInterviews;
@@ -1457,6 +1528,7 @@ public class PlatformCommSyncService {
                 }
             }
         }
+        ActiveCommCounts liveCounts = snapshotMapper != null ? computeActiveCommCounts() : null;
         LocalDateTime now = LocalDateTime.now();
         List<PlatformCommSyncStateDto> list = new ArrayList<>();
         for (String p : ALL_PLATFORMS) {
@@ -1464,6 +1536,12 @@ public class PlatformCommSyncService {
             boolean loggedIn = commFetcher != null && commFetcher.isPlatformLoggedIn(p);
             boolean savedSession = commFetcher != null && commFetcher.hasPlatformSavedSession(p);
             long remain = computeCooldownRemainingSeconds(s, now);
+            int liveUnreadThreads = liveCounts != null
+                    ? liveCounts.unreadThreadsByPlatform().getOrDefault(p, 0)
+                    : 0;
+            int livePending = liveCounts != null
+                    ? liveCounts.pendingByPlatform().getOrDefault(p, 0)
+                    : countPendingByPlatform(p);
             list.add(PlatformCommSyncStateDto.builder()
                     .platform(p)
                     .platformLabel(ScoringModels.platformLabel(p))
@@ -1474,8 +1552,9 @@ public class PlatformCommSyncService {
                     .lastMessage(s != null ? s.getLastMessage() : null)
                     .fetchedCount(s != null && s.getFetchedCount() != null ? s.getFetchedCount() : 0)
                     .unreadTotal(s != null && s.getUnreadTotal() != null ? s.getUnreadTotal() : 0)
+                    .unreadThreadCount(liveUnreadThreads)
                     .autoAdvancedCount(s != null && s.getAutoAdvancedCount() != null ? s.getAutoAdvancedCount() : 0)
-                    .pendingInboxCount(countPendingByPlatform(p))
+                    .pendingInboxCount(livePending)
                     .cooldownRemainingSeconds(remain)
                     .build());
         }
@@ -1673,9 +1752,15 @@ public class PlatformCommSyncService {
     private BossJobDataEntity matchLocalJob(String platform, LocalJobIndex index, String threadKey,
                                            String externalJobKey, FetchedCommItem item) {
         if (!isBlank(externalJobKey)) {
-            return ScoringModels.PLATFORM_BOSS.equals(platform)
-                    ? findBossExisting(index, threadKey, externalJobKey)
-                    : index.byJobKey().get(externalJobKey);
+            if (ScoringModels.PLATFORM_BOSS.equals(platform)) {
+                return findBossExisting(index, threadKey, externalJobKey);
+            }
+            if (ScoringModels.PLATFORM_WPIN.equals(platform)) {
+                String jid = wpinExternalJobId(externalJobKey);
+                if (jid == null) return null;
+                return index.byJobKey().getOrDefault("wpin:" + jid, index.byJobKey().get(jid));
+            }
+            return index.byJobKey().get(externalJobKey);
         }
         BossJobDataEntity byThread = index.byJobKey().get(threadKey);
         if (byThread != null) return byThread;
@@ -1696,10 +1781,20 @@ public class PlatformCommSyncService {
     private static boolean matchesJobIdentity(String platform, String threadKey, String externalKey, BossJobDataEntity job) {
         if (isBlank(externalKey)) return true;
         String key = externalKey.trim();
+        if (ScoringModels.PLATFORM_WPIN.equals(platform)) {
+            String jid = wpinExternalJobId(key);
+            return jid != null && jid.equals(wpinExternalJobId(BossService.buildBossJobKey(job)));
+        }
         if (!key.equals(job.getEncryptId()) && !key.equals(BossService.buildBossJobKey(job))) return false;
         if (!ScoringModels.PLATFORM_BOSS.equals(platform)) return true;
         String expectedRecruiter = bossRecruiterFromThread(threadKey, key);
         return expectedRecruiter == null || isBlank(job.getEncryptUserId()) || expectedRecruiter.equals(job.getEncryptUserId().trim());
+    }
+
+    public static String wpinExternalJobId(String jobKey) {
+        if (isBlank(jobKey)) return null;
+        String jid = jobKey.trim().replaceFirst("^wpin:", "");
+        return jid.matches("[0-9]{1,18}") ? jid : null;
     }
 
     private static String bossRecruiterFromThread(String threadKey, String externalJobKey) {
@@ -1789,6 +1884,7 @@ public class PlatformCommSyncService {
             case ScoringModels.PLATFORM_ZHILIAN -> "https://i.zhaopin.com/schedule";
             case ScoringModels.PLATFORM_LIEPIN -> "https://c.liepin.com/im/";
             case ScoringModels.PLATFORM_JOB51 -> "https://i.51job.com/userset/my_apply.php?lang=c";
+            case ScoringModels.PLATFORM_WPIN -> "https://www.wpinjobs.com/personal/jobs_apply.htm";
             default -> "";
         };
     }
@@ -1800,6 +1896,13 @@ public class PlatformCommSyncService {
         }
         String url = !isBlank(e.getExternalUrl()) ? e.getExternalUrl().trim() : "";
         String platform = ScoringModels.normalizePlatform(e.getPlatform());
+        if (ScoringModels.PLATFORM_WPIN.equals(platform)) {
+            return switch (Objects.toString(e.getRawSource(), "")) {
+                case "WPIN_INTERVIEW" -> "https://www.wpinjobs.com/personal/jobs_interview.htm";
+                case "WPIN_ATTENTION" -> "https://www.wpinjobs.com/personal/attention_me.htm";
+                default -> defaultPlatformCommUrl(platform);
+            };
+        }
         if (ScoringModels.PLATFORM_BOSS.equals(platform) && url.contains("/web/geek/chat")) {
             return url;
         }
@@ -1826,6 +1929,12 @@ public class PlatformCommSyncService {
                 && (url.isEmpty() || url.contains("/schedule") || url.contains("/im") || url.contains("/interview"))) {
             return "https://www.zhaopin.com/jobdetail/" + key + ".htm";
         }
+        if (ScoringModels.PLATFORM_WPIN.equals(p) && !key.isEmpty()) {
+            String cleanKey = wpinExternalJobId(key);
+            if (cleanKey != null && (url.isEmpty() || url.contains("/personal/"))) {
+                return "https://www.wpinjobs.com/jobs/jobs-show-" + cleanKey + "-.htm";
+            }
+        }
         return !url.isEmpty() ? url : defaultPlatformCommUrl(p);
     }
 
@@ -1833,13 +1942,24 @@ public class PlatformCommSyncService {
     private static final int MESSAGE_FROM_USER = 0;
     private static final int MESSAGE_SENDER_UNKNOWN = -1;
 
+    private static boolean isPassiveWpinSource(String source) {
+        return "WPIN_APPLY".equals(source) || "WPIN_ATTENTION".equals(source);
+    }
+
     private static int lastMessageSender(FetchedCommItem item) {
+        if (isPassiveWpinSource(item.rawSource())) return MESSAGE_SENDER_UNKNOWN;
         if ("LIEPIN_IM_DOM".equals(item.rawSource()) && item.unreadCount() == 0) return MESSAGE_SENDER_UNKNOWN;
         return item.lastMessageFromHr() ? MESSAGE_FROM_HR : MESSAGE_FROM_USER;
     }
 
+    public static boolean isConfirmedIncoming(PlatformCommSnapshotEntity row) {
+        return row != null && !isPassiveWpinSource(row.getRawSource())
+                && Integer.valueOf(MESSAGE_FROM_HR).equals(row.getLastMessageFromHr());
+    }
+
     public static boolean isConfirmedOutgoing(PlatformCommSnapshotEntity row) {
-        return Integer.valueOf(MESSAGE_FROM_USER).equals(row.getLastMessageFromHr())
+        return row != null && !isPassiveWpinSource(row.getRawSource())
+                && Integer.valueOf(MESSAGE_FROM_USER).equals(row.getLastMessageFromHr())
                 && !("LIEPIN_IM_DOM".equals(row.getRawSource())
                 && (row.getUnreadCount() == null || row.getUnreadCount() == 0));
     }
@@ -1953,11 +2073,14 @@ public class PlatformCommSyncService {
         }
         boolean locked = Integer.valueOf(1).equals(e.getManualFollowupLocked());
         String followupState = normalizeFollowupState(e.getFollowupState());
+        boolean passiveWpin = isPassiveWpinSource(e.getRawSource());
         if (!locked) {
             if (COMM_REJECTED.equals(e.getCommStatus())) {
                 followupState = FOLLOWUP_DONE;
+            } else if (passiveWpin) {
+                followupState = FOLLOWUP_NONE;
             } else if (FOLLOWUP_NONE.equals(followupState)) {
-                if (Integer.valueOf(MESSAGE_FROM_HR).equals(e.getLastMessageFromHr())) {
+                if (isConfirmedIncoming(e)) {
                     followupState = FOLLOWUP_AWAITING_YOU;
                 } else if (isConfirmedOutgoing(e)) {
                     followupState = e.getLastActivityAt() != null && !e.getLastActivityAt().isAfter(LocalDateTime.now().minusDays(3))
@@ -1988,9 +2111,9 @@ public class PlatformCommSyncService {
                 .hrTitle(e.getHrTitle())
                 .commStatus(e.getCommStatus())
                 .commStatusLabel(!isBlank(e.getCommStatusLabel()) ? e.getCommStatusLabel() : commStatusLabel(e.getCommStatus()))
-                .unreadCount(e.getUnreadCount() != null ? e.getUnreadCount() : 0)
+                .unreadCount(!passiveWpin && e.getUnreadCount() != null ? e.getUnreadCount() : 0)
                 .lastMessagePreview(e.getLastMessagePreview())
-                .lastMessageFromHr(Integer.valueOf(1).equals(e.getLastMessageFromHr()))
+                .lastMessageFromHr(isConfirmedIncoming(e))
                 .lastActivityAt(e.getLastActivityAt() != null ? e.getLastActivityAt().format(TS_FMT) : null)
                 .lastActivityLabel(!isBlank(e.getLastActivityLabel())
                         ? e.getLastActivityLabel()

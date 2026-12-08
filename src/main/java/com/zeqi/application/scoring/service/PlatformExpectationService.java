@@ -25,6 +25,9 @@ import com.zeqi.application.service.BossService;
 import com.zeqi.application.service.Job51Service;
 import com.zeqi.application.service.LiepinService;
 import com.zeqi.application.service.ZhilianService;
+import com.zeqi.application.wpin.dto.WpinModels.WpinConfigDto;
+import com.zeqi.application.wpin.entity.WpinJobEntity;
+import com.zeqi.application.wpin.service.WpinService;
 import com.zeqi.worker.utils.CollectionLimitPolicy;
 import com.zeqi.worker.comm.PlaywrightPlatformCommFetcher;
 import lombok.RequiredArgsConstructor;
@@ -88,6 +91,9 @@ public class PlatformExpectationService {
 
     @Autowired(required = false)
     private ZhilianService zhilianService;
+
+    @Autowired(required = false)
+    private WpinService wpinService;
 
     @Autowired(required = false)
     private List<PlatformExpectationProvider> expectationProviders = List.of();
@@ -371,6 +377,9 @@ public class PlatformExpectationService {
                     existing.setSalaryDesc(trimNullable(item.salaryDesc()));
                     existing.setSalaryMinK(item.salaryMinK());
                     existing.setSalaryMaxK(item.salaryMaxK());
+                    if (authoritative || item.matchingFeedPath() != null) {
+                        existing.setMatchingFeedPath(item.matchingFeedPath());
+                    }
                     existing.setRemovedOnPlatform(0);
                     existing.setLastDetectedAt(now);
                     existing.setUpdatedAt(now);
@@ -380,7 +389,8 @@ public class PlatformExpectationService {
                     if (changedBinding) {
                         existing.setTrackId(resolved.targetTrackId());
                     }
-                    if (!sameId && isDerivedExpectationId(platform, previousId) && !isDerivedExpectationId(platform, expectId)) {
+                    if (!sameId && (isLegacyWpinExpectationId(platform, previousId)
+                            || (isDerivedExpectationId(platform, previousId) && !isDerivedExpectationId(platform, expectId)))) {
                         existing.setExpectId(expectId);
                         promoteExpectationSourceId(platform, previousId, expectId);
                     }
@@ -402,6 +412,7 @@ public class PlatformExpectationService {
                     created.setSalaryDesc(trimNullable(item.salaryDesc()));
                     created.setSalaryMinK(item.salaryMinK());
                     created.setSalaryMaxK(item.salaryMaxK());
+                    created.setMatchingFeedPath(item.matchingFeedPath());
                     created.setTrackId(resolved.targetTrackId());
                     created.setEnabled(1);
                     created.setRemovedOnPlatform(0);
@@ -445,6 +456,9 @@ public class PlatformExpectationService {
             int nextAutoEnabledOnce = alreadyAutoEnabled || autoEnabledNow ? 1 : 0;
 
             String summaryMsg = buildSyncSummaryMessage(detected.size(), createdTrackCount, autoEnabledNow, result.message());
+            if (ScoringModels.PLATFORM_WPIN.equals(platform) && !authoritative) {
+                summaryMsg += "。部分简历未完整读取，已保留原有期望绑定。";
+            }
 
             if (state == null) {
                 state = new PlatformExpectationSyncStateEntity();
@@ -1499,6 +1513,70 @@ public class PlatformExpectationService {
                     return job51Service.reserveDetailAttempt(dailyLimit);
                 }
             };
+            case ScoringModels.PLATFORM_WPIN -> new NonBossFavoriteStore() {
+                @Override public boolean isReady() { return wpinService != null; }
+                @Override public List<StoredFavoriteRow> loadAll() {
+                    return wpinService.listAllJobs().stream()
+                            .filter(r -> r != null && r.getId() != null && r.getExternalJobId() != null && !r.getExternalJobId().isBlank())
+                            .map(r -> new StoredFavoriteRow(
+                                    r.getId(),
+                                    r.getExternalJobId().trim(),
+                                    Integer.valueOf(1).equals(r.getIsPlatformFavorite()),
+                                    BossService.OBS_CLOSED_CONFIRMED.equalsIgnoreCase(r.getObservationStatus())
+                                            || BossService.isClosedRecruitmentStatus(r.getRecruitmentStatus()),
+                                    r.getJobDescription() != null && !r.getJobDescription().isBlank(),
+                                    r.getLastDetailFetchedAt()
+                            )).toList();
+                }
+                @Override public String normalizeKey(String rawKey) {
+                    if (rawKey == null) return null;
+                    String cleaned = rawKey.trim().replaceFirst("^wpin:", "");
+                    return cleaned.matches("\\d{1,18}") ? cleaned : null;
+                }
+                @Override public Long insertFavoriteJob(PlatformFavoriteItem item, String key, String defaultTrackJson) {
+                    WpinJobEntity e = new WpinJobEntity();
+                    e.setExternalJobId(key);
+                    e.setJobKey("wpin:" + key);
+                    e.setJobName(firstNonBlank(item.jobName(), "外聘网收藏岗位"));
+                    e.setCompanyName(firstNonBlank(item.companyName(), "未知公司"));
+                    e.setSalary(trimNullable(item.salary()));
+                    e.setLocation(trimNullable(item.location()));
+                    e.setExperience(trimNullable(item.experience()));
+                    e.setDegree(trimNullable(item.degree()));
+                    e.setIndustry(trimNullable(item.industry()));
+                    e.setCompanyScale(trimNullable(item.companyScale()));
+                    e.setHrActiveStatus(trimNullable(item.hrActiveStatus()));
+                    e.setJobLabels(trimNullable(item.jobLabels()));
+                    e.setSourceUrl(firstNonBlank(item.jobUrl(), "https://www.wpinjobs.com/jobs/jobs-show-" + key + "-.htm"));
+                    e.setDeliveryStatus("未投递");
+                    if (item.platformClosed()) {
+                        e.setObservationStatus(BossService.OBS_CLOSED_CONFIRMED);
+                        e.setRecruitmentStatus("已关闭");
+                        e.setClosedAt(LocalDateTime.now());
+                    } else {
+                        e.setObservationStatus(BossService.OBS_ACTIVE);
+                    }
+                    e.setSourceType(CanonicalJob.SOURCE_PLATFORM_FAVORITE);
+                    e.setIsPlatformFavorite(1);
+                    List<Long> trackIds = JobTrackService.parseTrackIds(defaultTrackJson);
+                    var outcome = wpinService.upsertJob(e, false, trackIds, null);
+                    return outcome.entity() != null ? outcome.entity().getId() : null;
+                }
+                @Override public void markFavorite(Long rowId, boolean fav) { wpinService.markJobFavorite(rowId, fav); }
+                @Override public void markClosed(Long rowId) { wpinService.markJobClosedWithoutTouchingUpdatedAt(rowId); }
+                @Override public void reopen(Long rowId) { wpinService.reopenJobWithoutTouchingUpdatedAt(rowId); }
+                @Override public void touchDetailAttempted(Long rowId) { wpinService.touchDetailAttempted(rowId); }
+                @Override public void fillMissingDetail(Long rowId, PlatformCommFetcher.FetchedJobDetail d) {
+                    wpinService.fillMissingFavoriteJobDetail(rowId, d);
+                }
+                @Override public int resolveDailyDetailLimit() {
+                    WpinConfigDto cfg = wpinService.getConfig();
+                    return cfg.getDailyDetailBudget();
+                }
+                @Override public boolean reserveDetailAttempt(int dailyLimit) {
+                    return wpinService.reserveDetailAttempt(dailyLimit);
+                }
+            };
             default -> null;
         };
     }
@@ -1513,6 +1591,8 @@ public class PlatformExpectationService {
                     ? liepinService.reassignExpectationJobsTrack(expectId, oldTrackId, newTrackId) : 0;
             case ScoringModels.PLATFORM_JOB51 -> job51Service != null
                     ? job51Service.reassignExpectationJobsTrack(expectId, oldTrackId, newTrackId) : 0;
+            case ScoringModels.PLATFORM_WPIN -> wpinService != null
+                    ? wpinService.reassignExpectationJobsTrack(expectId, oldTrackId, newTrackId) : 0;
             default -> 0;
         };
     }
@@ -1527,6 +1607,9 @@ public class PlatformExpectationService {
             }
             case ScoringModels.PLATFORM_JOB51 -> {
                 if (job51Service != null) job51Service.replaceExpectationSourceId(derivedId, platformId);
+            }
+            case ScoringModels.PLATFORM_WPIN -> {
+                if (wpinService != null) wpinService.replaceExpectationSourceId(derivedId, platformId);
             }
             default -> {}
         }
@@ -1771,6 +1854,13 @@ public class PlatformExpectationService {
                     keywordSearch = !Integer.valueOf(0).equals(cfg.getEnableKeywordSearch());
                 }
             }
+            case ScoringModels.PLATFORM_WPIN -> {
+                if (wpinService != null) {
+                    WpinConfigDto cfg = wpinService.getConfig();
+                    expectFeed = cfg.isEnableExpectFeed();
+                    keywordSearch = cfg.isEnableKeywordSearch();
+                }
+            }
             default -> {}
         }
         return new boolean[]{expectFeed, keywordSearch};
@@ -1805,6 +1895,11 @@ public class PlatformExpectationService {
                         Job51ConfigEntity patch = new Job51ConfigEntity();
                         patch.setEnableExpectFeed(1);
                         job51Service.saveOrUpdateFirstSelective(patch);
+                    }
+                }
+                case ScoringModels.PLATFORM_WPIN -> {
+                    if (wpinService != null) {
+                        wpinService.enableExpectFeedOnly();
                     }
                 }
                 default -> {}
@@ -1911,6 +2006,17 @@ public class PlatformExpectationService {
         return id.startsWith(platform + ":") && id.contains("@");
     }
 
+    private static boolean isLegacyWpinExpectationId(String platform, String id) {
+        return ScoringModels.PLATFORM_WPIN.equals(platform)
+                && (id.startsWith("match:/personal/jobs_matching_list/") || id.matches("wpin:[0-9]+:[0-9]+"));
+    }
+
+    private static boolean matchesLegacyWpinExpectation(String previousId, String incomingId) {
+        if (!isLegacyWpinExpectationId(ScoringModels.PLATFORM_WPIN, previousId)) return false;
+        if (previousId.startsWith("match:")) return true;
+        return incomingId.startsWith(previousId.substring(0, previousId.lastIndexOf(':') + 1));
+    }
+
     private Map<String, String> loadExpectationCities(String platform, List<PlatformExpectationBindingEntity> rows,
                                                      List<DetectedExpectation> detected) {
         boolean needsLookup = detected.stream().anyMatch(item -> hasCityCodeInsteadOfName(item.cityName(), item.cityCode()))
@@ -1972,15 +2078,25 @@ public class PlatformExpectationService {
             String id = item.expectId().trim();
             if (matches.containsKey(id)) continue;
             var identity = ExpectationIdentity.of(item.positionName(), expectationCityName(item.cityName(), item.cityCode(), cities));
-            if (identity.position().isBlank() || identity.city().isBlank()) continue;
+            boolean wpin = ScoringModels.PLATFORM_WPIN.equals(platform);
+            if (identity.position().isBlank() || (!wpin && identity.city().isBlank())) continue;
             boolean derived = isDerivedExpectationId(platform, id);
             List<PlatformExpectationBindingEntity> candidates = unmatchedByIdentity.getOrDefault(identity, List.of())
-                    .stream().filter(row -> derived || isDerivedExpectationId(platform, row.getExpectId().trim())).toList();
-            if (candidates.size() == 1 && incomingByIdentity.get(identity) == 1) {
+                    .stream().filter(row -> wpin ? matchesLegacyWpinExpectation(row.getExpectId().trim(), id)
+                            : derived || isDerivedExpectationId(platform, row.getExpectId().trim())).toList();
+            boolean uniqueIncoming = incomingByIdentity.get(identity) == 1;
+            if (wpin && candidates.size() == 1 && !uniqueIncoming) {
+                String previousId = candidates.getFirst().getExpectId().trim();
+                uniqueIncoming = detected.stream()
+                        .filter(other -> matchesLegacyWpinExpectation(previousId, other.expectId())
+                                && identity.equals(ExpectationIdentity.of(other.positionName(), other.cityName())))
+                        .limit(2).count() == 1;
+            }
+            if (candidates.size() == 1 && uniqueIncoming) {
                 matches.put(id, candidates.getFirst());
             } else if (!candidates.isEmpty()) {
                 candidates.forEach(row -> ambiguousRows.add(row.getId()));
-                if (derived) ambiguousIncoming.add(id);
+                if (derived || wpin) ambiguousIncoming.add(id);
             }
         }
         return new ExpectationMatches(matches, ambiguousRows, ambiguousIncoming);

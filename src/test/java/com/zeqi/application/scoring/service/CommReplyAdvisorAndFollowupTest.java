@@ -320,4 +320,54 @@ class CommReplyAdvisorAndFollowupTest {
         assertFalse(sanitized.contains("wxid_demo01"), sanitized);
     }
 
+    @Test
+    void platformSyncStatesUseLiveActiveUnreadThreadsInsteadOfStaleSyncCache() {
+        PlatformCommSnapshotMapper snapshotMapper = mock(PlatformCommSnapshotMapper.class);
+        com.zeqi.application.scoring.mapper.PlatformCommSyncStateMapper stateMapper =
+                mock(com.zeqi.application.scoring.mapper.PlatformCommSyncStateMapper.class);
+
+        // 模拟脏缓存：猎聘 sync_state 残留 unreadTotal=2（但实际无活跃快照），智联 sync_state 为 0（但实际有 2 个未读会话）
+        var staleLiepin = new com.zeqi.application.scoring.entity.PlatformCommSyncStateEntity();
+        staleLiepin.setPlatform("liepin");
+        staleLiepin.setFetchedCount(0);
+        staleLiepin.setUnreadTotal(2);
+        var staleZhilian = new com.zeqi.application.scoring.entity.PlatformCommSyncStateEntity();
+        staleZhilian.setPlatform("zhilian");
+        staleZhilian.setFetchedCount(6);
+        staleZhilian.setUnreadTotal(0);
+        when(stateMapper.selectList(isNull())).thenReturn(List.of(staleLiepin, staleZhilian));
+
+        LocalDateTime now = LocalDateTime.now();
+        PlatformCommSnapshotEntity zl1 = new PlatformCommSnapshotEntity();
+        zl1.setId(1L);
+        zl1.setPlatform("zhilian");
+        zl1.setExternalThreadKey("zl-1");
+        zl1.setClaimStatus(PlatformCommSyncService.CLAIM_PENDING);
+        zl1.setCommStatus(PlatformCommSyncService.COMM_REPLIED);
+        zl1.setUnreadCount(3);
+        zl1.setLastMessageFromHr(1);
+        zl1.setLastActivityAt(now.minusHours(2));
+        PlatformCommSnapshotEntity zl2 = new PlatformCommSnapshotEntity();
+        zl2.setId(2L);
+        zl2.setPlatform("zhilian");
+        zl2.setExternalThreadKey("zl-2");
+        zl2.setClaimStatus(PlatformCommSyncService.CLAIM_PENDING);
+        zl2.setCommStatus(PlatformCommSyncService.COMM_REPLIED);
+        zl2.setUnreadCount(2);
+        zl2.setLastMessageFromHr(1);
+        zl2.setLastActivityAt(now.minusHours(3));
+        when(snapshotMapper.selectList(any())).thenReturn(List.of(zl1, zl2));
+
+        PlatformCommSyncService syncService = new PlatformCommSyncService(snapshotMapper, stateMapper, null, null);
+        var states = syncService.loadSyncStates();
+        var badge = syncService.getBadgeSummary();
+
+        var liepinState = states.stream().filter(s -> "liepin".equals(s.getPlatform())).findFirst().orElseThrow();
+        var zhilianState = states.stream().filter(s -> "zhilian".equals(s.getPlatform())).findFirst().orElseThrow();
+        assertEquals(0, liepinState.getUnreadThreadCount(), "0 条快照的猎聘绝不能再显示残留未读 2");
+        assertEquals(2, zhilianState.getUnreadThreadCount(), "智联卡片应实时反映 2 个未读会话");
+        assertEquals(2, badge.getUnreadThreadCount());
+        assertEquals(2, badge.getBadgeNumber());
+    }
+
 }

@@ -26,8 +26,14 @@ public final class PlatformExpectationModels {
             String cityCode,
             String salaryDesc,
             Integer salaryMinK,
-            Integer salaryMaxK
-    ) {}
+            Integer salaryMaxK,
+            String matchingFeedPath
+    ) {
+        public DetectedExpectation(String expectId, String expectLabel, String positionName, String positionCode,
+                                   String cityName, String cityCode, String salaryDesc, Integer salaryMinK, Integer salaryMaxK) {
+            this(expectId, expectLabel, positionName, positionCode, cityName, cityCode, salaryDesc, salaryMinK, salaryMaxK, null);
+        }
+    }
 
     /** 平台自选期望探测结果 */
     public record ExpectationDetectionResult(

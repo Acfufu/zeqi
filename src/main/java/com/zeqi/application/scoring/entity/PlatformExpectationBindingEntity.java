@@ -1,5 +1,6 @@
 package com.zeqi.application.scoring.entity;
 
+import com.baomidou.mybatisplus.annotation.FieldStrategy;
 import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
@@ -50,6 +51,9 @@ public class PlatformExpectationBindingEntity {
 
     @TableField("salary_max_k")
     private Integer salaryMaxK;
+
+    @TableField(value = "matching_feed_path", updateStrategy = FieldStrategy.ALWAYS)
+    private String matchingFeedPath;
 
     /** 绑定的择栖求职岗位轨道 ID（可空，支持多条平台期望绑定到同一轨道） */
     @TableField("track_id")

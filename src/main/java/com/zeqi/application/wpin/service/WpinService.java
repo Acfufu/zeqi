@@ -6,10 +6,14 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.entity.JobTrackEntity;
+import com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity;
 import com.zeqi.application.scoring.mapper.JobTrackMapper;
+import com.zeqi.application.scoring.mapper.PlatformExpectationBindingMapper;
+import com.zeqi.application.scoring.platform.CanonicalJob;
 import com.zeqi.application.scoring.service.JobTrackService;
 import com.zeqi.application.scoring.service.OverseasLocationCatalog;
 import com.zeqi.application.scoring.service.OverseasRiskTagDetector;
+import com.zeqi.application.scoring.service.PlatformCommFetcher;
 import com.zeqi.application.scoring.service.ScoringWriteLock;
 import com.zeqi.application.service.BossService;
 import com.zeqi.application.wpin.dto.WpinModels.WpinConfigDto;
@@ -47,6 +51,9 @@ public class WpinService {
     private final WpinConfigMapper configMapper;
     private final JobTrackMapper jobTrackMapper;
 
+    @Autowired(required = false)
+    private PlatformExpectationBindingMapper expectationBindingMapper;
+
     @Autowired
     public WpinService(
             @Autowired(required = false) WpinJobMapper jobMapper,
@@ -77,13 +84,18 @@ public class WpinService {
                 .monitorActiveHours(isNonBlank(row.getMonitorActiveHours()) ? row.getMonitorActiveHours().trim() : "08:00-23:00")
                 .keywords(parseStringList(row.getKeywordsJson()))
                 .targetRegions(parseStringList(row.getTargetRegionsJson()))
-                .maxJobsPerKeyword(clampInt(row.getMaxJobsPerKeyword(), 40, 10, 200))
-                .detailBudgetPerRun(clampInt(row.getDetailBudgetPerRun(), 15, 0, 60))
-                .dailyDetailBudget(clampInt(row.getDailyDetailBudget(), 60, 0, 200))
+                .maxJobsPerKeyword(clampInt(row.getMaxJobsPerKeyword(), 60, 10, 200))
+                .detailBudgetPerRun(clampInt(row.getDetailBudgetPerRun(), 30, 0, 100))
+                .dailyDetailBudget(clampInt(row.getDailyDetailBudget(), 150, 0, 300))
                 .dailyDetailUsed(dailyUsed)
                 .dailyDetailDate(today)
                 .pendingQueueLimit(limit)
                 .pendingQueueResumeLimit(resume)
+                .enableExpectFeed(Integer.valueOf(1).equals(row.getEnableExpectFeed()))
+                .enableKeywordSearch(!Integer.valueOf(0).equals(row.getEnableKeywordSearch()))
+                .monitorMaxScan(clampInt(row.getMonitorMaxScan(), 40, 10, 200))
+                .fullMaxScan(clampInt(row.getFullMaxScan(), 100, 10, 300))
+                .manualBatchDeliverLimit(CollectionLimitPolicy.clampManualBatchDeliverLimit(row.getManualBatchDeliverLimit()))
                 .build();
     }
 
@@ -93,13 +105,16 @@ public class WpinService {
         String activeHours = isNonBlank(in.getMonitorActiveHours()) ? in.getMonitorActiveHours().trim() : "08:00-23:00";
         List<String> keywords = cleanList(in.getKeywords(), 12);
         List<String> regions = cleanList(in.getTargetRegions(), 12);
-        int maxJobs = clampInt(in.getMaxJobsPerKeyword(), 40, 10, 200);
-        int perRun = clampInt(in.getDetailBudgetPerRun(), 15, 0, 60);
-        int dailyBudget = clampInt(in.getDailyDetailBudget(), 60, 0, 200);
+        int maxJobs = clampInt(in.getMaxJobsPerKeyword(), 60, 10, 200);
+        int perRun = clampInt(in.getDetailBudgetPerRun(), 30, 0, 100);
+        int dailyBudget = clampInt(in.getDailyDetailBudget(), 150, 0, 300);
         int limit = normalizeWpinWaterlineLimit(in.getPendingQueueLimit());
         int resume = limit > 0
                 ? CollectionLimitPolicy.clampPendingQueueResumeLimit(in.getPendingQueueResumeLimit(), limit)
                 : 0;
+        int monitorMaxScan = clampInt(in.getMonitorMaxScan(), 40, 10, 200);
+        int fullMaxScan = clampInt(in.getFullMaxScan(), 100, 10, 300);
+        int batchLimit = CollectionLimitPolicy.clampManualBatchDeliverLimit(in.getManualBatchDeliverLimit());
 
         if (configMapper != null) {
             ScoringWriteLock.LOCK.lock();
@@ -117,6 +132,11 @@ public class WpinService {
                 row.setDailyDetailBudget(dailyBudget);
                 row.setPendingQueueLimit(limit);
                 row.setPendingQueueResumeLimit(resume);
+                row.setEnableExpectFeed(in.isEnableExpectFeed() ? 1 : 0);
+                row.setEnableKeywordSearch(in.isEnableKeywordSearch() ? 1 : 0);
+                row.setMonitorMaxScan(monitorMaxScan);
+                row.setFullMaxScan(fullMaxScan);
+                row.setManualBatchDeliverLimit(batchLimit);
                 row.setUpdatedAt(LocalDateTime.now());
                 if (existing == null) {
                     row.setDailyDetailUsed(0);
@@ -132,54 +152,69 @@ public class WpinService {
         return getConfig();
     }
 
-    public long countTodayDeliveredJobs() {
-        if (jobMapper == null) return 0;
-        LocalDateTime start = LocalDate.now().atStartOfDay();
-        return jobMapper.selectCount(new QueryWrapper<WpinJobEntity>()
-                .eq("delivery_status", "已投递")
-                .ge("delivered_at", start)
-                .lt("delivered_at", start.plusDays(1)));
+    public void enableExpectFeedOnly() {
+        WpinConfigDto current = getConfig();
+        if (!current.isEnableExpectFeed()) {
+            current.setEnableExpectFeed(true);
+            saveConfig(current);
+        }
     }
 
-    public int remainingDailyDetailBudget() {
-        WpinConfigDto cfg = getConfig();
-        return Math.max(0, cfg.getDailyDetailBudget() - cfg.getDailyDetailUsed());
-    }
-
-    public void recordDetailAttempts(int count) {
-        if (configMapper == null || count <= 0) return;
-        String today = LocalDate.now().toString();
+    public boolean reserveDetailAttempt(int dailyLimit) {
+        if (configMapper == null || dailyLimit <= 0) return false;
         ScoringWriteLock.LOCK.lock();
         try {
+            String today = LocalDate.now().toString();
             WpinConfigEntity row = configMapper.selectById(CONFIG_ROW_ID);
             if (row == null) {
                 row = new WpinConfigEntity();
                 row.setId(CONFIG_ROW_ID);
-                row.setMonitorEnabled(0);
-                row.setMonitorIntervalMinutes(120);
-                row.setMonitorActiveHours("08:00-23:00");
-                row.setKeywordsJson("[]");
-                row.setTargetRegionsJson("[]");
-                row.setMaxJobsPerKeyword(40);
-                row.setDetailBudgetPerRun(15);
-                row.setDailyDetailBudget(60);
-                row.setDailyDetailUsed(count);
+                row.setDailyDetailUsed(1);
                 row.setDailyDetailDate(today);
-                row.setPendingQueueLimit(0);
-                row.setPendingQueueResumeLimit(0);
                 row.setUpdatedAt(LocalDateTime.now());
-                configMapper.insert(row);
-                return;
+                return configMapper.insert(row) > 0;
             }
+            int limit = Math.min(dailyLimit, clampInt(row.getDailyDetailBudget(), 150, 0, 300));
             int current = today.equals(row.getDailyDetailDate()) && row.getDailyDetailUsed() != null
-                    ? row.getDailyDetailUsed() : 0;
-            row.setDailyDetailDate(today);
-            row.setDailyDetailUsed(current + count);
-            row.setUpdatedAt(LocalDateTime.now());
-            configMapper.updateById(row);
+                    ? Math.max(0, row.getDailyDetailUsed()) : 0;
+            if (current >= limit) return false;
+            return configMapper.update(null, new UpdateWrapper<WpinConfigEntity>()
+                    .eq("id", CONFIG_ROW_ID)
+                    .set("daily_detail_used", current + 1)
+                    .set("daily_detail_date", today)
+                    .set("updated_at", LocalDateTime.now())) > 0;
         } finally {
             ScoringWriteLock.LOCK.unlock();
         }
+    }
+
+    public List<PlatformExpectationBindingEntity> listActiveExpectations(Long explicitTrackId) {
+        if (expectationBindingMapper == null) return List.of();
+        try {
+            QueryWrapper<PlatformExpectationBindingEntity> qw = new QueryWrapper<PlatformExpectationBindingEntity>()
+                    .eq("platform", ScoringModels.PLATFORM_WPIN)
+                    .eq("enabled", 1)
+                    .eq("removed_on_platform", 0);
+            if (explicitTrackId != null && explicitTrackId > 0) {
+                qw.eq("track_id", explicitTrackId);
+            }
+            List<PlatformExpectationBindingEntity> list = expectationBindingMapper.selectList(qw);
+            return list != null ? list : List.of();
+        } catch (Exception e) {
+            log.debug("读取外聘网自选求职期望失败: {}", e.getMessage());
+            return List.of();
+        }
+    }
+
+    public long countTodayDeliveredJobs() {
+        if (jobMapper == null) return 0;
+        // 按本地日期前缀比较，兼容 SQLite 中以 T 或空格分隔的时间文本。
+        LocalDate today = LocalDate.now();
+        return jobMapper.selectCount(new QueryWrapper<WpinJobEntity>()
+                .eq("delivery_status", "已投递")
+                .and(q -> q.isNull("delivered_at_unknown").or().eq("delivered_at_unknown", 0))
+                .ge("delivered_at", today.toString())
+                .lt("delivered_at", today.plusDays(1).toString()));
     }
 
     public record KeywordTask(String keyword, List<Long> trackIds) {}
@@ -236,6 +271,169 @@ public class WpinService {
         return jobMapper.selectOne(new QueryWrapper<WpinJobEntity>().eq("job_key", jobKey.trim()));
     }
 
+    public WpinJobEntity findByExternalJobId(String externalJobId) {
+        if (jobMapper == null || !isNonBlank(externalJobId)) return null;
+        String clean = externalJobId.trim().replaceFirst("^wpin:", "");
+        WpinJobEntity byExt = jobMapper.selectOne(new QueryWrapper<WpinJobEntity>().eq("external_job_id", clean).last("LIMIT 1"));
+        return byExt != null ? byExt : findByJobKey("wpin:" + clean);
+    }
+
+    public WpinJobEntity findById(Long id) {
+        if (jobMapper == null || id == null || id <= 0) return null;
+        return jobMapper.selectById(id);
+    }
+
+    public List<WpinJobEntity> listAllJobs() {
+        if (jobMapper == null) return List.of();
+        List<WpinJobEntity> rows = jobMapper.selectList(null);
+        return rows != null ? rows : List.of();
+    }
+
+    public boolean markDelivered(Long id) {
+        if (jobMapper == null || id == null || id <= 0) return false;
+        LocalDateTime now = LocalDateTime.now();
+        ScoringWriteLock.LOCK.lock();
+        try {
+            return jobMapper.update(null, new UpdateWrapper<WpinJobEntity>()
+                    .eq("id", id)
+                    .set("delivery_status", "已投递")
+                    .set("delivered_at", now)
+                    .set("delivered_at_unknown", 0)
+                    .set("updated_at", now)) > 0;
+        } finally {
+            ScoringWriteLock.LOCK.unlock();
+        }
+    }
+
+    public boolean syncAlreadyDelivered(Long id) {
+        if (jobMapper == null || id == null || id <= 0) return false;
+        ScoringWriteLock.LOCK.lock();
+        try {
+            int changed = jobMapper.update(null, new UpdateWrapper<WpinJobEntity>()
+                    .eq("id", id)
+                    .and(q -> q.isNull("delivery_status").or().ne("delivery_status", "已投递"))
+                    .set("delivery_status", "已投递")
+                    .set("delivered_at_unknown", 1));
+            if (changed > 0) return true;
+            WpinJobEntity existing = jobMapper.selectById(id);
+            return existing != null && "已投递".equals(existing.getDeliveryStatus());
+        } finally {
+            ScoringWriteLock.LOCK.unlock();
+        }
+    }
+
+    public void markJobFavorite(Long id, boolean favorite) {
+        if (jobMapper == null || id == null) return;
+        ScoringWriteLock.LOCK.lock();
+        try {
+            jobMapper.update(null, new UpdateWrapper<WpinJobEntity>()
+                    .eq("id", id)
+                    .set("is_platform_favorite", favorite ? 1 : 0));
+        } finally {
+            ScoringWriteLock.LOCK.unlock();
+        }
+    }
+
+    public void markJobClosedWithoutTouchingUpdatedAt(Long id) {
+        if (jobMapper == null || id == null) return;
+        ScoringWriteLock.LOCK.lock();
+        try {
+            jobMapper.update(null, new UpdateWrapper<WpinJobEntity>()
+                    .eq("id", id)
+                    .set("observation_status", BossService.OBS_CLOSED_CONFIRMED)
+                    .set("recruitment_status", "已关闭")
+                    .set("closed_at", LocalDateTime.now()));
+        } finally {
+            ScoringWriteLock.LOCK.unlock();
+        }
+    }
+
+    public void reopenJobWithoutTouchingUpdatedAt(Long id) {
+        if (jobMapper == null || id == null) return;
+        ScoringWriteLock.LOCK.lock();
+        try {
+            jobMapper.update(null, new UpdateWrapper<WpinJobEntity>()
+                    .eq("id", id)
+                    .set("observation_status", BossService.OBS_ACTIVE)
+                    .set("recruitment_status", null)
+                    .set("closed_at", null));
+        } finally {
+            ScoringWriteLock.LOCK.unlock();
+        }
+    }
+
+    public void touchDetailAttempted(Long id) {
+        if (jobMapper == null || id == null) return;
+        ScoringWriteLock.LOCK.lock();
+        try {
+            jobMapper.update(null, new UpdateWrapper<WpinJobEntity>()
+                    .eq("id", id)
+                    .set("last_detail_fetched_at", LocalDateTime.now()));
+        } finally {
+            ScoringWriteLock.LOCK.unlock();
+        }
+    }
+
+    public void fillMissingFavoriteJobDetail(Long id, PlatformCommFetcher.FetchedJobDetail d) {
+        if (jobMapper == null || id == null || d == null) return;
+        ScoringWriteLock.LOCK.lock();
+        try {
+            UpdateWrapper<WpinJobEntity> uw = new UpdateWrapper<WpinJobEntity>()
+                    .eq("id", id)
+                    .set("last_detail_fetched_at", LocalDateTime.now())
+                    .set(isNonBlank(d.jobDescription()), "job_description", d.jobDescription())
+                    .set(isNonBlank(d.salary()), "salary", d.salary())
+                    .set(isNonBlank(d.location()), "location", d.location())
+                    .set(isNonBlank(d.experience()), "experience", d.experience())
+                    .set(isNonBlank(d.degree()), "degree", d.degree())
+                    .set(isNonBlank(d.industry()), "industry", d.industry())
+                    .set(isNonBlank(d.companyScale()), "company_scale", d.companyScale())
+                    .set(isNonBlank(d.financingStage()), "company_nature", d.financingStage())
+                    .set(isNonBlank(d.companyAddress()), "company_address", d.companyAddress())
+                    .set(isNonBlank(d.hrActiveStatus()), "hr_active_status", d.hrActiveStatus())
+                    .set(isNonBlank(d.hrActiveStatus()), "hr_status_observed_at", LocalDateTime.now())
+                    .set(isNonBlank(d.jobLabels()), "job_labels", d.jobLabels());
+            jobMapper.update(null, uw);
+        } finally {
+            ScoringWriteLock.LOCK.unlock();
+        }
+    }
+
+    public int reassignExpectationJobsTrack(String expectId, Long oldTrackId, Long newTrackId) {
+        if (jobMapper == null || !isNonBlank(expectId)) return 0;
+        List<WpinJobEntity> rows = jobMapper.selectList(new QueryWrapper<WpinJobEntity>().eq("source_expect_id", expectId.trim()));
+        if (rows == null || rows.isEmpty()) return 0;
+        int changed = 0;
+        ScoringWriteLock.LOCK.lock();
+        try {
+            for (WpinJobEntity row : rows) {
+                LinkedHashSet<Long> ids = new LinkedHashSet<>(JobTrackService.parseTrackIds(row.getTrackIdsJson()));
+                if (oldTrackId != null) ids.remove(oldTrackId);
+                if (newTrackId != null) ids.add(newTrackId);
+                String json = MAPPER.writeValueAsString(new ArrayList<>(ids));
+                jobMapper.update(null, new UpdateWrapper<WpinJobEntity>().eq("id", row.getId()).set("track_ids_json", json));
+                changed++;
+            }
+        } catch (Exception e) {
+            log.debug("迁移外聘网期望岗位方向归属失败: {}", e.getMessage());
+        } finally {
+            ScoringWriteLock.LOCK.unlock();
+        }
+        return changed;
+    }
+
+    public void replaceExpectationSourceId(String derivedId, String platformId) {
+        if (jobMapper == null || !isNonBlank(derivedId) || !isNonBlank(platformId)) return;
+        ScoringWriteLock.LOCK.lock();
+        try {
+            jobMapper.update(null, new UpdateWrapper<WpinJobEntity>()
+                    .eq("source_expect_id", derivedId.trim())
+                    .set("source_expect_id", platformId.trim()));
+        } finally {
+            ScoringWriteLock.LOCK.unlock();
+        }
+    }
+
     /**
      * 插入或刷新外聘网岗位。
      * <p>
@@ -278,12 +476,18 @@ public class WpinService {
                 incoming.setFirstSeenAt(now);
                 incoming.setLastSeenAt(now);
                 incoming.setSeenCount(1);
-                incoming.setObservationStatus(BossService.OBS_ACTIVE);
+                if (!isNonBlank(incoming.getObservationStatus())) incoming.setObservationStatus(BossService.OBS_ACTIVE);
                 incoming.setUserIgnored(0);
                 incoming.setUserArchived(0);
                 incoming.setIsBaseline(0);
-                incoming.setSourceType("KEYWORD");
+                if (!isNonBlank(incoming.getSourceType())) {
+                    incoming.setSourceType(CanonicalJob.SOURCE_KEYWORD_SEARCH);
+                }
+                if (incoming.getIsPlatformFavorite() == null) incoming.setIsPlatformFavorite(0);
                 if (detailFetched) incoming.setLastDetailFetchedAt(now);
+                if (isNonBlank(incoming.getHrActiveStatus()) && incoming.getHrStatusObservedAt() == null) {
+                    incoming.setHrStatusObservedAt(now);
+                }
                 if (isNonBlank(keyword)) incoming.setSearchKeywords(keyword.trim());
                 incoming.setTrackIdsJson(mergeTrackIdJson(null, trackIds));
                 incoming.setCreatedAt(now);
@@ -300,6 +504,7 @@ public class WpinService {
                     ? incoming.getJobDescription().trim() : existing.getJobDescription();
             String bestWelfare = isNonBlank(incoming.getWelfareTagsJson()) && !"[]".equals(incoming.getWelfareTagsJson())
                     ? incoming.getWelfareTagsJson() : existing.getWelfareTagsJson();
+            String mergedJobLabels = mergeStringListJson(existing.getJobLabels(), incoming.getJobLabels());
             List<String> updatedRisks = OverseasRiskTagDetector.extractLabels(
                     OverseasRiskTagDetector.detect(
                             firstNonBlank(incoming.getJobName(), existing.getJobName()),
@@ -310,11 +515,21 @@ public class WpinService {
                     )
             );
 
+            boolean incomingClosed = BossService.OBS_CLOSED_CONFIRMED.equalsIgnoreCase(incoming.getObservationStatus())
+                    || BossService.isClosedRecruitmentStatus(incoming.getRecruitmentStatus());
+            boolean reopenFromClosed = !incomingClosed && (
+                    BossService.OBS_CLOSED_CONFIRMED.equalsIgnoreCase(existing.getObservationStatus())
+                            || BossService.isClosedRecruitmentStatus(existing.getRecruitmentStatus())
+                            || existing.getClosedAt() != null
+            );
+
             UpdateWrapper<WpinJobEntity> uw = new UpdateWrapper<WpinJobEntity>()
                     .eq("id", existing.getId())
                     .set("last_seen_at", now)
                     .set("seen_count", nextSeen)
-                    .set("observation_status", BossService.OBS_ACTIVE)
+                    .set("observation_status", incomingClosed ? BossService.OBS_CLOSED_CONFIRMED : BossService.OBS_ACTIVE)
+                    .set(reopenFromClosed, "recruitment_status", null)
+                    .set(reopenFromClosed, "closed_at", null)
                     .set("risk_flags_json", writeJson(updatedRisks))
                     .set(isNonBlank(incoming.getSalary()), "salary", incoming.getSalary())
                     .set(isNonBlank(incoming.getLocation()), "location", incoming.getLocation())
@@ -323,12 +538,20 @@ public class WpinService {
                     .set(isNonBlank(incoming.getDegree()), "degree", incoming.getDegree())
                     .set(isNonBlank(incoming.getIndustry()), "industry", incoming.getIndustry())
                     .set(isNonBlank(incoming.getCompanyScale()), "company_scale", incoming.getCompanyScale())
+                    .set(isNonBlank(incoming.getCompanyNature()), "company_nature", incoming.getCompanyNature())
                     .set(isNonBlank(incoming.getCompanyAddress()), "company_address", incoming.getCompanyAddress())
                     .set(isNonBlank(incoming.getJobDescription()), "job_description", incoming.getJobDescription())
+                    .set(isNonBlank(mergedJobLabels), "job_labels", mergedJobLabels)
                     .set(isNonBlank(incoming.getVisaSupport()), "visa_support", incoming.getVisaSupport())
                     .set(isNonBlank(bestWelfare), "welfare_tags_json", bestWelfare)
                     .set(isNonBlank(incoming.getSourceUrl()), "source_url", incoming.getSourceUrl())
                     .set(isNonBlank(incoming.getPublishedAt()), "published_at", incoming.getPublishedAt())
+                    .set(isNonBlank(incoming.getHrActiveStatus()), "hr_active_status", incoming.getHrActiveStatus())
+                    .set(isNonBlank(incoming.getHrActiveStatus()), "hr_status_observed_at", now)
+                    .set(isNonBlank(incoming.getSourceExpectId()), "source_expect_id", incoming.getSourceExpectId())
+                    .set(isNonBlank(incoming.getSourceExpectLabel()), "source_expect_label", incoming.getSourceExpectLabel())
+                    .set(isNonBlank(incoming.getSourceType()) && !isNonBlank(existing.getSourceType()), "source_type", incoming.getSourceType())
+                    .set(Integer.valueOf(1).equals(incoming.getIsPlatformFavorite()), "is_platform_favorite", 1)
                     .set(detailFetched, "last_detail_fetched_at", now)
                     .set(mergedTrackIds != null, "track_ids_json", mergedTrackIds)
                     .set(mergedKeywords != null, "search_keywords", mergedKeywords);
@@ -336,7 +559,11 @@ public class WpinService {
 
             existing.setLastSeenAt(now);
             existing.setSeenCount(nextSeen);
-            existing.setObservationStatus(BossService.OBS_ACTIVE);
+            existing.setObservationStatus(incomingClosed ? BossService.OBS_CLOSED_CONFIRMED : BossService.OBS_ACTIVE);
+            if (reopenFromClosed) {
+                existing.setRecruitmentStatus(null);
+                existing.setClosedAt(null);
+            }
             if (isNonBlank(incoming.getJobDescription())) existing.setJobDescription(incoming.getJobDescription());
             if (detailFetched) existing.setLastDetailFetchedAt(now);
             return new UpsertOutcome(existing, false);
@@ -365,6 +592,18 @@ public class WpinService {
         } catch (Exception e) {
             return "[]";
         }
+    }
+
+    private static String mergeStringListJson(String existingJson, String incomingJson) {
+        if (!isNonBlank(incomingJson)) return null;
+        LinkedHashSet<String> merged = new LinkedHashSet<>();
+        for (String s : parseStringList(existingJson)) {
+            if (isNonBlank(s)) merged.add(s.trim());
+        }
+        for (String s : parseStringList(incomingJson)) {
+            if (isNonBlank(s)) merged.add(s.trim());
+        }
+        return merged.isEmpty() ? null : writeJson(new ArrayList<>(merged));
     }
 
     private static String mergeTrackIdJson(String existingJson, List<Long> trackIds) {

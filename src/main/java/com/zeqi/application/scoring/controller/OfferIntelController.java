@@ -518,16 +518,20 @@ public class OfferIntelController {
         try {
             List<PlatformCommSyncStateDto> states = platformCommSyncService.loadSyncStates();
             PlatformCommSyncService.SnapshotFeedResult feed = platformCommSyncService.loadSnapshotFeed(platform, claimStatus);
-            int unread = states.stream().mapToInt(PlatformCommSyncStateDto::getUnreadTotal).sum();
-            return ResponseEntity.ok(Map.of(
-                    "success", true,
-                    "syncRunning", platformCommSyncService.isSyncRunning(),
-                    "platformStates", states,
-                    "items", feed.items(),
-                    "statusCounts", feed.statusCounts(),
-                    "platformCounts", feed.platformCounts(),
-                    "totalUnreadCount", unread
-            ));
+            OffersBadgeSummaryDto badge = platformCommSyncService.getBadgeSummary();
+            int urgentCommCount = Math.max(0, badge.getHighPriorityCount() - badge.getUpcomingInterviewCount());
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("success", true);
+            resp.put("syncRunning", platformCommSyncService.isSyncRunning());
+            resp.put("platformStates", states);
+            resp.put("items", feed.items());
+            resp.put("statusCounts", feed.statusCounts());
+            resp.put("platformCounts", feed.platformCounts());
+            resp.put("totalUnreadCount", badge.getUnreadThreadCount());
+            resp.put("urgentCommCount", urgentCommCount);
+            resp.put("upcomingInterviewCount", badge.getUpcomingInterviewCount());
+            resp.put("badgeTooltip", badge.getTooltipSummary());
+            return ResponseEntity.ok(resp);
         } catch (Exception e) {
             log.error("加载平台动态列表失败: platform={}, claimStatus={}", platform, claimStatus, e);
             return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "加载平台动态失败"));

@@ -606,6 +606,8 @@ public final class M3DecisionModels {
         private String lastMessage;
         private int fetchedCount;
         private int unreadTotal;
+        /** 实时活跃未读会话数（按当前有效快照统计，与侧栏及 Tab 徽标口径一致） */
+        private int unreadThreadCount;
         private int autoAdvancedCount;
         private int pendingInboxCount;
         private long cooldownRemainingSeconds;

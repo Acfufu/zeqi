@@ -2,9 +2,12 @@ package com.zeqi.application.wpin.controller;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zeqi.application.scoring.service.OverseasLocationCatalog;
+import com.zeqi.application.service.CookieService;
+import com.zeqi.application.util.UserFriendlyErrorTranslator;
 import com.zeqi.application.wpin.dto.WpinModels.WpinConfigDto;
 import com.zeqi.application.wpin.service.WpinService;
 import com.zeqi.worker.dto.JobProgressMessage;
+import com.zeqi.worker.manager.PlaywrightManager;
 import com.zeqi.worker.wpin.WpinMonitorScheduler;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
@@ -38,6 +41,12 @@ public class WpinController {
 
     @Autowired
     private WpinMonitorScheduler monitorScheduler;
+
+    @Autowired(required = false)
+    private PlaywrightManager playwrightManager;
+
+    @Autowired(required = false)
+    private CookieService cookieService;
 
     private final List<SseEmitter> progressEmitters = new CopyOnWriteArrayList<>();
 
@@ -102,9 +111,11 @@ public class WpinController {
 
     @GetMapping("/config")
     public ResponseEntity<Map<String, Object>> getConfig() {
+        WpinConfigDto cfg = wpinService.getConfig();
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("success", true);
-        body.put("data", wpinService.getConfig());
+        body.put("data", cfg);
+        body.put("config", cfg);
         body.put("continentFilters", OverseasLocationCatalog.listContinentFilters());
         return ResponseEntity.ok(body);
     }
@@ -116,24 +127,133 @@ public class WpinController {
         body.put("success", true);
         body.put("message", "外聘网采集配置已保存");
         body.put("data", saved);
+        body.put("config", saved);
         return ResponseEntity.ok(body);
     }
 
-    @GetMapping("/monitor/status")
+    @GetMapping({"/monitor/status", "/status"})
     public ResponseEntity<Map<String, Object>> getMonitorStatus() {
-        return ResponseEntity.ok(monitorScheduler.getStatusSnapshot());
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("success", true);
+        body.putAll(monitorScheduler.getStatusSnapshot());
+        return ResponseEntity.ok(body);
     }
 
-    @PostMapping({"/monitor/run-now", "/monitor/scan-now", "/start"})
-    public ResponseEntity<Map<String, Object>> runNow(@RequestBody(required = false) Map<String, Object> payload) {
-        Long trackId = payload != null && payload.get("trackId") instanceof Number n ? n.longValue() : null;
-        boolean started = monitorScheduler.runNowAsync(trackId, "MANUAL");
+    @GetMapping("/login-status")
+    public ResponseEntity<Map<String, Object>> checkLoginStatus() {
+        Map<String, Object> response = new LinkedHashMap<>();
+        try {
+            boolean isLoggedIn = playwrightManager != null && playwrightManager.isLoggedIn("wpin");
+            response.put("success", true);
+            response.put("isLoggedIn", isLoggedIn);
+            response.put("savedSession", playwrightManager != null && playwrightManager.hasSavedSession("wpin"));
+            response.put("loginChecked", playwrightManager == null || playwrightManager.isLoginChecked("wpin"));
+            response.put("message", isLoggedIn ? "已登录" : "未登录");
+            return ResponseEntity.ok(response);
+        } catch (Exception e) {
+            log.error("检查外聘网登录状态失败", e);
+            response.put("success", false);
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "检查外聘网登录状态失败"));
+            return ResponseEntity.internalServerError().body(response);
+        }
+    }
+
+    @PostMapping("/login")
+    public ResponseEntity<Map<String, Object>> triggerWpinLogin() {
+        Map<String, Object> response = new LinkedHashMap<>();
+        if (playwrightManager == null) {
+            return ResponseEntity.status(503).body(Map.of("success", false, "message", "浏览器管理器未就绪"));
+        }
+        try {
+            playwrightManager.triggerWpinLogin();
+            boolean alreadyLoggedIn = playwrightManager.isLoggedIn("wpin");
+            response.put("success", true);
+            response.put("alreadyLoggedIn", alreadyLoggedIn);
+            response.put("message", alreadyLoggedIn
+                    ? "检测到外聘网已登录！"
+                    : "已在受控浏览器打开外聘网登录页（支持账号密码 / 手机验证码 / 微信扫码），登录后自动同步状态。");
+            return ResponseEntity.ok(response);
+        } catch (Exception e) {
+            log.error("触发外聘网登录失败", e);
+            response.put("success", false);
+            response.put("message", UserFriendlyErrorTranslator.translateLoginError(e, "外聘网"));
+            return ResponseEntity.internalServerError().body(response);
+        }
+    }
+
+    @PostMapping("/logout")
+    public ResponseEntity<Map<String, Object>> logoutWpin() {
+        Map<String, Object> response = new LinkedHashMap<>();
+        try {
+            if (cookieService != null) {
+                cookieService.clearCookieByPlatform("wpin", "manual logout");
+            }
+            if (playwrightManager != null) {
+                try {
+                    playwrightManager.clearWpinCookies();
+                } catch (Exception e) {
+                    log.warn("清理外聘网上下文 Cookie 异常（忽略）: {}", e.getMessage());
+                }
+                playwrightManager.setLoginStatus("wpin", false);
+            }
+            response.put("success", true);
+            response.put("message", "外聘网已退出登录并清理本地 Cookie");
+            return ResponseEntity.ok(response);
+        } catch (Exception e) {
+            log.error("外聘网退出登录失败", e);
+            response.put("success", false);
+            response.put("message", UserFriendlyErrorTranslator.translate(e, "退出外聘网登录失败"));
+            return ResponseEntity.internalServerError().body(response);
+        }
+    }
+
+    @PostMapping({"/monitor/run-now", "/monitor/scan-now"})
+    public ResponseEntity<Map<String, Object>> runNow(
+            @RequestParam(value = "trackId", required = false) Long trackIdParam,
+            @RequestBody(required = false) Map<String, Object> payload
+    ) {
+        Long trackId = resolveTrackId(trackIdParam, payload);
+        boolean started = monitorScheduler.runNowAsync(trackId, "MANUAL", false);
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("success", started);
         body.put("message", started
-                ? "已启动外聘网海外岗位采集（免登录受控浏览器）"
-                : "当前已有采集任务运行中或浏览器槽位正被其他平台占用");
-        return ResponseEntity.ok(body);
+                ? "已启动外聘网快速增量采集"
+                : monitorScheduler.getLastMessageOrDefault("当前无法启动外聘网采集，请确认已登录且无其他任务占用浏览器"));
+        return started ? ResponseEntity.ok(body) : ResponseEntity.badRequest().body(body);
+    }
+
+    @PostMapping("/start")
+    public ResponseEntity<Map<String, Object>> startFullScan(
+            @RequestParam(value = "trackId", required = false) Long trackIdParam,
+            @RequestBody(required = false) Map<String, Object> payload
+    ) {
+        Long trackId = resolveTrackId(trackIdParam, payload);
+        boolean started = monitorScheduler.runNowAsync(trackId, "MANUAL", true);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("success", started);
+        body.put("message", started
+                ? "已启动外聘网深度全量采集"
+                : monitorScheduler.getLastMessageOrDefault("当前无法启动外聘网深度采集，请确认已登录且无其他任务占用浏览器"));
+        return started ? ResponseEntity.ok(body) : ResponseEntity.badRequest().body(body);
+    }
+
+    @PostMapping("/jobs/{id}/deliver")
+    public ResponseEntity<Map<String, Object>> deliverSingleJob(@PathVariable Long id) {
+        Map<String, Object> result = monitorScheduler.deliverSingleJob(id);
+        boolean ok = Boolean.TRUE.equals(result.get("success"));
+        return ok ? ResponseEntity.ok(result) : ResponseEntity.badRequest().body(result);
+    }
+
+    private static Long resolveTrackId(Long queryTrackId, Map<String, Object> payload) {
+        if (queryTrackId != null && queryTrackId > 0) return queryTrackId;
+        if (payload == null) return null;
+        if (payload.get("trackId") instanceof Number n && n.longValue() > 0) return n.longValue();
+        if (payload.get("trackIds") instanceof Collection<?> col) {
+            for (Object item : col) {
+                if (item instanceof Number n && n.longValue() > 0) return n.longValue();
+            }
+        }
+        return null;
     }
 
     @PostMapping("/monitor/resume")

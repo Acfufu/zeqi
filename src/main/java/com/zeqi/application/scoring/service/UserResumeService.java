@@ -1786,6 +1786,7 @@ public class UserResumeService {
             case ScoringModels.PLATFORM_JOB51 -> "51job";
             case ScoringModels.PLATFORM_ZHILIAN -> "智联招聘";
             case ScoringModels.PLATFORM_SOE -> "央国企招聘";
+            case ScoringModels.PLATFORM_WPIN -> "外聘网";
             default -> platform;
         };
     }

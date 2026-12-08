@@ -78,6 +78,9 @@ public class PlaywrightManager {
     // 智联招聘页面（预留）
     private Page zhilianPage;
 
+    // 外聘网页面（出海/海外招聘，登录后采集）
+    private Page wpinPage;
+
     // 登录状态追踪（平台 -> 是否已登录）
     private final Map<String, Boolean> loginStatus = new ConcurrentHashMap<>();
 
@@ -115,6 +118,9 @@ public class PlaywrightManager {
 
     // 控制是否暂停对zhilianPage的后台监控
     private volatile boolean zhilianMonitoringPaused = false;
+
+    // 控制是否暂停对wpinPage的后台监控
+    private volatile boolean wpinMonitoringPaused = false;
 
     // 智联登录探测诊断日志去重键（仅在页面/探测态变化时记一条无敏感信息的汇总日志）
     private volatile String lastZhilianDiagKey = "";
@@ -154,6 +160,8 @@ public class PlaywrightManager {
     private static final String JOB51_LOGIN_URL = "https://login.51job.com/login.php";
     private static final String ZHILIAN_URL = "https://www.zhaopin.com";
     private static final String ZHILIAN_LOGIN_URL = "https://passport.zhaopin.com/login";
+    private static final String WPIN_URL = "https://www.wpinjobs.com/home/jobs/jobs_list.htm";
+    private static final String WPIN_LOGIN_URL = "https://www.wpinjobs.com/members/login.htm";
     // 严格限定智联 Passport 登录面板/扫码登录组件，绝不匹配页面常驻的 APP/小程序下载二维码（div[class*='qrcode'] / img[src*='qrcode']）
     private static final String ZHILIAN_LOGIN_PANEL_SELECTOR =
             "div.zppp-panel-normal-bar__img, "
@@ -172,6 +180,7 @@ public class PlaywrightManager {
     private static final String LIEPIN_DOMAIN = "liepin.com";
     private static final String JOB51_DOMAIN = "51job.com";
     private static final String ZHILIAN_DOMAIN = "zhaopin.com";
+    private static final String WPIN_DOMAIN = "wpinjobs.com";
     // 降噪：51job Cookie保存日志节流状态
     private volatile long last51CookieLogMs = 0L;
     private volatile int last51CookieLogCount = -1;
@@ -415,7 +424,7 @@ public class PlaywrightManager {
         if (isPlatformReady(key)) {
             return false;
         }
-        boolean directToLogin = ("liepin".equals(key) || "51job".equals(key)) && !hasSavedSession(key);
+        boolean directToLogin = ("liepin".equals(key) || "51job".equals(key) || "wpin".equals(key)) && !hasSavedSession(key);
         runOnPlaywright(() -> ensurePlatformReadyInternal(key, directToLogin));
         return directToLogin;
     }
@@ -591,6 +600,7 @@ public class PlaywrightManager {
                 case "liepin" -> setupLiepinPlatform(directToLogin);
                 case "51job" -> setup51jobPlatform(directToLogin);
                 case "zhilian" -> setupZhilianPlatform();
+                case "wpin" -> setupWpinPlatform(directToLogin);
                 default -> throw new IllegalArgumentException("Unsupported platform: " + key);
             }
             initializedPlatforms.add(key);
@@ -640,6 +650,7 @@ public class PlaywrightManager {
         liepinPage = null;
         job51Page = null;
         zhilianPage = null;
+        wpinPage = null;
         startupBlankPages.clear();
         loginWindowUntilMs.clear();
         initializedPlatforms.clear();
@@ -659,6 +670,7 @@ public class PlaywrightManager {
             case "liepin" -> "liepin";
             case "51job", "job51" -> "51job";
             case "zhilian" -> "zhilian";
+            case "wpin", "wpinjobs" -> "wpin";
             default -> throw new IllegalArgumentException("Unsupported platform: " + platform);
         };
     }
@@ -669,6 +681,7 @@ public class PlaywrightManager {
             case "liepin" -> liepinPage;
             case "51job" -> job51Page;
             case "zhilian" -> zhilianPage;
+            case "wpin" -> wpinPage;
             default -> null;
         };
     }
@@ -679,6 +692,7 @@ public class PlaywrightManager {
             case "liepin" -> liepinPage = page;
             case "51job" -> job51Page = page;
             case "zhilian" -> zhilianPage = page;
+            case "wpin" -> wpinPage = page;
             default -> throw new IllegalArgumentException("Unsupported platform: " + key);
         }
     }
@@ -2428,10 +2442,9 @@ public class PlaywrightManager {
         ValidatedPlatformUrl validated = validatePlatformJobUrl(rawUrl);
         String targetPlatform = validated.platform();
         String url = validated.normalizedUrl();
-        boolean usesPlatformAccount = !"wpin".equals(targetPlatform);
 
         if (isInitialized()) {
-            if (usesPlatformAccount && !isPlaywrightBusy() && !isPlatformReady(targetPlatform)) {
+            if (!isPlaywrightBusy() && !isPlatformReady(targetPlatform)) {
                 try {
                     runOnPlaywright(() -> injectSavedCookiesIfPresent(targetPlatform));
                 } catch (Exception e) {
@@ -2450,9 +2463,7 @@ public class PlaywrightManager {
 
         ensureBrowserContextReady();
         runOnPlaywright(() -> {
-            if (usesPlatformAccount) {
-                injectSavedCookiesIfPresent(targetPlatform);
-            }
+            injectSavedCookiesIfPresent(targetPlatform);
             openNewTabOnPlaywrightThread(url);
         });
         return new OpenUrlResult(true, targetPlatform, "CONTROLLED_LAUNCHED", "已拉起受控浏览器并打开职位原页");
@@ -2514,6 +2525,7 @@ public class PlaywrightManager {
             case "liepin" -> LIEPIN_DOMAIN;
             case "51job" -> JOB51_DOMAIN;
             case "zhilian" -> ZHILIAN_DOMAIN;
+            case "wpin" -> WPIN_DOMAIN;
             default -> "";
         };
         if (domain.isEmpty()) {
@@ -2567,6 +2579,7 @@ public class PlaywrightManager {
                 case "liepin" -> saveLiepinCookiesToDatabase(remark);
                 case "51job" -> save51jobCookiesToDatabase(remark);
                 case "zhilian" -> saveZhilianCookiesToDatabase(remark);
+                case "wpin" -> saveWpinCookiesToDatabase(remark);
                 default -> throw new IllegalArgumentException("Unsupported platform: " + platform);
             }
         });
@@ -2684,6 +2697,157 @@ public class PlaywrightManager {
     public void resumeLiepinMonitoring() {
         liepinMonitoringPaused = false;
         log.debug("猎聘登录监控已恢复");
+    }
+
+    // ==================== 外聘网（wpin）登录态管理 ====================
+
+    private void setupWpinPlatform(boolean directToLogin) {
+        log.info("开始初始化外聘网平台{}...", directToLogin ? "（直达登录页）" : "");
+        injectSavedCookiesIfPresent("wpin");
+        String entryUrl = directToLogin ? WPIN_LOGIN_URL : WPIN_URL;
+        try {
+            wpinPage.navigate(entryUrl, new Page.NavigateOptions()
+                    .setTimeout(45_000)
+                    .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+        } catch (Exception e) {
+            log.warn("外聘网导航到 {} 异常: {}", entryUrl, e.getMessage());
+        }
+        try {
+            wpinPage.waitForTimeout(1000);
+        } catch (Exception ignored) {}
+        boolean loggedIn = checkIfWpinLoggedIn(wpinPage);
+        setLoginStatus("wpin", loggedIn);
+        if (loggedIn) {
+            saveWpinCookiesToDatabase("外聘网初始化已登录自动保存");
+        }
+    }
+
+    public boolean checkIfWpinLoggedIn() {
+        if (!isPlatformReady("wpin") || wpinPage == null || wpinPage.isClosed()) {
+            return false;
+        }
+        return callOnPlaywright(() -> checkIfWpinLoggedIn(wpinPage));
+    }
+
+    private boolean checkIfWpinLoggedIn(Page page) {
+        if (page == null || page.isClosed()) return false;
+        try {
+            Object res = page.evaluate("""
+                    () => {
+                      const href = (location.href || '').toLowerCase();
+                      if (!href.includes('wpinjobs.com')) return false;
+                      if (href.includes('/members/login') || href.includes('/members/register') || href.includes('/members/user_getpass')) return false;
+                      if (href.includes('/personal/')) return true;
+                      if (document.querySelector('a[href*="logout"], a[href*="login_out"], a[href*="out.htm"]')) return true;
+                      if (document.querySelector('a[href*="/personal/index"], .J_user_info, .logined, .login_in')) return true;
+                      const txt = (document.body && document.body.innerText) ? document.body.innerText.slice(0, 3000) : '';
+                      if (txt.includes('退出登录') || txt.includes('[退出]') || txt.includes('安全退出')) return true;
+                      return false;
+                    }
+                    """);
+            return Boolean.TRUE.equals(res);
+        } catch (Exception e) {
+            log.debug("检测外聘网登录态异常: {}", e.getMessage());
+            return false;
+        }
+    }
+
+    private void checkWpinLoginStatus(Page page) {
+        boolean loggedIn = checkIfWpinLoggedIn(page);
+        boolean wasLoggedIn = Boolean.TRUE.equals(loginStatus.get("wpin"));
+        if (loggedIn != wasLoggedIn) {
+            setLoginStatus("wpin", loggedIn);
+            if (loggedIn) {
+                clearLoginInteraction("wpin");
+                saveWpinCookiesToDatabase("外聘网登录成功自动保存");
+            }
+        }
+    }
+
+    public void triggerWpinLogin() {
+        markLoginInteractionActive("wpin");
+        boolean directToLogin = ensurePlatformReadyForLogin("wpin");
+        if (checkIfWpinLoggedIn()) {
+            clearLoginInteraction("wpin");
+            runOnPlaywright(() -> {
+                if (wpinPage != null && !wpinPage.isClosed()) {
+                    wpinPage.bringToFront();
+                }
+            });
+            return;
+        }
+        runOnPlaywright(() -> {
+            if (wpinPage == null || wpinPage.isClosed()) {
+                wpinPage = context.newPage();
+                wpinPage.setDefaultTimeout(DEFAULT_TIMEOUT);
+            }
+            wpinPage.bringToFront();
+            String currentUrl = "";
+            try { currentUrl = wpinPage.url(); } catch (Exception ignored) {}
+            if (!directToLogin || currentUrl == null || !currentUrl.toLowerCase(Locale.ROOT).contains("/members/login")) {
+                wpinPage.navigate(WPIN_LOGIN_URL, new Page.NavigateOptions()
+                        .setTimeout(35_000)
+                        .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+            }
+            wpinPage.bringToFront();
+        });
+    }
+
+    private void saveWpinCookiesToDatabase(String remark) {
+        if (cookieService == null || context == null || browserClosed) return;
+        try {
+            List<Cookie> cookies = filterCookiesByDomain(context.cookies(), WPIN_DOMAIN);
+            if (!cookies.isEmpty()) {
+                String cookieJson = new ObjectMapper().writeValueAsString(cookies);
+                cookieService.saveOrUpdateCookie("wpin", cookieJson, remark);
+                log.info("✓ 已保存外聘网 Cookie 到数据库（共 {} 条）", cookies.size());
+            }
+        } catch (Exception e) {
+            log.warn("保存外聘网 Cookie 失败: {}", e.getMessage());
+        }
+    }
+
+    public void clearWpinCookies() {
+        explicitlyLoggedOutPlatforms.add("wpin");
+        clearLoginInteraction("wpin");
+        if (!isInitialized()) {
+            setLoginStatus("wpin", false);
+            return;
+        }
+        runOnPlaywright(() -> {
+            clearPlatformCookiesOnPlaywrightThread("wpin", WPIN_DOMAIN);
+            resetWpinLoginPage();
+        });
+    }
+
+    public void invalidateWpinLogin() {
+        if (!isInitialized()) {
+            setLoginStatus("wpin", false);
+            return;
+        }
+        runOnPlaywright(this::resetWpinLoginPage);
+    }
+
+    private void resetWpinLoginPage() {
+        setLoginStatus("wpin", false);
+        Page page = wpinPage;
+        if (page == null || page.isClosed()) return;
+        try {
+            page.navigate("about:blank", new Page.NavigateOptions()
+                    .setTimeout(5_000)
+                    .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+        } catch (Exception e) {
+            wpinPage = null;
+            closeQuietly(page, "外聘网过期会话页面");
+        }
+    }
+
+    public void pauseWpinMonitoring() {
+        wpinMonitoringPaused = true;
+    }
+
+    public void resumeWpinMonitoring() {
+        wpinMonitoringPaused = false;
     }
 
     /**
@@ -2854,6 +3018,7 @@ public class PlaywrightManager {
             case "liepin" -> LIEPIN_DOMAIN;
             case "51job" -> JOB51_DOMAIN;
             case "zhilian" -> ZHILIAN_DOMAIN;
+            case "wpin" -> WPIN_DOMAIN;
             default -> "";
         };
         List<Cookie> cookies = filterCookiesByDomain(parseCookiesFromString(rawCookieJson), domain);
@@ -2887,6 +3052,19 @@ public class PlaywrightManager {
                             || lowerVal.contains("ps%3d") || lowerVal.contains("ps=");
                 }
                 yield false;
+            }
+            case "wpin" -> {
+                String lower = name.toLowerCase(Locale.ROOT);
+                if (lower.startsWith("hm_lvt_") || lower.startsWith("hm_lpvt_")
+                        || lower.startsWith("acw_") || lower.startsWith("aliyungf_")
+                        || lower.startsWith("cdn_sec_") || lower.startsWith("ssxmod_")
+                        || lower.equals("_ga") || lower.equals("_gid")
+                        || lower.equals("tfstk") || lower.equals("isg")) {
+                    yield false;
+                }
+                yield lower.equals("phpsessid") || lower.contains("member") || lower.contains("uid")
+                        || lower.contains("user") || lower.contains("auth") || lower.contains("token")
+                        || lower.contains("login") || lower.startsWith("qs_");
             }
             default -> false;
         };
@@ -2952,6 +3130,9 @@ public class PlaywrightManager {
                         checkZhilianLoginStatus(adopted);
                     }
                 }
+                if (wpinPage != null && !wpinPage.isClosed() && !wpinMonitoringPaused) {
+                    checkWpinLoginStatus(wpinPage);
+                }
             } catch (Exception e) {
                 log.debug("定时登录检测异常: {}", e.getMessage());
             }
@@ -2991,6 +3172,7 @@ public class PlaywrightManager {
                 closeQuietly(liepinPage, "猎聘页面");
                 closeQuietly(job51Page, "51job页面");
                 closeQuietly(zhilianPage, "智联招聘页面");
+                closeQuietly(wpinPage, "外聘网页面");
                 for (Page blank : new ArrayList<>(startupBlankPages)) {
                     closeQuietly(blank, "启动空白页");
                 }
@@ -3017,6 +3199,7 @@ public class PlaywrightManager {
                 liepinPage = null;
                 job51Page = null;
                 zhilianPage = null;
+                wpinPage = null;
                 activeBrowser = null;
                 initializedPlatforms.clear();
                 initializingPlatforms.clear();

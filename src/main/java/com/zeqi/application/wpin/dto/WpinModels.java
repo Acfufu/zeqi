@@ -30,11 +30,11 @@ public final class WpinModels {
         @Builder.Default
         private List<String> targetRegions = new ArrayList<>();
         @Builder.Default
-        private int maxJobsPerKeyword = 40;
+        private int maxJobsPerKeyword = 60;
         @Builder.Default
-        private int detailBudgetPerRun = 15;
+        private int detailBudgetPerRun = 30;
         @Builder.Default
-        private int dailyDetailBudget = 60;
+        private int dailyDetailBudget = 150;
         private int dailyDetailUsed;
         private String dailyDetailDate;
         /** 默认关闭水位闸（0），可按需开启 */
@@ -42,5 +42,15 @@ public final class WpinModels {
         private int pendingQueueLimit = 0;
         @Builder.Default
         private int pendingQueueResumeLimit = 0;
+        @Builder.Default
+        private boolean enableExpectFeed = false;
+        @Builder.Default
+        private boolean enableKeywordSearch = true;
+        @Builder.Default
+        private int monitorMaxScan = 40;
+        @Builder.Default
+        private int fullMaxScan = 100;
+        @Builder.Default
+        private int manualBatchDeliverLimit = 10;
     }
 }

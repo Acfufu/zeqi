@@ -12,6 +12,8 @@ import com.zeqi.application.scoring.service.PlatformCommFetcher;
 import com.zeqi.application.scoring.service.PlatformCommSyncService;
 import com.zeqi.application.util.UserFriendlyErrorTranslator;
 import com.zeqi.worker.manager.PlaywrightManager;
+import com.zeqi.worker.wpin.WpinCollector;
+import com.zeqi.worker.wpin.WpinReadPage;
 import com.zeqi.application.service.PlatformRiskCooldown;
 import org.springframework.beans.factory.annotation.Autowired;
 import lombok.RequiredArgsConstructor;
@@ -47,6 +49,17 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
     private static final Pattern JOB51_ID_HTML = Pattern.compile("/(\\d+)\\.html");
     private static final Pattern JOB51_ID_PARAM = Pattern.compile("[?&]jobId=(\\d+)");
     private static final Pattern LIEPIN_JOB_ID = Pattern.compile("/job/(\\d+)\\.shtml");
+    private static final String WPIN_ORIGIN = "https://www.wpinjobs.com";
+    private static final String WPIN_APPLY_PATH = "/personal/jobs_apply.htm";
+    private static final String WPIN_INTERVIEW_PATH = "/personal/jobs_interview.htm";
+    private static final String WPIN_ATTENTION_PATH = "/personal/attention_me.htm";
+    private static final Pattern WPIN_DETAIL_PATH = Pattern.compile("^/jobs/jobs-show-(\\d+)-\\.htm/?$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern WPIN_JOB_LINK_PATTERN = Pattern.compile(
+            "(?is)<a[^>]*href=[\"'](?:https?://www\\.wpinjobs\\.com)?(/jobs/jobs-show-(\\d+)-\\.htm)[\"'][^>]*>(.*?)</a>"
+    );
+    private static final Pattern WPIN_COMPANY_LINK_PATTERN = Pattern.compile(
+            "(?is)<a[^>]*href=[\"'][^\"']*company-show-\\d+-\\.htm[\"'][^>]*>(.*?)</a>"
+    );
     private static final Pattern BOSS_DETAIL_PATH = Pattern.compile("^/job_detail/([A-Za-z0-9_-]+)\\.html/?$");
     private static final Pattern CARD_INTERVIEW_PATTERN = Pattern.compile(
             "面试邀请|向您发起了面试|邀您面试|发起面试|视频面试邀请|线下面试邀请|面试通知"
@@ -110,6 +123,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             case ScoringModels.PLATFORM_ZHILIAN -> fetchZhilianComm(page);
             case ScoringModels.PLATFORM_LIEPIN -> fetchLiepinComm(page);
             case ScoringModels.PLATFORM_JOB51 -> fetchJob51Comm(page);
+            case ScoringModels.PLATFORM_WPIN -> fetchWpinComm(page);
             default -> FetchedCommBatch.error(platform, "不支持的平台：" + platform);
         };
     }
@@ -138,6 +152,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                         case ScoringModels.PLATFORM_ZHILIAN -> fetchZhilianSingleDetail(page, targetUrl, targetKey);
                         case ScoringModels.PLATFORM_LIEPIN -> fetchLiepinSingleDetail(page, targetUrl, expectedKey);
                         case ScoringModels.PLATFORM_JOB51 -> fetchJob51SingleDetail(page, targetUrl, targetKey);
+                        case ScoringModels.PLATFORM_WPIN -> fetchWpinSingleDetail(page, targetUrl, targetKey);
                         default -> FetchedJobDetail.error("不支持的平台：" + platform);
                     };
                 } catch (PlaywrightException e) {
@@ -155,6 +170,10 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
     public static String resolveSingleJobDetailUrl(String rawPlatform, String rawJobUrl, String externalJobKey) {
         String platform = ScoringModels.normalizePlatform(rawPlatform);
         String key = externalJobKey != null ? externalJobKey.trim() : "";
+        if (ScoringModels.PLATFORM_WPIN.equals(platform) && !key.isEmpty()) {
+            key = PlatformCommSyncService.wpinExternalJobId(key);
+            if (key == null) return null;
+        }
         URI supplied = parseUri(rawJobUrl);
         if (supplied != null && !supplied.isAbsolute()) {
             String base = switch (platform) {
@@ -162,6 +181,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 case ScoringModels.PLATFORM_ZHILIAN -> "https://www.zhaopin.com/";
                 case ScoringModels.PLATFORM_LIEPIN -> "https://www.liepin.com/";
                 case ScoringModels.PLATFORM_JOB51 -> "https://we.51job.com/";
+                case ScoringModels.PLATFORM_WPIN -> WPIN_ORIGIN + "/";
                 default -> null;
             };
             if (base != null) supplied = URI.create(base).resolve(supplied);
@@ -169,7 +189,9 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         String url = supplied != null ? supplied.toString() : null;
         String suppliedKey = detailJobKey(platform, url);
         if (suppliedKey != null && (key.isEmpty() || isMatchingPlatformDetailKey(platform, key, suppliedKey))) return url;
-        String keyPattern = ScoringModels.PLATFORM_JOB51.equals(platform) || ScoringModels.PLATFORM_LIEPIN.equals(platform)
+        String keyPattern = ScoringModels.PLATFORM_JOB51.equals(platform)
+                || ScoringModels.PLATFORM_LIEPIN.equals(platform)
+                || ScoringModels.PLATFORM_WPIN.equals(platform)
                 ? "[0-9]{1,18}" : "[A-Za-z0-9_-]+";
         if (!key.matches(keyPattern)) return null;
         return switch (platform) {
@@ -177,14 +199,20 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             case ScoringModels.PLATFORM_ZHILIAN -> "https://www.zhaopin.com/jobdetail/" + key + ".htm";
             case ScoringModels.PLATFORM_LIEPIN -> "https://www.liepin.com/job/" + key + ".shtml";
             case ScoringModels.PLATFORM_JOB51 -> "https://jobs.51job.com/all/" + key + ".html";
+            case ScoringModels.PLATFORM_WPIN -> WPIN_ORIGIN + "/jobs/jobs-show-" + key + "-.htm";
             default -> null;
         };
     }
 
     public static boolean isMatchingPlatformDetailKey(String rawPlatform, String expectedKey, String actualKey) {
         if (expectedKey == null || actualKey == null) return false;
-        if (ScoringModels.PLATFORM_LIEPIN.equals(ScoringModels.normalizePlatform(rawPlatform))) {
+        String platform = ScoringModels.normalizePlatform(rawPlatform);
+        if (ScoringModels.PLATFORM_LIEPIN.equals(platform)) {
             return LiepinJobKey.matches(expectedKey, actualKey);
+        }
+        if (ScoringModels.PLATFORM_WPIN.equals(platform)) {
+            String jid = PlatformCommSyncService.wpinExternalJobId(expectedKey);
+            return jid != null && jid.equals(PlatformCommSyncService.wpinExternalJobId(actualKey));
         }
         return !expectedKey.isBlank() && expectedKey.trim().equals(actualKey.trim());
     }
@@ -201,6 +229,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             case ScoringModels.PLATFORM_ZHILIAN -> host.equals("zhaopin.com") || host.endsWith(".zhaopin.com");
             case ScoringModels.PLATFORM_LIEPIN -> host.equals("liepin.com") || host.endsWith(".liepin.com");
             case ScoringModels.PLATFORM_JOB51 -> host.equals("51job.com") || host.endsWith(".51job.com");
+            case ScoringModels.PLATFORM_WPIN -> host.equals("wpinjobs.com") || host.endsWith(".wpinjobs.com");
             default -> false;
         };
     }
@@ -221,6 +250,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 }
                 yield null;
             }
+            case ScoringModels.PLATFORM_WPIN -> matchedPathId(WPIN_DETAIL_PATH, path);
             default -> null;
         };
     }
@@ -325,22 +355,40 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
               const bodyText = (document.body?.innerText || '').slice(0, 500);
               const closed = /职位已下线|岗位已失效|停止招聘|该职位不存在/.test(bodyText);
               const labels = Array.from(document.querySelectorAll('.describtion__skills-item, .summary-plane__tag, .highlights__content-item'))
-                .map(el => (el.textContent || '').trim()).filter(Boolean).slice(0, 12);
+                .map(el => (el.textContent || '').trim()).filter(Boolean);
+              const dp = window.__INITIAL_STATE__?.jobDetail?.detailedPosition || {};
+              const dc = window.__INITIAL_STATE__?.jobDetail?.detailedCompany || {};
+              for (const arr of [dp.welfareTags, dp.labels]) {
+                if (Array.isArray(arr)) {
+                  for (const t of arr) {
+                    const s = typeof t === 'string' ? t.trim() : (t?.name || t?.value || '').trim();
+                    if (s && !labels.includes(s)) labels.push(s);
+                  }
+                }
+              }
+              for (const cat of [dp.subJobTypeLevelName, dp.jobTypeLevelName]) {
+                if (typeof cat === 'string' && cat.trim() && cat.trim().length <= 20 && !labels.includes(cat.trim())) {
+                  labels.push(cat.trim());
+                }
+              }
               const infoItems = Array.from(document.querySelectorAll('.summary-plane__info li')).map(el => (el.innerText || '').trim());
               return {
                 closed,
-                jobName: txt('.summary-plane__title, h1'),
-                salary: txt('.summary-plane__salary'),
-                location: infoItems[0] || '',
-                experience: infoItems[1] || '',
-                degree: infoItems[2] || '',
-                companyName: txt('.company__title, .company-name'),
-                companyAddress: txt('.job-address__content-text'),
+                jobName: txt('.summary-plane__title, h1') || dp.positionName || '',
+                salary: txt('.summary-plane__salary') || dp.salary || '',
+                location: infoItems[0] || dp.positionWorkCity || '',
+                experience: infoItems[1] || dp.positionWorkingExp || '',
+                degree: infoItems[2] || dp.education || '',
+                companyName: txt('.company__title, .company-name') || dc.companyName || '',
+                industry: dc.industryNameLevel || '',
+                companyScale: dc.companySize || '',
+                financingStage: dc.financingStageName || '',
+                companyAddress: txt('.job-address__content-text') || dp.workAddress || '',
                 hrName: txt('.manager__detail-name'),
                 hrPosition: txt('.manager__detail-job'),
                 hrActiveStatus: txt('.manager__detail-active'),
-                jobDescription: txt('.describtion__detail-content, .job-detail__content'),
-                jobLabels: labels.join(',')
+                jobDescription: txt('.describtion__detail-content, .job-detail__content') || dp.description || '',
+                jobLabels: labels.slice(0, 20).join(',')
               };
             }
             """);
@@ -363,9 +411,19 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
               };
               const bodyText = (document.body?.innerText || '').slice(0, 500);
               const closed = /职位已下线|该职位已暂停|职位已关闭|抱歉，该职位不存在/.test(bodyText);
-              const labels = Array.from(document.querySelectorAll('.job-intro-container .labels span, .tag-box span'))
-                .map(el => (el.textContent || '').trim()).filter(Boolean).slice(0, 12);
+              const labels = Array.from(document.querySelectorAll('.job-apply-container-desc .labels span, .job-intro-container .labels span, .tag-box span'))
+                .map(el => (el.textContent || '').trim()).filter(Boolean).slice(0, 20);
               const props = Array.from(document.querySelectorAll('.job-properties span')).map(el => (el.innerText || '').trim()).filter(Boolean);
+              const readCompanyOther = (...keys) => {
+                for (const box of document.querySelectorAll('.company-other .label-box')) {
+                  const lb = (box.querySelector('.label')?.textContent || '').replace(/[：:\s]+/g, '');
+                  if (keys.some(k => lb.includes(k))) {
+                    const val = (box.querySelector('.text')?.textContent || '').trim();
+                    if (val) return val;
+                  }
+                }
+                return '';
+              };
               return {
                 closed,
                 jobName: txt('.name-box .name, .job-apply-content .name, h1'),
@@ -374,7 +432,10 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 experience: props[1] || '',
                 degree: props[2] || '',
                 companyName: txt('.company-info-container .name, .company-card .name'),
-                companyAddress: txt('.company-other .text, .work-address'),
+                industry: readCompanyOther('企业行业'),
+                companyScale: readCompanyOther('人数规模', '公司规模'),
+                financingStage: readCompanyOther('融资阶段'),
+                companyAddress: readCompanyOther('职位地址', '办公地址', '工作地址', '公司地址') || txt('.work-address, [class*="company-address"]'),
                 hrName: txt('.recruiter-info-box .name'),
                 hrPosition: txt('.recruiter-info-box .title'),
                 hrActiveStatus: txt('.recruiter-info-box .active-text'),
@@ -459,11 +520,16 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             String jd = readText(jobInfo, "postDescription");
             if (isBlank(jd)) return null;
 
-            List<String> labels = new ArrayList<>();
-            JsonNode skills = jobInfo.path("showSkills");
-            if (skills.isArray()) {
-                for (JsonNode s : skills) {
-                    if (s != null && !isBlank(s.asText())) labels.add(s.asText().trim());
+            LinkedHashSet<String> labels = new LinkedHashSet<>();
+            for (JsonNode arr : List.of(
+                    jobInfo.path("showSkills"),
+                    jobInfo.path("skills"),
+                    jobInfo.path("welfareList"),
+                    brandInfo.path("welfareList"))) {
+                if (arr != null && arr.isArray()) {
+                    for (JsonNode s : arr) {
+                        if (s != null && !isBlank(s.asText())) labels.add(s.asText().trim());
+                    }
                 }
             }
             String location = firstNonBlank(readText(jobInfo, "locationName"), readText(jobInfo, "cityName"));
@@ -523,16 +589,16 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             return FetchedJobDetail.error("原岗页面暂未提供有效的 JD 正文");
         }
         String companyMeta = strVal(dom.get("companyMeta"));
-        String industry = null;
-        String scale = null;
-        String financing = null;
+        String industry = strVal(dom.get("industry"));
+        String scale = strVal(dom.get("companyScale"));
+        String financing = strVal(dom.get("financingStage"));
         if (!isBlank(companyMeta)) {
             for (String part : companyMeta.split("\\|")) {
                 String p = part.trim();
                 if (p.isEmpty()) continue;
-                if (p.contains("人")) scale = p;
-                else if (p.contains("融资") || p.contains("上市") || p.contains("轮")) financing = p;
-                else if (industry == null) industry = p;
+                if (p.contains("人") && isBlank(scale)) scale = p;
+                else if ((p.contains("融资") || p.contains("上市") || p.contains("轮")) && isBlank(financing)) financing = p;
+                else if (isBlank(industry)) industry = p;
             }
         }
         return new FetchedJobDetail(
@@ -1602,6 +1668,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         String url = safeUrl(page);
         if (!isAllowedDetailUrl(platform, url)) return null;
         boolean verification = isVerificationUrl(platform, url)
+                || (ScoringModels.PLATFORM_WPIN.equals(platform)
+                && WpinCollector.isAliyunWafOrSliderPage(url, safeTitle(page), safeContent(page)))
                 || (ScoringModels.PLATFORM_JOB51.equals(platform) && hasVisibleJob51Verification(page));
         if (!verification) {
             try {
@@ -1620,8 +1688,10 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             case ScoringModels.PLATFORM_ZHILIAN -> isZhilianLoginOrVerifyUrl(url);
             case ScoringModels.PLATFORM_LIEPIN -> isLiepinLoginOrVerifyUrl(url);
             case ScoringModels.PLATFORM_JOB51 -> isJob51LoginOrVerifyUrl(url);
+            case ScoringModels.PLATFORM_WPIN -> isWpinLoginOrVerifyUrl(url);
             default -> false;
         };
+        if (login && ScoringModels.PLATFORM_WPIN.equals(platform)) playwrightManager.invalidateWpinLogin();
         return login ? FetchedJobDetail.notLoggedIn(label + "登录态已失效，请重新登录后再试") : null;
     }
 
@@ -1637,9 +1707,321 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             case ScoringModels.PLATFORM_ZHILIAN -> isZhilianLoginOrVerifyUrl(url);
             case ScoringModels.PLATFORM_LIEPIN -> isLiepinLoginOrVerifyUrl(url);
             case ScoringModels.PLATFORM_JOB51 -> isJob51LoginOrVerifyUrl(url);
+            case ScoringModels.PLATFORM_WPIN -> isWpinLoginOrVerifyUrl(url);
             default -> false;
         };
         return needsLogin ? FetchedCommBatch.skippedNotLoggedIn(platform, label + "登录已失效，请重新登录后再同步") : null;
+    }
+
+    public static boolean isWpinLoginOrVerifyUrl(String rawUrl) {
+        URI uri = parseUri(rawUrl);
+        if (uri == null) return false;
+        String host = lower(uri.getHost());
+        String path = lower(uri.getPath());
+        return (host.equals("wpinjobs.com") || host.endsWith(".wpinjobs.com"))
+                && (path.contains("/members/login") || path.contains("/members/register")
+                || isVerificationUrl(ScoringModels.PLATFORM_WPIN, rawUrl));
+    }
+
+    private FetchedCommBatch fetchWpinComm(Page page) {
+        WpinReadPage applications = WpinReadPage.navigate(page, WPIN_ORIGIN + WPIN_APPLY_PATH, 700);
+        FetchedCommBatch failure = checkWpinCommPage(applications, WPIN_APPLY_PATH, "apply_jobs_list", "投递记录");
+        if (failure != null) return failure;
+
+        WpinReadPage interviews = WpinReadPage.fetchInPage(page, WPIN_ORIGIN + WPIN_INTERVIEW_PATH);
+        failure = checkWpinCommPage(interviews, WPIN_INTERVIEW_PATH, "interview_list", "面试邀请");
+        if (failure != null) return failure;
+
+        WpinReadPage attention = WpinReadPage.fetchInPage(page, WPIN_ORIGIN + WPIN_ATTENTION_PATH);
+        failure = checkWpinCommPage(attention, WPIN_ATTENTION_PATH, "attention_me_", "简历浏览记录");
+        if (failure != null) return failure;
+
+        Map<String, FetchedCommItem> merged = new LinkedHashMap<>();
+        for (FetchedCommItem item : parseWpinInterviewHtml(interviews.html())) {
+            merged.merge(item.externalThreadKey(), item, (previous, candidate) -> {
+                LocalDateTime candidateAt = candidate.lastActivityAt();
+                LocalDateTime previousAt = previous.lastActivityAt();
+                return candidateAt != null && (previousAt == null || candidateAt.isAfter(previousAt))
+                        ? candidate : previous;
+            });
+        }
+        for (FetchedCommItem item : parseWpinApplyHtml(applications.html())) {
+            merged.merge(item.externalThreadKey(), item, (previous, application) -> {
+                LocalDateTime previousAt = previous.lastActivityAt();
+                LocalDateTime appliedAt = application.lastActivityAt();
+                boolean older = previousAt != null && appliedAt != null && appliedAt.isBefore(previousAt);
+                return PlatformCommSyncService.COMM_REJECTED.equals(application.commStatus()) && !older
+                        ? application : previous;
+            });
+        }
+        for (FetchedCommItem item : parseWpinAttentionHtml(attention.html())) {
+            merged.putIfAbsent(item.externalThreadKey(), item);
+        }
+
+        List<FetchedCommItem> items = new ArrayList<>(merged.values());
+        int unread = items.stream().mapToInt(FetchedCommItem::unreadCount).sum();
+        return new FetchedCommBatch(ScoringModels.PLATFORM_WPIN, STATUS_SUCCESS,
+                items.isEmpty() ? "暂无外聘网投递或面试记录" : ("读取 " + items.size() + " 条"), unread, items);
+    }
+
+    private FetchedCommBatch checkWpinCommPage(WpinReadPage response, String path, String marker, String label) {
+        String platform = ScoringModels.PLATFORM_WPIN;
+        if (response.isRiskPage() || isVerificationUrl(platform, response.finalUrl())) {
+            if (platformRiskCooldown != null) platformRiskCooldown.recordPause(platform, Instant.now());
+            return FetchedCommBatch.riskPaused(platform, "外聘网需要完成安全验证后再同步");
+        }
+        if (response.isLoginPage()) {
+            playwrightManager.invalidateWpinLogin();
+            return FetchedCommBatch.skippedNotLoggedIn(platform, "外聘网登录已失效，请重新登录后再同步");
+        }
+        if (!response.isSuccess() || !response.isAtPath(path)
+                || !(response.html().contains(marker) || isWpinEmptyList(response.html()))) {
+            return FetchedCommBatch.error(platform, "外聘网" + label + "读取失败，已保留上次同步结果");
+        }
+        return null;
+    }
+
+    private FetchedJobDetail fetchWpinSingleDetail(Page page, String targetUrl, String externalJobKey) {
+        page.navigate(targetUrl, new Page.NavigateOptions()
+                .setTimeout(25_000)
+                .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+        page.waitForTimeout(800);
+        String landedUrl = safeUrl(page);
+        String html = safeContent(page);
+        String title = safeTitle(page);
+        if (WpinCollector.isAliyunWafOrSliderPage(landedUrl, title, html)
+                || isVerificationUrl(ScoringModels.PLATFORM_WPIN, landedUrl)) {
+            if (platformRiskCooldown != null) platformRiskCooldown.recordPause(ScoringModels.PLATFORM_WPIN, Instant.now());
+            return FetchedJobDetail.riskPaused("外聘网详情页需要安全验证，已暂停保护账号");
+        }
+        if (isWpinLoginOrVerifyUrl(landedUrl)) {
+            playwrightManager.invalidateWpinLogin();
+            return FetchedJobDetail.notLoggedIn("外聘网登录态已失效，请重新登录后再试");
+        }
+        if (html.contains("该职位已关闭") || html.contains("该职位不存在") || html.contains("职位已下线")) {
+            return FetchedJobDetail.closed("外聘网该岗位已关闭或下线");
+        }
+        if (!externalJobKey.equals(detailJobKey(ScoringModels.PLATFORM_WPIN, landedUrl))) {
+            return wrongJobPage();
+        }
+        WpinCollector.WpinDetailDraft detail = WpinCollector.parseDetailPageHtml(html, landedUrl);
+        String jobName = cleanHtmlInline(firstMatchGroupLocal(html, "(?is)<div[^>]*class=[\"'][^\"']*\\bjobname\\b[^\"']*[\"'][^>]*>(.*?)</div>"));
+        String companyName = cleanHtmlInline(firstMatchGroupLocal(html, "(?is)<div[^>]*class=[\"'][^\"']*\\bcomname\\b[^\"']*[\"'][^>]*>(.*?)</div>"));
+        LinkedHashSet<String> mergedTags = new LinkedHashSet<>();
+        if (detail.getWelfareTags() != null) mergedTags.addAll(detail.getWelfareTags());
+        if (detail.getJobLabels() != null) mergedTags.addAll(detail.getJobLabels());
+        return new FetchedJobDetail(
+                STATUS_SUCCESS,
+                "已读取外聘网原岗详情",
+                externalJobKey,
+                null,
+                isBlank(jobName) ? null : jobName,
+                isBlank(companyName) ? null : companyName,
+                detail.getSalary(),
+                detail.getLocation(),
+                detail.getExperience(),
+                detail.getDegree(),
+                detail.getIndustry(),
+                detail.getCompanyScale(),
+                detail.getCompanyNature(),
+                detail.getCompanyAddress(),
+                null,
+                null,
+                detail.getHrActiveStatus(),
+                detail.getJobDescription(),
+                !mergedTags.isEmpty()
+                        ? com.zeqi.application.wpin.service.WpinService.writeJson(new ArrayList<>(mergedTags)) : null,
+                landedUrl
+        );
+    }
+
+    public static List<FetchedCommItem> parseWpinInterviewHtml(String html) {
+        if (isBlank(html)) return List.of();
+        String scope = sliceAfter(html, "interview_list_th");
+        if (isWpinEmptyList(scope)) return List.of();
+        List<FetchedCommItem> out = new ArrayList<>();
+        String[] rows = scope.split("(?i)<div[^>]*class=[\"'][^\"']*(?:interview_list|J_hoverbut)[^\"']*[\"'][^>]*>");
+        for (int i = 1; i < rows.length; i++) {
+            String row = rows[i].length() > 3500 ? rows[i].substring(0, 3500) : rows[i];
+            Matcher jm = WPIN_JOB_LINK_PATTERN.matcher(row);
+            if (!jm.find()) continue;
+            String jid = jm.group(2);
+            String jobName = cleanHtmlInline(jm.group(3));
+            Matcher cm = WPIN_COMPANY_LINK_PATTERN.matcher(row);
+            String company = cm.find() ? cleanHtmlInline(cm.group(1)) : "";
+            String plain = cleanHtmlInline(row);
+            boolean unread = plain.contains("未查看") || plain.contains("未读");
+            String ts = extractDateTimeToken(plain);
+            out.add(new FetchedCommItem(
+                    ScoringModels.PLATFORM_WPIN,
+                    "wpin:" + jid,
+                    jid,
+                    company,
+                    jobName,
+                    null,
+                    null,
+                    null,
+                    PlatformCommSyncService.COMM_INTERVIEW_INVITED,
+                    "面试邀请",
+                    unread ? 1 : 0,
+                    "收到外聘网面试邀请" + (isBlank(ts) ? "" : "（" + ts + "）"),
+                    true,
+                    parseWpinDateTime(ts),
+                    ts,
+                    WPIN_ORIGIN + WPIN_INTERVIEW_PATH,
+                    "WPIN_INTERVIEW",
+                    PlatformCommSyncService.CARD_INTERVIEW_CARD
+            ));
+        }
+        return out;
+    }
+
+    public static List<FetchedCommItem> parseWpinApplyHtml(String html) {
+        if (isBlank(html)) return List.of();
+        String scope = sliceAfter(html, "apply_jobs_list_th");
+        if (isWpinEmptyList(scope)) return List.of();
+        List<FetchedCommItem> out = new ArrayList<>();
+        String[] rows = scope.split("(?i)<div[^>]*class=[\"'][^\"']*(?:apply_jobs_list|J_hoverbut)[^\"']*[\"'][^>]*>");
+        for (int i = 1; i < rows.length; i++) {
+            String row = rows[i].length() > 3500 ? rows[i].substring(0, 3500) : rows[i];
+            Matcher jm = WPIN_JOB_LINK_PATTERN.matcher(row);
+            if (!jm.find()) continue;
+            String jid = jm.group(2);
+            String jobName = cleanHtmlInline(jm.group(3));
+            Matcher cm = WPIN_COMPANY_LINK_PATTERN.matcher(row);
+            String company = cm.find() ? cleanHtmlInline(cm.group(1)) : "";
+            String plain = cleanHtmlInline(row);
+            String status;
+            String statusLabel;
+            String snippet;
+            if (plain.contains("不合适")) {
+                status = PlatformCommSyncService.COMM_REJECTED;
+                statusLabel = "不合适";
+                snippet = "投递反馈：企业标记不合适";
+            } else if (plain.contains("合适")) {
+                status = PlatformCommSyncService.COMM_INTERESTED;
+                statusLabel = "企业有意向";
+                snippet = "投递反馈：企业标记合适";
+            } else if (plain.contains("已下载简历")) {
+                status = PlatformCommSyncService.COMM_INTERESTED;
+                statusLabel = "企业已下载简历";
+                snippet = "投递反馈：企业已下载简历";
+            } else if (plain.contains("已查看") || plain.contains("待定") || plain.contains("浏览简历")) {
+                status = PlatformCommSyncService.COMM_VIEWED;
+                statusLabel = plain.contains("待定") ? "企业待定" : "企业已查看";
+                snippet = plain.contains("待定") ? "投递反馈：企业待定" : "投递反馈：企业已查看简历";
+            } else {
+                status = PlatformCommSyncService.COMM_APPLIED;
+                statusLabel = "已投递";
+                snippet = "已投递简历（企业未查看）";
+            }
+            String ts = extractDateTimeToken(plain);
+            out.add(new FetchedCommItem(
+                    ScoringModels.PLATFORM_WPIN,
+                    "wpin:" + jid,
+                    jid,
+                    company,
+                    jobName,
+                    null,
+                    null,
+                    null,
+                    status,
+                    statusLabel,
+                    0,
+                    snippet,
+                    false,
+                    parseWpinDateTime(ts),
+                    ts,
+                    WPIN_ORIGIN + "/jobs/jobs-show-" + jid + "-.htm",
+                    "WPIN_APPLY",
+                    PlatformCommSyncService.CARD_NONE
+            ));
+        }
+        return out;
+    }
+
+    public static List<FetchedCommItem> parseWpinAttentionHtml(String html) {
+        if (isBlank(html)) return List.of();
+        String scope = sliceAfter(html, "attention_me_th");
+        if (isWpinEmptyList(scope)) return List.of();
+        List<FetchedCommItem> out = new ArrayList<>();
+        String[] rows = scope.split("(?i)<div[^>]*class=[\"'][^\"']*(?:attention_me_list|J_hoverbut)[^\"']*[\"'][^>]*>");
+        for (int i = 1; i < rows.length; i++) {
+            String row = rows[i].length() > 3500 ? rows[i].substring(0, 3500) : rows[i];
+            Matcher cm = WPIN_COMPANY_LINK_PATTERN.matcher(row);
+            if (!cm.find()) continue;
+            String company = cleanHtmlInline(cm.group(1));
+            if (isBlank(company)) continue;
+            String plain = cleanHtmlInline(row);
+            boolean downloaded = plain.contains("已下载");
+            String ts = extractDateTimeToken(plain);
+            out.add(new FetchedCommItem(
+                    ScoringModels.PLATFORM_WPIN,
+                    "wpin:att:" + company,
+                    null,
+                    company,
+                    "企业关注了你的简历",
+                    null,
+                    null,
+                    null,
+                    downloaded ? PlatformCommSyncService.COMM_INTERESTED : PlatformCommSyncService.COMM_VIEWED,
+                    downloaded ? "企业已下载简历" : "企业查看了简历",
+                    0,
+                    downloaded ? "该企业已下载你的简历" : "该企业查看了你的简历",
+                    false,
+                    parseWpinDateTime(ts),
+                    ts,
+                    WPIN_ORIGIN + WPIN_ATTENTION_PATH,
+                    "WPIN_ATTENTION",
+                    PlatformCommSyncService.CARD_NONE
+            ));
+        }
+        return out;
+    }
+
+    private static boolean isWpinEmptyList(String html) {
+        return html.contains("list_empty") || html.contains("res_empty");
+    }
+
+    private static String sliceAfter(String html, String marker) {
+        int idx = html.indexOf(marker);
+        return idx >= 0 ? html.substring(idx) : html;
+    }
+
+    private static String cleanHtmlInline(String raw) {
+        if (isBlank(raw)) return "";
+        return raw.replaceAll("(?s)<[^>]+>", " ").replace("&nbsp;", " ").replace("&amp;", "&").replaceAll("\\s+", " ").trim();
+    }
+
+    private static String firstMatchGroupLocal(String text, String pattern) {
+        if (isBlank(text)) return null;
+        Matcher m = Pattern.compile(pattern).matcher(text);
+        return m.find() && m.groupCount() >= 1 ? m.group(1) : null;
+    }
+
+    private static String extractDateTimeToken(String text) {
+        if (isBlank(text)) return null;
+        Matcher m = Pattern.compile("(\\d{4}-\\d{2}-\\d{2}(?:\\s+\\d{2}:\\d{2}(?::\\d{2})?)?)").matcher(text);
+        return m.find() ? m.group(1) : null;
+    }
+
+    private static LocalDateTime parseWpinDateTime(String ts) {
+        if (isBlank(ts)) return null;
+        String trimmed = ts.trim();
+        try {
+            if (trimmed.length() == 16) return LocalDateTime.parse(trimmed, FLEX_DT_MIN);
+            if (trimmed.length() == 19) return LocalDateTime.parse(trimmed, FLEX_DT);
+            if (trimmed.length() == 10) return java.time.LocalDate.parse(trimmed).atStartOfDay();
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private static String safeTitle(Page page) {
+        try { return page != null && page.title() != null ? page.title() : ""; } catch (Exception ignored) { return ""; }
+    }
+
+    private static String safeContent(Page page) {
+        try { return page != null && page.content() != null ? page.content() : ""; } catch (Exception ignored) { return ""; }
     }
 
     private static URI parseUri(String rawUrl) {

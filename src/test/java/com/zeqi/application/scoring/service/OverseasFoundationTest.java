@@ -5,14 +5,17 @@ import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.dto.ScoringModels.PreferenceProfileDto;
 import com.zeqi.application.scoring.entity.JobEvaluationEntity;
 import com.zeqi.application.service.BossService;
+import com.zeqi.application.service.ConfigService;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
 class OverseasFoundationTest {
 
@@ -128,6 +131,50 @@ class OverseasFoundationTest {
     }
 
     @Test
+    void countryMatchingPrefersCompleteSegmentsAndKeepsOverlappingNamesSeparate() {
+        assertEquals("印度", OverseasLocationCatalog.extractRegionLabel("项目位于印度尼西亚 / 印度", null));
+        assertEquals("德国", OverseasLocationCatalog.extractRegionLabel("德国", "法国；加拿大"));
+        assertEquals("印尼", OverseasLocationCatalog.extractRegionLabel("印尼—雅加达", null));
+        assertEquals("南苏丹", OverseasLocationCatalog.extractRegionLabel("Juba, South Sudan", null));
+        assertEquals("几内亚比绍", OverseasLocationCatalog.extractRegionLabel("西非岗位 Guinea-Bissau", null));
+        assertEquals("北马其顿", OverseasLocationCatalog.extractRegionLabel("欧洲驻北马其顿工地", null));
+        assertEquals("索马里", OverseasLocationCatalog.extractRegionLabel("驻索马里某项目", null));
+        assertEquals("赤道几内亚", OverseasLocationCatalog.extractRegionLabel("驻赤道几内亚某项目", null));
+        assertEquals("巴布亚新几内亚", OverseasLocationCatalog.extractRegionLabel("驻巴布亚新几内亚某项目", null));
+        assertFalse(OverseasLocationCatalog.isOverseasLocation("上海", "几内亚路"));
+
+        assertFalse(OverseasLocationCatalog.matchesUserOverseasIntent("印度", null, "印度尼西亚", null, null));
+        assertFalse(OverseasLocationCatalog.matchesUserOverseasIntent("马里", null, null, null, List.of("驻索马里工程师")));
+        assertFalse(OverseasLocationCatalog.matchesUserOverseasIntent("几内亚", null, "Papua New Guinea", null, null));
+        assertFalse(OverseasLocationCatalog.matchesUserOverseasIntent("苏丹", null, "South Sudan", null, null));
+        assertTrue(OverseasLocationCatalog.matchesUserOverseasIntent("刚果", null, null, List.of("刚果（金）"), null));
+        assertTrue(OverseasLocationCatalog.matchesUserOverseasIntent("几内亚", null, null, List.of("赤道几内亚 / 几内亚"), null));
+    }
+
+    @Test
+    void migratesOnlyExplicitLegacyPlatformVisibilityAndKeepsNewSettingAuthoritative() {
+        ConfigService config = mock(ConfigService.class);
+        String legacyKey = OptionalPlatformVisibilityService.CONFIG_KEY_ENABLED_OPTIONAL_PLATFORMS;
+        String newKey = OptionalPlatformVisibilityService.CONFIG_KEY_HIDDEN_PLATFORMS;
+        Map<String, String> settings = new HashMap<>();
+        when(config.getConfigValue(anyString())).thenAnswer(invocation -> settings.get(invocation.getArgument(0)));
+        when(config.updateConfig(anyString(), anyString())).thenAnswer(invocation -> {
+            settings.put(invocation.getArgument(0), invocation.getArgument(1));
+            return true;
+        });
+
+        var visibility = new OptionalPlatformVisibilityService(config, null);
+        assertTrue(visibility.getHiddenPlatforms().isEmpty());
+        assertFalse(settings.containsKey(newKey));
+        settings.put(legacyKey, "[]");
+        assertEquals(List.of(ScoringModels.PLATFORM_WPIN), visibility.getHiddenPlatforms());
+        assertEquals("[\"wpin\"]", settings.get(newKey));
+        visibility.togglePlatformHidden("wpin", false);
+        assertTrue(visibility.getHiddenPlatforms().isEmpty());
+        assertEquals("[]", settings.get(newKey));
+    }
+
+    @Test
     void detectsZeroKeyOverseasRiskRedLinesAndPersistsOptionalVisibility() {
         var tags = OverseasRiskTagDetector.detect(
                 "高薪出国推广专员",
@@ -148,11 +195,17 @@ class OverseasFoundationTest {
                 "驻外工程师", "示例公司", "先缴纳押金，且不退保证金。", "", true);
         assertTrue(deposit.stream().anyMatch(tag -> OverseasRiskTagDetector.TAG_FEE_OR_DEPOSIT.equals(tag.code())));
 
-        // 拓展平台按需显隐：默认空数组，开启后包含 wpin，关闭后清空
+        // 侧栏通用显隐：默认 6 平台全显（hiddenPlatforms 为空），任意平台可收进隐藏分组且至少保留 1 个主显平台
         OptionalPlatformVisibilityService vis = new OptionalPlatformVisibilityService(null, null);
-        assertTrue(vis.getEnabledOptionalPlatforms().isEmpty());
-        assertEquals(List.of(ScoringModels.PLATFORM_WPIN), vis.toggleOptionalPlatform("wpin", true));
-        assertTrue(vis.isOptionalPlatformEnabled("wpin"));
-        assertTrue(vis.toggleOptionalPlatform("wpin", false).isEmpty());
+        assertTrue(vis.getHiddenPlatforms().isEmpty());
+        assertTrue(vis.isPlatformVisible("wpin"));
+        assertTrue(vis.isPlatformVisible("job51"));
+        assertEquals(List.of(ScoringModels.PLATFORM_WPIN), vis.togglePlatformHidden("wpin", true));
+        assertTrue(vis.isPlatformHidden("wpin"));
+        assertEquals(List.of(ScoringModels.PLATFORM_WPIN, ScoringModels.PLATFORM_JOB51),
+                vis.togglePlatformHidden("51job", true));
+        assertEquals(List.of(ScoringModels.PLATFORM_JOB51), vis.togglePlatformHidden("wpin", false));
+        assertThrows(IllegalArgumentException.class, () -> vis.setHiddenPlatforms(
+                List.of("boss", "zhilian", "liepin", "job51", "soe", "wpin")));
     }
 }

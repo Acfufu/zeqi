@@ -12,6 +12,7 @@ import com.zeqi.application.scoring.controller.OfferIntelController;
 import com.zeqi.application.scoring.dto.M3DecisionModels.*;
 import com.zeqi.application.scoring.dto.Phase3Models.ApplicationTrackerDto;
 import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.entity.PlatformCommSnapshotEntity;
 import com.zeqi.application.scoring.mapper.*;
 import com.zeqi.application.scoring.platform.CanonicalJob;
 import com.zeqi.application.scoring.platform.PlatformJobAdapter;
@@ -56,6 +57,10 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 class PlatformCommSyncTest {
+
+    private static final String WPIN_APPLY_URL = "https://www.wpinjobs.com/personal/jobs_apply.htm";
+    private static final String WPIN_INTERVIEW_URL = "https://www.wpinjobs.com/personal/jobs_interview.htm";
+    private static final String WPIN_ATTENTION_URL = "https://www.wpinjobs.com/personal/attention_me.htm";
 
     @Test
     void schemaCreatesCommTablesIdempotently(@TempDir Path tempDir) throws Exception {
@@ -334,7 +339,7 @@ class PlatformCommSyncTest {
         OfferWorkspaceResponse ws = h.offerDecisionService.getOfferWorkspace("ALL");
         assertEquals(1, ws.getTotalCount());
         assertEquals(2, ws.getTotalUnreadCommCount());
-        assertEquals(4, ws.getCommSyncStates().size());
+        assertEquals(PlatformCommSyncService.ALL_PLATFORMS.size(), ws.getCommSyncStates().size());
         OfferWorkspaceItemDto item = ws.getItems().get(0);
         assertNull(item.getJobId(), "库外岗 jobId 应为 null");
         assertEquals("11-15K", item.getListedSalary(), "库外岗薪资应从平台动态回填");
@@ -880,6 +885,164 @@ class PlatformCommSyncTest {
         when(unknownApplicationPage.url()).thenReturn("https://i.51job.com/userset/my_apply.php");
         assertEquals(PlatformCommFetcher.STATUS_ERROR, fetcherOnPage("51job", unknownApplicationPage).fetchPlatformComm("job51").status());
         verify(unknownApplicationPage).navigate(anyString(), any(Page.NavigateOptions.class));
+    }
+
+    @Test
+    void wpinMatchesLegacyExternalIdForEnrichmentAndClaiming(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        BossJobDataEntity local = sampleJob(33L, "wpin", "wpin:10415", "海榕工程", "设备维护", "12-15K");
+        local.setJobDescription("负责设备维护和故障诊断");
+        h.registerPlatformJobs("wpin", local);
+        var item = PlaywrightPlatformCommFetcher.parseWpinApplyHtml(
+                wpinJobCommRow("apply_jobs_list", "10415", "企业已查看", "2026-12-06 12:00")).getFirst();
+        assertEquals("10415", item.externalJobKey());
+        ingest(h, item, LocalDateTime.now());
+
+        var snapshot = h.syncService.loadSnapshotFeed("wpin", "ALL").items().getFirst();
+        assertEquals(33L, snapshot.getMatchedSourceRowId());
+        assertEquals("wpin:10415", snapshot.getMatchedJobKey());
+        assertFalse(h.syncService.enrichSnapshotJobDetail(snapshot.getId()).fetchedFromPlatform());
+        assertEquals("wpin:10415", h.syncService.claimSnapshot(snapshot.getId()).getJobKey());
+        assertEquals(WPIN_APPLY_URL, snapshot.getChatUrl());
+        assertEquals("https://www.wpinjobs.com/jobs/jobs-show-10415-.htm",
+                PlaywrightPlatformCommFetcher.resolveSingleJobDetailUrl("wpin", WPIN_INTERVIEW_URL, "wpin:10415"));
+        assertTrue(PlaywrightPlatformCommFetcher.isMatchingPlatformDetailKey("wpin", "wpin:10415", "10415"));
+        assertFalse(PlaywrightPlatformCommFetcher.isMatchingPlatformDetailKey("wpin", "wpin:10416", "10415"));
+    }
+
+    @Test
+    void wpinPassiveEventsStayOutOfUnreadAndReplyBadges(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        var application = PlaywrightPlatformCommFetcher.parseWpinApplyHtml(
+                wpinJobCommRow("apply_jobs_list", "10415", "合适", "2026-12-06 12:00")).getFirst();
+        var attention = PlaywrightPlatformCommFetcher.parseWpinAttentionHtml("""
+                <div class="attention_me_th"></div>
+                <div class="attention_me_list J_hoverbut">
+                  <a href="/company/company-show-122-.htm">海榕工程</a> 已下载简历
+                </div>
+                """).getFirst();
+        for (FetchedCommItem item : List.of(application, attention)) {
+            assertEquals(0, item.unreadCount());
+            assertFalse(item.lastMessageFromHr());
+            ingest(h, item, LocalDateTime.now());
+        }
+
+        var mapper = (PlatformCommSnapshotMapper) ReflectionTestUtils.getField(h.syncService, "snapshotMapper");
+        var stored = mapper.selectList(null);
+        assertEquals(2, stored.size());
+        for (var row : stored) {
+            assertEquals(-1, row.getLastMessageFromHr());
+            // 已保存的旧版快照可能把简历反馈当作 HR 新消息。
+            row.setUnreadCount(1);
+            row.setLastMessageFromHr(1);
+            row.setFollowupState(PlatformCommSyncService.FOLLOWUP_AWAITING_YOU);
+            mapper.updateById(row);
+            assertFalse(PlatformCommSyncService.isConfirmedIncoming(row));
+            row.setLastMessageFromHr(0);
+            row.setUnreadCount(0);
+            assertFalse(PlatformCommSyncService.isConfirmedOutgoing(row));
+        }
+        var snapshots = h.syncService.loadSnapshotFeed("wpin", "ALL").items();
+        assertTrue(snapshots.stream().allMatch(row -> row.getUnreadCount() == 0 && !row.isLastMessageFromHr()
+                && PlatformCommSyncService.FOLLOWUP_NONE.equals(row.getFollowupState())));
+        assertEquals(WPIN_ATTENTION_URL, snapshots.stream().filter(row -> "WPIN_ATTENTION".equals(row.getRawSource()))
+                .findFirst().orElseThrow().getChatUrl());
+        var badge = h.syncService.getBadgeSummary();
+        assertEquals(0, badge.getAwaitingReplyCount());
+        assertEquals(0, badge.getHighPriorityCount());
+    }
+
+    @Test
+    void wpinRejectsOnlyTheInterviewWithAnEqualOrOlderTimestamp() {
+        Page page = wpinApplyPage(wpinJobCommRow("apply_jobs_list", "10415", "不合适", "2026-12-06 12:00:30")
+                + wpinJobCommRow("apply_jobs_list", "10416", "不合适", "2026-12-06 10:00")
+                + wpinJobCommRow("apply_jobs_list", "10417", "不合适", ""));
+        stubWpinSubpage(page, WPIN_INTERVIEW_URL, 200, WPIN_INTERVIEW_URL,
+                wpinJobCommRow("interview_list", "10415", "未查看", "2026-12-06 12:00:20")
+                        + wpinJobCommRow("interview_list", "10416", "未查看", "2026-12-06 11:00")
+                        + wpinJobCommRow("interview_list", "10416", "已查看", "2026-12-06 09:00")
+                        + wpinJobCommRow("interview_list", "10417", "已查看", "2026-12-06 11:00"));
+        stubWpinSubpage(page, WPIN_ATTENTION_URL, 200, WPIN_ATTENTION_URL, "<div class='list_empty'></div>");
+
+        var batch = fetcherOnPage("wpin", page).fetchPlatformComm("wpin");
+        assertEquals(PlatformCommFetcher.STATUS_SUCCESS, batch.status());
+        assertEquals(3, batch.items().size());
+        assertEquals(1, batch.unreadTotal());
+        for (FetchedCommItem item : batch.items()) {
+            String expected = "10416".equals(item.externalJobKey())
+                    ? PlatformCommSyncService.COMM_INTERVIEW_INVITED : PlatformCommSyncService.COMM_REJECTED;
+            assertEquals(expected, item.commStatus(), item.externalJobKey());
+        }
+        var invite = new PlatformCommSnapshotEntity();
+        invite.setPlatform("wpin");
+        invite.setRawSource("WPIN_INTERVIEW");
+        assertEquals(WPIN_INTERVIEW_URL, PlatformCommSyncService.resolveChatUrl(invite));
+    }
+
+    @Test
+    void wpinSubpageHttpFailureKeepsLastSuccessfulSyncAndSnapshots(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        Page page = wpinApplyPage(wpinJobCommRow("apply_jobs_list", "10415", "合适", "2026-12-06 12:00"));
+        stubWpinSubpage(page, WPIN_INTERVIEW_URL, 200, WPIN_INTERVIEW_URL, "<div class='list_empty'></div>");
+        stubWpinSubpage(page, WPIN_ATTENTION_URL, 200, WPIN_ATTENTION_URL, "<div class='list_empty'></div>");
+        var fetcher = fetcherOnPage("wpin", page);
+        h.syncService.setCommFetcher(fetcher);
+        assertEquals(1, h.syncService.syncPlatforms(List.of("wpin")).getSyncedPlatformsCount());
+        var mapper = (PlatformCommSyncStateMapper) ReflectionTestUtils.getField(h.syncService, "syncStateMapper");
+        LocalDateTime previousSync = mapper.selectById("wpin").getLastSyncedAt();
+
+        when(page.content()).thenReturn(wpinJobCommRow("apply_jobs_list", "10415", "不合适", "2026-12-06 13:00"));
+        stubWpinSubpage(page, WPIN_ATTENTION_URL, 503, WPIN_ATTENTION_URL, "<div class='list_empty'></div>");
+        assertEquals(0, h.syncService.syncPlatforms(List.of("wpin")).getSyncedPlatformsCount());
+        var state = mapper.selectById("wpin");
+        assertEquals(PlatformCommFetcher.STATUS_ERROR, state.getLastStatus());
+        assertEquals(previousSync, state.getLastSyncedAt());
+        assertEquals(PlatformCommSyncService.COMM_INTERESTED,
+                h.syncService.loadSnapshotFeed("wpin", "ALL").items().getFirst().getCommStatus());
+    }
+
+    @Test
+    void wpinSubpageRiskTakesPriorityOverLoginAndStopsFurtherReads() {
+        Page page = wpinApplyPage("<div class='list_empty'></div>");
+        PlatformRiskCooldown cooldown = mock(PlatformRiskCooldown.class);
+        var fetcher = fetcherOnPage("wpin", page);
+        ReflectionTestUtils.setField(fetcher, "platformRiskCooldown", cooldown);
+        String loginUrl = "https://www.wpinjobs.com/members/login.htm";
+        stubWpinSubpage(page, WPIN_INTERVIEW_URL, 403, loginUrl, "<div>请完成安全验证</div>");
+
+        assertEquals(PlatformCommFetcher.STATUS_RISK_PAUSED, fetcher.fetchPlatformComm("wpin").status());
+        verify(cooldown).recordPause(eq("wpin"), any());
+        verify(page, never()).evaluate(anyString(), eq(WPIN_ATTENTION_URL));
+
+        stubWpinSubpage(page, WPIN_INTERVIEW_URL, 200, loginUrl, "<div>手机号登录</div>");
+        assertEquals(PlatformCommFetcher.STATUS_NOT_LOGGED_IN, fetcher.fetchPlatformComm("wpin").status());
+        verifyNoMoreInteractions(cooldown);
+        verify(page, never()).evaluate(anyString(), eq(WPIN_ATTENTION_URL));
+    }
+
+    private static String wpinJobCommRow(String listClass, String jid, String label, String timestamp) {
+        return """
+                <div class="%s J_hoverbut">
+                  <a href="/jobs/jobs-show-%s-.htm">设备维护</a>
+                  <a href="/company/company-show-122-.htm">海榕工程</a>
+                  <span>%s</span> %s
+                </div>
+                """.formatted(listClass, jid, label, timestamp);
+    }
+
+    private static Page wpinApplyPage(String html) {
+        Page page = mock(Page.class);
+        Response response = response(WPIN_APPLY_URL, html);
+        when(response.ok()).thenReturn(true);
+        when(page.navigate(eq(WPIN_APPLY_URL), any(Page.NavigateOptions.class))).thenReturn(response);
+        when(page.url()).thenReturn(WPIN_APPLY_URL);
+        when(page.content()).thenReturn(html);
+        return page;
+    }
+
+    private static void stubWpinSubpage(Page page, String url, int status, String finalUrl, String html) {
+        when(page.evaluate(anyString(), eq(url)))
+                .thenReturn(Map.of("ok", status == 200, "statusCode", status, "finalUrl", finalUrl, "html", html));
     }
 
     @Test

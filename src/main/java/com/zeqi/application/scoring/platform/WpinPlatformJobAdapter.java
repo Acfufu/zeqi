@@ -5,6 +5,7 @@ import com.zeqi.application.service.BossService;
 import com.zeqi.application.wpin.entity.WpinJobEntity;
 import com.zeqi.application.wpin.mapper.WpinJobMapper;
 import com.zeqi.application.wpin.service.WpinService;
+import com.zeqi.worker.wpin.WpinCollector;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -17,8 +18,8 @@ import java.time.LocalDateTime;
 import java.util.*;
 
 /**
- * M6：外聘网（wpin）第 6 平台适配器（跨境/出海免登录公开站，固定 EXTERNAL_LINK_ONLY）。
- * 严禁加入账号期望同步、站内聊天同步与商业平台登录检查。
+ * M6：外聘网（wpin）第 6 平台适配器（跨境/出海登录后采集，固定 EXTERNAL_LINK_ONLY）。
+ * 严禁加入账号期望同步与站内聊天同步，外币薪资与海外地点与国内大盘自动隔离。
  */
 @Slf4j
 @Component
@@ -35,19 +36,19 @@ public class WpinPlatformJobAdapter implements PlatformJobAdapter {
             .platform(ScoringModels.PLATFORM_WPIN)
             .displayName("外聘网")
             .shortLabel("外聘")
-            .deliveryMode(PlatformCapabilities.DELIVERY_EXTERNAL_LINK_ONLY)
-            .hasHrActiveStatus(false)
+            .deliveryMode(PlatformCapabilities.DELIVERY_ONE_CLICK_APPLY)
+            .hasHrActiveStatus(true)
             .hasNativeGeoCoords(false)
             .supportsDetailFetch(true)
             .supportsImageResume(false)
             .supportsAutoDeliver(false)
-            .supportsSingleDeliver(false)
+            .supportsSingleDeliver(true)
             .supportsMonitor(true)
             .scoringEnabled(true)
-            .requiresLogin(false)
-            .supportsExpectationsSync(false)
+            .requiresLogin(true)
+            .supportsExpectationsSync(true)
             .overseas(true)
-            .optInByDefault(true)
+            .optInByDefault(false)
             .build();
 
     @Override
@@ -130,14 +131,16 @@ public class WpinPlatformJobAdapter implements PlatformJobAdapter {
         String jobKey = (e.getJobKey() != null && !e.getJobKey().isBlank())
                 ? e.getJobKey()
                 : (e.getExternalJobId() != null ? "wpin:" + e.getExternalJobId() : "wpin:" + e.getId());
-        String loc = (e.getLocation() != null && !e.getLocation().isBlank())
-                ? e.getLocation().trim()
-                : (e.getCountryRegion() != null ? e.getCountryRegion().trim() : "");
+        String sanitizedLoc = WpinCollector.sanitizeLocation(e.getLocation());
+        String sanitizedRegion = WpinCollector.sanitizeLocation(e.getCountryRegion());
+        String loc = (sanitizedLoc != null && !sanitizedLoc.isBlank())
+                ? sanitizedLoc
+                : (sanitizedRegion != null ? sanitizedRegion : "");
 
         // 合并签证/福利/防坑标签到 jobLabels 供卡片和抽屉统一展示
         LinkedHashSet<String> labels = new LinkedHashSet<>();
-        if (e.getCountryRegion() != null && !e.getCountryRegion().isBlank()) {
-            labels.add("驻外:" + e.getCountryRegion().trim());
+        if (sanitizedRegion != null && !sanitizedRegion.isBlank()) {
+            labels.add("驻外:" + sanitizedRegion);
         }
         if (e.getVisaSupport() != null && !e.getVisaSupport().isBlank()) {
             labels.add(e.getVisaSupport().trim());
@@ -164,6 +167,12 @@ public class WpinPlatformJobAdapter implements PlatformJobAdapter {
                 .companyAddress(e.getCompanyAddress())
                 .industry(e.getIndustry())
                 .companyScale(e.getCompanyScale())
+                .companyNature(e.getCompanyNature())
+                .financingStage(e.getCompanyNature())
+                .hrActiveStatus(e.getHrActiveStatus())
+                .hrStatusObservedAt(e.getHrStatusObservedAt() != null
+                        ? e.getHrStatusObservedAt()
+                        : (e.getLastDetailFetchedAt() != null ? e.getLastDetailFetchedAt() : e.getLastSeenAt()))
                 .recruitmentStatus(e.getRecruitmentStatus())
                 .deliveryStatus(e.getDeliveryStatus() != null && !e.getDeliveryStatus().isBlank() ? e.getDeliveryStatus() : "未投递")
                 .firstSeenAt(e.getFirstSeenAt() != null ? e.getFirstSeenAt() : e.getCreatedAt())
@@ -177,6 +186,9 @@ public class WpinPlatformJobAdapter implements PlatformJobAdapter {
                 .searchKeywords(e.getSearchKeywords())
                 .trackIdsJson(e.getTrackIdsJson())
                 .sourceType(CanonicalJob.normalizeSourceType(e.getSourceType()))
+                .sourceExpectId(e.getSourceExpectId())
+                .sourceExpectLabel(e.getSourceExpectLabel())
+                .isPlatformFavorite(e.getIsPlatformFavorite())
                 .createdAt(e.getCreatedAt())
                 .updatedAt(e.getUpdatedAt())
                 .build();
