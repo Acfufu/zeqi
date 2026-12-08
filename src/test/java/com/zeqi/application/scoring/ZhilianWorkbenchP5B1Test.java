@@ -86,7 +86,8 @@ class ZhilianWorkbenchP5B1Test {
                         monitor_active_hours TEXT, monitor_max_scan INTEGER, full_max_scan INTEGER,
                         monitor_detail_click_limit INTEGER, full_detail_click_limit INTEGER, full_refresh_existing INTEGER,
                         monitor_daily_detail_limit INTEGER, monitor_detail_cooldown_hours INTEGER, monitor_rescan_grades TEXT,
-                        daily_deliver_limit INTEGER, enable_expect_feed INTEGER, enable_keyword_search INTEGER,
+                        daily_deliver_limit INTEGER, manual_batch_deliver_limit INTEGER,
+                        enable_expect_feed INTEGER, enable_keyword_search INTEGER,
                         pending_queue_limit INTEGER, pending_queue_resume_limit INTEGER,
                         created_at TEXT, updated_at TEXT
                     )
@@ -475,6 +476,28 @@ class ZhilianWorkbenchP5B1Test {
             assertNotNull(update.getLastDetailFetchedAt());
             assertNull(update.getUpdateTime());
         });
+    }
+
+    @Test
+    void detailFetchBackfillsMissingIndustryAndScaleWithoutOverwritingKnownMetadata() {
+        var mapper = mock(ZhilianJobDataMapper.class);
+        var existing = new ZhilianJobDataEntity();
+        existing.setIndustry(" ");
+        when(mapper.selectById(42L)).thenReturn(existing);
+        var service = new ZhilianService(null, null, mapper, null);
+
+        service.updateDetailFields(42L, null, null, null, null, null, null, null, " 软件服务 ", "100-499人");
+        existing.setIndustry("软件服务");
+        existing.setCompanyScale("100-499人");
+        service.updateDetailFields(42L, null, null, null, null, null, null, null, "金融", "500-999人");
+
+        var updates = ArgumentCaptor.forClass(ZhilianJobDataEntity.class);
+        verify(mapper, times(2)).updateById(updates.capture());
+        assertEquals("软件服务", updates.getAllValues().get(0).getIndustry());
+        assertEquals("100-499人", updates.getAllValues().get(0).getCompanyScale());
+        assertNull(updates.getAllValues().get(1).getIndustry());
+        assertNull(updates.getAllValues().get(1).getCompanyScale());
+        assertNull(updates.getAllValues().get(0).getUpdateTime());
     }
 
     @Test

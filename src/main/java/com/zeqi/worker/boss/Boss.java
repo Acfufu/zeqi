@@ -10,12 +10,14 @@ import com.zeqi.application.service.AiService;
 import com.zeqi.application.service.BossResumeImageService;
 import com.zeqi.application.service.BossService;
 import com.zeqi.worker.utils.Bot;
+import com.zeqi.worker.utils.DeliveryBlock;
 import com.zeqi.worker.utils.Job;
 import com.zeqi.worker.utils.JobUtils;
 import com.zeqi.worker.utils.PlaywrightUtil;
 import com.microsoft.playwright.Frame;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
+import com.microsoft.playwright.PlaywrightException;
 import com.microsoft.playwright.Request;
 import com.microsoft.playwright.Response;
 import com.microsoft.playwright.options.FilePayload;
@@ -42,6 +44,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 import static com.zeqi.worker.boss.Locators.*;
 
@@ -54,6 +57,13 @@ import static com.zeqi.worker.boss.Locators.*;
 @Scope("prototype")
 @RequiredArgsConstructor
 public class Boss {
+
+    public record SingleDeliverResult(boolean success, boolean unconfirmed, DeliveryBlock block, String message) {}
+
+    private static final SingleDeliverResult NOT_SENT = new SingleDeliverResult(false, false, DeliveryBlock.NONE, null);
+    private static final Pattern SEND_LIMIT_NOTICE = Pattern.compile(
+            "(?:沟通|打招呼|发送消息|发消息)[^\\n]{0,20}(?:上限|次数已用完|次数已用尽|过于频繁|太频繁)"
+                    + "|(?:今日|今天)[^\\n]{0,16}(?:已达上限|达到上限|次数用完)");
 
     @Setter
     private Page page;
@@ -201,7 +211,7 @@ public class Boss {
         }
     }
 
-    /** 列表层被动抓包快照（零点击即可观测在招状态与薪资/经验/学历变化） */
+    /** 列表层被动抓包快照（零点击即可观测在招状态、标签与薪资/经验/学历变化） */
     public record ListCardSnapshot(
             String encryptId,
             String encryptUserId,
@@ -211,8 +221,23 @@ public class Boss {
             String degreeName,
             String businessDistrict,
             Double longitude,
-            Double latitude
-    ) {}
+            Double latitude,
+            String jobLabelsJson
+    ) {
+        public ListCardSnapshot(
+                String encryptId,
+                String encryptUserId,
+                String jobName,
+                String salaryDesc,
+                String experienceName,
+                String degreeName,
+                String businessDistrict,
+                Double longitude,
+                Double latitude
+        ) {
+            this(encryptId, encryptUserId, jobName, salaryDesc, experienceName, degreeName, businessDistrict, longitude, latitude, null);
+        }
+    }
 
     public enum CardScanAction {
         /** 列表层 0 点击刷新在招时间与坐标，跳过点击详情页 */
@@ -489,8 +514,21 @@ public class Boss {
             Long trackIdOverride,
             PreviewSelection expectedResume
     ) {
+        return deliverSingleJobWithResult(entity, customGreeting, sendImgResumeOverride, allowRepeatChatOverride,
+                resumeIdOverride, trackIdOverride, expectedResume).success();
+    }
+
+    public SingleDeliverResult deliverSingleJobWithResult(
+            BossJobDataEntity entity,
+            String customGreeting,
+            Boolean sendImgResumeOverride,
+            Boolean allowRepeatChatOverride,
+            Long resumeIdOverride,
+            Long trackIdOverride,
+            PreviewSelection expectedResume
+    ) {
         if (entity == null) {
-            return false;
+            return NOT_SENT;
         }
         String detailUrl = entity.getJobUrl();
         if ((detailUrl == null || detailUrl.isBlank()) && entity.getEncryptId() != null && !entity.getEncryptId().isBlank()) {
@@ -498,7 +536,7 @@ public class Boss {
         }
         if (detailUrl == null || detailUrl.isBlank()) {
             log.warn("单条投递失败：岗位缺少详情链接，id={}", entity.getId());
-            return false;
+            return NOT_SENT;
         }
         if (entity.getEncryptId() != null && entity.getEncryptUserId() != null) {
             encryptIdToUserId.put(entity.getEncryptId(), entity.getEncryptUserId());
@@ -1101,7 +1139,8 @@ public class Boss {
                             listSnap != null ? listSnap.businessDistrict() : null,
                             scanNow,
                             sourceKeyword,
-                            activeTrackId
+                            activeTrackId,
+                            listSnap != null ? listSnap.jobLabelsJson() : null
                     );
                     if (sourceExpectId != null && !sourceExpectId.isBlank()) {
                         bossService.backfillBossJobSourceExpectIfMissing(existingJob.getId(), sourceExpectId, sourceExpectLabel);
@@ -1589,6 +1628,15 @@ public class Boss {
                     lng = null;
                     lat = null;
                 }
+                String listCity = item.optString("cityName", null);
+                String listExp = item.optString("jobExperience", null);
+                String listDeg = item.optString("jobDegree", null);
+                LinkedHashSet<String> listLabels = new LinkedHashSet<>();
+                collectJsonStringArray(item.optJSONArray("skills"), listLabels);
+                collectJsonStringArray(item.optJSONArray("welfareList"), listLabels);
+                collectJsonStringArray(item.optJSONArray("jobLabels"), listLabels);
+                List<String> cleanedListLabels = cleanBossJobLabels(listLabels, listCity, listExp, listDeg);
+                String listLabelsJson = cleanedListLabels.isEmpty() ? null : new org.json.JSONArray(cleanedListLabels).toString();
                 parsedCards++;
                 target.computeIfAbsent(eid.trim(), key -> new ConcurrentHashMap<>())
                         .put(BossService.buildBossJobKey(eid, uid, null), new ListCardSnapshot(
@@ -1596,11 +1644,12 @@ public class Boss {
                         uid != null ? uid.trim() : null,
                         item.optString("jobName", null),
                         item.optString("salaryDesc", null),
-                        item.optString("jobExperience", null),
-                        item.optString("jobDegree", null),
+                        listExp,
+                        listDeg,
                         biz != null && !biz.isBlank() ? biz.trim() : null,
                         lng,
-                        lat
+                        lat,
+                        listLabelsJson
                 ));
             }
             return arr.isEmpty() || parsedCards > 0;
@@ -1895,20 +1944,58 @@ public class Boss {
     }
 
     /**
-     * 提取 Boss 岗位详情中的职位标签与公司福利标签，存为去重 JSON 数组
+     * 提取 Boss 岗位详情中的职位标签与公司福利标签，去除与地点/经验/学历字段重复的纯基础项，存为去重 JSON 数组。
      */
-    private String extractJobLabelsJson(JSONObject jobInfo, JSONObject brand) {
-        LinkedHashSet<String> labels = new LinkedHashSet<>();
-        collectJsonStringArray(jobInfo != null ? jobInfo.optJSONArray("jobLabels") : null, labels);
-        collectJsonStringArray(jobInfo != null ? jobInfo.optJSONArray("showSkills") : null, labels);
-        collectJsonStringArray(brand != null ? brand.optJSONArray("welfareList") : null, labels);
-        if (labels.isEmpty()) {
+    public static String extractJobLabelsJson(JSONObject jobInfo, JSONObject brand) {
+        LinkedHashSet<String> raw = new LinkedHashSet<>();
+        collectJsonStringArrayStatic(jobInfo != null ? jobInfo.optJSONArray("showSkills") : null, raw);
+        collectJsonStringArrayStatic(jobInfo != null ? jobInfo.optJSONArray("skills") : null, raw);
+        collectJsonStringArrayStatic(jobInfo != null ? jobInfo.optJSONArray("welfareList") : null, raw);
+        collectJsonStringArrayStatic(brand != null ? brand.optJSONArray("welfareList") : null, raw);
+        collectJsonStringArrayStatic(jobInfo != null ? jobInfo.optJSONArray("jobLabels") : null, raw);
+        String loc = jobInfo != null ? jobInfo.optString("locationName", null) : null;
+        String exp = jobInfo != null ? jobInfo.optString("experienceName", null) : null;
+        String deg = jobInfo != null ? jobInfo.optString("degreeName", null) : null;
+        List<String> cleaned = cleanBossJobLabels(raw, loc, exp, deg);
+        if (cleaned.isEmpty()) {
             return null;
         }
-        return new org.json.JSONArray(labels).toString();
+        return new org.json.JSONArray(cleaned).toString();
+    }
+
+    /**
+     * 过滤 Boss 列表卡 jobLabels 中常见的纯基础字段冗余项（如 ["南宁","1-3年","本科"] / "南宁 良庆区 青山路"），
+     * 保留技能、福利、作息（周末单休/双休）与办公模式（不接受居家办公/现场办公）等有效标签。
+     */
+    public static List<String> cleanBossJobLabels(
+            Collection<String> rawLabels,
+            String location,
+            String experience,
+            String degree
+    ) {
+        if (rawLabels == null || rawLabels.isEmpty()) return List.of();
+        String normLoc = location != null ? location.trim() : "";
+        String normExp = experience != null ? experience.trim() : "";
+        String normDeg = degree != null ? degree.trim() : "";
+        List<String> out = new ArrayList<>();
+        for (String item : rawLabels) {
+            if (item == null || item.isBlank()) continue;
+            String t = item.trim();
+            if (!normLoc.isEmpty() && (t.equals(normLoc) || t.startsWith(normLoc + " ") || t.startsWith(normLoc + "·"))) continue;
+            if (!normExp.isEmpty() && (t.equals(normExp)
+                    || t.matches("^(?:经验不限|不限经验|无需经验|在校/应届|应届生|1年以内|1年以下|\\d+-\\d+年|\\d+年以上|\\d+年及以上)$"))) continue;
+            if (!normDeg.isEmpty() && (t.equals(normDeg)
+                    || t.matches("^(?:学历不限|不限学历|初中及以下|中专/中技|高中|大专|专科|本科|统招本科|硕士|博士)$"))) continue;
+            if (!out.contains(t)) out.add(t);
+        }
+        return out;
     }
 
     private void collectJsonStringArray(org.json.JSONArray arr, Set<String> target) {
+        collectJsonStringArrayStatic(arr, target);
+    }
+
+    private static void collectJsonStringArrayStatic(org.json.JSONArray arr, Set<String> target) {
         if (arr == null) return;
         for (int i = 0; i < arr.length(); i++) {
             String v = arr.optString(i, null);
@@ -2634,12 +2721,12 @@ public class Boss {
         String encryptUserId = observedJob != null ? observedJob.getEncryptUserId()
                 : encryptId != null ? encryptIdToUserId.get(encryptId) : null;
         return submitByDetailUrl(detailUrl, keyword, job, encryptId, encryptUserId, null, null, null, null,
-                observedJob != null ? observedJob.getId() : null, activeTrackId, null);
+                observedJob != null ? observedJob.getId() : null, activeTrackId, null).success();
     }
 
     /** 打开岗位详情页并执行一次打招呼、可选配图发送和状态落库。 */
     @SneakyThrows
-    private boolean submitByDetailUrl(
+    private SingleDeliverResult submitByDetailUrl(
             String detailUrl,
             String keyword,
             Job job,
@@ -2666,13 +2753,15 @@ public class Boss {
             confirmedImage = resumeSnapshot.confirmPreview(expectedResume, effectiveSendImgResume);
         }
         if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
-            return false;
+            return NOT_SENT;
         }
         // 2. 在新窗口打开详情页
         Page detailPage = page.context().newPage();
         try (BossChatNavigator navigator = new BossChatNavigator(detailPage)) {
             detailPage.navigate(detailUrl);
             PlaywrightUtil.sleep(1);
+            DeliveryBlock block = detectDeliveryBlock(detailPage);
+            if (block != DeliveryBlock.NONE) return blockedDelivery(block, false);
 
             // 3. 根据开关（或本次手动确认覆盖项）决定是否允许对已沟通过的Boss再次发送消息
             Locator chatBtn = detailPage.locator("a.btn-startchat, a.op-btn-chat");
@@ -2683,7 +2772,7 @@ public class Boss {
                 if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
                     log.info("停止指令已触发，结束查找聊天按钮 | 公司：{} | 岗位：{}", job.getCompanyName(), job.getJobName());
                     try { detailPage.close(); } catch (Exception ignore) {}
-                    return false;
+                    return NOT_SENT;
                 }
                 if (chatBtn.count() > 0) {
                     String buttonText = chatBtn.first().textContent();
@@ -2691,7 +2780,7 @@ public class Boss {
                             && !effectiveAllowRepeatChat) {
                         log.info("已关闭重复沟通，跳过已沟通Boss | 公司：{} | 岗位：{}", job.getCompanyName(), job.getJobName());
                         try { detailPage.close(); } catch (Exception ignore) {}
-                        return false;
+                        return NOT_SENT;
                     }
                     if (buttonText != null && (buttonText.contains("立即沟通")
                             || (buttonText.contains("继续沟通") && effectiveAllowRepeatChat))) {
@@ -2703,28 +2792,40 @@ public class Boss {
                 PlaywrightUtil.sleep(1);
             }
             if (!foundChatBtn) {
+                block = detectDeliveryBlock(detailPage);
+                if (block != DeliveryBlock.NONE) return blockedDelivery(block, false);
                 log.warn("未找到可用的沟通按钮，跳过岗位: {}", job.getJobName());
                 try { detailPage.close(); } catch (Exception ignore) {}
-                return false;
+                return NOT_SENT;
             }
             if (repeatChat && trimmedCustomGreeting == null) {
                 repeatMessage = config.randomRepeatChatMessage();
                 if (repeatMessage == null) {
                     log.info("重复沟通消息列表为空，跳过岗位：{}", job.getJobName());
                     try { detailPage.close(); } catch (Exception ignore) {}
-                    return false;
+                    return NOT_SENT;
                 }
             }
             BossChatNavigator.Chat chat = navigator.open(chatBtn.first(), repeatChat,
                     effectiveAllowRepeatChat, shouldStopCallback, 20_000);
-            if (chat == null) return false;
+            if (chat == null) {
+                block = detectDeliveryBlock(detailPage);
+                if (block != DeliveryBlock.NONE) return blockedDelivery(block, false);
+                for (Page popup : navigator.openedPopups()) {
+                    block = detectDeliveryBlock(popup);
+                    if (block != DeliveryBlock.NONE) return blockedDelivery(block, false);
+                }
+                return NOT_SENT;
+            }
             detailPage = chat.page();
+            block = detectDeliveryBlock(detailPage);
+            if (block != DeliveryBlock.NONE) return blockedDelivery(block, false);
             repeatChat = chat.repeat();
             if (repeatChat && trimmedCustomGreeting == null && repeatMessage == null) {
                 repeatMessage = config.randomRepeatChatMessage();
                 if (repeatMessage == null) {
                     log.info("重复沟通消息列表为空，跳过岗位：{}", job.getJobName());
-                    return false;
+                    return NOT_SENT;
                 }
             }
             Locator inputLocator = chat.input();
@@ -2747,13 +2848,13 @@ public class Boss {
                     progressCallback.accept("AI判断不匹配，跳过当前岗位：" + job.getJobName(), 0, 0);
                 }
                 try { detailPage.close(); } catch (Exception ignore) {}
-                return false;
+                return NOT_SENT;
             }
             String message = greetingDecision.message();
 
             if (message == null || message.isBlank()
                     || (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get()))) {
-                return false;
+                return NOT_SENT;
             }
             // 6. 输入打招呼语
             Locator input = inputLocator.first();
@@ -2768,10 +2869,20 @@ public class Boss {
             // 7. 点击发送按钮（div.send-message 或 button.btn-send）
             Locator sendText = detailPage.locator("div.send-message, button[type='send'].btn-send, button.btn-send");
             boolean sendSuccess = false;
-            if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) return false;
+            if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) return NOT_SENT;
             if (sendText.count() > 0) {
-                sendText.first().click();
-                PlaywrightUtil.sleep(1);
+                block = detectDeliveryBlock(detailPage);
+                if (block != DeliveryBlock.NONE) return blockedDelivery(block, false);
+                try {
+                    sendText.first().click();
+                    detailPage.waitForTimeout(1_000);
+                } catch (PlaywrightException error) {
+                    block = detectDeliveryBlock(detailPage);
+                    if (block != DeliveryBlock.NONE) return blockedDelivery(block, true);
+                    return new SingleDeliverResult(false, true, DeliveryBlock.NONE, "发送后页面未能完成检查，请到 Boss 原页核对");
+                }
+                block = detectDeliveryBlock(detailPage);
+                if (block != DeliveryBlock.NONE) return blockedDelivery(block, true);
                 sendSuccess = true;
             } else {
                 log.warn("未找到发送按钮，自动跳过！岗位：{}", job.getJobName());
@@ -2814,11 +2925,46 @@ public class Boss {
                     log.warn("更新投递状态为投递失败异常：{}", e.getMessage());
                 }
             }
-            return sendSuccess;
+            return sendSuccess ? new SingleDeliverResult(true, false, DeliveryBlock.NONE, null) : NOT_SENT;
         }
     }
 
-    
+    static DeliveryBlock detectDeliveryBlock(Page targetPage) {
+        try {
+            if (targetPage == null || targetPage.isClosed()) return DeliveryBlock.NONE;
+            String url = Objects.toString(targetPage.url(), "").split("[?#]", 2)[0].toLowerCase(Locale.ROOT);
+            if (isSecurityVerifyUrl(url) || targetPage.locator(
+                    ":is(.geetest_panel, .geetest_popup, .nc-container, [class*='verify-dialog'], iframe[src*='captcha']):visible"
+            ).count() > 0) {
+                return DeliveryBlock.VERIFICATION_REQUIRED;
+            }
+            if (url.endsWith("/web/user") || url.endsWith("/web/user/") || url.contains("/web/passport/zp/login")
+                    || targetPage.locator(":is(.login-dialog, .login-modal, .login-register-dialog):visible").count() > 0) {
+                return DeliveryBlock.LOGIN_REQUIRED;
+            }
+            Locator notices = targetPage.locator(
+                    ":is([role='dialog'], [role='alert'], .greet-boss-dialog, .toast, [class*='limit-dialog'], "
+                            + "[class*='dialog'], [class*='toast']):visible"
+            );
+            if (notices.filter(new Locator.FilterOptions().setHasText(SEND_LIMIT_NOTICE)).count() > 0) {
+                return DeliveryBlock.LIMIT_REACHED;
+            }
+        } catch (RuntimeException error) {
+            log.debug("检查 Boss 投递页面状态失败：{}", error.getMessage());
+        }
+        return DeliveryBlock.NONE;
+    }
+
+    private static SingleDeliverResult blockedDelivery(DeliveryBlock block, boolean attemptedSend) {
+        String message = switch (block) {
+            case LOGIN_REQUIRED -> "Boss 要求重新登录，请到受控浏览器核对";
+            case VERIFICATION_REQUIRED -> "Boss 要求安全验证，请到受控浏览器核对";
+            case LIMIT_REACHED -> "Boss 提示沟通或发送次数已达上限";
+            case NONE -> "Boss 投递未成功";
+        };
+        boolean unconfirmed = attemptedSend && block != DeliveryBlock.LIMIT_REACHED;
+        return new SingleDeliverResult(false, unconfirmed, block, message);
+    }
 
     /**
      * 注册页面响应监听：拦截 /wapi/zpgeek/job/detail.json 请求并解析写库

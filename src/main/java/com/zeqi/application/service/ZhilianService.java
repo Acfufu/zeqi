@@ -221,6 +221,7 @@ public class ZhilianService {
             toInsert.setMonitorDetailCooldownHours(incoming.getMonitorDetailCooldownHours());
             toInsert.setMonitorRescanGrades(nonBlankOr(incoming.getMonitorRescanGrades(), "S,A"));
             toInsert.setDailyDeliverLimit(incoming.getDailyDeliverLimit());
+            toInsert.setManualBatchDeliverLimit(incoming.getManualBatchDeliverLimit());
             toInsert.setEnableExpectFeed(incoming.getEnableExpectFeed());
             toInsert.setEnableKeywordSearch(incoming.getEnableKeywordSearch());
             toInsert.setPendingQueueLimit(incoming.getPendingQueueLimit());
@@ -276,6 +277,9 @@ public class ZhilianService {
         }
         if (patch.getDailyDeliverLimit() != null) {
             patch.setDailyDeliverLimit(CollectionLimitPolicy.clampDailyDeliverLimit(patch.getDailyDeliverLimit()));
+        }
+        if (patch.getManualBatchDeliverLimit() != null) {
+            patch.setManualBatchDeliverLimit(CollectionLimitPolicy.clampManualBatchDeliverLimit(patch.getManualBatchDeliverLimit()));
         }
         if (patch.getFullRefreshExisting() != null) {
             patch.setFullRefreshExisting(CollectionLimitPolicy.normalizeBooleanFlag(patch.getFullRefreshExisting()));
@@ -337,6 +341,8 @@ public class ZhilianService {
                 ? target.getMonitorDetailCooldownHours() : (fallback != null ? fallback.getMonitorDetailCooldownHours() : null);
         Integer rawDailyDeliver = target.getDailyDeliverLimit() != null
                 ? target.getDailyDeliverLimit() : (fallback != null ? fallback.getDailyDeliverLimit() : null);
+        Integer rawManualBatchDeliver = target.getManualBatchDeliverLimit() != null
+                ? target.getManualBatchDeliverLimit() : (fallback != null ? fallback.getManualBatchDeliverLimit() : null);
         Integer rawEnableExpect = target.getEnableExpectFeed() != null
                 ? target.getEnableExpectFeed() : (fallback != null ? fallback.getEnableExpectFeed() : null);
         Integer rawEnableKeyword = target.getEnableKeywordSearch() != null
@@ -360,6 +366,7 @@ public class ZhilianService {
         target.setFullRefreshExisting(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(rawFullRefresh));
         target.setMonitorDetailCooldownHours(com.zeqi.worker.utils.CollectionLimitPolicy.clampDetailCooldownHours(rawCooldown));
         target.setDailyDeliverLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(rawDailyDeliver));
+        target.setManualBatchDeliverLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampManualBatchDeliverLimit(rawManualBatchDeliver));
         target.setEnableExpectFeed(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(rawEnableExpect));
         target.setEnableKeywordSearch(rawEnableKeyword == null ? 1 : com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(rawEnableKeyword));
         target.setPendingQueueLimit(safePendingLimit);
@@ -735,8 +742,30 @@ public class ZhilianService {
     }
 
     public void updateDetailFields(Long id, String jobDescription, String companyAddress, String introduce, String hrName, String hrTitle, String jobLabels) {
+        updateDetailFields(id, jobDescription, companyAddress, introduce, hrName, hrTitle, jobLabels, null);
+    }
+
+    public void updateDetailFields(Long id, String jobDescription, String companyAddress, String introduce, String hrName, String hrTitle, String jobLabels, String financingStage) {
+        updateDetailFields(id, jobDescription, companyAddress, introduce, hrName, hrTitle, jobLabels, financingStage, null, null);
+    }
+
+    public void updateDetailFields(Long id, String jobDescription, String companyAddress, String introduce, String hrName,
+                                   String hrTitle, String jobLabels, String financingStage, String industry, String companyScale) {
         if (id == null) return;
+        ScoringWriteLock.LOCK.lock();
+        try {
+            updateDetailFieldsLocked(id, jobDescription, companyAddress, introduce, hrName, hrTitle,
+                    jobLabels, financingStage, industry, companyScale);
+        } finally {
+            ScoringWriteLock.LOCK.unlock();
+        }
+    }
+
+    private void updateDetailFieldsLocked(Long id, String jobDescription, String companyAddress, String introduce, String hrName,
+                                          String hrTitle, String jobLabels, String financingStage, String industry, String companyScale) {
         LocalDateTime now = LocalDateTime.now();
+        ZhilianJobDataEntity existing = (nonBlank(jobLabels) || nonBlank(financingStage) || nonBlank(industry) || nonBlank(companyScale))
+                ? zhilianJobDataMapper.selectById(id) : null;
         ZhilianJobDataEntity upd = new ZhilianJobDataEntity();
         upd.setId(id);
         if (nonBlank(jobDescription)) upd.setJobDescription(jobDescription.trim());
@@ -745,8 +774,17 @@ public class ZhilianService {
         if (nonBlank(hrName)) upd.setHrName(hrName.trim());
         if (nonBlank(hrTitle)) upd.setHrTitle(hrTitle.trim());
         if (nonBlank(jobLabels)) {
-            ZhilianJobDataEntity existing = zhilianJobDataMapper.selectById(id);
             upd.setJobLabels(JobLabels.mergeJson(existing != null ? existing.getJobLabels() : null, jobLabels));
+        }
+        if (nonBlank(financingStage) && (existing == null || !nonBlank(existing.getFinancingStage())
+                || "其他".equals(existing.getFinancingStage().trim()))) {
+            upd.setFinancingStage(financingStage.trim());
+        }
+        if (nonBlank(industry) && (existing == null || !nonBlank(existing.getIndustry()))) {
+            upd.setIndustry(industry.trim());
+        }
+        if (nonBlank(companyScale) && (existing == null || !nonBlank(existing.getCompanyScale()))) {
+            upd.setCompanyScale(companyScale.trim());
         }
         upd.setLastDetailFetchedAt(now);
         zhilianJobDataMapper.updateById(upd);

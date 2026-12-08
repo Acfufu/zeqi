@@ -450,6 +450,19 @@ public class LiepinService {
             String introduce,
             String jobLabels
     ) {
+        updateDetailFields(jobId, jobDescription, companyAddress, introduce, jobLabels, null, null, null);
+    }
+
+    public void updateDetailFields(
+            Long jobId,
+            String jobDescription,
+            String companyAddress,
+            String introduce,
+            String jobLabels,
+            String compIndustry,
+            String compScale,
+            String financingStage
+    ) {
         if (jobId == null || liepinMapper == null) return;
         LocalDateTime now = LocalDateTime.now();
         LiepinEntity existing = liepinMapper.selectById(jobId);
@@ -461,6 +474,16 @@ public class LiepinService {
         if (nonBlank(jobLabels)) {
             String merged = JobLabels.mergeJson(existing != null ? existing.getJobLabels() : null, jobLabels);
             if (nonBlank(merged)) upd.setJobLabels(merged);
+        }
+        if (nonBlank(compIndustry) && (existing == null || !nonBlank(existing.getCompIndustry()))) {
+            upd.setCompIndustry(compIndustry.trim());
+        }
+        if (nonBlank(compScale) && (existing == null || !nonBlank(existing.getCompScale()))) {
+            upd.setCompScale(compScale.trim());
+        }
+        if (nonBlank(financingStage) && (existing == null || !nonBlank(existing.getFinancingStage())
+                || "融资未公开".equals(existing.getFinancingStage().trim()))) {
+            upd.setFinancingStage(financingStage.trim());
         }
         upd.setLastDetailFetchedAt(now);
         // 详情补抓仅更新内容与观测时间，不修改 update_time
@@ -945,6 +968,7 @@ public class LiepinService {
         if (config.getMonitorDetailCooldownHours() != null) existing.setMonitorDetailCooldownHours(config.getMonitorDetailCooldownHours());
         if (config.getMonitorRescanGrades() != null) existing.setMonitorRescanGrades(config.getMonitorRescanGrades());
         if (config.getDailyDeliverLimit() != null) existing.setDailyDeliverLimit(config.getDailyDeliverLimit());
+        if (config.getManualBatchDeliverLimit() != null) existing.setManualBatchDeliverLimit(config.getManualBatchDeliverLimit());
         if (config.getEnableExpectFeed() != null) existing.setEnableExpectFeed(config.getEnableExpectFeed());
         if (config.getEnableKeywordSearch() != null) existing.setEnableKeywordSearch(config.getEnableKeywordSearch());
         if (config.getPendingQueueLimit() != null) existing.setPendingQueueLimit(config.getPendingQueueLimit());
@@ -969,6 +993,7 @@ public class LiepinService {
         target.setFullRefreshExisting(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(target.getFullRefreshExisting()));
         target.setMonitorDetailCooldownHours(com.zeqi.worker.utils.CollectionLimitPolicy.clampDetailCooldownHours(target.getMonitorDetailCooldownHours()));
         target.setDailyDeliverLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(target.getDailyDeliverLimit()));
+        target.setManualBatchDeliverLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampManualBatchDeliverLimit(target.getManualBatchDeliverLimit()));
         target.setEnableExpectFeed(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(target.getEnableExpectFeed()));
         target.setEnableKeywordSearch(target.getEnableKeywordSearch() == null ? 1 : com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(target.getEnableKeywordSearch()));
         int safePendingLimit = com.zeqi.worker.utils.CollectionLimitPolicy.clampPendingQueueLimit(target.getPendingQueueLimit());

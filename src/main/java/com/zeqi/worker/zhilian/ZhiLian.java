@@ -6,6 +6,7 @@ import com.zeqi.application.entity.ZhilianJobDataEntity;
 import com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity;
 import com.zeqi.application.scoring.platform.CanonicalJob;
 import com.zeqi.application.service.ZhilianService;
+import com.zeqi.worker.utils.DeliveryBlock;
 import com.zeqi.worker.utils.JobUtils;
 import com.zeqi.worker.utils.PlaywrightUtil;
 import com.microsoft.playwright.ElementHandle;
@@ -32,6 +33,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 智联招聘采集与投递执行器（Phase 5-B1 加固版）。
@@ -92,14 +95,24 @@ public class ZhiLian {
 
     public record ApplyOutcome(
             ApplyState state,
-            String message
-    ) {}
+            String message,
+            DeliveryBlock block
+    ) {
+        public ApplyOutcome(ApplyState state, String message) {
+            this(state, message, DeliveryBlock.NONE);
+        }
+    }
 
     public record SingleDeliverResult(
             boolean success,
             String deliveryStatus,
-            String message
-    ) {}
+            String message,
+            DeliveryBlock block
+    ) {
+        public SingleDeliverResult(boolean success, String deliveryStatus, String message) {
+            this(success, deliveryStatus, message, DeliveryBlock.NONE);
+        }
+    }
 
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
     private static final String HOME_URL = "https://www.zhaopin.com/sou/";
@@ -403,8 +416,9 @@ public class ZhiLian {
             if (shouldStop()) {
                 return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消投递");
             }
-            if (isSecurityOrLoginPage(page)) {
-                return new SingleDeliverResult(false, "未投递", "检测到智联登录跳转或安全验证，请在浏览器完成登录后重试");
+            DeliveryBlock block = findDeliveryBlock(page);
+            if (block != DeliveryBlock.NONE) {
+                return new SingleDeliverResult(false, "未投递", "检测到智联登录跳转或安全验证，请在浏览器核对后重试", block);
             }
             dismissOverlayGuides(page);
 
@@ -437,14 +451,18 @@ public class ZhiLian {
             ElementHandle clickedHandle = safeElementHandle(applyBtn);
 
             AtomicBoolean popupSawSuccess = new AtomicBoolean(false);
-            AtomicReference<String> popupFailureReason = new AtomicReference<>(null);
-            Consumer<Page> popupHandler = createApplyPopupHandler(popupSawSuccess, popupFailureReason);
+            AtomicReference<ApplyOutcome> popupFailure = new AtomicReference<>();
+            Consumer<Page> popupHandler = createApplyPopupHandler(popupSawSuccess, popupFailure);
             page.context().onPage(popupHandler);
             try {
                 applyBtn.scrollIntoViewIfNeeded();
                 // 滚动定位后、点击前再次检查停止标志，彻底堵住滚动期间停止仍触发点击的竞态窗口
                 if (shouldStop()) {
                     return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在滚动后取消点击申请");
+                }
+                block = findDeliveryBlock(page);
+                if (block != DeliveryBlock.NONE) {
+                    return new SingleDeliverResult(false, "未投递", "智联要求登录或安全验证，本次未投递", block);
                 }
                 zhilianService.recordDeliverAttempt();
                 if (shouldStop()) {
@@ -457,42 +475,44 @@ public class ZhiLian {
             }
 
             // 3. 单岗与批量共用精确三态回执核验
-            ApplyOutcome outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle, popupSawSuccess.get(), popupFailureReason.get());
+            ApplyOutcome outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle, popupSawSuccess.get(), popupFailure.get());
             if (outcome.state() == ApplyState.CONFIRMED_SUCCESS) {
                 zhilianService.markDeliveredById(entity.getId());
                 return new SingleDeliverResult(true, "已投递",
                         "已向智联岗位【" + safeStr(entity.getCompanyName()) + " - " + safeStr(entity.getJobTitle()) + "】提交申请");
             }
             if (outcome.state() == ApplyState.EXPLICIT_FAILURE) {
-                return new SingleDeliverResult(false, "投递失败", outcome.message());
+                return new SingleDeliverResult(false, "投递失败", outcome.message(), outcome.block());
             }
             return new SingleDeliverResult(false, "待核对", outcome.message());
         } catch (Exception e) {
             log.error("智联单岗投递失败 (id={}): {}", entity.getId(), e.getMessage());
             return new SingleDeliverResult(false, "投递失败",
-                    com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "智联单岗申请失败"));
+                    com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "智联单岗申请失败"), findDeliveryBlock(page));
         }
     }
 
-    private Consumer<Page> createApplyPopupHandler(AtomicBoolean popupSawSuccess, AtomicReference<String> popupFailureReason) {
+    private Consumer<Page> createApplyPopupHandler(AtomicBoolean popupSawSuccess, AtomicReference<ApplyOutcome> popupFailure) {
         return (Page newPage) -> {
             try {
                 if (newPage.opener() == page) {
                     PlaywrightUtil.sleep(1);
                     try {
-                        String popUrl = safeUrl(newPage).toLowerCase(Locale.ROOT);
+                        DeliveryBlock block = findDeliveryBlock(newPage);
                         String popText = "";
                         try {
                             String bodyTxt = newPage.locator("body").textContent();
                             if (bodyTxt != null) popText = bodyTxt;
                         } catch (Exception ignored) {}
-                        if (popUrl.contains("passport.zhaopin.com") || popUrl.contains("login")) {
-                            popupFailureReason.set("弹出页要求重新登录智联");
+                        if (block != DeliveryBlock.NONE) {
+                            hitSecurityVerify = true;
+                            popupFailure.set(new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, "智联弹出页要求登录或安全验证", block));
                         } else if (popText.contains("达到上限")) {
                             isLimit = true;
-                            popupFailureReason.set("智联今日投递次数已达上限");
+                            popupFailure.set(new ApplyOutcome(ApplyState.EXPLICIT_FAILURE,
+                                    "智联今日投递次数已达上限", DeliveryBlock.LIMIT_REACHED));
                         } else if (popText.contains("完善简历") || popText.contains("简历不完整") || popText.contains("无法申请")) {
-                            popupFailureReason.set("智联弹出页提示简历不完整或无法申请");
+                            popupFailure.set(new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, "智联弹出页提示简历不完整或无法申请"));
                         } else if (popText.contains("申请成功") || popText.contains("投递成功")) {
                             popupSawSuccess.set(true);
                         }
@@ -514,9 +534,9 @@ public class ZhiLian {
             Page targetPage,
             Locator clickedBtn,
             boolean popupSawSuccess,
-            String popupFailureReason
+            ApplyOutcome popupFailure
     ) {
-        return evaluateApplyOutcome(targetPage, clickedBtn, null, popupSawSuccess, popupFailureReason);
+        return evaluateApplyOutcome(targetPage, clickedBtn, null, popupSawSuccess, popupFailure);
     }
 
     ApplyOutcome evaluateApplyOutcome(
@@ -524,17 +544,18 @@ public class ZhiLian {
             Locator clickedBtn,
             ElementHandle clickedHandle,
             boolean popupSawSuccess,
-            String popupFailureReason
+            ApplyOutcome popupFailure
     ) {
-        if (popupFailureReason != null && !popupFailureReason.isBlank()) {
-            return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, popupFailureReason);
+        if (popupFailure != null) {
+            return popupFailure;
         }
-        if (isSecurityOrLoginPage(targetPage)) {
+        DeliveryBlock block = findDeliveryBlock(targetPage);
+        if (block != DeliveryBlock.NONE) {
             hitSecurityVerify = true;
-            return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, "点击申请后触发智联登录或安全验证，未完成投递");
+            return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, "点击申请后触发智联登录或安全验证，未完成投递", block);
         }
         if (checkIsLimit()) {
-            return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, "智联今日投递次数已达上限");
+            return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, "智联今日投递次数已达上限", DeliveryBlock.LIMIT_REACHED);
         }
 
         // 先判目标按钮自身状态变化（支持稳定 DOM 句柄跨文案变化捕获）+ 明确的投递成功回执
@@ -545,7 +566,8 @@ public class ZhiLian {
         // 仅检查弹窗/toast/错误容器内的失败原因
         String explicitFailure = detectScopedApplyFailure(targetPage);
         if (explicitFailure != null) {
-            return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, explicitFailure);
+            return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, explicitFailure,
+                    isLimit ? DeliveryBlock.LIMIT_REACHED : DeliveryBlock.NONE);
         }
 
         return new ApplyOutcome(
@@ -1061,8 +1083,8 @@ public class ZhiLian {
             clickedHandle = safeElementHandle(applyBtn);
             if (clickedHandle == null) return;
             AtomicBoolean popupSawSuccess = new AtomicBoolean(false);
-            AtomicReference<String> popupFailureReason = new AtomicReference<>(null);
-            Consumer<Page> closer = createApplyPopupHandler(popupSawSuccess, popupFailureReason);
+            AtomicReference<ApplyOutcome> popupFailure = new AtomicReference<>();
+            Consumer<Page> closer = createApplyPopupHandler(popupSawSuccess, popupFailure);
             page.context().onPage(closer);
             try {
                 clickedHandle.scrollIntoViewIfNeeded(new ElementHandle.ScrollIntoViewIfNeededOptions().setTimeout(8_000));
@@ -1080,7 +1102,7 @@ public class ZhiLian {
                 try { page.context().offPage(closer); } catch (Exception ignored) {}
             }
 
-            ApplyOutcome outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle, popupSawSuccess.get(), popupFailureReason.get());
+            ApplyOutcome outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle, popupSawSuccess.get(), popupFailure.get());
             if (hitSecurityVerify || isLimit || !matchesModernDetail(panel, saved)) return;
             if (outcome.state() == ApplyState.CONFIRMED_SUCCESS) {
                 if (saved.getId() != null) zhilianService.markDeliveredById(saved.getId());
@@ -1504,8 +1526,8 @@ public class ZhiLian {
                     try {
                         ElementHandle clickedHandle = safeElementHandle(applyBtn);
                         AtomicBoolean popupSawSuccess = new AtomicBoolean(false);
-                        AtomicReference<String> popupFailureReason = new AtomicReference<>(null);
-                        Consumer<Page> closer = createApplyPopupHandler(popupSawSuccess, popupFailureReason);
+                        AtomicReference<ApplyOutcome> popupFailure = new AtomicReference<>();
+                        Consumer<Page> closer = createApplyPopupHandler(popupSawSuccess, popupFailure);
                         page.context().onPage(closer);
                         try {
                             applyBtn.scrollIntoViewIfNeeded();
@@ -1529,7 +1551,7 @@ public class ZhiLian {
                         }
 
                         // 与单岗共用同一三态回执判定：仅在明确确认成功时写入已投并进入漏斗
-                        ApplyOutcome outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle, popupSawSuccess.get(), popupFailureReason.get());
+                        ApplyOutcome outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle, popupSawSuccess.get(), popupFailure.get());
                         if (hitSecurityVerify || isLimit) {
                             return -1;
                         }
@@ -1608,6 +1630,8 @@ public class ZhiLian {
 
     private boolean enrichDetailFromCurrentPage(Page targetPage, Long rowId) {
         if (targetPage == null || rowId == null) return false;
+        ZhilianDetailDraft stateDraft = extractDetailInitialState(targetPage);
+
         String jd = firstNonBlankText(targetPage,
                 ".describtion-card__detail-content",
                 ".job-detail-panel .job-detail-desc__content",
@@ -1615,17 +1639,20 @@ public class ZhiLian {
                 "div.job-detail__content",
                 "div.pos-ul",
                 "div[class*='describtion']");
+        if (isBlank(jd) && stateDraft != null) jd = stateDraft.jobDescription();
         String addr = firstNonBlankText(targetPage,
                 ".address-info__bubble",
                 ".address-info__content",
                 "span.job-address__content-text",
                 "div.job-address__content",
                 "p.work-addres");
+        if (isBlank(addr) && stateDraft != null) addr = stateDraft.companyAddress();
         String intro = firstNonBlankText(targetPage,
                 ".company-info__intro",
                 "div.company__description",
                 "div.company-desc",
                 "div[class*='company__intro']");
+        if (isBlank(intro) && stateDraft != null) intro = stateDraft.introduce();
         String hrName = firstNonBlankText(targetPage,
                 ".publisher-seo__name",
                 ".job-detail-publisher__name",
@@ -1637,15 +1664,94 @@ public class ZhiLian {
                 ".job-detail-publisher__job-title",
                 "div.manager__detail-info",
                 "span.manager-title");
-        List<String> labelList = collectPageTexts(targetPage,
-                ".describtion-card__skills-item, div.describtion__skills-item, span.describtion__skills-item, div.highlights__content-item");
-        String labelsJson = toJsonArray(labelList);
+        LinkedHashSet<String> mergedLabels = new LinkedHashSet<>(collectPageTexts(targetPage,
+                ".describtion-card__skills-item, div.describtion__skills-item, span.describtion__skills-item, div.highlights__content-item"));
+        if (stateDraft != null && stateDraft.labels() != null) {
+            mergedLabels.addAll(stateDraft.labels());
+        }
+        String labelsJson = toJsonArray(new ArrayList<>(mergedLabels));
+        String financingStage = stateDraft != null ? stateDraft.financingStage() : null;
+        String industry = stateDraft != null ? stateDraft.industry() : null;
+        String companyScale = stateDraft != null ? stateDraft.companyScale() : null;
 
-        if (isBlank(jd) && isBlank(addr) && isBlank(intro) && isBlank(hrName) && isBlank(labelsJson)) {
+        if (isBlank(jd) && isBlank(addr) && isBlank(intro) && isBlank(hrName) && isBlank(hrTitle)
+                && isBlank(labelsJson) && isBlank(financingStage) && isBlank(industry) && isBlank(companyScale)) {
             return false;
         }
-        zhilianService.updateDetailFields(rowId, jd, addr, intro, hrName, hrTitle, labelsJson);
+        zhilianService.updateDetailFields(rowId, jd, addr, intro, hrName, hrTitle, labelsJson, financingStage, industry, companyScale);
         return true;
+    }
+
+    public record ZhilianDetailDraft(
+            String jobDescription,
+            String companyAddress,
+            String introduce,
+            String financingStage,
+            String companyScale,
+            String industry,
+            List<String> labels
+    ) {}
+
+    private static final Pattern ZHILIAN_INITIAL_STATE_PATTERN = Pattern.compile(
+            "__INITIAL_STATE__\\s*=\\s*(\\{.*?\\})\\s*;?\\s*</script>",
+            Pattern.DOTALL
+    );
+
+    /**
+     * 纯静态解析智联详情页 HTML 或 __INITIAL_STATE__ JSON（提取 detailedPosition 职位分类/福利标签与 detailedCompany 融资阶段）。
+     */
+    public static ZhilianDetailDraft parseDetailInitialState(String htmlOrJson) {
+        if (isBlank(htmlOrJson)) return null;
+        String json = htmlOrJson.trim();
+        if (!json.startsWith("{")) {
+            Matcher m = ZHILIAN_INITIAL_STATE_PATTERN.matcher(htmlOrJson);
+            if (!m.find()) return null;
+            json = m.group(1);
+        }
+        try {
+            JsonNode root = OBJECT_MAPPER.readTree(json);
+            JsonNode jobDetail = root.has("jobDetail") ? root.path("jobDetail") : root;
+            JsonNode dp = jobDetail.path("detailedPosition");
+            JsonNode dc = jobDetail.path("detailedCompany");
+            if (!dp.isObject() && !dc.isObject()) return null;
+
+            String jd = firstText(dp, "description");
+            String addr = firstText(dp, "workAddress", "address");
+            String intro = firstText(dc, "companyDescription");
+            String financing = firstText(dc, "financingStageName", "property", "propertyName");
+            String scale = firstText(dc, "companySize");
+            String industry = firstText(dc, "industryNameLevel");
+
+            LinkedHashSet<String> labels = new LinkedHashSet<>();
+            collectStringArray(dp.path("welfareTags"), labels);
+            collectStringArray(dp.path("labels"), labels);
+            String workType = firstText(dp, "workType");
+            if (!isBlank(workType) && !workType.contains("全职")) labels.add(workType.trim());
+            for (String cat : new String[]{ firstText(dp, "subJobTypeLevelName"), firstText(dp, "jobTypeLevelName") }) {
+                if (!isBlank(cat) && cat.trim().length() <= 20) labels.add(cat.trim());
+            }
+            return new ZhilianDetailDraft(jd, addr, intro, financing, scale, industry, new ArrayList<>(labels));
+        } catch (Exception e) {
+            log.debug("解析智联详情 __INITIAL_STATE__ 失败: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    private ZhilianDetailDraft extractDetailInitialState(Page targetPage) {
+        if (targetPage == null) return null;
+        try {
+            Object raw = targetPage.evaluate("""
+                () => {
+                  const jd = window.__INITIAL_STATE__?.jobDetail;
+                  if (!jd) return '';
+                  return JSON.stringify({ detailedPosition: jd.detailedPosition || {}, detailedCompany: jd.detailedCompany || {} });
+                }
+                """);
+            if (raw instanceof String s && !s.isBlank()) {
+                return parseDetailInitialState(s);
+            }
+        } catch (Exception ignored) {}
+        return null;
     }
 
     private ZhilianJobDataEntity extractCardEntity(Locator card) {
@@ -1823,7 +1929,12 @@ public class ZhiLian {
                 e.setCompanyName(firstText(item, "companyName", "company.name"));
                 e.setIndustry(firstText(item, "industryName", "industry"));
                 e.setCompanyScale(extractNamedOrText(item, "companySize", "companyScale"));
-                String financing = extractNamedOrText(item, "financingStage", "property", "propertyName");
+                String financing = extractNamedOrText(item, "financingStage", "financingStageName", "property", "propertyName");
+                if (isBlank(financing) || "其他".equals(financing.trim())) {
+                    String detailFin = firstText(detailCompanyProxy, "financingStageName", "property", "propertyName");
+                    if (isBlank(detailFin)) detailFin = firstText(detailData.path("company"), "financingStageName", "property");
+                    if (!isBlank(detailFin)) financing = detailFin;
+                }
                 e.setFinancingStage(financing);
 
                 // 优先取 2026 新版内嵌完整 JD（jobDetailData.position.desc.description），回退顶层 jobSummary
@@ -1872,6 +1983,15 @@ public class ZhiLian {
                 String workType = firstText(item, "workType");
                 if (!isBlank(workType) && !workType.contains("全职")) {
                     labels.add(workType);
+                }
+                for (String cat : new String[]{
+                        firstText(item, "subJobTypeLevelName", "jobTypeLevelName"),
+                        detailBase.isObject() ? firstText(detailBase, "subJobTypeLevelName", "jobTypeLevelName") : null,
+                        detailPos.isObject() ? firstText(detailPos, "subJobTypeLevelName", "jobTypeLevelName") : null
+                }) {
+                    if (!isBlank(cat) && cat.trim().length() <= 20) {
+                        labels.add(cat.trim());
+                    }
                 }
                 if (!labels.isEmpty()) {
                     e.setJobLabels(toJsonArray(labels));
@@ -2008,22 +2128,28 @@ public class ZhiLian {
     }
 
     private boolean isSecurityOrLoginPage(Page targetPage) {
+        return findDeliveryBlock(targetPage) != DeliveryBlock.NONE;
+    }
+
+    private DeliveryBlock findDeliveryBlock(Page targetPage) {
+        if (targetPage == null) return DeliveryBlock.NONE;
+        String rawUrl = safeUrl(targetPage);
+        int question = rawUrl.indexOf('?');
+        int fragment = rawUrl.indexOf('#');
+        int cut = rawUrl.length();
+        if (question >= 0) cut = Math.min(cut, question);
+        if (fragment >= 0) cut = Math.min(cut, fragment);
+        String hostAndPath = rawUrl.substring(0, cut).toLowerCase(Locale.ROOT);
+        if (hostAndPath.contains("verify")) return DeliveryBlock.VERIFICATION_REQUIRED;
         try {
-            String rawUrl = safeUrl(targetPage);
-            int q = rawUrl.indexOf('?');
-            int h = rawUrl.indexOf('#');
-            int cut = rawUrl.length();
-            if (q >= 0 && q < cut) cut = q;
-            if (h >= 0 && h < cut) cut = h;
-            String hostAndPath = rawUrl.substring(0, cut).toLowerCase(Locale.ROOT);
-            if (hostAndPath.contains("passport.zhaopin.com") || hostAndPath.contains("login.zhaopin.com") || hostAndPath.contains("verify")) {
-                return true;
-            }
             Locator captcha = targetPage.locator("div[class*='captcha'], div[class*='nc_wrapper'], iframe[src*='captcha']").first();
-            return captcha.count() > 0 && isVisibleSafe(captcha);
-        } catch (Exception ignored) {
-            return false;
+            if (captcha.count() > 0 && isVisibleSafe(captcha)) return DeliveryBlock.VERIFICATION_REQUIRED;
+        } catch (Exception ignored) {}
+        if (hostAndPath.contains("passport.zhaopin.com") || hostAndPath.contains("login.zhaopin.com")
+                || hostAndPath.contains("/login")) {
+            return DeliveryBlock.LOGIN_REQUIRED;
         }
+        return DeliveryBlock.NONE;
     }
 
     private boolean checkIsLimit() {

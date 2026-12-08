@@ -6,6 +6,7 @@ import com.zeqi.application.entity.LiepinEntity;
 import com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity;
 import com.zeqi.application.scoring.platform.CanonicalJob;
 import com.zeqi.application.service.LiepinService;
+import com.zeqi.worker.utils.DeliveryBlock;
 import com.zeqi.worker.utils.PlaywrightUtil;
 import com.microsoft.playwright.ElementHandle;
 import com.microsoft.playwright.Locator;
@@ -95,14 +96,24 @@ public class Liepin {
 
     public record ChatOutcome(
             ChatState state,
-            String message
-    ) {}
+            String message,
+            DeliveryBlock block
+    ) {
+        public ChatOutcome(ChatState state, String message) {
+            this(state, message, DeliveryBlock.NONE);
+        }
+    }
 
     public record SingleDeliverResult(
             boolean success,
             String deliveryStatus,
-            String message
-    ) {}
+            String message,
+            DeliveryBlock block
+    ) {
+        public SingleDeliverResult(boolean success, String deliveryStatus, String message) {
+            this(success, deliveryStatus, message, DeliveryBlock.NONE);
+        }
+    }
 
     private record PageJob(
             int index,
@@ -402,8 +413,9 @@ public class Liepin {
             if (shouldStop()) {
                 return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消沟通");
             }
-            if (isSecurityOrLoginPage(page)) {
-                return new SingleDeliverResult(false, "未投递", "检测到猎聘登录跳转或安全验证，请在浏览器完成登录后重试");
+            DeliveryBlock block = findDeliveryBlock(page);
+            if (block != DeliveryBlock.NONE) {
+                return new SingleDeliverResult(false, "未投递", "检测到猎聘登录跳转或安全验证，请在浏览器核对后重试", block);
             }
 
             // 顺手补抓一次详情 JD
@@ -445,6 +457,10 @@ public class Liepin {
             if (shouldStop()) {
                 return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在滚动后取消点击");
             }
+            block = findDeliveryBlock(page);
+            if (block != DeliveryBlock.NONE) {
+                return new SingleDeliverResult(false, "未投递", "猎聘要求登录或安全验证，本次未沟通", block);
+            }
 
             if (liepinService != null) {
                 liepinService.recordDeliverAttempt();
@@ -466,13 +482,14 @@ public class Liepin {
                         "已向猎聘岗位【" + safeStr(entity.getCompName()) + " - " + safeStr(entity.getJobTitle()) + "】发起聊一聊");
             }
             if (outcome.state() == ChatState.EXPLICIT_FAILURE) {
-                return new SingleDeliverResult(false, "投递失败", outcome.message());
+                return new SingleDeliverResult(false, "投递失败", outcome.message(), outcome.block());
             }
             return new SingleDeliverResult(false, "待核对", outcome.message());
         } catch (Exception e) {
             log.error("猎聘单岗聊一聊失败 (jobId={}): {}", entity.getJobId(), e.getMessage());
             return new SingleDeliverResult(false, "投递失败",
-                    com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "猎聘单岗沟通失败"));
+                    com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "猎聘单岗沟通失败"),
+                    findDeliveryBlock(page));
         }
     }
 
@@ -498,9 +515,10 @@ public class Liepin {
             Locator actionScope,
             boolean chatOverlayPreExisting
     ) {
-        if (isSecurityOrLoginPage(targetPage)) {
+        DeliveryBlock block = findDeliveryBlock(targetPage);
+        if (block != DeliveryBlock.NONE) {
             hitSecurityVerify = true;
-            return new ChatOutcome(ChatState.EXPLICIT_FAILURE, "点击聊一聊后触发猎聘登录或安全验证，未完成沟通");
+            return new ChatOutcome(ChatState.EXPLICIT_FAILURE, "点击聊一聊后触发猎聘登录或安全验证，未完成沟通", block);
         }
 
         // 优先检查本次目标按钮自身状态变化（即使按钮文案从「聊一聊」变成「继续聊」也能通过稳定句柄准确捕获）
@@ -511,7 +529,8 @@ public class Liepin {
         // 在检查全局聊天窗前先检测明确失败弹窗/toast，避免旧聊天窗掩盖本次「上限/简历不完整」失败
         String explicitFailure = detectScopedChatFailure(targetPage);
         if (explicitFailure != null) {
-            return new ChatOutcome(ChatState.EXPLICIT_FAILURE, explicitFailure);
+            return new ChatOutcome(ChatState.EXPLICIT_FAILURE, explicitFailure,
+                    isLimit ? DeliveryBlock.LIMIT_REACHED : DeliveryBlock.NONE);
         }
 
         if ((!chatOverlayPreExisting && isChatOverlayVisible(targetPage)) || hasExplicitChatSuccessToast(targetPage)) {
@@ -1305,8 +1324,133 @@ public class Liepin {
         }
     }
 
+    public record ParsedLiepinDetail(
+            String jobDescription,
+            String companyAddress,
+            String introduce,
+            String welfareLabelsJson,
+            String compIndustry,
+            String compScale,
+            String financingStage
+    ) {}
+
+    private static final Pattern LIEPIN_LABEL_BOX_PATTERN = Pattern.compile(
+            "(?is)<div[^>]*class=[\"'][^\"']*\\blabel-box\\b[^\"']*[\"'][^>]*>\\s*<span[^>]*class=[\"'][^\"']*\\blabel\\b[^\"']*[\"'][^>]*>(.*?)</span>\\s*<span[^>]*class=[\"'][^\"']*\\btext\\b[^\"']*[\"'][^>]*>(.*?)</span>"
+    );
+    private static final Pattern LIEPIN_DESC_DD_PATTERN = Pattern.compile(
+            "(?is)<dd[^>]*data-selector=[\"']job-intro-content[\"'][^>]*>(.*?)</dd>"
+    );
+    private static final Pattern LIEPIN_WELFARE_BLOCK_PATTERN = Pattern.compile(
+            "(?is)<section[^>]*class=[\"'][^\"']*\\bjob-apply-container-desc\\b[^\"']*[\"'][^>]*>(.*?)</section>"
+    );
+    private static final Pattern LIEPIN_SPAN_PATTERN = Pattern.compile(
+            "(?is)<span[^>]*>(.*?)</span>"
+    );
+    private static final Pattern LIEPIN_COMP_INTRO_PATTERN = Pattern.compile(
+            "(?is)<(?:section|div)[^>]*class=[\"'][^\"']*\\bcompany-intro-container\\b[^\"']*[\"'][^>]*>.*?<div[^>]*class=[\"'][^\"']*\\binner-box\\b[^\"']*[\"'][^>]*>(.*?)</div>"
+    );
+
+    /**
+     * 纯静态解析猎聘 2026 新版详情页 HTML（提取 JD、.company-other 精确职位地址/行业/规模/融资、.register-info 注册信息与福利标签）。
+     */
+    public static ParsedLiepinDetail parseDetailHtml(String html) {
+        if (isBlank(html)) {
+            return new ParsedLiepinDetail(null, null, null, null, null, null, null);
+        }
+        String jd = null;
+        Matcher jdMatcher = LIEPIN_DESC_DD_PATTERN.matcher(html);
+        if (jdMatcher.find()) {
+            jd = cleanJobDescription(stripHtmlTags(jdMatcher.group(1)));
+        }
+
+        String address = null;
+        String industry = null;
+        String scale = null;
+        String financing = null;
+        String regTime = null;
+        String regCapital = null;
+
+        Matcher boxMatcher = LIEPIN_LABEL_BOX_PATTERN.matcher(html);
+        while (boxMatcher.find()) {
+            String key = stripHtmlTags(boxMatcher.group(1)).replaceAll("[：:\\s]+", "");
+            String val = stripHtmlTags(boxMatcher.group(2));
+            if (isBlank(key) || isBlank(val)) continue;
+            if ((key.contains("职位地址") || key.contains("办公地址") || key.contains("工作地址") || key.contains("公司地址")) && address == null) {
+                address = val;
+            } else if (key.contains("企业行业") && industry == null) {
+                industry = val;
+            } else if ((key.contains("人数规模") || key.contains("企业规模") || key.contains("公司规模")) && scale == null) {
+                scale = val;
+            } else if (key.contains("融资阶段") && financing == null) {
+                financing = val;
+            } else if (key.contains("注册时间") && regTime == null) {
+                regTime = val;
+            } else if (key.contains("注册资本") && regCapital == null) {
+                regCapital = val;
+            }
+        }
+
+        String introduce = null;
+        Matcher introMatcher = LIEPIN_COMP_INTRO_PATTERN.matcher(html);
+        if (introMatcher.find()) {
+            introduce = cleanCompanyIntroduce(stripHtmlTags(introMatcher.group(1)));
+        }
+        introduce = appendRegisterSummary(introduce, regTime, regCapital);
+
+        LinkedHashSet<String> tags = new LinkedHashSet<>();
+        Matcher wfBlock = LIEPIN_WELFARE_BLOCK_PATTERN.matcher(html);
+        if (wfBlock.find()) {
+            Matcher sp = LIEPIN_SPAN_PATTERN.matcher(wfBlock.group(1));
+            while (sp.find() && tags.size() < 20) {
+                String t = stripHtmlTags(sp.group(1));
+                if (!isBlank(t) && t.length() <= 20) {
+                    tags.add(t);
+                }
+            }
+        }
+        String welfareJson = null;
+        if (!tags.isEmpty()) {
+            try {
+                welfareJson = OBJECT_MAPPER.writeValueAsString(new ArrayList<>(tags));
+            } catch (Exception ignored) {}
+        }
+        return new ParsedLiepinDetail(jd, address, introduce, welfareJson, industry, scale, financing);
+    }
+
+    private static String appendRegisterSummary(String introduce, String regTime, String regCapital) {
+        List<String> parts = new ArrayList<>();
+        if (!isBlank(regTime) && (introduce == null || !introduce.contains(regTime))) {
+            parts.add("注册时间：" + regTime.trim());
+        }
+        if (!isBlank(regCapital) && (introduce == null || !introduce.contains(regCapital))) {
+            parts.add("注册资本：" + regCapital.trim());
+        }
+        if (parts.isEmpty()) return introduce;
+        String meta = String.join("｜", parts);
+        return isBlank(introduce) ? meta : (introduce + "\n" + meta);
+    }
+
+    private static String stripHtmlTags(String raw) {
+        if (raw == null) return "";
+        return raw.replaceAll("(?is)<br\\s*/?>", "\n")
+                .replaceAll("(?is)<[^>]+>", " ")
+                .replace("&nbsp;", " ")
+                .replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replaceAll("[ \\t\\r\\f]+", " ")
+                .replaceAll("\\n\\s*\\n+", "\n")
+                .trim();
+    }
+
     private boolean enrichDetailFromCurrentPage(Page detailPage, Long jobId) {
         if (detailPage == null || jobId == null || liepinService == null) return false;
+        ParsedLiepinDetail htmlParsed = new ParsedLiepinDetail(null, null, null, null, null, null, null);
+        try {
+            htmlParsed = parseDetailHtml(detailPage.content());
+        } catch (Exception ignored) {}
+
         String jd = null;
         for (String selector : new String[] {
                 "dd[data-selector='job-intro-content']",
@@ -1318,23 +1462,72 @@ public class Liepin {
             jd = cleanJobDescription(extractFirstText(detailPage, selector));
             if (jd != null) break;
         }
-        String address = extractFirstText(detailPage,
-                "[class*='company-address']",
-                "[class*='work-addr']",
-                "section.company-info-container [class*='address']",
-                "section.company-info-container [class*='location']");
+        if (isBlank(jd)) jd = htmlParsed.jobDescription();
+
+        String address = htmlParsed.companyAddress();
+        if (isBlank(address)) {
+            address = extractCompanyOtherValue(detailPage, "职位地址", "办公地址", "工作地址", "公司地址");
+        }
+        if (isBlank(address)) {
+            address = extractFirstText(detailPage,
+                    "[class*='company-address']",
+                    "[class*='work-addr']",
+                    ".company-info-container [class*='address']",
+                    "section.company-info-container [class*='address']");
+        }
+
         String introduce = cleanCompanyIntroduce(extractFirstText(detailPage,
+                ".company-intro-container .inner-box",
                 "section.company-intro-container .inner-box",
                 "[class*='company-intro'] [class*='desc']",
                 ".company-introduction",
                 "section.company-intro-container"));
-        String welfareLabelsJson = extractWelfareLabelsJson(detailPage);
+        if (isBlank(introduce)) {
+            introduce = htmlParsed.introduce();
+        } else {
+            String regTime = extractCompanyOtherValue(detailPage, "注册时间");
+            String regCapital = extractCompanyOtherValue(detailPage, "注册资本");
+            introduce = appendRegisterSummary(introduce, regTime, regCapital);
+        }
 
-        if (isBlank(jd) && isBlank(address) && isBlank(introduce) && isBlank(welfareLabelsJson)) {
+        String welfareLabelsJson = extractWelfareLabelsJson(detailPage);
+        if (isBlank(welfareLabelsJson)) welfareLabelsJson = htmlParsed.welfareLabelsJson();
+
+        String industry = firstNonBlank(htmlParsed.compIndustry(), extractCompanyOtherValue(detailPage, "企业行业"));
+        String scale = firstNonBlank(htmlParsed.compScale(), extractCompanyOtherValue(detailPage, "人数规模", "公司规模"));
+        String financing = firstNonBlank(htmlParsed.financingStage(), extractCompanyOtherValue(detailPage, "融资阶段"));
+
+        if (isBlank(jd) && isBlank(address) && isBlank(introduce) && isBlank(welfareLabelsJson)
+                && isBlank(industry) && isBlank(scale) && isBlank(financing)) {
             return false;
         }
-        liepinService.updateDetailFields(jobId, jd, address, introduce, welfareLabelsJson);
+        if (isBlank(industry) && isBlank(scale) && isBlank(financing)) {
+            liepinService.updateDetailFields(jobId, jd, address, introduce, welfareLabelsJson);
+        } else {
+            liepinService.updateDetailFields(jobId, jd, address, introduce, welfareLabelsJson, industry, scale, financing);
+        }
         return true;
+    }
+
+    private String extractCompanyOtherValue(Page detailPage, String... labelKeywords) {
+        if (detailPage == null || labelKeywords == null || labelKeywords.length == 0) return null;
+        try {
+            Locator boxes = detailPage.locator(".company-other .label-box, .register-info .label-box");
+            int n = Math.min(boxes.count(), 20);
+            for (int i = 0; i < n; i++) {
+                Locator box = boxes.nth(i);
+                String label = box.locator(".label").count() > 0 ? box.locator(".label").first().textContent() : "";
+                if (isBlank(label)) continue;
+                String cleanLabel = label.replaceAll("[：:\\s]+", "");
+                for (String kw : labelKeywords) {
+                    if (cleanLabel.contains(kw)) {
+                        String text = box.locator(".text").count() > 0 ? box.locator(".text").first().textContent() : null;
+                        if (!isBlank(text)) return text.trim();
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return null;
     }
 
     public static String cleanJobDescription(String raw) {
@@ -1556,28 +1749,36 @@ public class Liepin {
     }
 
     boolean isSecurityOrLoginPage(Page targetPage) {
-        if (targetPage == null) return false;
+        return findDeliveryBlock(targetPage) != DeliveryBlock.NONE;
+    }
+
+    private DeliveryBlock findDeliveryBlock(Page targetPage) {
+        if (targetPage == null) return DeliveryBlock.NONE;
         // 仅检查 host + path，剔除 query 参数（避免搜索关键词包含 verify/login 等词误判为风控）
         String hostAndPath = stripQueryAndFragment(safeUrl(targetPage)).toLowerCase(Locale.ROOT);
-        if (hostAndPath.contains("passport.liepin.com")
-                || hostAndPath.contains("/login")
-                || hostAndPath.contains("/signin")
-                || hostAndPath.contains("captcha")
+        if (hostAndPath.contains("captcha")
                 || hostAndPath.contains("sec.liepin.com")
                 || hostAndPath.contains("antispider")
                 || hostAndPath.contains("verify")) {
-            return true;
+            return DeliveryBlock.VERIFICATION_REQUIRED;
         }
+        boolean loginUrl = hostAndPath.contains("passport.liepin.com")
+                || hostAndPath.contains("/login")
+                || hostAndPath.contains("/signin");
         try {
             Locator block = targetPage.locator(
                     ".geetest_panel, .nc-container, [class*='captcha-modal'], [class*='verify-dialog'], " +
-                    "[class*='login-modal'], iframe[src*='captcha'], iframe[src*='turing']"
+                    "iframe[src*='captcha'], iframe[src*='turing']"
             ).first();
             if (block.count() > 0 && isVisibleSafe(block)) {
-                return true;
+                return DeliveryBlock.VERIFICATION_REQUIRED;
+            }
+            Locator login = targetPage.locator("[class*='login-modal']").first();
+            if (login.count() > 0 && isVisibleSafe(login)) {
+                return DeliveryBlock.LOGIN_REQUIRED;
             }
         } catch (Exception ignored) {}
-        return false;
+        return loginUrl ? DeliveryBlock.LOGIN_REQUIRED : DeliveryBlock.NONE;
     }
 
     static String stripQueryAndFragment(String url) {

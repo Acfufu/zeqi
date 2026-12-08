@@ -733,6 +733,7 @@ public class BossJobService implements JobPlatformService {
             if (!playwrightManager.isLoggedIn(PLATFORM)) {
                 result.put("success", false);
                 result.put("message", "请先在浏览器中登录 Boss直聘");
+                result.put("loginExpired", true);
                 return result;
             }
 
@@ -746,8 +747,10 @@ public class BossJobService implements JobPlatformService {
             boss.setShouldStopCallback(this::shouldStop);
             boss.prepare();
 
-            boolean ok = Boolean.TRUE.equals(playwrightManager.callOnPlaywright(
-                    () -> boss.deliverSingleJob(entity, sanitizedCustom, sendImgResume, allowRepeatChat, resumeId, trackId, expectedResume)));
+            Boss.SingleDeliverResult delivery = playwrightManager.callOnPlaywright(
+                    () -> boss.deliverSingleJobWithResult(entity, sanitizedCustom, sendImgResume, allowRepeatChat,
+                            resumeId, trackId, expectedResume));
+            boolean ok = delivery.success();
             if (ok && applicationTrackerServiceProvider != null) {
                 try {
                     var trackerSvc = applicationTrackerServiceProvider.getIfAvailable();
@@ -757,12 +760,16 @@ public class BossJobService implements JobPlatformService {
                 }
             }
             result.put("success", ok);
+            result.put("loginExpired", delivery.block().loginExpired());
+            result.put("riskPaused", delivery.block().riskPaused());
+            result.put("unconfirmed", delivery.unconfirmed());
             result.put("usedCustomGreeting", sanitizedCustom != null);
-            result.put("deliveryStatus", ok ? "已投递" : "投递失败");
+            result.put("deliveryStatus", ok ? "已投递" : delivery.unconfirmed() ? "待核对" : "投递失败");
             result.put("message", ok
                     ? (sanitizedCustom != null
                             ? "已使用确认后的开场白向【" + safe(entity.getCompanyName()) + " - " + safe(entity.getJobName()) + "】打招呼"
                             : "已向【" + safe(entity.getCompanyName()) + " - " + safe(entity.getJobName()) + "】发送打招呼消息")
+                    : delivery.message() != null ? delivery.message()
                     : "打招呼未成功（可能该 Boss 已沟通过且未勾选允许继续沟通，或页面按钮不可用，请查看日志）");
             return result;
         } catch (IllegalArgumentException e) {

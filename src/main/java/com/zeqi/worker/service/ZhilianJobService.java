@@ -536,6 +536,7 @@ public class ZhilianJobService implements JobPlatformService {
             if (!playwrightManager.isLoggedIn(PLATFORM)) {
                 result.put("success", false);
                 result.put("message", "请先登录智联招聘后再提交申请");
+                result.put("loginExpired", true);
                 return result;
             }
 
@@ -567,6 +568,8 @@ public class ZhilianJobService implements JobPlatformService {
             }
 
             result.put("success", ok);
+            result.put("loginExpired", deliverRes != null && deliverRes.block().loginExpired());
+            result.put("riskPaused", deliverRes != null && deliverRes.block().riskPaused());
             result.put("unconfirmed", deliverRes != null && "待核对".equals(deliverRes.deliveryStatus()));
             result.put("deliveryStatus", deliverRes != null ? deliverRes.deliveryStatus() : "投递失败");
             result.put("message", deliverRes != null ? deliverRes.message() : "投递未返回结果");

@@ -556,6 +556,7 @@ public class Job51JobService implements JobPlatformService {
             if (!playwrightManager.isLoggedIn(PLAYWRIGHT_PLATFORM)) {
                 result.put("success", false);
                 result.put("message", "请先登录 51job 后再申请职位");
+                result.put("loginExpired", true);
                 return result;
             }
 
@@ -587,6 +588,8 @@ public class Job51JobService implements JobPlatformService {
             }
 
             result.put("success", ok);
+            result.put("loginExpired", deliverRes != null && deliverRes.block().loginExpired());
+            result.put("riskPaused", deliverRes != null && deliverRes.block().riskPaused());
             result.put("unconfirmed", deliverRes != null && "待核对".equals(deliverRes.deliveryStatus()));
             result.put("deliveryStatus", deliverRes != null ? deliverRes.deliveryStatus() : "投递失败");
             result.put("message", deliverRes != null ? deliverRes.message() : "投递未返回结果");

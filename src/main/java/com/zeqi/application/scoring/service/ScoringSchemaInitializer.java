@@ -355,6 +355,7 @@ public class ScoringSchemaInitializer {
         addColumnIfMissing(stmt, cols, table, "monitor_detail_cooldown_hours", "INTEGER NOT NULL DEFAULT 24");
         addColumnIfMissing(stmt, cols, table, "monitor_rescan_grades", "TEXT DEFAULT 'S,A'");
         addColumnIfMissing(stmt, cols, table, "daily_deliver_limit", "INTEGER NOT NULL DEFAULT 30");
+        addColumnIfMissing(stmt, cols, table, "manual_batch_deliver_limit", "INTEGER NOT NULL DEFAULT 10");
         addColumnIfMissing(stmt, cols, table, "enable_expect_feed", "INTEGER NOT NULL DEFAULT 0");
         addColumnIfMissing(stmt, cols, table, "enable_keyword_search", "INTEGER NOT NULL DEFAULT 1");
         addColumnIfMissing(stmt, cols, table, "pending_queue_limit", "INTEGER NOT NULL DEFAULT 120");
@@ -1261,6 +1262,7 @@ public class ScoringSchemaInitializer {
             addColumnIfMissing(stmt, bossCfgCols, "boss_config", "enable_keyword_search", "INTEGER NOT NULL DEFAULT 1");
             addColumnIfMissing(stmt, bossCfgCols, "boss_config", "pending_queue_limit", "INTEGER NOT NULL DEFAULT 120");
             addColumnIfMissing(stmt, bossCfgCols, "boss_config", "pending_queue_resume_limit", "INTEGER NOT NULL DEFAULT 90");
+            addColumnIfMissing(stmt, bossCfgCols, "boss_config", "manual_batch_deliver_limit", "INTEGER NOT NULL DEFAULT 10");
         }
 
         stmt.executeUpdate("""
@@ -1276,6 +1278,7 @@ public class ScoringSchemaInitializer {
                     salary_desc TEXT,
                     salary_min_k INTEGER,
                     salary_max_k INTEGER,
+                    matching_feed_path TEXT,
                     track_id INTEGER,
                     enabled INTEGER NOT NULL DEFAULT 1,
                     removed_on_platform INTEGER NOT NULL DEFAULT 0,
@@ -1290,6 +1293,7 @@ public class ScoringSchemaInitializer {
         if (!bindingCols.isEmpty()) {
             addColumnIfMissing(stmt, bindingCols, "platform_expectation_binding", "dismissed", "INTEGER NOT NULL DEFAULT 0");
             addColumnIfMissing(stmt, bindingCols, "platform_expectation_binding", "manual_bound", "INTEGER DEFAULT 0");
+            addColumnIfMissing(stmt, bindingCols, "platform_expectation_binding", "matching_feed_path", "TEXT");
         }
         stmt.executeUpdate("CREATE UNIQUE INDEX IF NOT EXISTS uk_platform_expectation_binding ON platform_expectation_binding (platform, expect_id)");
         stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_platform_expectation_track ON platform_expectation_binding (platform, track_id, enabled)");
@@ -1492,6 +1496,7 @@ public class ScoringSchemaInitializer {
                     degree TEXT,
                     industry TEXT,
                     company_scale TEXT,
+                    company_nature TEXT,
                     company_address TEXT,
                     job_description TEXT,
                     job_labels TEXT,
@@ -1501,6 +1506,8 @@ public class ScoringSchemaInitializer {
                     source_url TEXT,
                     published_at TEXT,
                     recruitment_status TEXT,
+                    hr_active_status TEXT,
+                    hr_status_observed_at TEXT,
                     delivery_status TEXT DEFAULT '未投递',
                     delivered_at TEXT,
                     delivered_at_unknown INTEGER DEFAULT 0,
@@ -1520,7 +1527,22 @@ public class ScoringSchemaInitializer {
                     updated_at TEXT
                 )
                 """);
-        addColumnIfMissing(stmt, loadTableColumns(stmt, "wpin_data"), "wpin_data", "recruitment_status", "TEXT");
+        Set<String> wpinDataCols = loadTableColumns(stmt, "wpin_data");
+        addColumnIfMissing(stmt, wpinDataCols, "wpin_data", "recruitment_status", "TEXT");
+        addColumnIfMissing(stmt, wpinDataCols, "wpin_data", "company_nature", "TEXT");
+        addColumnIfMissing(stmt, wpinDataCols, "wpin_data", "hr_active_status", "TEXT");
+        boolean addedWpinHrObserved = !wpinDataCols.contains("hr_status_observed_at");
+        addColumnIfMissing(stmt, wpinDataCols, "wpin_data", "hr_status_observed_at", "TEXT");
+        if (addedWpinHrObserved && wpinDataCols.contains("hr_active_status")) {
+            String fallbackTsExpr = wpinDataCols.contains("last_detail_fetched_at")
+                    ? "COALESCE(last_detail_fetched_at, last_seen_at)"
+                    : "last_seen_at";
+            stmt.executeUpdate("UPDATE wpin_data SET hr_status_observed_at = " + fallbackTsExpr
+                    + " WHERE TRIM(COALESCE(hr_active_status, '')) <> '' AND hr_status_observed_at IS NULL");
+        }
+        addColumnIfMissing(stmt, wpinDataCols, "wpin_data", "is_platform_favorite", "INTEGER DEFAULT 0");
+        addColumnIfMissing(stmt, wpinDataCols, "wpin_data", "source_expect_id", "TEXT");
+        addColumnIfMissing(stmt, wpinDataCols, "wpin_data", "source_expect_label", "TEXT");
         stmt.executeUpdate("CREATE UNIQUE INDEX IF NOT EXISTS uk_wpin_job_key ON wpin_data (job_key)");
         stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_wpin_region ON wpin_data (country_region, last_seen_at DESC)");
         stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_wpin_obs ON wpin_data (observation_status, user_ignored, user_archived)");
@@ -1533,15 +1555,26 @@ public class ScoringSchemaInitializer {
                     monitor_active_hours TEXT DEFAULT '08:00-23:00',
                     keywords_json TEXT DEFAULT '[]',
                     target_regions_json TEXT DEFAULT '[]',
-                    max_jobs_per_keyword INTEGER NOT NULL DEFAULT 40,
-                    detail_budget_per_run INTEGER NOT NULL DEFAULT 15,
-                    daily_detail_budget INTEGER NOT NULL DEFAULT 60,
+                    max_jobs_per_keyword INTEGER NOT NULL DEFAULT 60,
+                    detail_budget_per_run INTEGER NOT NULL DEFAULT 30,
+                    daily_detail_budget INTEGER NOT NULL DEFAULT 150,
                     daily_detail_used INTEGER NOT NULL DEFAULT 0,
                     daily_detail_date TEXT,
                     pending_queue_limit INTEGER NOT NULL DEFAULT 0,
                     pending_queue_resume_limit INTEGER NOT NULL DEFAULT 0,
+                    enable_expect_feed INTEGER NOT NULL DEFAULT 0,
+                    enable_keyword_search INTEGER NOT NULL DEFAULT 1,
+                    monitor_max_scan INTEGER NOT NULL DEFAULT 40,
+                    full_max_scan INTEGER NOT NULL DEFAULT 100,
+                    manual_batch_deliver_limit INTEGER NOT NULL DEFAULT 10,
                     updated_at TEXT
                 )
                 """);
+        Set<String> wpinCfgCols = loadTableColumns(stmt, "wpin_config");
+        addColumnIfMissing(stmt, wpinCfgCols, "wpin_config", "enable_expect_feed", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing(stmt, wpinCfgCols, "wpin_config", "enable_keyword_search", "INTEGER NOT NULL DEFAULT 1");
+        addColumnIfMissing(stmt, wpinCfgCols, "wpin_config", "monitor_max_scan", "INTEGER NOT NULL DEFAULT 40");
+        addColumnIfMissing(stmt, wpinCfgCols, "wpin_config", "full_max_scan", "INTEGER NOT NULL DEFAULT 100");
+        addColumnIfMissing(stmt, wpinCfgCols, "wpin_config", "manual_batch_deliver_limit", "INTEGER NOT NULL DEFAULT 10");
     }
 }

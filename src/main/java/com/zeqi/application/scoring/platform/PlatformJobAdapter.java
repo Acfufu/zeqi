@@ -116,7 +116,9 @@ public interface PlatformJobAdapter {
         return t.contains("已投递")
                 || t.contains("已打招呼")
                 || t.contains("已沟通")
+                || "沟通中".equals(t)
                 || t.contains("已申请")
+                || t.contains("已网申")
                 || t.contains("投递成功")
                 || "DELIVERED".equalsIgnoreCase(t)
                 || "APPLIED".equalsIgnoreCase(t);

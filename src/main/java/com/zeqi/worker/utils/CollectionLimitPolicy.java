@@ -52,6 +52,12 @@ public final class CollectionLimitPolicy {
     public static final int SOFT_WARN_DAILY_DELIVER_LIMIT = 60;
     public static final int MAX_DAILY_DELIVER_LIMIT = 100;
 
+    // ==================== 手动勾选小批量确认投递上限（商业 4 平台，默认 10 / 温和提示 >15 / 硬上限 30） ====================
+    public static final int MIN_MANUAL_BATCH_DELIVER_LIMIT = 1;
+    public static final int DEFAULT_MANUAL_BATCH_DELIVER_LIMIT = 10;
+    public static final int SOFT_WARN_MANUAL_BATCH_DELIVER_LIMIT = 15;
+    public static final int MAX_MANUAL_BATCH_DELIVER_LIMIT = 30;
+
     // ==================== 岗位池水位闸（Issue #3 · 商业 4 平台默认 120 停 / 90 复） ====================
     public static final int DEFAULT_PENDING_QUEUE_LIMIT = 120;
     public static final int MIN_PENDING_QUEUE_LIMIT = 20;
@@ -125,6 +131,14 @@ public final class CollectionLimitPolicy {
     public static int clampDailyDeliverLimit(Integer raw) {
         if (raw == null) return DEFAULT_DAILY_DELIVER_LIMIT;
         return clamp(raw, MIN_DAILY_DELIVER_LIMIT, MAX_DAILY_DELIVER_LIMIT);
+    }
+
+    /**
+     * 裁剪单次手动勾选批量确认投递上限：范围 [1, 30]，默认 10。
+     */
+    public static int clampManualBatchDeliverLimit(Integer raw) {
+        if (raw == null) return DEFAULT_MANUAL_BATCH_DELIVER_LIMIT;
+        return clamp(raw, MIN_MANUAL_BATCH_DELIVER_LIMIT, MAX_MANUAL_BATCH_DELIVER_LIMIT);
     }
 
     /**

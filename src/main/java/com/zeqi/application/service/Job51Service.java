@@ -352,6 +352,7 @@ public class Job51Service {
             toInsert.setMonitorDetailCooldownHours(incoming.getMonitorDetailCooldownHours());
             toInsert.setMonitorRescanGrades(nonBlank(incoming.getMonitorRescanGrades()) ? incoming.getMonitorRescanGrades() : "S,A");
             toInsert.setDailyDeliverLimit(incoming.getDailyDeliverLimit());
+            toInsert.setManualBatchDeliverLimit(incoming.getManualBatchDeliverLimit());
             toInsert.setEnableExpectFeed(incoming.getEnableExpectFeed());
             toInsert.setEnableKeywordSearch(incoming.getEnableKeywordSearch());
             toInsert.setPendingQueueLimit(incoming.getPendingQueueLimit());
@@ -378,6 +379,7 @@ public class Job51Service {
         if (incoming.getMonitorDetailCooldownHours() != null) first.setMonitorDetailCooldownHours(incoming.getMonitorDetailCooldownHours());
         if (incoming.getMonitorRescanGrades() != null) first.setMonitorRescanGrades(incoming.getMonitorRescanGrades());
         if (incoming.getDailyDeliverLimit() != null) first.setDailyDeliverLimit(incoming.getDailyDeliverLimit());
+        if (incoming.getManualBatchDeliverLimit() != null) first.setManualBatchDeliverLimit(incoming.getManualBatchDeliverLimit());
         if (incoming.getEnableExpectFeed() != null) first.setEnableExpectFeed(incoming.getEnableExpectFeed());
         if (incoming.getEnableKeywordSearch() != null) first.setEnableKeywordSearch(incoming.getEnableKeywordSearch());
         if (incoming.getPendingQueueLimit() != null) first.setPendingQueueLimit(incoming.getPendingQueueLimit());
@@ -402,6 +404,7 @@ public class Job51Service {
         target.setFullRefreshExisting(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(target.getFullRefreshExisting()));
         target.setMonitorDetailCooldownHours(com.zeqi.worker.utils.CollectionLimitPolicy.clampDetailCooldownHours(target.getMonitorDetailCooldownHours()));
         target.setDailyDeliverLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(target.getDailyDeliverLimit()));
+        target.setManualBatchDeliverLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampManualBatchDeliverLimit(target.getManualBatchDeliverLimit()));
         target.setEnableExpectFeed(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(target.getEnableExpectFeed()));
         target.setEnableKeywordSearch(target.getEnableKeywordSearch() == null ? 1 : com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(target.getEnableKeywordSearch()));
         int safePendingLimit = com.zeqi.worker.utils.CollectionLimitPolicy.clampPendingQueueLimit(target.getPendingQueueLimit());

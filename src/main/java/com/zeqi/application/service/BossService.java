@@ -138,6 +138,9 @@ public class BossService {
             if (tableExists && !names.contains("daily_greet_limit")) {
                 statement.executeUpdate("ALTER TABLE boss_config ADD COLUMN daily_greet_limit INTEGER NOT NULL DEFAULT 30");
             }
+            if (tableExists && !names.contains("manual_batch_deliver_limit")) {
+                statement.executeUpdate("ALTER TABLE boss_config ADD COLUMN manual_batch_deliver_limit INTEGER NOT NULL DEFAULT 10");
+            }
             if (tableExists && !names.contains("default_resume_id")) {
                 statement.executeUpdate("ALTER TABLE boss_config ADD COLUMN default_resume_id INTEGER");
             }
@@ -406,6 +409,7 @@ public class BossService {
             existing.setMonitorPreferLatestSort(Integer.valueOf(1).equals(partial.getMonitorPreferLatestSort()) ? 1 : 0);
         }
         if (partial.getDailyGreetLimit() != null) existing.setDailyGreetLimit(partial.getDailyGreetLimit());
+        if (partial.getManualBatchDeliverLimit() != null) existing.setManualBatchDeliverLimit(partial.getManualBatchDeliverLimit());
         if (partial.getEnableExpectFeed() != null) {
             existing.setEnableExpectFeed(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(partial.getEnableExpectFeed()));
         }
@@ -466,6 +470,9 @@ public class BossService {
         Integer rawDailyGreet = target.getDailyGreetLimit() != null
                 ? target.getDailyGreetLimit()
                 : (fallback != null ? fallback.getDailyGreetLimit() : null);
+        Integer rawManualBatchDeliver = target.getManualBatchDeliverLimit() != null
+                ? target.getManualBatchDeliverLimit()
+                : (fallback != null ? fallback.getManualBatchDeliverLimit() : null);
         Integer rawFullRefresh = target.getFullRefreshExisting() != null
                 ? target.getFullRefreshExisting()
                 : (fallback != null ? fallback.getFullRefreshExisting() : null);
@@ -494,6 +501,7 @@ public class BossService {
         target.setFullRefreshExisting(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(rawFullRefresh));
         target.setMonitorDetailCooldownHours(com.zeqi.worker.utils.CollectionLimitPolicy.clampDetailCooldownHours(rawCooldown));
         target.setDailyGreetLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(rawDailyGreet));
+        target.setManualBatchDeliverLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampManualBatchDeliverLimit(rawManualBatchDeliver));
         target.setEnableExpectFeed(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(rawEnableExpect));
         target.setEnableKeywordSearch(rawEnableKeyword == null ? 1 : com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(rawEnableKeyword));
         target.setPendingQueueLimit(safePendingLimit);
@@ -1341,11 +1349,25 @@ public class BossService {
             String sourceKeyword,
             Long trackId
     ) {
+        return recordBossJobListOnlyObservation(rowId, longitude, latitude, businessDistrict, observedAt, sourceKeyword, trackId, null);
+    }
+
+    public boolean recordBossJobListOnlyObservation(
+            Long rowId,
+            Double longitude,
+            Double latitude,
+            String businessDistrict,
+            LocalDateTime observedAt,
+            String sourceKeyword,
+            Long trackId,
+            String listLabelsJson
+    ) {
         if (dataSource == null || rowId == null) return false;
         LocalDateTime ts = observedAt != null ? observedAt : LocalDateTime.now();
         String isoTs = ts.toString();
         boolean hasCoord = longitude != null && latitude != null;
         String biz = businessDistrict != null ? businessDistrict.trim() : "";
+        String cleanLabels = listLabelsJson != null ? listLabelsJson.trim() : "";
         String sql = "UPDATE boss_data SET " +
                 "first_seen_at = COALESCE(first_seen_at, created_at, ?), " +
                 "last_seen_at = ?, " +
@@ -1359,7 +1381,8 @@ public class BossService {
                 "business_district = COALESCE(NULLIF(business_district, ''), NULLIF(?, '')), " +
                 "geo_source = CASE WHEN ? IS NOT NULL THEN 'BOSS_RAW' ELSE geo_source END, " +
                 "search_keywords = COALESCE(?, search_keywords), " +
-                "track_ids_json = COALESCE(?, track_ids_json) " +
+                "track_ids_json = COALESCE(?, track_ids_json), " +
+                "job_labels = COALESCE(NULLIF(job_labels, ''), NULLIF(?, '')) " +
                 "WHERE id = ?";
         try (Connection conn = dataSource.getConnection()) {
             String mergedKeywords = null;
@@ -1405,7 +1428,8 @@ public class BossService {
                 } else {
                     ps.setNull(8, java.sql.Types.VARCHAR);
                 }
-                ps.setLong(9, rowId);
+                ps.setString(9, cleanLabels);
+                ps.setLong(10, rowId);
                 return ps.executeUpdate() > 0;
             }
         } catch (Exception e) {

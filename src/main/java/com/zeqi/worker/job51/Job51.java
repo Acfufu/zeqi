@@ -6,6 +6,7 @@ import com.zeqi.application.entity.Job51Entity;
 import com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity;
 import com.zeqi.application.scoring.platform.CanonicalJob;
 import com.zeqi.application.service.Job51Service;
+import com.zeqi.worker.utils.DeliveryBlock;
 import com.zeqi.worker.utils.JobUtils;
 import com.zeqi.worker.utils.PlaywrightUtil;
 import com.microsoft.playwright.ElementHandle;
@@ -116,14 +117,24 @@ public class Job51 {
 
     public record ApplyOutcome(
             ApplyState state,
-            String message
-    ) {}
+            String message,
+            DeliveryBlock block
+    ) {
+        public ApplyOutcome(ApplyState state, String message) {
+            this(state, message, DeliveryBlock.NONE);
+        }
+    }
 
     public record SingleDeliverResult(
             boolean success,
             String deliveryStatus,
-            String message
-    ) {}
+            String message,
+            DeliveryBlock block
+    ) {
+        public SingleDeliverResult(boolean success, String deliveryStatus, String message) {
+            this(success, deliveryStatus, message, DeliveryBlock.NONE);
+        }
+    }
 
     private record PageJob(
             int index,
@@ -456,8 +467,9 @@ public class Job51 {
             if (shouldStop()) {
                 return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消投递");
             }
-            if (isSecurityOrLoginPage(page)) {
-                return new SingleDeliverResult(false, "未投递", "检测到 51job 登录跳转或访问验证，请在浏览器完成验证/登录后重试");
+            DeliveryBlock block = findDeliveryBlock(page);
+            if (block != DeliveryBlock.NONE) {
+                return new SingleDeliverResult(false, "未投递", "检测到 51job 登录跳转或访问验证，请在浏览器完成验证/登录后重试", block);
             }
             if (!verifyDetailPageMatchesJob(page, entity.getJobId())) {
                 return new SingleDeliverResult(false, "未投递",
@@ -511,8 +523,9 @@ public class Job51 {
             if (job51Service != null) {
                 job51Service.recordDeliverAttempt();
             }
-            if (isSecurityOrLoginPage(page) || !verifyDetailPageMatchesJob(page, entity.getJobId())) {
-                return new SingleDeliverResult(false, "未投递", "51job 详情页已变化，已取消投递");
+            block = findDeliveryBlock(page);
+            if (block != DeliveryBlock.NONE || !verifyDetailPageMatchesJob(page, entity.getJobId())) {
+                return new SingleDeliverResult(false, "未投递", "51job 详情页已变化，已取消投递", block);
             }
             if (shouldStop()) {
                 return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消投递");
@@ -537,13 +550,14 @@ public class Job51 {
                         "已向 51job 岗位【" + safeStr(entity.getCompName()) + " - " + safeStr(entity.getJobTitle()) + "】提交申请");
             }
             if (outcome.state() == ApplyState.EXPLICIT_FAILURE) {
-                return new SingleDeliverResult(false, "投递失败", outcome.message());
+                return new SingleDeliverResult(false, "投递失败", outcome.message(), outcome.block());
             }
             return new SingleDeliverResult(false, "待核对", outcome.message());
         } catch (Exception e) {
             log.error("51job 单岗投递失败 (jobId={}): {}", entity.getJobId(), e.getMessage());
             return new SingleDeliverResult(false, "投递失败",
-                    com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "51job 单岗申请失败"));
+                    com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "51job 单岗申请失败"),
+                    findDeliveryBlock(page));
         } finally {
             if (clickedHandle != null) {
                 try { clickedHandle.dispose(); } catch (Exception ignored) {}
@@ -569,9 +583,10 @@ public class Job51 {
             ElementHandle clickedHandle,
             Locator actionScope
     ) {
-        if (isSecurityOrLoginPage(targetPage)) {
+        DeliveryBlock block = findDeliveryBlock(targetPage);
+        if (block != DeliveryBlock.NONE) {
             hitSecurityVerify = true;
-            return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, "点击申请后触发 51job 登录或访问验证，未完成投递");
+            return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, "点击申请后触发 51job 登录或访问验证，未完成投递", block);
         }
 
         if (hasButtonTransitionedToApplied(clickedBtn, clickedHandle, actionScope)) {
@@ -580,7 +595,8 @@ public class Job51 {
 
         String explicitFailure = detectScopedApplyFailure(targetPage);
         if (explicitFailure != null) {
-            return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, explicitFailure);
+            return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, explicitFailure,
+                    isLimit ? DeliveryBlock.LIMIT_REACHED : DeliveryBlock.NONE);
         }
 
         if (hasScopedApplySuccessReceipt(targetPage)) {
@@ -1854,32 +1870,34 @@ public class Job51 {
     }
 
     boolean isSecurityOrLoginPage(Page targetPage) {
-        if (targetPage == null) return false;
+        return findDeliveryBlock(targetPage) != DeliveryBlock.NONE;
+    }
+
+    private DeliveryBlock findDeliveryBlock(Page targetPage) {
+        if (targetPage == null) return DeliveryBlock.NONE;
         // 仅检查 host + path，剔除 query 参数（避免搜索关键词 verify/login 误报风控）
         String hostAndPath = stripQueryAndFragment(safeUrl(targetPage)).toLowerCase(Locale.ROOT);
-        if (hostAndPath.contains("login.51job.com")
+        if (hostAndPath.contains("captcha") || hostAndPath.contains("waf") || hostAndPath.contains("verify")) {
+            return DeliveryBlock.VERIFICATION_REQUIRED;
+        }
+        boolean loginUrl = hostAndPath.contains("login.51job.com")
                 || hostAndPath.contains("passport.51job.com")
                 || hostAndPath.contains("/login")
-                || hostAndPath.contains("/signin")
-                || hostAndPath.contains("captcha")
-                || hostAndPath.contains("waf")
-                || hostAndPath.contains("verify")) {
-            return true;
-        }
+                || hostAndPath.contains("/signin");
         try {
             Locator waf = targetPage.locator(
                     "p.waf-nc-title, script[name^='aliyunwaf_'], #nc_1_n1z, " +
                     "[class*='captcha-modal'], iframe[src*='captcha']"
             ).first();
             if (waf.count() > 0 && isVisibleSafe(waf)) {
-                return true;
+                return DeliveryBlock.VERIFICATION_REQUIRED;
             }
             Locator loginLink = targetPage.locator("a.uname:has-text('登录')").first();
             if (loginLink.count() > 0 && isVisibleSafe(loginLink)) {
-                return true;
+                return DeliveryBlock.LOGIN_REQUIRED;
             }
         } catch (Exception ignored) {}
-        return false;
+        return loginUrl ? DeliveryBlock.LOGIN_REQUIRED : DeliveryBlock.NONE;
     }
 
     private boolean detectNoJobs51job() {

@@ -114,6 +114,10 @@ final class BossChatNavigator implements AutoCloseable {
         return null;
     }
 
+    List<Page> openedPopups() {
+        return List.copyOf(popups);
+    }
+
     @Override
     public void close() {
         origin.offPopup(popupListener);

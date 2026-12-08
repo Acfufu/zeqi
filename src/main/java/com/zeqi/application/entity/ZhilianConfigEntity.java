@@ -62,6 +62,9 @@ public class ZhilianConfigEntity {
     /** 每日自动投递上限（默认30） */
     private Integer dailyDeliverLimit;
 
+    /** 单次手动勾选批量投递上限（范围 1-30，默认 10） */
+    private Integer manualBatchDeliverLimit;
+
     /** 是否启用平台自选求职期望推荐流采集（1=开启，0=关闭） */
     private Integer enableExpectFeed;
 

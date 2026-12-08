@@ -62,6 +62,14 @@ class CollectionLimitPolicyTest {
         assertEquals(1, CollectionLimitPolicy.clampDailyDeliverLimit(-5));
         assertEquals(100, CollectionLimitPolicy.clampDailyDeliverLimit(500));
 
+        // 单次手动批量确认投递上限 [1, 30]，默认 10
+        assertEquals(10, CollectionLimitPolicy.clampManualBatchDeliverLimit(null));
+        assertEquals(1, CollectionLimitPolicy.clampManualBatchDeliverLimit(0));
+        assertEquals(1, CollectionLimitPolicy.clampManualBatchDeliverLimit(-8));
+        assertEquals(15, CollectionLimitPolicy.clampManualBatchDeliverLimit(15));
+        assertEquals(30, CollectionLimitPolicy.clampManualBatchDeliverLimit(30));
+        assertEquals(30, CollectionLimitPolicy.clampManualBatchDeliverLimit(99));
+
         // 24h 风控冷却减半保护
         assertEquals(60, CollectionLimitPolicy.resolveEffectivePerRunDetailLimit(60, false));
         assertEquals(30, CollectionLimitPolicy.resolveEffectivePerRunDetailLimit(60, true));
@@ -191,6 +199,7 @@ class CollectionLimitPolicyTest {
         boss.setFullDetailClickLimit(150);
         boss.setFullRefreshExisting(9);
         boss.setDailyGreetLimit(500);
+        boss.setManualBatchDeliverLimit(60);
         BossService.sanitizeBossCollectionLimits(boss, null);
         assertEquals(150, boss.getMonitorMaxScan());
         assertEquals(300, boss.getFullMaxScan());
@@ -199,17 +208,20 @@ class CollectionLimitPolicyTest {
         assertEquals(40, boss.getFullDetailClickLimit());
         assertEquals(0, boss.getFullRefreshExisting());
         assertEquals(100, boss.getDailyGreetLimit());
+        assertEquals(30, boss.getManualBatchDeliverLimit());
 
         Job51ConfigEntity j51 = new Job51ConfigEntity();
         j51.setMonitorMaxScan(2);
         j51.setFullMaxScan(10);
         j51.setMonitorDailyDetailLimit(800);
         j51.setFullDetailClickLimit(250);
+        j51.setManualBatchDeliverLimit(0);
         Job51Service.sanitizeJob51CollectionLimits(j51);
         assertEquals(5, j51.getMonitorMaxScan());
         assertEquals(20, j51.getFullMaxScan());
         assertEquals(300, j51.getMonitorDailyDetailLimit());
         assertEquals(150, j51.getFullDetailClickLimit());
+        assertEquals(1, j51.getManualBatchDeliverLimit());
 
         LiepinConfigEntity lp = new LiepinConfigEntity();
         lp.setMonitorMaxScan(500);
@@ -223,17 +235,20 @@ class CollectionLimitPolicyTest {
         assertEquals(0, lp.getMonitorDailyDetailLimit());
         assertEquals(0, lp.getMonitorDetailClickLimit());
         assertEquals(0, lp.getFullDetailClickLimit());
+        assertEquals(10, lp.getManualBatchDeliverLimit());
 
         ZhilianConfigEntity zl = new ZhilianConfigEntity();
         zl.setFullMaxScan(999);
         zl.setMonitorDailyDetailLimit(35);
         zl.setFullDetailClickLimit(90);
         zl.setFullRefreshExisting(1);
+        zl.setManualBatchDeliverLimit(25);
         ZhilianService.sanitizeZhilianCollectionLimits(zl, null);
         assertEquals(300, zl.getFullMaxScan());
         assertEquals(35, zl.getMonitorDailyDetailLimit());
         assertEquals(35, zl.getFullDetailClickLimit());
         assertEquals(1, zl.getFullRefreshExisting());
+        assertEquals(25, zl.getManualBatchDeliverLimit());
     }
 
     @Test

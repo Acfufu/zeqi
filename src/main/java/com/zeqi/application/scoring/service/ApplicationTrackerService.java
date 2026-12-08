@@ -117,6 +117,10 @@ public class ApplicationTrackerService implements ApplicationRunner {
     }
 
     public ApplicationTrackerDto ensureAppliedForJob(String platform, BossJobDataEntity job) {
+        return ensureAppliedForJob(platform, job, LocalDateTime.now());
+    }
+
+    public ApplicationTrackerDto ensureAppliedForJob(String platform, BossJobDataEntity job, LocalDateTime appliedAt) {
         if (trackerMapper == null || job == null) return null;
         String p = ScoringModels.normalizePlatform(platform);
         String jobKey = BossService.buildBossJobKey(job);
@@ -139,7 +143,7 @@ public class ApplicationTrackerService implements ApplicationRunner {
                     entity.setCompanyName(job.getCompanyName());
                     entity.setJobName(job.getJobName());
                     entity.setStage(STAGE_APPLIED);
-                    entity.setAppliedAt(now);
+                    entity.setAppliedAt(appliedAt);
                     entity.setStageUpdatedAt(now);
                     entity.setCreatedAt(now);
                     entity.setUpdatedAt(now);

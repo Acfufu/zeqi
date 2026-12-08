@@ -458,23 +458,28 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
                     } else if (jobUrl.startsWith("/")) {
                         jobUrl = "https://www.zhipin.com" + jobUrl;
                     }
-                    List<String> labels = new ArrayList<>();
-                    for (String lk : List.of("jobLabels", "skills", "welfareList")) {
+                    List<String> rawLabels = new ArrayList<>();
+                    for (String lk : List.of("skills", "welfareList", "jobLabels")) {
                         JsonNode ln = job.get(lk);
                         if (ln != null && ln.isArray()) {
                             for (JsonNode t : ln) {
                                 String s = t.asText("").trim();
-                                if (!s.isEmpty() && !labels.contains(s)) labels.add(s);
+                                if (!s.isEmpty() && !rawLabels.contains(s)) rawLabels.add(s);
                             }
                         }
                     }
-                    if ((location == null || location.isBlank()) && !labels.isEmpty()) {
-                        String firstLabel = labels.get(0);
-                        if (!firstLabel.matches(".*(经验|年以内|\\d+-\\d+年|应届|在校|本科|大专|硕士|博士|学历|天/周|个月).*")) {
-                            location = firstLabel;
+                    if ((location == null || location.isBlank()) && !rawLabels.isEmpty()) {
+                        JsonNode jLabels = job.get("jobLabels");
+                        if (jLabels != null && jLabels.isArray() && !jLabels.isEmpty()) {
+                            String firstLabel = jLabels.get(0).asText("").trim();
+                            if (!firstLabel.isEmpty()
+                                    && !firstLabel.matches(".*(经验|年以内|\\d+-\\d+年|应届|在校|本科|大专|硕士|博士|学历|天/周|个月).*")) {
+                                location = firstLabel;
+                            }
                         }
                     }
-                    String labelsJson = labels.isEmpty() ? null : new org.json.JSONArray(labels).toString();
+                    List<String> cleanedLabels = Boss.cleanBossJobLabels(rawLabels, city != null ? city : location, exp, deg);
+                    String labelsJson = cleanedLabels.isEmpty() ? null : new org.json.JSONArray(cleanedLabels).toString();
                     boolean platformClosed = (job.has("jobValidStatus") && job.path("jobValidStatus").asInt(1) != 1)
                             || job.path("invalidStatus").asInt(0) == 1
                             || (job.has("jobStatus") && job.path("jobStatus").asInt(1) == 0);
