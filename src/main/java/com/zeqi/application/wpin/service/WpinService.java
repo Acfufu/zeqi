@@ -45,6 +45,7 @@ import java.util.*;
 public class WpinService {
 
     public static final long CONFIG_ROW_ID = 1L;
+    public static final int MAX_TARGET_REGIONS = 30;
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     private final WpinJobMapper jobMapper;
@@ -104,7 +105,10 @@ public class WpinService {
         int interval = clampInt(in.getMonitorIntervalMinutes(), 120, 30, 1440);
         String activeHours = isNonBlank(in.getMonitorActiveHours()) ? in.getMonitorActiveHours().trim() : "08:00-23:00";
         List<String> keywords = cleanList(in.getKeywords(), 12);
-        List<String> regions = cleanList(in.getTargetRegions(), 12);
+        List<String> regions = cleanList(in.getTargetRegions(), MAX_TARGET_REGIONS + 1);
+        if (regions.size() > MAX_TARGET_REGIONS) {
+            throw new IllegalArgumentException("最多可保存 " + MAX_TARGET_REGIONS + " 项地区，请移除部分选项后重试");
+        }
         int maxJobs = clampInt(in.getMaxJobsPerKeyword(), 60, 10, 200);
         int perRun = clampInt(in.getDetailBudgetPerRun(), 30, 0, 100);
         int dailyBudget = clampInt(in.getDailyDetailBudget(), 150, 0, 300);

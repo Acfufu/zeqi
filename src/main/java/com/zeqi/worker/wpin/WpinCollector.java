@@ -52,6 +52,7 @@ public class WpinCollector {
     public static final String BASE_URL = "https://www.wpinjobs.com";
     public static final String LIST_URL_TEMPLATE = BASE_URL + "/home/jobs/jobs_list.htm";
     private static final int MAX_LIST_PAGES_PER_KEYWORD = 5;
+    private static final int MAX_LOCATION_TEXT_LENGTH = 100;
 
     private static final Pattern JOB_LINK_PATTERN = Pattern.compile(
             "(?:https?://www\\.wpinjobs\\.com)?(/jobs/jobs-show-(\\d+)-\\.htm)",
@@ -143,6 +144,7 @@ public class WpinCollector {
         private String salary;
         private String location;
         private String countryRegion;
+        private boolean locationInferredFromTitle;
         private String experience;
         private String degree;
         private String publishedAt;
@@ -337,21 +339,15 @@ public class WpinCollector {
                 .trim();
         if (!isNonBlank(cleaned)) return null;
 
-        // 外聘网标准地点格式为「大洲/子区/国家」（如「非洲/东非/乌干达」「亚洲/西亚/伊拉克」「非洲/中非/刚果(金)」）
-        if (cleaned.contains("/")) {
-            String firstToken = cleaned.split("\\s+")[0].trim();
-            if (firstToken.contains("/") && firstToken.length() >= 3) {
-                cleaned = firstToken;
-            }
-        }
+        // 保留 Southeast Asia、Democratic Republic of the Congo 等包含空格的地点段。
         cleaned = LOCATION_NOISE_TAIL_PATTERN.matcher(cleaned).replaceAll("").trim();
         cleaned = cleaned.replaceAll("[|/，,·：:；;]+$", "").trim();
         if (!isNonBlank(cleaned) || isRecognizedSalary(cleaned)) {
             return null;
         }
-        if (cleaned.length() > 36) {
+        if (cleaned.length() > MAX_LOCATION_TEXT_LENGTH) {
             String region = OverseasLocationCatalog.extractRegionLabel(cleaned, null);
-            return isNonBlank(region) ? region : cleaned.substring(0, 36).trim();
+            return isNonBlank(region) ? region : cleaned.substring(0, MAX_LOCATION_TEXT_LENGTH).trim();
         }
         return cleaned;
     }
@@ -384,7 +380,8 @@ public class WpinCollector {
 
         // 地点优先从原始 HTML 的「地点：...」中提取（遇到 '<'、换行或 '|' 即停，绝不吞入下游 .dlabs / JD 简介）
         String metaScope = isNonBlank(metaHtml) ? metaHtml : block;
-        String locationRaw = firstMatchGroup(metaScope, "(?is)地点[：:]\\s*([^<\\r\\n|]{2,45})");
+        String locationRaw = firstMatchGroup(metaScope,
+                "(?is)地点[：:]\\s*([^<\\r\\n|]{2," + MAX_LOCATION_TEXT_LENGTH + "})");
         if (!isNonBlank(locationRaw)) {
             locationRaw = firstMatchGroup(block,
                     "(?is)<(?:div|span|p)[^>]*class=\"[^\"]*(?:td-j-d|district|area|loc)[^\"]*\"[^>]*>(.*?)</(?:div|span|p)>");
@@ -418,7 +415,8 @@ public class WpinCollector {
         if (!isNonBlank(deg)) deg = matchFirst(DEGREE_PATTERN, plain);
 
         String region = OverseasLocationCatalog.extractRegionLabel(location, isNonBlank(location) ? null : jobName);
-        if (!isNonBlank(location) && isNonBlank(region)) {
+        boolean locationInferredFromTitle = !isNonBlank(location) && isNonBlank(region);
+        if (locationInferredFromTitle) {
             location = region;
         }
 
@@ -440,6 +438,7 @@ public class WpinCollector {
                 .salary(salary)
                 .location(location)
                 .countryRegion(region != null ? region : location)
+                .locationInferredFromTitle(locationInferredFromTitle)
                 .experience(exp)
                 .degree(deg)
                 .publishedAt(isNonBlank(publishedAt) ? publishedAt : null)
@@ -480,8 +479,8 @@ public class WpinCollector {
         String locationRaw = firstMatchGroup(html,
                 "(?is)<div[^>]*class=[\"'][^\"']*\\badd\\b[^\"']*[\"'][^>]*>\\s*<span[^>]*>\\s*(?:工作地点|工作国家|驻外地点)\\s*</span>(.*?)</div>",
                 "(?is)(?:工作地点|工作国家|驻外地点)[：:\\s]*</[^>]+>\\s*<[^>]+>(.*?)</",
-                "(?is)<span[^>]*>\\s*(?:工作地点|工作国家|驻外地点)\\s*</span>([^<\\r\\n|]{2,50})",
-                "(?is)(?:工作地点|工作国家|驻外地点)[：:\\s]*([^\\r\\n<|]{2,50})");
+                "(?is)<span[^>]*>\\s*(?:工作地点|工作国家|驻外地点)\\s*</span>([^<\\r\\n|]{2," + MAX_LOCATION_TEXT_LENGTH + "})",
+                "(?is)(?:工作地点|工作国家|驻外地点)[：:\\s]*([^\\r\\n<|]{2," + MAX_LOCATION_TEXT_LENGTH + "})");
         String location = sanitizeLocation(locationRaw);
 
         String industry = cleanText(firstMatchGroup(html,
@@ -1084,18 +1083,12 @@ public class WpinCollector {
         return sb.toString();
     }
 
-    private static boolean matchesTargetRegions(WpinCardDraft card, List<String> targetRegions) {
-        if (targetRegions == null || targetRegions.isEmpty()) return true;
-        String combined = (safe(card.getLocation()) + " " + safe(card.getCountryRegion()) + " " + safe(card.getJobName()))
-                .toLowerCase(Locale.ROOT);
-        String continent = OverseasLocationCatalog.extractContinent(card.getLocation(), card.getCountryRegion());
-        for (String target : targetRegions) {
-            if (!isNonBlank(target)) continue;
-            String t = target.trim().toLowerCase(Locale.ROOT);
-            if (combined.contains(t)) return true;
-            if (continent != null && continent.toLowerCase(Locale.ROOT).contains(t)) return true;
-        }
-        return false;
+    static boolean matchesTargetRegions(WpinCardDraft card, List<String> targetRegions) {
+        boolean hasExplicitLocation = !card.isLocationInferredFromTitle();
+        return OverseasLocationCatalog.matchesTargetRegions(
+                hasExplicitLocation ? card.getLocation() : null,
+                hasExplicitLocation ? card.getCountryRegion() : null,
+                card.getJobName(), targetRegions);
     }
 
     private static WpinJobEntity toEntityFromCard(WpinCardDraft card) {

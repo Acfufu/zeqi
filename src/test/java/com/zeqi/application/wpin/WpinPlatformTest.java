@@ -17,7 +17,10 @@ import com.zeqi.application.scoring.platform.WpinPlatformJobAdapter;
 import com.zeqi.application.scoring.service.PlatformCommSyncService;
 import com.zeqi.application.service.BossService;
 import com.zeqi.application.service.PlatformRiskCooldown;
+import com.zeqi.application.wpin.controller.WpinController;
+import com.zeqi.application.wpin.entity.WpinConfigEntity;
 import com.zeqi.application.wpin.entity.WpinJobEntity;
+import com.zeqi.application.wpin.mapper.WpinConfigMapper;
 import com.zeqi.application.wpin.mapper.WpinJobMapper;
 import com.zeqi.application.wpin.service.WpinService;
 import com.zeqi.worker.comm.PlaywrightPlatformCommFetcher;
@@ -38,6 +41,7 @@ import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -45,6 +49,55 @@ import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.*;
 
 class WpinPlatformTest {
+
+    @Test
+    void savesAllThirtyTargetRegionsAndRejectsOversizedUpdates() {
+        var mapper = mock(WpinConfigMapper.class);
+        var stored = new AtomicReference<WpinConfigEntity>();
+        when(mapper.selectById(WpinService.CONFIG_ROW_ID)).thenAnswer(call -> stored.get());
+        when(mapper.insert(any(WpinConfigEntity.class))).thenAnswer(call -> {
+            stored.set(call.getArgument(0));
+            return 1;
+        });
+        var service = new WpinService(null, mapper, null);
+        var controller = new WpinController();
+        ReflectionTestUtils.setField(controller, "wpinService", service);
+        List<String> oversized = IntStream.rangeClosed(1, 31).mapToObj(i -> "示例地区" + i).toList();
+        List<String> allowed = oversized.subList(0, 30);
+
+        var saved = controller.saveConfig(WpinConfigDto.builder().targetRegions(allowed).build());
+        assertEquals(200, saved.getStatusCode().value());
+        assertEquals(allowed, service.getConfig().getTargetRegions());
+
+        var rejected = controller.saveConfig(WpinConfigDto.builder().targetRegions(oversized).build());
+        assertEquals(400, rejected.getStatusCode().value());
+        assertEquals(false, rejected.getBody().get("success"));
+        assertEquals(allowed, service.getConfig().getTargetRegions());
+        verify(mapper, never()).updateById(any(WpinConfigEntity.class));
+    }
+
+    @Test
+    void collectionPreservesEnglishLocationAndOnlyFallsBackToTitleWithoutWorkplace() {
+        String html = """
+                <div class="J_jobsList">
+                  <div class="td-j-name"><a href="/jobs/jobs-show-88411-.htm">驻迪拜运营</a></div>
+                  <div class="td-j-c">示例企业</div>
+                </div>
+                <div class="J_jobsList">
+                  <div class="td-j-name"><a href="/jobs/jobs-show-88412-.htm">香港市场运营</a></div>
+                  <div class="td-j-d">Asia/Southeast Asia/Vietnam</div>
+                </div>
+                """;
+        var cards = WpinCollector.parseListPageHtml(html);
+        assertEquals(2, cards.size());
+        assertEquals("Asia/Southeast Asia/Vietnam", cards.get(1).getLocation());
+        assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(WpinCollector.class,
+                "matchesTargetRegions", cards.get(0), List.of("迪拜")));
+        assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(WpinCollector.class,
+                "matchesTargetRegions", cards.get(1), List.of("中国香港")));
+        assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(WpinCollector.class,
+                "matchesTargetRegions", cards.get(1), List.of("东南亚")));
+    }
 
     @Test
     void parsesWpinListAndDetailHtmlAndDetectsAliyunWafSlider() {

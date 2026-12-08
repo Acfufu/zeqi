@@ -152,6 +152,102 @@ class OverseasFoundationTest {
     }
 
     @Test
+    void threeLevelWpinRegionMatchingSupportsContinentSubRegionCountryAndPreventsPrefixLeak() {
+        // 大洲层级：选「亚洲」命中东南亚/西亚/东亚/中国香港，不命中非洲
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("新加坡", null, "运维工程师", "亚洲"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("伊拉克", null, "光伏运维", "亚洲"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("亚洲/东亚/中国香港", null, "运营", "亚洲"));
+        assertFalse(OverseasLocationCatalog.matchesTargetRegion("肯尼亚", null, "运维工程师", "亚洲"));
+
+        // 子区层级：选「东非」命中仅写国家名的「肯尼亚/乌干达」，不命中西非「尼日利亚」；选「西亚」与「中东」互通
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("肯尼亚", null, "现场工程师", "东非"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("非洲/东非/乌干达", null, "运维", "东非"));
+        assertFalse(OverseasLocationCatalog.matchesTargetRegion("尼日利亚", null, "运维", "东非"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("阿联酋", null, "项目经理", "西亚"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("亚洲/西亚/伊拉克", null, "项目经理", "中东"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("澳大利亚", null, "工程师", "大洋洲"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("巴西", null, "工程师", "南美洲"));
+
+        // 精准国家匹配：防止「印度」误命中「印度尼西亚」、「苏丹」误命中「南苏丹」，并区分刚果(金)与刚果(布)
+        assertFalse(OverseasLocationCatalog.matchesTargetRegion("印度尼西亚", null, "运维", "印度"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("印度尼西亚", null, "运维", "印尼"));
+        assertFalse(OverseasLocationCatalog.matchesTargetRegion("南苏丹", null, "运维", "苏丹"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("非洲/中非/刚果(金)", null, "运维", "刚果(金)"));
+        assertFalse(OverseasLocationCatalog.matchesTargetRegion("非洲/中非/刚果(布)", null, "运维", "刚果(金)"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("亚洲/东亚/中国大陆", null, "海外业务", "中国大陆"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("香港", null, "海外财务", "中国香港"));
+        // 确保「中国大陆」不会破坏国内城市与海外岗位的隔离判定
+        assertFalse(OverseasLocationCatalog.isOverseasLocation("亚洲/东亚/中国大陆", null));
+    }
+
+    @Test
+    void wpinSubregionsUseWholeSegmentsAndOnlyInheritParentScopes() {
+        assertFalse(OverseasLocationCatalog.matchesTargetRegion("亚洲/东南亚/越南", null, "", "南亚"));
+        assertFalse(OverseasLocationCatalog.matchesTargetRegion("亚洲 · 东南亚 - 印度尼西亚", null, "", "西亚"));
+        assertFalse(OverseasLocationCatalog.matchesTargetRegion("马来西亚", null, "", "中东"));
+        assertFalse(OverseasLocationCatalog.matchesTargetRegion("大洋洲/太平洋岛国/斐济", null, "", "澳新"));
+        assertFalse(OverseasLocationCatalog.matchesTargetRegion("亚洲 东亚 蒙古", null, "", "中亚"));
+        assertFalse(OverseasLocationCatalog.matchesTargetRegion("大洋洲", null, "", "澳新"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("大洋洲/太平洋岛国/斐济", null, "", "大洋洲"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("Asia, South Asia, India", null, "", "南亚"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("Northern Europe", null, "", "欧洲"));
+    }
+
+    @Test
+    void wpinLegacyScopesWorkWithRegionOnlyAndEnglishLocations() {
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("Southeast Asia", null, "", "东南亚"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("Middle East", null, "", "中东"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("Europe", null, "", "欧洲"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("亚洲/西亚/伊朗", null, "", "Middle East"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("澳新", null, "", "日韩澳新"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("日韩", null, "", "日韩澳新"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("新西兰", null, "", "日韩澳新"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("大洋洲", null, "", "日韩澳新"));
+        assertFalse(OverseasLocationCatalog.matchesTargetRegion("大洋洲/太平洋岛国/斐济", null, "", "日韩澳新"));
+    }
+
+    @Test
+    void wpinUsesKnownWorkLocationBeforeTheMarketMentionedInTheTitle() {
+        assertFalse(OverseasLocationCatalog.matchesTargetRegion("新加坡", "新加坡", "香港市场运营", "中国香港"));
+        assertFalse(OverseasLocationCatalog.matchesTargetRegion("亚洲/东南亚", null, "台湾市场销售", "中国台湾"));
+        assertFalse(OverseasLocationCatalog.matchesTargetRegion(null, "印度尼西亚", "澳门区域运营", "中国澳门"));
+        assertFalse(OverseasLocationCatalog.matchesTargetRegion("深圳", null, "香港市场运营", "中国香港"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("深圳", null, "香港市场运营", "中国大陆"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("亚洲/东亚/中国香港", null, "新加坡市场运营", "香港"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion(null, null, "驻香港运营", "中国香港"));
+    }
+
+    @Test
+    void wpinCityAliasesStayLocalAndOfficialCongoNamesAreDistinct() {
+        assertFalse(OverseasLocationCatalog.matchesTargetRegion("亚洲/西亚/阿联酋", "阿联酋", "阿布扎比运营", "迪拜"));
+        assertFalse(OverseasLocationCatalog.matchesTargetRegion("越南·河内", "越南", "运营", "胡志明"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("UAE / Dubai", null, "工程师", "迪拜"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("阿联酋·迪拜", null, "工程师", "Dubai"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("Dubai", null, "工程师", "阿联酋"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("河内", null, "运营", "Hanoi"));
+        assertFalse(OverseasLocationCatalog.matchesTargetRegion("墨西哥", null, "运营", "墨西哥城"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("德国 / 法国", null, "运营", "法国"));
+
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("非洲/中非/刚果民主共和国", null, "", "刚果(金)"));
+        assertFalse(OverseasLocationCatalog.matchesTargetRegion("非洲/中非/刚果民主共和国", null, "", "刚果(布)"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("刚果共和国", null, "", "刚果（布）"));
+        assertFalse(OverseasLocationCatalog.matchesTargetRegion("刚果共和国", null, "", "刚果（金）"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("Africa/Central Africa/DRC", null, "", "刚果(金)"));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("Democratic Republic of the Congo", null, "", "刚果"));
+    }
+
+    @Test
+    void newWpinSubregionNamesDoNotClassifyDomesticLocationsAsOverseas() {
+        String location = "上海·中欧国际工商学院";
+        BossJobDataEntity job = new BossJobDataEntity();
+        job.setLocation(location);
+        assertNull(OverseasLocationCatalog.extractRegionLabel(location, null));
+        assertFalse(GeoLocationService.isOverseasJobLocation(job));
+        assertTrue(OverseasLocationCatalog.matchesTargetRegion("欧洲/中欧", null, "", "中欧"));
+        assertFalse(OverseasLocationCatalog.matchesTargetRegion(location, null, "", "中欧"));
+    }
+
+    @Test
     void migratesOnlyExplicitLegacyPlatformVisibilityAndKeepsNewSettingAuthoritative() {
         ConfigService config = mock(ConfigService.class);
         String legacyKey = OptionalPlatformVisibilityService.CONFIG_KEY_ENABLED_OPTIONAL_PLATFORMS;

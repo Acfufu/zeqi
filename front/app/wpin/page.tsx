@@ -14,6 +14,7 @@ import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import PendingQueueWaterlineControl from '@/app/components/PendingQueueWaterlineControl'
 import ManualBatchDeliverLimitCard from '@/app/components/ManualBatchDeliverLimitCard'
 import { PlatformWorkbenchShell } from '@/app/components/workbench'
+import WpinRegionPicker, { WPIN_TARGET_REGION_LIMIT } from './components/WpinRegionPicker'
 
 interface WpinConfig {
   monitorEnabled: boolean
@@ -55,12 +56,6 @@ const DEFAULT_WPIN_CONFIG: WpinConfig = {
   manualBatchDeliverLimit: 10,
 }
 
-const QUICK_CONTINENTS = ['东南亚', '非洲', '中东', '欧洲', '美洲', '中亚', '日韩澳新']
-const QUICK_COUNTRIES = [
-  '新加坡', '越南', '泰国', '印尼', '马来西亚', '柬埔寨',
-  '阿联酋', '沙特', '尼日利亚', '肯尼亚', '德国', '日本', '美国',
-]
-
 function parseTokens(raw: string): string[] {
   const seen = new Set<string>()
   const out: string[] = []
@@ -72,6 +67,10 @@ function parseTokens(raw: string): string[] {
     }
   }
   return out
+}
+
+function parseRegionTokens(raw: string): string[] {
+  return [...new Set(parseTokens(raw).map((token) => token === '中东' ? '西亚' : token))]
 }
 
 export default function WpinPage() {
@@ -105,13 +104,17 @@ export default function WpinPage() {
     void loadConfig()
   }, [loadConfig])
 
-  const parsedRegions = useMemo(() => parseTokens(regionsInput), [regionsInput])
+  const parsedRegions = useMemo(() => parseRegionTokens(regionsInput), [regionsInput])
+  const regionsOverLimit = parsedRegions.length > WPIN_TARGET_REGION_LIMIT
   const parsedKeywords = useMemo(() => parseTokens(keywordsInput), [keywordsInput])
 
   const toggleRegion = (region: string) => {
-    const exists = parsedRegions.includes(region)
-    const next = exists ? parsedRegions.filter((r) => r !== region) : [...parsedRegions, region]
-    setRegionsInput(next.join('、'))
+    setRegionsInput((raw) => {
+      const regions = parseRegionTokens(raw)
+      if (regions.includes(region)) return regions.filter((r) => r !== region).join('、')
+      if (regions.length >= WPIN_TARGET_REGION_LIMIT) return raw
+      return [...regions, region].join('、')
+    })
   }
 
   const handleResumeAfterWaf = async (triggerMonitorRefresh: () => void) => {
@@ -135,6 +138,7 @@ export default function WpinPage() {
   }
 
   const handleSaveConfig = async (onAfterSave?: () => void) => {
+    if (saving || regionsOverLimit) return
     setSaving(true)
     setSaveNotice(null)
     try {
@@ -193,8 +197,9 @@ export default function WpinPage() {
       }}
       renderConfigSaveAction={({ triggerMonitorRefresh }) => (
         <Button
+          type="button"
           size="sm"
-          disabled={saving}
+          disabled={saving || regionsOverLimit}
           onClick={() => void handleSaveConfig(triggerMonitorRefresh)}
           className="h-8 rounded-full px-3.5 text-xs"
         >
@@ -240,7 +245,7 @@ export default function WpinPage() {
           </Button>
         </div>
       </div>      ) : null}
-      renderConfigPanel={({ triggerMonitorRefresh }) => (
+      renderConfigPanel={() => (
         <div className="space-y-4">
           {/* 0-Key 驻外/出国求职防坑红线提示（零系统 Emoji） */}
           <div className="rounded-xl border border-amber-500/30 bg-amber-500/[0.06] px-4 py-3 text-xs leading-relaxed text-amber-950/90 dark:text-amber-200/90">
@@ -274,61 +279,26 @@ export default function WpinPage() {
                 </CardTitle>
               </CardHeader>
               <CardContent className="space-y-4">
-                <div className="space-y-2">
-                  <Label className="text-xs font-medium">大洲快选（留空表示不限海外地区）</Label>
-                  <div className="flex flex-wrap gap-1.5">
-                    {QUICK_CONTINENTS.map((c) => {
-                      const active = parsedRegions.includes(c)
-                      return (
-                        <button
-                          key={c}
-                          type="button"
-                          onClick={() => toggleRegion(c)}
-                          className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                            active
-                              ? 'border-primary/45 bg-primary/12 text-primary'
-                              : 'border-border/80 bg-background text-muted-foreground hover:text-foreground'
-                          }`}
-                        >
-                          {c}
-                        </button>
-                      )
-                    })}
-                  </div>
-                </div>
-
-                <div className="space-y-2">
-                  <Label className="text-xs font-medium">热门出海目的地</Label>
-                  <div className="flex flex-wrap gap-1.5">
-                    {QUICK_COUNTRIES.map((country) => {
-                      const active = parsedRegions.includes(country)
-                      return (
-                        <button
-                          key={country}
-                          type="button"
-                          onClick={() => toggleRegion(country)}
-                          className={`rounded-full border px-2.5 py-0.5 text-[11px] transition-colors ${
-                            active
-                              ? 'border-indigo-500/45 bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 font-medium'
-                              : 'border-border/75 bg-background/80 text-muted-foreground hover:text-foreground'
-                          }`}
-                        >
-                          {country}
-                        </button>
-                      )
-                    })}
-                  </div>
+                <div className="space-y-1.5">
+                  <Label className="text-xs font-medium">目标大洲 / 子区 / 国家（支持多选，留空表示不限海外地区）</Label>
+                  <WpinRegionPicker
+                    selectedRegions={parsedRegions}
+                    onToggleRegion={toggleRegion}
+                    onClearAll={() => setRegionsInput('')}
+                  />
                 </div>
 
                 <div className="space-y-1.5">
                   <Label htmlFor="wpin-regions" className="text-xs font-medium">
-                    自定义筛选地区（顿号或逗号分隔）
+                    自定义补充地区 / 城市（与上方选择器双向同步，顿号或逗号分隔）
                   </Label>
                   <Input
                     id="wpin-regions"
                     value={regionsInput}
+                    aria-invalid={regionsOverLimit}
+                    aria-describedby={parsedRegions.length >= WPIN_TARGET_REGION_LIMIT ? 'wpin-region-limit' : undefined}
                     onChange={(e) => setRegionsInput(e.target.value)}
-                    placeholder="例如：新加坡、越南、迪拜（留空则采集全部国家）"
+                    placeholder="例如：迪拜、胡志明、雅加达（留空则采集全部国家）"
                     className="h-9 text-xs"
                   />
                 </div>
@@ -437,9 +407,11 @@ export default function WpinPage() {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-3 gap-2.5">
-                  <div className="space-y-1">
-                    <Label htmlFor="wpin-max-kw" className="text-xs">每词扫描上限</Label>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3 sm:items-end">
+                  <div className="space-y-1.5">
+                    <div className="flex min-h-5 items-center">
+                      <Label htmlFor="wpin-max-kw" className="text-xs whitespace-nowrap">每词扫描上限</Label>
+                    </div>
                     <Input
                       id="wpin-max-kw"
                       type="number"
@@ -455,8 +427,10 @@ export default function WpinPage() {
                       className="h-9 text-xs"
                     />
                   </div>
-                  <div className="space-y-1">
-                    <Label htmlFor="wpin-per-run" className="text-xs">单轮详情上限</Label>
+                  <div className="space-y-1.5">
+                    <div className="flex min-h-5 items-center">
+                      <Label htmlFor="wpin-per-run" className="text-xs whitespace-nowrap">单轮详情上限</Label>
+                    </div>
                     <Input
                       id="wpin-per-run"
                       type="number"
@@ -472,10 +446,13 @@ export default function WpinPage() {
                       className="h-9 text-xs"
                     />
                   </div>
-                  <div className="space-y-1">
-                    <Label htmlFor="wpin-daily" className="text-xs">
-                      每日详情上限（已用 {config.dailyDetailUsed}）
-                    </Label>
+                  <div className="space-y-1.5">
+                    <div className="flex min-h-5 items-center justify-between gap-1.5">
+                      <Label htmlFor="wpin-daily" className="text-xs whitespace-nowrap">每日详情上限</Label>
+                      <span className="text-[11px] text-muted-foreground tabular-nums whitespace-nowrap shrink-0">
+                        已用 <strong className="font-semibold text-foreground">{config.dailyDetailUsed}</strong>
+                      </span>
+                    </div>
                     <Input
                       id="wpin-daily"
                       type="number"
@@ -508,19 +485,6 @@ export default function WpinPage() {
                     }))
                   }
                 />
-
-                <div className="flex justify-end pt-1">
-                  <Button
-                    type="button"
-                    size="sm"
-                    disabled={saving}
-                    onClick={() => void handleSaveConfig(triggerMonitorRefresh)}
-                    className="h-8 rounded-full px-4 text-xs"
-                  >
-                    <BiSave className="mr-1.5 text-sm" />
-                    {saving ? '保存中…' : '保存外聘网配置'}
-                  </Button>
-                </div>
               </CardContent>
             </Card>
           </div>

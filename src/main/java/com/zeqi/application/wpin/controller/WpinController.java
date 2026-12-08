@@ -122,7 +122,12 @@ public class WpinController {
 
     @PostMapping("/config")
     public ResponseEntity<Map<String, Object>> saveConfig(@RequestBody(required = false) WpinConfigDto dto) {
-        WpinConfigDto saved = wpinService.saveConfig(dto);
+        WpinConfigDto saved;
+        try {
+            saved = wpinService.saveConfig(dto);
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        }
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("success", true);
         body.put("message", "外聘网采集配置已保存");
