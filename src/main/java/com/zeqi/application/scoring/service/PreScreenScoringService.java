@@ -21,6 +21,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.*;
@@ -49,7 +50,7 @@ import java.util.stream.Collectors;
 public class PreScreenScoringService {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
-    public static final String PRE_SCREEN_VERSION = "pre-v2.9";
+    public static final String PRE_SCREEN_VERSION = "pre-v3.0";
     /** 同步整库原子重算上限；超出时交由单一后台串行线程整库原子完成，杜绝半新半旧混排 */
     public static final int SYNC_RESCORE_LIMIT = 2000;
     private static final int MAX_SQLITE_RETRY_ATTEMPTS = 5;
@@ -65,7 +66,9 @@ public class PreScreenScoringService {
     private static final List<String> NEGATION_PREFIXES = List.of(
             "非", "不是", "并非", "绝非", "无", "无需", "不用", "不需要", "不要求", "无要求",
             "不接受", "不涉及", "拒绝", "谢绝", "严禁", "免", "不含", "非属", "不属",
-            "不搞", "不做", "不安排", "无须", "不需", "没有", "禁止", "杜绝", "不"
+            "不搞", "不做", "不安排", "无须", "不需", "没有", "禁止", "杜绝",
+            "不提供", "未提供", "没有提供", "不享受", "不发", "不发放", "不缴纳", "不承担", "不支持", "不允许",
+            "不能", "不可", "无法", "不"
     );
     private static final List<String> VENDOR_MANAGEMENT_VERBS = List.of(
             "管理", "对接", "协调", "统筹", "评估", "评审", "引入", "审核", "监督",
@@ -679,7 +682,7 @@ public class PreScreenScoringService {
         BossService.SalaryInfo salaryInfo = BossService.parseSalary(job.getSalary());
 
         // 1. 硬红线判定
-        List<String> vetoReasons = evaluateHardVetos(job, salaryInfo, profile, blackCompanies, blackJobs, blackRecruiters);
+        List<String> vetoReasons = evaluateHardVetos(job, labels, salaryInfo, profile, blackCompanies, blackJobs, blackRecruiters);
         boolean vetoTriggered = !vetoReasons.isEmpty();
 
         // 2. 10 维本地打分（无依据诚实标 UNKNOWN）
@@ -687,9 +690,9 @@ public class PreScreenScoringService {
         List<String> reasons = new ArrayList<>();
 
         DimensionScore dRole = scoreRoleSkillFit(job, labels, profile, reasons);
-        DimensionScore dGrowth = scorePersonalGrowthFit(job, profile, reasons);
+        DimensionScore dGrowth = scorePersonalGrowthFit(job, labels, profile, reasons);
         DimensionScore dSalary = scoreSalaryFit(job, salaryInfo, profile, reasons);
-        DimensionScore dLoc = scoreLocationFit(job, normPlatform, profile, reasons);
+        DimensionScore dLoc = scoreLocationFit(job, labels, normPlatform, profile, reasons);
         DimensionScore dWelfare = scoreWelfareFit(job, labels, reasons);
         DimensionScore dFreshness = scoreJobFreshness(job, recentChanges, now, reasons);
         DimensionScore dCore = scoreRoleCoreness(job, salaryInfo, peerStats, reasons);
@@ -812,6 +815,7 @@ public class PreScreenScoringService {
 
     private List<String> evaluateHardVetos(
             BossJobDataEntity job,
+            List<String> labels,
             BossService.SalaryInfo salaryInfo,
             PreferenceProfileDto profile,
             Set<String> blackCompanies,
@@ -825,6 +829,7 @@ public class PreScreenScoringService {
         String jobName = safe(job.getJobName());
         String hrPos = safe(job.getHrPosition());
         String jd = safe(job.getJobDescription());
+        String labelsText = labels != null && !labels.isEmpty() ? String.join(" ", labels) : "";
 
         if (rules.isVetoBlacklist()) {
             if (containsAny(company, blackCompanies)) reasons.add("命中公司黑名单");
@@ -832,7 +837,7 @@ public class PreScreenScoringService {
             if (containsAny(hrPos, blackRecruiters)) reasons.add("命中招聘者黑名单");
         }
         if (rules.isVetoOutsource()) {
-            if (hasPositiveOutsourceSignal(company, jobName, jd)) {
+            if (hasPositiveOutsourceSignal(company, jobName, jd + (labelsText.isBlank() ? "" : " " + labelsText))) {
                 reasons.add("命中外包/驻场红线");
             }
         }
@@ -847,7 +852,9 @@ public class PreScreenScoringService {
             }
         }
         if (rules.isVetoSingleRest()) {
-            if (containsPositiveTerm(jd, "单休")) {
+            if (containsPositiveTerm(jd, "单休")
+                    || containsPositiveTerm(jobName, "单休")
+                    || containsPositiveTerm(labelsText, "单休")) {
                 reasons.add("明确单休");
             }
         }
@@ -1133,15 +1140,17 @@ public class PreScreenScoringService {
 
     private DimensionScore scorePersonalGrowthFit(
             BossJobDataEntity job,
+            List<String> labels,
             PreferenceProfileDto profile,
             List<String> topReasons
     ) {
         String jd = safe(job.getJobDescription());
         String title = safe(job.getJobName());
-        if (jd.length() < 20 && title.isBlank()) {
+        String labelsStr = labels != null && !labels.isEmpty() ? String.join(" ", labels) : "";
+        if (jd.length() < 20 && title.isBlank() && labelsStr.isBlank()) {
             return unknownDimension(ScoringModels.DIM_PERSONAL_GROWTH_FIT, "岗位描述信息过少，暂无法判断成长空间");
         }
-        String text = (title + " " + jd).toLowerCase(Locale.ROOT);
+        String text = (title + " " + jd + " " + labelsStr).toLowerCase(Locale.ROOT);
 
         double score = 58.0;
         List<String> posHits = new ArrayList<>();
@@ -1152,6 +1161,18 @@ public class PreScreenScoringService {
             if (matchesTerm(text, kw)) {
                 posHits.add(kw);
                 score += 6.0;
+            }
+        }
+        // 跨行业通用成长/培训/晋升线索（照顾非研发岗位）
+        String[] generalGrowth = {"岗位晋升", "发展空间大", "晋升空间", "技能培训", "专业培训", "系统培训", "导师带教", "管培"};
+        int generalHits = 0;
+        for (String kw : generalGrowth) {
+            if (matchesTerm(text, kw)) {
+                posHits.add(kw);
+                if (generalHits < 2) {
+                    score += 4.0;
+                }
+                generalHits++;
             }
         }
         String[] negatives = {"外包", "驻场", "打杂", "纯维护", "简单维护", "客服", "电销"};
@@ -1236,8 +1257,27 @@ public class PreScreenScoringService {
         return scoredDimension(ScoringModels.DIM_SALARY_FIT, finalScore, "HIGH", reason);
     }
 
+    private static final Pattern REMOTE_WORK_PATTERN = Pattern.compile(
+            "(?:远程办公|居家办公|远程工作|(?:全|纯|可|支持)远程)"
+                    + "(?!\\s*(?:进行|参加|完成)?\\s*(?:视频面试|面试|笔试|技术支持|协助|运维|控制|监控))|\\b(?i:wfh)\\b");
+
+    private static boolean hasRemoteWorkSignal(String text) {
+        var matcher = REMOTE_WORK_PATTERN.matcher(text);
+        while (matcher.find()) {
+            if (!isPrecededByNegation(text, matcher.start())) return true;
+        }
+        return false;
+    }
+
+    private static boolean listsRemoteLocation(String text) {
+        return Arrays.stream(text.split("[/·,，、()（）\\[\\]【】]+"))
+                .map(String::trim)
+                .anyMatch(segment -> "远程".equals(segment) || "remote".equalsIgnoreCase(segment));
+    }
+
     private DimensionScore scoreLocationFit(
             BossJobDataEntity job,
+            List<String> labels,
             String normPlatform,
             PreferenceProfileDto profile,
             List<String> topReasons
@@ -1245,25 +1285,20 @@ public class PreScreenScoringService {
         String loc = safe(job.getLocation());
         String addr = safe(job.getCompanyAddress());
         String jd = safe(job.getJobDescription());
+        String title = safe(job.getJobName());
+        String labelsStr = labels != null ? String.join("\n", labels) : "";
         String homeCity = safe(profile.getHomeCity());
         List<String> districts = profile.getPreferredDistricts() != null ? profile.getPreferredDistricts() : Collections.emptyList();
         List<String> targetRoles = profile.getTargetRoles() != null ? profile.getTargetRoles() : Collections.emptyList();
 
-        if (loc.isBlank() && addr.isBlank()) {
+        String fullLoc = (loc + " " + addr).toLowerCase(Locale.ROOT);
+        String remoteContext = String.join("\n", loc, addr, title, labelsStr, jd);
+        boolean isFullRemote = listsRemoteLocation(loc) || listsRemoteLocation(addr) || hasRemoteWorkSignal(remoteContext);
+        boolean isHybrid = containsPositiveTerm(remoteContext, "混合办公") || matchesTerm(remoteContext, "hybrid");
+        boolean onsiteOnly = "ONSITE_ONLY".equals(profile.getRemotePreference());
+        if (loc.isBlank() && addr.isBlank() && (!isFullRemote || onsiteOnly)) {
             return unknownDimension(ScoringModels.DIM_LOCATION_FIT, "岗位未提供城市与办公地址");
         }
-
-        String fullLoc = (loc + " " + addr).toLowerCase(Locale.ROOT);
-        String jdLower = jd.toLowerCase(Locale.ROOT);
-        boolean isFullRemote = fullLoc.contains("远程")
-                || containsPositiveTerm(jdLower, "远程办公")
-                || containsPositiveTerm(jdLower, "居家办公")
-                || containsPositiveTerm(jdLower, "全远程")
-                || containsPositiveTerm(jdLower, "纯远程")
-                || matchesTerm(jdLower, "wfh")
-                || matchesTerm(fullLoc, "remote");
-        boolean isHybrid = containsPositiveTerm(jdLower, "混合办公") || matchesTerm(jdLower, "hybrid");
-        boolean onsiteOnly = "ONSITE_ONLY".equals(profile.getRemotePreference());
 
         // M5：跨境/海外岗位地点保护——避免用户仅填写国内城市时被误判为 26 分跨城低分
         boolean isOverseasJob = ScoringModels.PLATFORM_WPIN.equals(normPlatform)
@@ -1290,7 +1325,7 @@ public class PreScreenScoringService {
 
         if (homeCity.isBlank()) {
             score = 72.0;
-            notes.add("地点：" + (loc.isBlank() ? addr : loc));
+            if (!fullLoc.isBlank()) notes.add("地点：" + (loc.isBlank() ? addr : loc));
         } else if (fullLoc.contains(homeCity.toLowerCase(Locale.ROOT))) {
             score = 74.0;
             notes.add("同城(" + homeCity + ")");
@@ -1332,12 +1367,23 @@ public class PreScreenScoringService {
         return scoredDimension(ScoringModels.DIM_LOCATION_FIT, finalScore, homeCity.isBlank() ? "LOW" : "HIGH", String.join("；", notes));
     }
 
+    private static boolean hasPositiveBenefit(String[] clauses, String... terms) {
+        for (String clause : clauses) {
+            if (clause.contains("自理") || clause.contains("自费")) continue;
+            for (String term : terms) {
+                if (containsPositiveTerm(clause, term)) return true;
+            }
+        }
+        return false;
+    }
+
     private DimensionScore scoreWelfareFit(
             BossJobDataEntity job,
             List<String> labels,
             List<String> topReasons
     ) {
-        String text = (safe(job.getJobDescription()) + " " + String.join(" ", labels)).toLowerCase(Locale.ROOT);
+        String text = String.join("\n", safe(job.getJobName()), safe(job.getJobDescription()), String.join("\n", labels))
+                .toLowerCase(Locale.ROOT);
         if (text.isBlank()) {
             return unknownDimension(ScoringModels.DIM_WELFARE_FIT, "岗位未披露福利与作息信息");
         }
@@ -1345,14 +1391,34 @@ public class PreScreenScoringService {
         double score = 60.0;
         List<String> pos = new ArrayList<>();
         List<String> neg = new ArrayList<>();
+        String[] benefitClauses = text.split("[\\n。；;，,、！!？?]+");
 
-        if (text.contains("双休") || text.contains("周末双休")) { score += 16; pos.add("双休"); }
-        if (text.contains("全额公积金") || text.contains("六险一金") || text.contains("六险二金")) { score += 14; pos.add("高标准五险一金"); }
-        else if (text.contains("五险一金")) { score += 8; pos.add("五险一金"); }
-        if (text.contains("弹性")) { score += 8; pos.add("弹性工时"); }
-        if (text.contains("年终奖") || text.contains("股票") || text.contains("期权")) { score += 6; pos.add("年终/激励"); }
-        if (text.contains("餐补") || text.contains("房补") || text.contains("交通补") || text.contains("免费三餐")) { score += 6; pos.add("生活补贴"); }
-        if (text.contains("带薪年假") || text.contains("补充医疗") || text.contains("定期体检")) { score += 5; pos.add("年假/体检"); }
+        if (hasPositiveBenefit(benefitClauses, "周末双休", "每周双休", "双休")) {
+            score += 16; pos.add("双休");
+        }
+        if (hasPositiveBenefit(benefitClauses, "全额公积金", "六险一金", "六险二金")) {
+            score += 14; pos.add("高标准五险一金");
+        } else if (hasPositiveBenefit(benefitClauses, "五险一金")) {
+            score += 8; pos.add("五险一金");
+        }
+        if (hasPositiveBenefit(benefitClauses, "弹性")) { score += 8; pos.add("弹性工时"); }
+        if (hasPositiveBenefit(benefitClauses, "年终奖", "年底双薪", "年终双薪", "13薪", "14薪", "15薪", "16薪",
+                "股票", "期权", "绩效奖金", "项目奖金")) {
+            score += 6; pos.add("年终/激励");
+        }
+        if (hasPositiveBenefit(benefitClauses, "餐补", "餐饮补贴", "餐费补贴", "房补", "住房补贴", "交通补",
+                "免费三餐", "通讯补", "通讯津贴", "包食宿", "包吃住", "包吃包住", "免费提供吃住", "提供住宿",
+                "免费住宿", "驻外补贴", "海外补贴", "外派津贴", "出差补贴")) {
+            score += 6; pos.add("生活/驻外补贴");
+        }
+        if (hasPositiveBenefit(benefitClauses, "带薪年假", "补充医疗", "定期体检", "境外保险", "海外保险",
+                "探亲假", "带薪回国休假")) {
+            score += 5; pos.add("年假/保障");
+        }
+        if (hasPositiveBenefit(benefitClauses, "报销机票", "往返机票", "机票报销", "报销签证", "签证报销",
+                "可协助办理工作签证", "正规工签")) {
+            score += 6; pos.add("出海配套");
+        }
 
         // 大小周/单休/高压加班只在本维度内扣分，绝不在 riskPenalty 重复扣分
         if (containsPositiveTerm(text, "大小周")) { score -= 20; neg.add("大小周"); }
@@ -1575,55 +1641,167 @@ public class PreScreenScoringService {
         return scoredDimension(ScoringModels.DIM_ROLE_CORENESS, finalScore, confidence, String.join("；", notes));
     }
 
+    private static final String SCALE_QUANTITY = "((?:\\d{1,3}(?:[,，]\\d{3})+|\\d+)(?:\\.\\d+)?)"
+            + "\\s*([万千]?)\\s*(人(?:员)?|名(?:员工)?|员工)?";
+    private static final Pattern SCALE_RANGE_PATTERN = Pattern.compile(SCALE_QUANTITY + "\\s*[-－–—~～至到]\\s*" + SCALE_QUANTITY);
+    private static final Pattern SCALE_SINGLE_PATTERN = Pattern.compile(
+            "(?:(大于等于|大于|超过|不低于|不少于|至少|少于|小于|不超过|至多|[<>＜＞]=?|[≥≤])\\s*)?"
+                    + SCALE_QUANTITY + "(?:\\s*(以上|以下|以内|[+＋](?:人)?))?");
+
+    /**
+     * 解析跨平台公司规模人数区间 [min, max]（覆盖 Boss / 智联 / 51job / 猎聘 / 央国企 / 外聘网全部常见格式）。
+     */
+    public static int[] parseCompanyScaleBounds(String scale) {
+        if (scale == null || scale.isBlank()) return null;
+        String s = scale.trim();
+        var range = SCALE_RANGE_PATTERN.matcher(s);
+        if (range.matches()) {
+            // “1-2万人”共用末尾单位，“500-1千人”前端点按人数理解。
+            String rightUnit = range.group(5);
+            boolean usesTrailingUnit = range.group(2).isEmpty() && range.group(3) == null && !rightUnit.isEmpty();
+            if (!range.group(2).isEmpty() && rightUnit.isEmpty() && range.group(6) == null) return null;
+            String leftUnit = usesTrailingUnit ? rightUnit : range.group(2);
+            Integer a = parseHeadcount(range.group(1), leftUnit);
+            Integer b = parseHeadcount(range.group(4), rightUnit);
+            if (usesTrailingUnit && a != null && b != null && a > b) {
+                a = parseHeadcount(range.group(1), "");
+            }
+            if (a == null || b == null || (usesTrailingUnit && a > b)) return null;
+            return new int[]{Math.min(a, b), Math.max(a, b)};
+        }
+        var single = SCALE_SINGLE_PATTERN.matcher(s);
+        if (!single.matches()) return null;
+        Integer n = parseHeadcount(single.group(2), single.group(3));
+        if (n == null || (single.group(1) != null && single.group(5) != null)) return null;
+        String qualifier = single.group(1) != null ? single.group(1) : single.group(5);
+        return switch (qualifier == null ? "" : qualifier) {
+            case "以上", "+", "＋", "+人", "＋人", "大于等于", "大于", "超过", "不低于", "不少于", "至少",
+                    ">", "＞", ">=", "＞=", "≥" -> new int[]{n, Integer.MAX_VALUE};
+            case "以下", "少于", "小于", "<", "＜" -> new int[]{0, Math.max(0, n - 1)};
+            case "以内", "不超过", "至多", "<=", "＜=", "≤" -> new int[]{0, n};
+            default -> new int[]{n, n};
+        };
+    }
+
+    private static Integer parseHeadcount(String number, String unit) {
+        int scale = switch (unit) {
+            case "万" -> 4;
+            case "千" -> 3;
+            default -> 0;
+        };
+        try {
+            return new BigDecimal(number.replace(",", "").replace("，", ""))
+                    .scaleByPowerOfTen(scale)
+                    .intValueExact();
+        } catch (NumberFormatException | ArithmeticException ignored) {
+            return null;
+        }
+    }
+
+    private static boolean scaleBoundsOverlap(int[] a, int[] b) {
+        if (a == null || b == null) return false;
+        if (a[0] == a[1] || b[0] == b[1]) {
+            return a[0] <= b[1] && b[0] <= a[1];
+        }
+        // 区间采用严格内点重叠，避免 0-20人 与 20-99人、500-1000人 与 1000-9999人 在端点相切误命中
+        return a[0] < b[1] && b[0] < a[1];
+    }
+
+    private static boolean isUninformativeStage(String stage) {
+        if (stage == null || stage.isBlank()) return true;
+        String s = stage.trim();
+        return s.equals("融资未公开") || s.equals("公开单位") || s.equals("其他") || s.equals("其它") || s.equals("未知");
+    }
+
+    static boolean isListedCompanyStage(String stage) {
+        return containsPositiveTerm(stage, "上市") && !stage.contains("未上市")
+                && !stage.contains("非上市") && !stage.contains("拟上市");
+    }
+
+    private static String friendlyTierLabel(String tierHint) {
+        if (tierHint == null || tierHint.isBlank()) return "";
+        return switch (tierHint.trim().toUpperCase(Locale.ROOT)) {
+            case "CENTRAL_SOE" -> "央企";
+            case "STATE_BANK" -> "国有银行";
+            case "PUBLIC_INSTITUTION" -> "事业单位";
+            case "PROVINCIAL_SOE" -> "省属国企";
+            case "MUNICIPAL_SOE" -> "市属国企";
+            case "OTHER" -> "";
+            default -> tierHint.trim();
+        };
+    }
+
     private DimensionScore scoreCompanyStability(BossJobDataEntity job, PreferenceProfileDto profile, List<String> topReasons) {
         String stage = safe(job.getFinancingStage());
         String scale = safe(job.getCompanyScale());
-        if (stage.isBlank() && scale.isBlank()) {
+        String tierHint = safe(job.getCompanyTier());
+        String tierUpper = tierHint.toUpperCase(Locale.ROOT);
+        String tierLabel = friendlyTierLabel(tierHint);
+        boolean hasUsefulTier = !tierLabel.isBlank();
+        boolean hasUsefulStage = !isUninformativeStage(stage);
+        int[] scaleBounds = parseCompanyScaleBounds(scale);
+
+        if (!hasUsefulStage && !hasUsefulTier && scaleBounds == null) {
             return unknownDimension(ScoringModels.DIM_COMPANY_STABILITY, "缺少公司融资阶段与规模信息");
         }
 
         double score = 58.0;
-        String tierHint = safe(job.getCompanyTier());
-        if (stage.contains("已上市")) score = 84.0;
-        else if (stage.contains("央企") || stage.contains("中央企业") || tierHint.contains("央企")) score = 84.0;
-        else if (stage.contains("事业单位") || stage.contains("机关")) score = 80.0;
-        else if (stage.contains("国有") || stage.contains("国企") || stage.contains("省属") || stage.contains("市属") || tierHint.contains("国企")) score = 78.0;
+        boolean largeScale = scaleBounds != null && scaleBounds[0] >= 1000;
+        boolean listed = isListedCompanyStage(stage);
+        if (listed) score = 84.0;
+        else if (tierUpper.contains("CENTRAL_SOE") || stage.contains("央企") || stage.contains("中央企业") || tierHint.contains("央企")) score = 84.0;
+        else if (tierUpper.contains("STATE_BANK") || stage.contains("国有银行")) score = 82.0;
+        else if (tierUpper.contains("PUBLIC_INSTITUTION") || stage.contains("事业单位") || stage.contains("机关")) score = 80.0;
+        else if (tierUpper.contains("PROVINCIAL_SOE") || tierUpper.contains("MUNICIPAL_SOE")
+                || stage.contains("国有") || stage.contains("国企") || stage.contains("省属") || stage.contains("市属") || tierHint.contains("国企")) score = 78.0;
         else if (stage.contains("D轮") || stage.contains("以上")) score = 78.0;
         else if (stage.contains("C轮")) score = 72.0;
-        else if (stage.contains("不需要融资")) score = (scale.contains("1000") || scale.contains("10000")) ? 80.0 : 68.0;
+        else if (stage.contains("外商独资") || stage.contains("外资") || stage.contains("外企")) score = 72.0;
+        else if (stage.contains("战略融资")) score = 70.0;
+        else if (stage.contains("不需要融资")) score = largeScale ? 80.0 : 68.0;
+        else if (stage.contains("合资") || stage.contains("港澳台")) score = 68.0;
         else if (stage.contains("B轮")) score = 65.0;
+        else if (stage.contains("股份制")) score = 64.0;
         else if (stage.contains("A轮")) score = 56.0;
         else if (stage.contains("天使")) score = 46.0;
         else if (stage.contains("未融资")) score = 48.0;
 
-        if (scale.contains("10000")) score += 8.0;
-        else if (scale.contains("1000-9999")) score += 5.0;
-        else if (scale.contains("500-999")) score += 2.0;
-        else if (scale.contains("0-20")) score -= 10.0;
+        if (scaleBounds != null) {
+            if (scaleBounds[0] >= 10000) score += 8.0;
+            else if (scaleBounds[0] >= 1000) score += 5.0;
+            else if (scaleBounds[0] >= 500) score += 2.0;
+            else if (scaleBounds[1] <= 20) score -= 10.0;
+            else if (scaleBounds[1] <= 50 && scaleBounds[0] <= 1) score -= 4.0;
+        }
 
-        // 参考全局偏好中勾选的公司规模/融资阶段
+        // 参考全局偏好中勾选的公司规模/融资阶段（规模同时支持跨平台人数区间重叠匹配）
         List<String> prefNotes = new ArrayList<>();
-        if (profile != null && profile.getPreferredScales() != null && !profile.getPreferredScales().isEmpty() && !scale.isBlank()) {
-            if (profile.getPreferredScales().stream().anyMatch(s -> scale.contains(s) || s.contains(scale))) {
+        if (profile != null && profile.getPreferredScales() != null && scaleBounds != null) {
+            boolean scaleMatched = profile.getPreferredScales().stream()
+                    .anyMatch(s -> scaleBoundsOverlap(scaleBounds, parseCompanyScaleBounds(s)));
+            if (scaleMatched) {
                 score += 3.0;
                 prefNotes.add("符合偏好规模");
             }
         }
-        if (profile != null && profile.getPreferredStages() != null && !profile.getPreferredStages().isEmpty() && !stage.isBlank()) {
-            if (profile.getPreferredStages().stream().anyMatch(s -> stage.contains(s) || s.contains(stage))) {
+        if (profile != null && profile.getPreferredStages() != null && !profile.getPreferredStages().isEmpty() && hasUsefulStage) {
+            if (profile.getPreferredStages().stream().filter(s -> s != null && !s.isBlank())
+                    .anyMatch(s -> isListedCompanyStage(s) ? listed : stage.contains(s) || s.contains(stage))) {
                 score += 3.0;
                 prefNotes.add("符合偏好融资");
             }
         }
 
         double finalScore = ScoringAggregator.round1(ScoringAggregator.clamp(score, 20.0, 92.0));
+        String displayStage = hasUsefulTier && (!hasUsefulStage || "国企".equals(stage) || "国有企业".equals(stage))
+                ? tierLabel : (hasUsefulStage ? stage : tierLabel);
         if (finalScore >= 82.0) {
-            topReasons.add((stage.isBlank() ? "" : stage) + (scale.isBlank() ? "" : "·" + scale));
+            topReasons.add(displayStage + (scaleBounds == null ? "" : "·" + scale));
         }
         String suffix = prefNotes.isEmpty() ? "" : "；" + String.join("、", prefNotes);
         String reason = String.format("基于基础资料(%s / %s)%s，尚未联网核查财报与舆情",
-                stage.isBlank() ? "融资未知" : stage,
-                scale.isBlank() ? "规模未知" : scale,
+                displayStage.isBlank() ? (stage.isBlank() ? "融资/性质未知" : stage) : displayStage,
+                scaleBounds == null ? "规模未知" : scale,
                 suffix);
         return scoredDimension(ScoringModels.DIM_COMPANY_STABILITY, finalScore, "LOW", reason);
     }
@@ -1675,8 +1853,9 @@ public class PreScreenScoringService {
             }
             if (job.getFirstSeenAt() != null && job.getLastSeenAt() != null) {
                 long days = Duration.between(job.getFirstSeenAt(), job.getLastSeenAt()).toDays();
-                if (days >= 30 && JobChangeLogService.hrHeatRank(hrActive) < 3
-                        && (hrActive.contains("月") || hrActive.contains("周"))) {
+                int rank = JobChangeLogService.hrHeatRank(hrActive);
+                if (days >= 30 && rank >= 1 && rank < 3
+                        && (rank == 1 || hrActive.contains("月") || hrActive.contains("周") || hrActive.contains("超30天"))) {
                     penalty += 6.0;
                     riskNotes.add("持续观测超" + days + "天且HR活跃偏低");
                 }
@@ -1810,15 +1989,21 @@ public class PreScreenScoringService {
     }
 
     private static int compareExperienceToTargetLevels(String expRaw, List<String> targetLevels) {
-        if (expRaw == null || expRaw.isBlank() || expRaw.contains("不限")) return 0;
-        int jobLvl;
-        if (expRaw.contains("10年以上")) jobLvl = 4;
-        else if (expRaw.contains("5-10")) jobLvl = 3;
-        else if (expRaw.contains("3-5")) jobLvl = 2;
-        else if (expRaw.contains("1-3") || expRaw.contains("1年以下") || expRaw.contains("1年以内") || expRaw.contains("应届") || expRaw.contains("在校")) jobLvl = 1;
-        else return 0;
+        if (expRaw == null || expRaw.isBlank()) return -1;
+        String s = expRaw.trim();
+        if (s.contains("不限") || s.contains("无需") || s.contains("无经验")) return 0;
+        int expRank = JobChangeLogService.experienceRank(s);
+        if (expRank < 0) return -1;
+        int jobLvl = switch (expRank) {
+            case 0, 1, 2 -> 1; // 应届/在校/1年以内/1-3年/1-2年以上
+            case 3 -> 2;       // 3-5年/3年以上/2-4年
+            case 4 -> 3;       // 5-10年/5年以上/5-7年/8年以上
+            case 5 -> 4;       // 10年以上
+            default -> -1;
+        };
+        if (jobLvl < 0) return -1;
 
-        if (targetLevels == null || targetLevels.isEmpty()) return 0;
+        if (targetLevels == null || targetLevels.isEmpty()) return -1;
         int minAbs = Integer.MAX_VALUE;
         for (String level : targetLevels) {
             if (level == null || level.isBlank()) continue;
@@ -1832,7 +2017,7 @@ public class PreScreenScoringService {
             if (userLvl < 0) continue;
             minAbs = Math.min(minAbs, Math.abs(jobLvl - userLvl));
         }
-        return minAbs == Integer.MAX_VALUE ? 0 : minAbs;
+        return minAbs == Integer.MAX_VALUE ? -1 : minAbs;
     }
 
     private static boolean containsAny(String text, Set<String> terms) {

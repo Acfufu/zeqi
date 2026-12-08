@@ -7,6 +7,9 @@ import com.zeqi.application.scoring.entity.JobApplicationTrackerEntity;
 import com.zeqi.application.scoring.entity.PlatformCommSnapshotEntity;
 import com.zeqi.application.scoring.mapper.JobApplicationTrackerMapper;
 import com.zeqi.application.scoring.mapper.PlatformCommSnapshotMapper;
+import com.zeqi.application.scoring.platform.CanonicalJob;
+import com.zeqi.application.scoring.platform.PlatformJobAdapter;
+import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
 import com.zeqi.application.scoring.service.PlatformCommSyncService;
 import org.junit.jupiter.api.Test;
 
@@ -36,6 +39,11 @@ class NotificationRhythmServiceTest {
         PlatformCommSnapshotEntity replyRejected = comm("boss", "已淘汰公司", "淘汰岗", "王经理",
                 PlatformCommSyncService.CLAIM_CLAIMED, PlatformCommSyncService.COMM_REJECTED,
                 1, now.minusDays(4), "https://www.zhipin.com/web/geek/chat?id=3");
+        PlatformCommSnapshotEntity legacyPassive = comm("wpin", "旧版被动动态", "示例岗", "",
+                PlatformCommSyncService.CLAIM_CLAIMED, PlatformCommSyncService.COMM_VIEWED,
+                1, now.minusDays(4), null);
+        legacyPassive.setRawSource("WPIN_ATTENTION");
+        legacyPassive.setUnreadCount(1);
 
         PlatformCommSnapshotEntity hrSilent = comm("liepin", "青石数科", "增长经理", "周女士",
                 PlatformCommSyncService.CLAIM_CLAIMED, PlatformCommSyncService.COMM_VIEWED,
@@ -51,7 +59,7 @@ class NotificationRhythmServiceTest {
         unknownSender.setUnreadCount(0);
 
         when(commMapper.selectList(any()))
-                .thenReturn(List.of(replyOverdue, replyDismissed, replyRejected))
+                .thenReturn(List.of(replyOverdue, replyDismissed, replyRejected, legacyPassive))
                 .thenReturn(List.of(hrSilent, hrSilentPendingClaim, unknownSender));
 
         JobApplicationTrackerEntity staleTracker = tracker("zhilian", "海川智造", "运营专家",
@@ -90,6 +98,7 @@ class NotificationRhythmServiceTest {
         assertTrue(preview.getMarkdown().contains("云桥数据"));
         assertFalse(preview.getMarkdown().contains("已忽略公司"));
         assertFalse(preview.getMarkdown().contains("已淘汰公司"));
+        assertFalse(preview.getMarkdown().contains("旧版被动动态"));
         assertFalse(preview.getMarkdown().contains("未认领公司"));
         assertFalse(preview.getMarkdown().contains("发件人未知"));
         assertFalse(preview.getMarkdown().contains("已移出企业"));
@@ -105,6 +114,45 @@ class NotificationRhythmServiceTest {
         for (String secret : List.of("星云科技", "高级产品经理", "张经理", "青石数科", "海川智造", "云桥数据", "zhipin.com", "liepin.com")) {
             assertFalse(stealth.contains(secret), "隐身简报不得包含敏感信息: " + secret);
         }
+    }
+
+    @Test
+    void digestQuotesRecruitmentDataAndPreservesGeneratedPlatformLinks() {
+        var adapter = mock(PlatformJobAdapter.class);
+        var commMapper = mock(PlatformCommSnapshotMapper.class);
+        var trackerMapper = mock(JobApplicationTrackerMapper.class);
+        LocalDateTime now = LocalDateTime.of(2026, 12, 8, 18, 0);
+        String rawLink = "[说明](https://example.com/fixture)";
+        String plainLink = "［说明］（https://example.com/fixture）";
+        var job = CanonicalJob.builder()
+                .id(10L).platform("boss").jobKey("example-job")
+                .jobName("产品支持 " + rawLink)
+                .companyName("公司 " + rawLink)
+                .location("深圳\n" + rawLink)
+                .jobUrl("https://www.zhipin.com/job_detail/example.html")
+                .firstSeenAt(now.minusHours(1))
+                .build();
+        when(adapter.platform()).thenReturn("boss");
+        when(adapter.listAllJobs()).thenReturn(List.of(job));
+        when(commMapper.selectList(any())).thenReturn(List.of(comm("boss", "沟通公司 " + rawLink, "沟通职位 " + rawLink, "",
+                PlatformCommSyncService.CLAIM_CLAIMED, PlatformCommSyncService.COMM_REPLIED,
+                1, now.minusDays(3), null))).thenReturn(List.of());
+        when(trackerMapper.selectList(any())).thenReturn(List.of(tracker("boss", "跟进公司 " + rawLink, "跟进职位 " + rawLink,
+                "INTERVIEWING", now.minusDays(8), null, null)));
+        var service = new NotificationRhythmService(mock(NotificationDispatchService.class),
+                new PlatformJobAdapterRegistry(List.of(adapter)), null, null, null);
+        service.setCommSnapshotMapperForTesting(commMapper);
+        service.setTrackerMapperForTesting(trackerMapper);
+
+        var digest = service.buildDailyDigest(now, NotificationPolicyDto.defaults());
+
+        String markdown = digest.getMarkdown();
+        assertTrue(markdown.contains("[产品支持 " + plainLink + "](https://www.zhipin.com/job_detail/example.html)"), markdown);
+        assertTrue(markdown.contains("公司 " + plainLink + " · 深圳 " + plainLink), markdown);
+        assertTrue(markdown.contains("[沟通职位 " + plainLink + "](https://www.zhipin.com/web/geek/chat)"), markdown);
+        assertTrue(markdown.contains("跟进职位 " + plainLink + "（跟进公司 " + plainLink + "）"), markdown);
+        assertFalse(markdown.contains(rawLink), markdown);
+        assertFalse(digest.getHtml().contains("href=\"https://example.com/fixture\""), digest.getHtml());
     }
 
     @Test

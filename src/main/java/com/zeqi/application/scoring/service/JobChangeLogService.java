@@ -395,15 +395,47 @@ public class JobChangeLogService {
         };
     }
 
+    private static final java.util.regex.Pattern EXP_YEAR_RANGE_PATTERN =
+            java.util.regex.Pattern.compile("(?<![0-9])(\\d{1,2})\\s*[-~～至到]\\s*(\\d{1,2})\\s*年");
+    private static final java.util.regex.Pattern EXP_SINGLE_YEAR_PATTERN =
+            java.util.regex.Pattern.compile("(?<![0-9])(\\d{1,2})\\s*年(?:以[上下]|及以上|以内)?");
+    private static final java.util.regex.Pattern HR_DAYS_PATTERN =
+            java.util.regex.Pattern.compile("(?<![0-9])(\\d{1,3})\\s*[天日]");
+    private static final java.util.regex.Pattern HR_WEEKS_PATTERN =
+            java.util.regex.Pattern.compile("(?<![0-9])(\\d{1,2})\\s*周");
+    private static final java.util.regex.Pattern HR_PROCESS_RATE_PATTERN =
+            java.util.regex.Pattern.compile("处理率\\s*(\\d{1,3})%");
+
     public static int experienceRank(String exp) {
         String s = safe(exp);
         if (s.isEmpty()) return -1;
-        if (s.contains("不限") || s.contains("在校") || s.contains("应届") || s.contains("无需")) return 0;
-        if (s.contains("1年以内") || s.contains("1年以下")) return 1;
-        if (s.contains("1-3")) return 2;
-        if (s.contains("3-5")) return 3;
-        if (s.contains("5-10")) return 4;
-        if (s.contains("10年以上")) return 5;
+        if (s.contains("不限") || s.contains("在校") || s.contains("应届") || s.contains("无需") || s.contains("无经验")) return 0;
+        if (s.contains("1年以内") || s.contains("1年以下") || s.contains("一年以内") || s.contains("一年以下")) return 1;
+        // 防御日历年份误入（如 2026年）
+        if (s.matches(".*\\b(?:19|20)\\d{2}\\s*年.*")) return -1;
+
+        var rangeMatcher = EXP_YEAR_RANGE_PATTERN.matcher(s);
+        if (rangeMatcher.find()) {
+            int minY = Integer.parseInt(rangeMatcher.group(1));
+            int maxY = Integer.parseInt(rangeMatcher.group(2));
+            if (minY >= 10) return 5;
+            if (minY >= 5 || maxY >= 7) return 4;
+            if (minY >= 3 || (minY == 2 && maxY >= 4)) return 3;
+            if (minY >= 1) return 2;
+            return 1;
+        }
+        var singleMatcher = EXP_SINGLE_YEAR_PATTERN.matcher(s);
+        if (singleMatcher.find()) {
+            int years = Integer.parseInt(singleMatcher.group(1));
+            if (s.contains("以下") || s.contains("以内")) {
+                return years <= 1 ? 1 : 2;
+            }
+            if (years >= 10) return 5;
+            if (years >= 5) return 4;
+            if (years >= 3) return 3;
+            if (years >= 1) return 2;
+            return 1;
+        }
         return -1;
     }
 
@@ -420,12 +452,42 @@ public class JobChangeLogService {
 
     public static int hrHeatRank(String hrStatus) {
         String s = safe(hrStatus);
-        if (s.contains("年") || s.contains("很久")) return 0;
+        if (s.isEmpty()) return -1;
+        // 1. 优先识别明确长周期/陈旧状态（避免被「在线」「近」等字眼误抬高）
+        if (s.contains("年") || s.contains("很久") || s.contains("半年")) return 0;
+        if (s.contains("超30天")) return 1;
         if (s.contains("本月") || s.contains("2周") || s.contains("两周")) return 2;
         if (s.contains("月")) return 1;
-        if (s.contains("刚刚") || s.contains("在线") || s.contains("今日") || s.contains("小时")
-                || s.contains("当前活跃") || s.contains("分钟")) return 4;
-        if (s.contains("本周") || s.contains("3日") || s.contains("近")) return 3;
+
+        var weekMatcher = HR_WEEKS_PATTERN.matcher(s);
+        if (weekMatcher.find()) {
+            int weeks = Integer.parseInt(weekMatcher.group(1));
+            return weeks <= 1 ? 3 : 2;
+        }
+        var dayMatcher = HR_DAYS_PATTERN.matcher(s);
+        if (dayMatcher.find()) {
+            int days = Integer.parseInt(dayMatcher.group(1));
+            if (days <= 1) return 4;
+            if (days <= 7) return 3;
+            if (days <= 30) return 2;
+            return 1;
+        }
+
+        // 2. 实时 / 今日级高活跃信号
+        if (s.contains("刚刚") || s.contains("今日") || s.contains("今天") || s.contains("小时")
+                || s.contains("当前活跃") || s.contains("当前在线") || s.contains("分钟")) return 4;
+        if (s.contains("在线")) return 4;
+
+        // 3. 近期温和活跃信号（覆盖智联「高回复率/昨日活跃」、51job「本周人才搜索」、外聘网「本周活跃/处理率」）
+        if (s.contains("昨日") || s.contains("昨天") || s.contains("本周") || s.contains("一周")
+                || s.contains("近期活跃") || s.contains("高回复率") || s.contains("回复率高")) return 3;
+
+        var rateMatcher = HR_PROCESS_RATE_PATTERN.matcher(s);
+        if (rateMatcher.find()) {
+            int pct = Integer.parseInt(rateMatcher.group(1));
+            if (pct >= 60) return 3;
+            if (pct >= 30) return 2;
+        }
         return -1;
     }
 

@@ -1774,10 +1774,11 @@ public class MarketInsightService {
 
         boolean titleExplicitJunior = containsAnyChineseOrWord(title,
                 "实习", "应届", "校招", "管培", "助理", "初级", "junior", "intern", "trainee");
+        int expRank = JobChangeLogService.experienceRank(exp);
         boolean expIsJunior = exp.contains("在校") || exp.contains("应届")
-                || exp.contains("1年以下") || exp.contains("1年以内") || exp.contains("1-3");
-        boolean expIsMid = exp.contains("3-5");
-        boolean expIsSenior = exp.contains("5-10") || exp.contains("10年以上") || exp.contains("10年+");
+                || expRank == 1 || expRank == 2;
+        boolean expIsMid = expRank == 3;
+        boolean expIsSenior = expRank == 4 || expRank == 5 || exp.contains("10年+");
 
         // 0. 显式初级/实习/助理头衔直接锁定基层（防止「总经理助理」「架构师助理」「高级实习生」误升档）
         if (titleExplicitJunior) {
@@ -1840,19 +1841,23 @@ public class MarketInsightService {
     }
 
     /**
-     * 归一化 Boss 原生经验要求标签，用于「按经验年限 × 挂牌月薪」零推断视图。
+     * 归一化跨平台经验要求标签，用于「按经验年限 × 挂牌月薪」零推断视图与列表经验筛选。
      */
     public static String normalizeExperienceBucket(String rawExp) {
         String s = safe(rawExp);
-        if (s.isEmpty()) return "未标注";
-        if (s.contains("不限")) return "经验不限";
+        if (s.isEmpty() || s.matches(".*\\b(?:19|20)\\d{2}\\s*年.*")) return "未标注";
+        if (s.contains("不限") || s.contains("无需") || s.contains("无经验")) return "经验不限";
         if (s.contains("在校") || s.contains("应届")) return "在校/应届";
-        if (s.contains("1年以内") || s.contains("1年以下")) return "1年以内";
-        if (s.contains("1-3")) return "1-3年";
-        if (s.contains("3-5")) return "3-5年";
-        if (s.contains("5-10")) return "5-10年";
         if (s.contains("10年以上") || s.contains("10年+")) return "10年以上";
-        return s;
+        int rank = JobChangeLogService.experienceRank(s);
+        return switch (rank) {
+            case 1 -> "1年以内";
+            case 2 -> "1-3年";
+            case 3 -> "3-5年";
+            case 4 -> "5-10年";
+            case 5 -> "10年以上";
+            default -> s;
+        };
     }
 
     /**
@@ -1863,10 +1868,10 @@ public class MarketInsightService {
         if (s.isEmpty() || s.contains("不需要融资") || s.contains("不限")) {
             return "不需要融资/未标注";
         }
-        if (s.contains("上市")) {
+        if (PreScreenScoringService.isListedCompanyStage(s)) {
             return "已上市";
         }
-        if (s.contains("C轮") || s.contains("D轮") || s.contains("以上")) {
+        if (s.contains("C轮") || s.contains("D轮") || s.contains("以上") || s.contains("战略融资")) {
             return "成熟期(C/D轮+)";
         }
         if (s.contains("A轮") || s.contains("B轮")) {
@@ -2425,16 +2430,19 @@ public class MarketInsightService {
         return result;
     }
 
-    private static String normalizeCompanyScale(String raw) {
+    public static String normalizeCompanyScale(String raw) {
         String s = safe(raw);
         if (s.isEmpty() || "不限".equals(s)) return "未标注";
-        if (s.contains("20人以下") || s.equals("0-20人")) return "0-20人";
-        if (s.contains("20-99")) return "20-99人";
-        if (s.contains("100-499")) return "100-499人";
-        if (s.contains("500-999")) return "500-999人";
-        if (s.contains("1000-9999")) return "1000-9999人";
-        if (s.contains("10000")) return "10000人以上";
-        return s;
+        int[] bounds = PreScreenScoringService.parseCompanyScaleBounds(s);
+        if (bounds != null) {
+            if (bounds[0] >= 10000) return "10000人以上";
+            if (bounds[0] >= 1000) return "1000-9999人";
+            if (bounds[0] >= 500) return "500-999人";
+            if (bounds[1] <= 20) return "0-20人";
+            if (bounds[0] < 100 && bounds[1] <= 100) return "20-99人";
+            return "100-499人";
+        }
+        return "未标注";
     }
 
     public static boolean isActiveHrStatus(String hrActiveStatus) {

@@ -1388,7 +1388,12 @@ public class BossRecommendationService {
         }
         if (experience != null && !experience.isBlank()) {
             String expVal = job.getExperience() != null ? job.getExperience() : "";
-            if (!expVal.contains(experience.trim())) return false;
+            String req = experience.trim();
+            if (!expVal.contains(req)) {
+                String normReq = MarketInsightService.normalizeExperienceBucket(req);
+                String normVal = MarketInsightService.normalizeExperienceBucket(expVal);
+                if ("未标注".equals(normReq) || !normReq.equals(normVal)) return false;
+            }
         }
         if (degree != null && !degree.isBlank()) {
             String degVal = job.getDegree() != null ? job.getDegree() : "";

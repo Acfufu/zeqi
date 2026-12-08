@@ -34,6 +34,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
+import java.net.URI;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -700,15 +701,15 @@ public class NotificationRhythmService {
                 DigestJobRow r = topJobs.get(i);
                 String pLabel = ScoringModels.platformLabel(r.platform());
                 String gradeTag = !"-".equals(r.grade())
-                        ? (r.grade() + "级 " + String.format("%.0f分", r.score()) + (r.aiDeep() ? "·AI" : ""))
+                        ? (safeMarkdownText(r.grade()) + "级 " + String.format("%.0f分", r.score()) + (r.aiDeep() ? "·AI" : ""))
                         : "待评分";
                 md.append(i + 1).append(". **").append(formatJobLink(r.job())).append("** `")
-                        .append(safe(r.job().getSalary())).append("` `").append(gradeTag).append("`\n");
+                        .append(safeMarkdownText(r.job().getSalary())).append("` `").append(gradeTag).append("`\n");
                 md.append("   > ").append(pLabel);
-                if (notBlank(r.trackName())) md.append(" · ").append(r.trackName());
-                md.append(" · ").append(safe(r.job().getCompanyName()));
-                if (notBlank(r.job().getLocation())) md.append(" · ").append(r.job().getLocation().trim());
-                if (notBlank(r.job().getHrActiveStatus())) md.append(" | HR: ").append(r.job().getHrActiveStatus().trim());
+                if (notBlank(r.trackName())) md.append(" · ").append(safeMarkdownText(r.trackName()));
+                md.append(" · ").append(safeMarkdownText(r.job().getCompanyName()));
+                if (notBlank(r.job().getLocation())) md.append(" · ").append(safeMarkdownText(r.job().getLocation()));
+                if (notBlank(r.job().getHrActiveStatus())) md.append(" | HR: ").append(safeMarkdownText(r.job().getHrActiveStatus()));
                 md.append("\n");
             }
             md.append("\n");
@@ -720,9 +721,9 @@ public class NotificationRhythmService {
             md.append("### 招聘条件异动提醒（涨薪 / 放宽门槛 / 重启）\n");
             for (JobChangeItemDto ch : highlights) {
                 md.append("- **[").append(ScoringModels.platformLabel(ch.getPlatform())).append(" · ")
-                        .append(safe(ch.getChangeLabel())).append("]** ")
-                        .append(safe(ch.getJobName())).append("（").append(safe(ch.getCompanyName())).append("）：")
-                        .append(safe(ch.getSummary())).append("\n");
+                        .append(safeMarkdownText(ch.getChangeLabel())).append("]** ")
+                        .append(safeMarkdownText(ch.getJobName())).append("（").append(safeMarkdownText(ch.getCompanyName())).append("）：")
+                        .append(safeMarkdownText(ch.getSummary())).append("\n");
             }
             md.append("\n");
         }
@@ -756,7 +757,7 @@ public class NotificationRhythmService {
             for (DigestTrackerStaleRow item : trackerStaleRows.stream().limit(MAX_DIGEST_FOLLOWUP_ITEMS).toList()) {
                 md.append("- **[").append(ScoringModels.platformLabel(item.platform())).append(" · ")
                         .append(item.stageLabel()).append("]** ")
-                        .append(safe(item.jobName())).append("（").append(safe(item.companyName())).append("）· ")
+                        .append(safeMarkdownText(item.jobName())).append("（").append(safeMarkdownText(item.companyName())).append("）· ")
                         .append(item.reason()).append("\n");
             }
             if (trackerStaleCount > MAX_DIGEST_FOLLOWUP_ITEMS) {
@@ -896,7 +897,7 @@ public class NotificationRhythmService {
         if (rows == null || rows.isEmpty()) return List.of();
         List<DigestCommReminderRow> out = new ArrayList<>();
         for (PlatformCommSnapshotEntity row : rows) {
-            if (row == null || row.getLastActivityAt() == null) continue;
+            if (row == null || row.getLastActivityAt() == null || !PlatformCommSyncService.isConfirmedIncoming(row)) continue;
             if (PlatformCommSyncService.CLAIM_DISMISSED.equalsIgnoreCase(safe(row.getClaimStatus()))) continue;
             if (PlatformCommSyncService.COMM_REJECTED.equalsIgnoreCase(safe(row.getCommStatus()))) continue;
             if (PlatformCommSyncService.FOLLOWUP_DONE.equalsIgnoreCase(safe(row.getFollowupState()))) continue;
@@ -1001,12 +1002,8 @@ public class NotificationRhythmService {
 
     private static void appendCommReminderLine(StringBuilder md, DigestCommReminderRow item, String statusNote) {
         String pLabel = ScoringModels.platformLabel(item.platform());
-        String jobText = safe(item.jobName());
-        String linkPart = notBlank(item.externalUrl())
-                ? "[" + jobText + "](" + item.externalUrl().trim() + ")"
-                : jobText;
-        md.append("- **[").append(pLabel).append("]** ").append(linkPart)
-                .append("（").append(safe(item.companyName())).append("）· ").append(statusNote).append("\n");
+        md.append("- **[").append(pLabel).append("]** ").append(formatMarkdownLink(item.jobName(), item.externalUrl()))
+                .append("（").append(safeMarkdownText(item.companyName())).append("）· ").append(statusNote).append("\n");
     }
 
     private NotificationMessage buildInstantBatchMessage(
@@ -1238,11 +1235,30 @@ public class NotificationRhythmService {
     }
 
     private static String formatJobLink(BossJobDataEntity job) {
-        String title = safe(job.getJobName());
-        if (notBlank(job.getJobUrl())) {
-            return "[" + title + "](" + job.getJobUrl().trim() + ")";
+        return formatMarkdownLink(job.getJobName(), job.getJobUrl());
+    }
+
+    private static String formatMarkdownLink(String label, String url) {
+        String text = safeMarkdownText(label);
+        if (!notBlank(url)) return text;
+        try {
+            URI uri = URI.create(url.trim());
+            if (uri.getHost() == null || uri.getRawUserInfo() != null
+                    || !("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))) {
+                return text;
+            }
+            String destination = uri.toASCIIString().replace("(", "%28").replace(")", "%29").replace("*", "%2A");
+            return "[" + text + "](" + destination + ")";
+        } catch (IllegalArgumentException e) {
+            return text;
         }
-        return title;
+    }
+
+    private static String safeMarkdownText(String text) {
+        return safe(text).replaceAll("\\R+", " ")
+                .replace('[', '［').replace(']', '］').replace('(', '（').replace(')', '）')
+                .replace('<', '＜').replace('>', '＞').replace('*', '＊').replace('_', '＿')
+                .replace('`', '｀').replace('~', '～').replace('|', '｜').replace('\\', '＼');
     }
 
     private static String extractFirstReason(String reasonsJson) {

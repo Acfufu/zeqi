@@ -178,20 +178,20 @@ public class OverviewService {
             new PlatformSpec(ScoringModels.PLATFORM_ZHILIAN, "zhilian", "智联招聘", "智联", "/zhilian",
                     "/zhilian?tab=config", "zhilian_data", "智联招聘触发安全验证，定时监控已暂停"),
             new PlatformSpec(ScoringModels.PLATFORM_SOE, "soe", "央国企招聘", "央国企", "/soe",
-                    "/soe?tab=config", "soe_data", "央国企招聘部分数据源异常，请检查订阅源状态")
+                    "/soe?tab=config", "soe_data", "央国企招聘部分数据源异常，请检查订阅源状态"),
+            new PlatformSpec(ScoringModels.PLATFORM_WPIN, "wpin", "外聘网", "外聘", "/wpin",
+                    "/wpin?tab=config", "wpin_data", "外聘网等待完成安全验证")
     );
 
-    private static final PlatformSpec WPIN_SPEC = new PlatformSpec(ScoringModels.PLATFORM_WPIN, "wpin",
-            "外聘网", "外聘", "/wpin", "/wpin", "wpin_data", "外聘网等待完成安全验证");
-
     private List<PlatformSpec> visiblePlatformSpecs() {
-        if (optionalPlatformVisibilityService == null
-                || !optionalPlatformVisibilityService.isOptionalPlatformEnabled(ScoringModels.PLATFORM_WPIN)) {
+        if (optionalPlatformVisibilityService == null) {
             return PLATFORM_SPECS;
         }
-        List<PlatformSpec> visible = new ArrayList<>(PLATFORM_SPECS);
-        visible.add(WPIN_SPEC);
-        return visible;
+        List<String> hidden = optionalPlatformVisibilityService.getHiddenPlatforms();
+        List<PlatformSpec> visible = PLATFORM_SPECS.stream()
+                .filter(spec -> !hidden.contains(spec.scoringPlatform()))
+                .toList();
+        return visible.isEmpty() ? PLATFORM_SPECS : visible;
     }
 
     public record TaggedPriorityJob(
@@ -256,7 +256,7 @@ public class OverviewService {
         }
         Map<String, Object> bossMonitor = monitorSnapshots.getOrDefault(ScoringModels.PLATFORM_BOSS, Collections.emptyMap());
 
-        // 1. 全 4 平台实时聚合（未投递高优池 + 在招/近7天新增/已投/今日额度 + 平台行动卡 + 运行动态）
+        // 1. 平台实时聚合（未投递高优池 + 在招/近7天新增/已投/今日额度 + 平台行动卡 + 运行动态）
         List<TaggedPriorityJob> allPriorityCandidates = new ArrayList<>();
         List<Map<String, Object>> platforms = new ArrayList<>();
         List<Map<String, Object>> alerts = new ArrayList<>();
@@ -280,7 +280,14 @@ public class OverviewService {
         int totalGeoExact = 0;
         int totalGeoCount = 0;
 
-        for (PlatformSpec spec : platformSpecs) {
+        for (PlatformSpec spec : PLATFORM_SPECS) {
+            List<BossJobDataEntity> rawRows = loadPlatformRows(spec.scoringPlatform());
+            List<BossJobDataEntity> canonicalJobs = MarketInsightService.deduplicateByJobKey(rawRows);
+            globalActiveTotal += (int) canonicalJobs.stream()
+                    .filter(job -> !BossService.isPlatformClosed(job) && !BossService.isUserIgnored(job))
+                    .count();
+            if (!platformSpecs.contains(spec)) continue;
+
             Map<String, Object> monitor = monitorSnapshots.getOrDefault(spec.scoringPlatform(), Collections.emptyMap());
             boolean isBoss = ScoringModels.PLATFORM_BOSS.equals(spec.scoringPlatform());
             boolean adapterReady = isBoss || (adapterRegistry != null && adapterRegistry.find(spec.scoringPlatform()).isPresent());
@@ -308,17 +315,12 @@ public class OverviewService {
             totalPendingUndelivered += undelivered != null ? undelivered.getTotal() : undeliveredItems.size();
 
             // 1b. 原始岗位行 & 市场洞察口径
-            List<BossJobDataEntity> rawRows = loadPlatformRows(spec.scoringPlatform());
             if (trackFilter != null) {
-                globalActiveTotal += (int) MarketInsightService.deduplicateByJobKey(rawRows).stream()
-                        .filter(job -> !BossService.isPlatformClosed(job) && !BossService.isUserIgnored(job)
-                                && !BossService.isManuallyArchived(job))
-                        .count();
                 rawRows = rawRows.stream()
                         .filter(j -> JobTrackService.jobBelongsToTrack(j, trackFilter, defaultTrackId, trackKws))
                         .toList();
+                canonicalJobs = MarketInsightService.deduplicateByJobKey(rawRows);
             }
-            List<BossJobDataEntity> canonicalJobs = MarketInsightService.deduplicateByJobKey(rawRows);
 
             MarketInsightResponse platformInsight = null;
             if (marketInsightService != null) {
@@ -385,10 +387,11 @@ public class OverviewService {
 
             boolean isSoe = ScoringModels.PLATFORM_SOE.equals(spec.scoringPlatform());
             boolean isWpin = ScoringModels.PLATFORM_WPIN.equals(spec.scoringPlatform());
-            boolean requiresLogin = !isSoe && !isWpin;
+            boolean requiresLogin = !isSoe;
+            boolean supportsDeliverLimit = !isSoe && !isWpin;
             int fallbackTodayDelivered = loadFallbackTodayDelivered(spec.scoringPlatform());
             int platformTodayDelivered = toInt(monitor.get("todayDeliveredCount"), fallbackTodayDelivered);
-            int platformDailyLimit = requiresLogin ? toInt(
+            int platformDailyLimit = supportsDeliverLimit ? toInt(
                     monitor.get("dailyDeliverLimit"),
                     toInt(monitor.get("dailyGreetLimit"), 30)
             ) : 0;
@@ -401,20 +404,20 @@ public class OverviewService {
                     : isPlatformLoggedIn(spec.cardCode()));
             boolean isRunning = Boolean.TRUE.equals(monitor.get("isRunning"));
             boolean monitorEnabled = Boolean.TRUE.equals(monitor.get("monitorEnabled"));
-            boolean autoDeliver = requiresLogin && (Boolean.TRUE.equals(monitor.get("autoDeliver"))
+            boolean autoDeliver = supportsDeliverLimit && (Boolean.TRUE.equals(monitor.get("autoDeliver"))
                     || Boolean.TRUE.equals(monitor.get("autoGreet")));
             boolean pausedByRisk = Boolean.TRUE.equals(monitor.get("pausedByRisk"));
 
             totalAllPlatformActive += platformActiveJobs;
             totalAllPlatformJobs += platformTotalJobs;
             totalRecent7dNew += platformRecent7dNew;
-            if (!isSoe) totalTodayDelivered += platformTodayDelivered;
+            totalTodayDelivered += platformTodayDelivered;
             totalDeliveredAllPlatforms += platformDeliveredTotal;
             if (pGeo != null) {
                 totalGeoExact += pGeo.getExactCount();
                 totalGeoCount += pGeo.getTotalJobCount();
             }
-            if (requiresLogin && (loggedIn || monitorEnabled || platformTodayDelivered > 0 || platformTotalJobs > 0)) {
+            if (supportsDeliverLimit && (loggedIn || monitorEnabled || platformTodayDelivered > 0 || platformTotalJobs > 0)) {
                 activePlatformsDailyLimit += Math.max(1, platformDailyLimit);
             }
 
@@ -529,7 +532,7 @@ public class OverviewService {
         // 7. 跨平台行动漏斗 KPI
         Map<String, Object> funnelKpi = new LinkedHashMap<>();
         funnelKpi.put("activeTotalCount", totalAllPlatformActive);
-        funnelKpi.put("globalActiveTotalCount", trackFilter == null ? totalAllPlatformActive : globalActiveTotal);
+        funnelKpi.put("globalActiveTotalCount", globalActiveTotal);
         funnelKpi.put("totalUniqueJobs", totalAllPlatformJobs);
         funnelKpi.put("recent7dNewCount", totalRecent7dNew);
         funnelKpi.put("pendingHighGradeCount", totalPendingHighGrade);

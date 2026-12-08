@@ -114,30 +114,35 @@ public class ScoringController {
         resp.put("platforms", list);
         resp.put("byPlatform", byKey);
         if (optionalPlatformVisibilityService != null) {
+            resp.put("hiddenPlatforms", optionalPlatformVisibilityService.getHiddenPlatforms());
             resp.put("enabledOptionalPlatforms", optionalPlatformVisibilityService.getEnabledOptionalPlatforms());
-            resp.put("optionalPlatforms", optionalPlatformVisibilityService.listOptionalPlatformDescriptors());
+            resp.put("optionalPlatforms", optionalPlatformVisibilityService.listAllPlatformVisibilityDescriptors());
         }
         return ResponseEntity.ok(resp);
     }
 
     /**
-     * M5：读取拓展/海外平台按需显隐配置（默认关闭，不打扰国内主流程）
+     * 读取侧栏招聘平台显隐配置（默认 6 平台全部显示，支持任意平台收纳至隐藏分组）
      */
     @GetMapping("/platforms/visibility")
     public ResponseEntity<Map<String, Object>> getOptionalPlatformVisibility() {
+        List<String> hidden = optionalPlatformVisibilityService != null
+                ? optionalPlatformVisibilityService.getHiddenPlatforms() : List.of();
         List<String> enabled = optionalPlatformVisibilityService != null
                 ? optionalPlatformVisibilityService.getEnabledOptionalPlatforms() : List.of();
         List<Map<String, Object>> descriptors = optionalPlatformVisibilityService != null
-                ? optionalPlatformVisibilityService.listOptionalPlatformDescriptors() : List.of();
+                ? optionalPlatformVisibilityService.listAllPlatformVisibilityDescriptors() : List.of();
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("success", true);
+        resp.put("hiddenPlatforms", hidden);
+        resp.put("platforms", descriptors);
         resp.put("enabledOptionalPlatforms", enabled);
         resp.put("optionalPlatforms", descriptors);
         return ResponseEntity.ok(resp);
     }
 
     /**
-     * M5：更新拓展/海外平台按需显隐配置（持久化至 config 表 ENABLED_OPTIONAL_PLATFORMS_JSON）
+     * 更新侧栏招聘平台显隐配置（持久化至 config 表 HIDDEN_SIDEBAR_PLATFORMS_JSON）
      */
     @PutMapping("/platforms/visibility")
     public ResponseEntity<Map<String, Object>> updateOptionalPlatformVisibility(
@@ -147,10 +152,18 @@ public class ScoringController {
             return ResponseEntity.status(503).body(Map.of("success", false, "message", "平台显隐服务未就绪"));
         }
         try {
-            List<String> updated;
+            List<String> hidden;
             if (body != null && body.get("platform") instanceof String singlePlatform) {
-                boolean enabled = Boolean.TRUE.equals(body.get("enabled"));
-                updated = optionalPlatformVisibilityService.toggleOptionalPlatform(singlePlatform, enabled);
+                boolean nextHidden = body.containsKey("hidden")
+                        ? Boolean.TRUE.equals(body.get("hidden"))
+                        : !Boolean.TRUE.equals(body.get("enabled"));
+                hidden = optionalPlatformVisibilityService.togglePlatformHidden(singlePlatform, nextHidden);
+            } else if (body != null && body.get("hiddenPlatforms") instanceof List<?> rawHidden) {
+                List<String> list = new ArrayList<>();
+                for (Object o : rawHidden) {
+                    if (o != null) list.add(String.valueOf(o));
+                }
+                hidden = optionalPlatformVisibilityService.setHiddenPlatforms(list);
             } else {
                 List<String> list = new ArrayList<>();
                 if (body != null && body.get("enabledOptionalPlatforms") instanceof List<?> rawList) {
@@ -158,13 +171,17 @@ public class ScoringController {
                         if (o != null) list.add(String.valueOf(o));
                     }
                 }
-                updated = optionalPlatformVisibilityService.setEnabledOptionalPlatforms(list);
+                optionalPlatformVisibilityService.setEnabledOptionalPlatforms(list);
+                hidden = optionalPlatformVisibilityService.getHiddenPlatforms();
             }
+            List<Map<String, Object>> descriptors = optionalPlatformVisibilityService.listAllPlatformVisibilityDescriptors();
             Map<String, Object> resp = new LinkedHashMap<>();
             resp.put("success", true);
-            resp.put("enabledOptionalPlatforms", updated);
-            resp.put("optionalPlatforms", optionalPlatformVisibilityService.listOptionalPlatformDescriptors());
-            resp.put("message", "已更新拓展平台显示设置");
+            resp.put("hiddenPlatforms", hidden);
+            resp.put("platforms", descriptors);
+            resp.put("enabledOptionalPlatforms", optionalPlatformVisibilityService.getEnabledOptionalPlatforms());
+            resp.put("optionalPlatforms", descriptors);
+            resp.put("message", "已更新招聘平台侧栏显示设置");
             return ResponseEntity.ok(resp);
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
