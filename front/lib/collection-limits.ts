@@ -11,6 +11,7 @@ export const COLLECTION_LIMIT_BOUNDS = {
   monitorDetailCooldownHours: { min: 1, default: 24, max: 168 },
   monitorIntervalMinutes: { min: 10, default: 30, max: 360 },
   dailyDeliverLimit: { min: 1, default: 30, softWarn: 60, max: 100 },
+  manualBatchDeliverLimit: { min: 1, default: 10, softWarn: 15, max: 30 },
   pendingQueueLimit: { min: 20, default: 120, max: 500 },
   pendingQueueResumeLimit: { min: 10, default: 90 },
 } as const

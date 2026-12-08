@@ -23,6 +23,7 @@ import CollectionBudgetPresetsBar from '@/app/components/CollectionBudgetPresets
 import PendingQueueWaterlineControl from '@/app/components/PendingQueueWaterlineControl'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { PlatformWorkbenchShell } from '@/app/components/workbench'
+import ManualBatchDeliverLimitCard from '@/app/components/ManualBatchDeliverLimitCard'
 
 interface Job51Config {
   id?: number
@@ -42,6 +43,7 @@ interface Job51Config {
   monitorDetailCooldownHours?: number
   monitorRescanGrades?: string
   dailyDeliverLimit?: number
+  manualBatchDeliverLimit?: number
   enableExpectFeed?: number
   enableKeywordSearch?: number
   pendingQueueLimit?: number
@@ -72,6 +74,7 @@ const DEFAULT_JOB51_CONFIG: Job51Config = {
   monitorDetailCooldownHours: 24,
   monitorRescanGrades: 'S,A',
   dailyDeliverLimit: 30,
+  manualBatchDeliverLimit: 10,
   enableExpectFeed: 0,
   enableKeywordSearch: 1,
   pendingQueueLimit: 120,
@@ -185,6 +188,12 @@ function normalizeLoadedConfig(
       COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.min,
       COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max
     ),
+    manualBatchDeliverLimit: clampInt(
+      raw.manualBatchDeliverLimit,
+      COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.default,
+      COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.min,
+      COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.max
+    ),
     enableExpectFeed: raw.enableExpectFeed ?? 0,
     enableKeywordSearch: raw.enableKeywordSearch ?? 1,
     ...normalizeWaterlineLimits(raw.pendingQueueLimit, raw.pendingQueueResumeLimit),
@@ -294,6 +303,12 @@ export default function Job51Page() {
           COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.default,
           COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.min,
           COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max
+        ),
+        manualBatchDeliverLimit: clampInt(
+          config.manualBatchDeliverLimit,
+          COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.default,
+          COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.min,
+          COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.max
         ),
         keywords: serializeKeywordsForDb(config.keywords),
         jobArea: JSON.stringify(areaNames),
@@ -778,6 +793,13 @@ export default function Job51Page() {
                   </CardContent>
                 )}
               </Card>
+
+              <ManualBatchDeliverLimitCard
+                actionLabel="申请职位"
+                value={config.manualBatchDeliverLimit}
+                dailyReferenceLimit={config.dailyDeliverLimit ?? 30}
+                onChange={(next) => setConfig((c) => ({ ...c, manualBatchDeliverLimit: next }))}
+              />
             </div>
           )}
         </div>

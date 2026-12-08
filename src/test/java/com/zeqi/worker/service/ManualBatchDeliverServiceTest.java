@@ -1,0 +1,297 @@
+package com.zeqi.worker.service;
+
+import com.zeqi.application.scoring.dto.Phase3Models.ApplicationTrackerDto;
+import com.zeqi.application.scoring.platform.CanonicalJob;
+import com.zeqi.application.scoring.platform.PlatformJobAdapter;
+import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
+import com.zeqi.application.scoring.service.ApplicationTrackerService;
+import com.zeqi.application.scoring.service.ResumeResolutionService.PreviewSelection;
+import com.zeqi.worker.service.ManualBatchDeliverService.BatchDeliverItemRequest;
+import com.zeqi.worker.service.ManualBatchDeliverService.BatchDeliverSnapshot;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+class ManualBatchDeliverServiceTest {
+
+    private static BatchDeliverItemRequest bossItem(long id) {
+        return new BatchDeliverItemRequest(
+                id, "后端工程师-" + id, "示例科技", "20-30K",
+                "您好，看到贵司岗位非常匹配", false, false, null, 1L,
+                new PreviewSelection(10L, 1L, "ACTIVE_RESUME", null)
+        );
+    }
+
+    private static BatchDeliverItemRequest zhilianItem(long id) {
+        return new BatchDeliverItemRequest(
+                id, "产品经理-" + id, "测试公司", "15-22K",
+                null, null, null, null, null, null
+        );
+    }
+
+    private static BatchDeliverSnapshot awaitTerminal(ManualBatchDeliverService svc, String platform) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 5000L;
+        while (System.currentTimeMillis() < deadline) {
+            BatchDeliverSnapshot snap = svc.getStatus(platform);
+            if (!"RUNNING".equals(snap.state())) return snap;
+            Thread.sleep(15);
+        }
+        return svc.getStatus(platform);
+    }
+
+    private static PlatformJobAdapter liveAdapter(String platform) {
+        PlatformJobAdapter adapter = mock(PlatformJobAdapter.class);
+        when(adapter.platform()).thenReturn(platform);
+        when(adapter.getJobById(anyLong())).thenAnswer(input -> {
+            long id = input.getArgument(0);
+            return CanonicalJob.builder().platform(platform).id(id).jobKey(platform + ":" + id).build();
+        });
+        return adapter;
+    }
+
+    private static ManualBatchDeliverService service(
+            String platform,
+            ManualBatchDeliverService.SingleDeliverInvoker invoker,
+            ManualBatchDeliverService.PlatformLimitResolver limit,
+            ManualBatchDeliverService.PauseSleeper sleeper,
+            long minIntervalMs,
+            long maxIntervalMs
+    ) {
+        return new ManualBatchDeliverService(invoker, limit, sleeper, minIntervalMs, maxIntervalMs,
+                new PlatformJobAdapterRegistry(List.of(liveAdapter(platform))), mock(ApplicationTrackerService.class));
+    }
+
+    @Test
+    void runsSeriallyInBackgroundAndCompletesAllItems() throws Exception {
+        List<Long> executed = new CopyOnWriteArrayList<>();
+        ManualBatchDeliverService svc = service("boss",
+                (platform, item) -> {
+                    executed.add(item.jobId());
+                    return Map.of("success", true, "message", "打招呼成功");
+                },
+                platform -> 10,
+                ms -> {},
+                1000L,
+                2000L
+        );
+        try {
+            BatchDeliverSnapshot started = svc.startBatch("boss", List.of(bossItem(1), bossItem(2), bossItem(3)));
+            assertEquals(3, started.total());
+
+            BatchDeliverSnapshot done = awaitTerminal(svc, "boss");
+            assertEquals("COMPLETED", done.state());
+            assertEquals(3, done.successCount());
+            assertEquals(0, done.failedCount());
+            assertEquals(0, done.skippedCount());
+            assertEquals(List.of(1L, 2L, 3L), executed);
+        } finally {
+            svc.shutdown();
+        }
+    }
+
+    @Test
+    void enforcesPlatformConfiguredLimit() {
+        ManualBatchDeliverService svc = service("zhilian",
+                (platform, item) -> Map.of("success", true),
+                platform -> 2,
+                ms -> {},
+                0L,
+                0L
+        );
+        try {
+            IllegalArgumentException ex = assertThrows(
+                    IllegalArgumentException.class,
+                    () -> svc.startBatch("zhilian", List.of(zhilianItem(1), zhilianItem(2), zhilianItem(3)))
+            );
+            assertTrue(ex.getMessage().contains("单次批量上限"));
+        } finally {
+            svc.shutdown();
+        }
+    }
+
+    @Test
+    void tripsCircuitBreakerOnCaptchaAndSkipsRemaining() throws Exception {
+        ManualBatchDeliverService svc = service("zhilian",
+                (platform, item) -> {
+                    if (item.jobId() == 1L) return Map.of("success", true, "message", "投递成功");
+                    return Map.of("success", false, "message", "页面弹出滑块验证码，请人工验证后重试");
+                },
+                platform -> 10,
+                ms -> {},
+                0L,
+                0L
+        );
+        try {
+            svc.startBatch("zhilian", List.of(zhilianItem(1), zhilianItem(2), zhilianItem(3)));
+            BatchDeliverSnapshot done = awaitTerminal(svc, "zhilian");
+            assertEquals("CIRCUIT_BROKEN", done.state());
+            assertEquals(1, done.successCount());
+            assertEquals(1, done.failedCount());
+            assertEquals(1, done.skippedCount());
+            assertNotNull(done.circuitBreakReason());
+            assertEquals("SKIPPED", done.items().get(2).status());
+        } finally {
+            svc.shutdown();
+        }
+    }
+
+    @Test
+    void stopsGracefullyWhenStopRequestedDuringWait() throws Exception {
+        CountDownLatch inSleep = new CountDownLatch(1);
+        ManualBatchDeliverService svc = service("liepin",
+                (platform, item) -> Map.of("success", true, "message", "成功"),
+                platform -> 10,
+                ms -> {
+                    inSleep.countDown();
+                    Thread.sleep(5000L);
+                },
+                1000L,
+                2000L
+        );
+        try {
+            svc.startBatch("liepin", List.of(zhilianItem(1), zhilianItem(2), zhilianItem(3)));
+            assertTrue(inSleep.await(3, TimeUnit.SECONDS));
+            svc.stopBatch("liepin", null);
+
+            BatchDeliverSnapshot stopped = awaitTerminal(svc, "liepin");
+            assertEquals("STOPPED", stopped.state());
+            assertEquals(1, stopped.successCount());
+            assertEquals(2, stopped.skippedCount());
+        } finally {
+            svc.shutdown();
+        }
+    }
+
+    @Test
+    void skipsLiveBlacklistDeliveryAndClosureChangesBeforeSending() throws Exception {
+        PlatformJobAdapter adapter = liveAdapter("zhilian");
+        ApplicationTrackerService tracker = mock(ApplicationTrackerService.class);
+        AtomicBoolean changedAfterFirstSend = new AtomicBoolean();
+        when(adapter.getJobById(2L)).thenReturn(CanonicalJob.builder()
+                .id(2L).jobKey("zhilian:2").companyName("新加入黑名单公司").build());
+        when(adapter.getBlackCompanies()).thenAnswer(input -> changedAfterFirstSend.get() ? Set.of("黑名单公司") : Set.of());
+        when(adapter.getJobById(3L)).thenAnswer(input -> CanonicalJob.builder().id(3L).jobKey("zhilian:3")
+                .recruitmentStatus(changedAfterFirstSend.get() ? "已停止招聘" : "招聘中").build());
+        when(adapter.getJobById(4L)).thenAnswer(input -> CanonicalJob.builder().id(4L).jobKey("zhilian:4")
+                .deliveryStatus(changedAfterFirstSend.get() ? "已网申" : "未投递").build());
+        when(adapter.getJobById(5L)).thenAnswer(input -> CanonicalJob.builder().id(5L).jobKey("zhilian:5")
+                .userIgnored(changedAfterFirstSend.get() ? 1 : 0).build());
+        when(tracker.getTrackerByJobKey("zhilian", "zhilian:6")).thenAnswer(input -> changedAfterFirstSend.get()
+                ? ApplicationTrackerDto.builder().stage(ApplicationTrackerService.STAGE_APPLIED).build() : null);
+        List<Long> sent = new CopyOnWriteArrayList<>();
+        ManualBatchDeliverService svc = new ManualBatchDeliverService(
+                (platform, item) -> {
+                    sent.add(item.jobId());
+                    changedAfterFirstSend.set(true);
+                    return Map.of("success", true);
+                },
+                platform -> 10, ms -> {}, 0, 0,
+                new PlatformJobAdapterRegistry(List.of(adapter)), tracker
+        );
+        try {
+            svc.startBatch("zhilian", List.of(zhilianItem(1), zhilianItem(2), zhilianItem(3),
+                    zhilianItem(4), zhilianItem(5), zhilianItem(6)));
+            BatchDeliverSnapshot done = awaitTerminal(svc, "zhilian");
+            assertEquals("COMPLETED", done.state());
+            assertEquals(1, done.successCount());
+            assertEquals(5, done.skippedCount());
+            assertEquals(List.of(1L), sent);
+            assertTrue(done.items().get(1).message().contains("黑名单"));
+            assertTrue(done.items().get(2).message().contains("关闭"));
+            assertTrue(done.items().get(3).message().contains("已投递"));
+            assertTrue(done.items().get(4).message().contains("忽略"));
+            assertTrue(done.items().get(5).message().contains("跟进"));
+        } finally {
+            svc.shutdown();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"loginExpired,false,FAILED", "riskPaused,true,SUCCESS", "unconfirmed,true,UNCONFIRMED"})
+    void stopsOnStructuredFlagsEvenWithoutMatchingFailureText(String flag, boolean success, String status) throws Exception {
+        List<Long> sent = new CopyOnWriteArrayList<>();
+        ManualBatchDeliverService svc = service("zhilian",
+                (platform, item) -> {
+                    sent.add(item.jobId());
+                    return Map.of("success", success, "message", "平台返回了结果", flag, true);
+                },
+                platform -> 10, ms -> {}, 0, 0
+        );
+        try {
+            svc.startBatch("zhilian", List.of(zhilianItem(1), zhilianItem(2)));
+            BatchDeliverSnapshot done = awaitTerminal(svc, "zhilian");
+            assertEquals("CIRCUIT_BROKEN", done.state());
+            assertEquals(status, done.items().getFirst().status());
+            assertEquals("SKIPPED", done.items().getLast().status());
+            assertEquals(List.of(1L), sent);
+        } finally {
+            svc.shutdown();
+        }
+    }
+
+    @Test
+    void keepsActiveBatchRunningWhenStopReferencesOlderRun() throws Exception {
+        CountDownLatch inSleep = new CountDownLatch(1);
+        ManualBatchDeliverService svc = service("liepin",
+                (platform, item) -> Map.of("success", true),
+                platform -> 10,
+                ms -> {
+                    inSleep.countDown();
+                    Thread.sleep(5000);
+                },
+                1000, 1000
+        );
+        try {
+            String oldRunId = svc.startBatch("liepin", List.of(zhilianItem(1))).runId();
+            assertEquals("COMPLETED", awaitTerminal(svc, "liepin").state());
+            List<BatchDeliverItemRequest> items = List.of(zhilianItem(2), zhilianItem(3));
+            String runId = "0123456789abcdef0123456789abcdef";
+            assertEquals(runId, svc.startBatch("liepin", items, runId).runId());
+            assertTrue(inSleep.await(3, TimeUnit.SECONDS));
+            assertEquals(runId, svc.startBatch("liepin", items, runId).runId());
+
+            BatchDeliverSnapshot stillRunning = svc.stopBatch("liepin", oldRunId);
+            assertEquals(runId, stillRunning.runId());
+            assertEquals("RUNNING", stillRunning.state());
+            assertFalse(stillRunning.stopRequested());
+
+            svc.stopBatch("liepin", runId);
+            assertEquals("STOPPED", awaitTerminal(svc, "liepin").state());
+        } finally {
+            svc.shutdown();
+        }
+    }
+
+    @Test
+    void reportsHistoricalApplicationAsSkippedAndContinuesQueue() throws Exception {
+        ManualBatchDeliverService svc = service("wpin",
+                (platform, item) -> item.jobId() == 1
+                        ? Map.of("success", true, "alreadyApplied", true, "message", "已同步历史申请")
+                        : Map.of("success", true),
+                platform -> 10, ms -> {}, 0, 0
+        );
+        try {
+            svc.startBatch("wpin", List.of(zhilianItem(1), zhilianItem(2)));
+            BatchDeliverSnapshot done = awaitTerminal(svc, "wpin");
+            assertEquals("COMPLETED", done.state());
+            assertEquals(1, done.successCount());
+            assertEquals(1, done.skippedCount());
+            assertEquals("已同步历史申请", done.items().getFirst().message());
+        } finally {
+            svc.shutdown();
+        }
+    }
+}

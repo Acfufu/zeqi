@@ -27,6 +27,7 @@ import PlatformExpectationsCard, { type ExpectationBindingItem } from '@/app/com
 import CommercialPlatformTour from '@/app/components/workbench/CommercialPlatformTour'
 import CollectionBudgetPresetsBar from '@/app/components/CollectionBudgetPresetsBar'
 import PendingQueueWaterlineControl from '@/app/components/PendingQueueWaterlineControl'
+import ManualBatchDeliverLimitCard from '@/app/components/ManualBatchDeliverLimitCard'
 import type { JobTrack } from '@/app/preferences/components/job-track-types'
 import { API_BASE } from '@/lib/api'
 import { getPlatformDescriptor, mergeAutoEnabledExpectFeed, normalizePlatformId, type PlatformId } from '@/lib/platforms'
@@ -76,6 +77,7 @@ interface BossConfig {
   monitorRescanGrades?: string
   monitorPreferLatestSort?: number
   dailyGreetLimit?: number
+  manualBatchDeliverLimit?: number
   enableExpectFeed?: number
   enableKeywordSearch?: number
   pendingQueueLimit?: number
@@ -770,6 +772,12 @@ export default function BossPage() {
             COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.min,
             COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max
           ),
+          manualBatchDeliverLimit: clampInt(
+            data.config.manualBatchDeliverLimit,
+            COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.default,
+            COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.min,
+            COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.max
+          ),
         })
         // 将后端存储的关键词（可能是 JSON 数组或括号列表）转为展示用逗号分隔文本
         const toDisplayKeywords = (raw?: string): string => {
@@ -941,6 +949,12 @@ export default function BossPage() {
           COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.default,
           COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.min,
           COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max
+        ),
+        manualBatchDeliverLimit: clampInt(
+          mergedConfig.manualBatchDeliverLimit,
+          COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.default,
+          COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.min,
+          COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.max
         ),
         // 显式传 0 表示清除 Boss 覆盖、恢复自动跟随「简历中心」全局默认
         defaultResumeId:
@@ -2102,15 +2116,6 @@ export default function BossPage() {
                             />
                           </div>
                         </div>
-
-                        <PendingQueueWaterlineControl
-                          idPrefix="boss"
-                          pendingQueueLimit={config.pendingQueueLimit}
-                          pendingQueueResumeLimit={config.pendingQueueResumeLimit}
-                          pendingQueueCount={monitorStatus?.pendingQueueCount}
-                          pausedByWaterline={monitorStatus?.pausedByWaterline}
-                          onChange={(next) => setConfig((prev) => ({ ...prev, ...next }))}
-                        />
                       </>
                     )}
                   </CardContent>
@@ -2142,6 +2147,15 @@ export default function BossPage() {
                         ...normalizeCollectionLimits({ ...prev, ...preset }, false),
                       }))
                     }
+                  />
+
+                  <PendingQueueWaterlineControl
+                    idPrefix="boss"
+                    pendingQueueLimit={config.pendingQueueLimit}
+                    pendingQueueResumeLimit={config.pendingQueueResumeLimit}
+                    pendingQueueCount={monitorStatus?.pendingQueueCount}
+                    pausedByWaterline={monitorStatus?.pausedByWaterline}
+                    onChange={(next) => setConfig((prev) => ({ ...prev, ...next }))}
                   />
 
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -2569,6 +2583,15 @@ export default function BossPage() {
                 </CardContent>
                 )}
               </Card>
+
+              {/* 卡片 3.5：手动勾选批量确认打招呼上限（纯采集模式同样可用） */}
+              <ManualBatchDeliverLimitCard
+                actionLabel="打招呼"
+                value={config.manualBatchDeliverLimit}
+                dailyReferenceLimit={config.dailyGreetLimit ?? 30}
+                todayDeliveredCount={monitorStatus?.todayDeliveredCount}
+                onChange={(next) => setConfig((prev) => ({ ...prev, manualBatchDeliverLimit: next }))}
+              />
 
               {/* 卡片 4：打招呼底稿与图片简历 */}
               <Card>

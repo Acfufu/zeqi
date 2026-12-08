@@ -23,6 +23,7 @@ import CollectionBudgetPresetsBar from '@/app/components/CollectionBudgetPresets
 import PendingQueueWaterlineControl from '@/app/components/PendingQueueWaterlineControl'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { PlatformWorkbenchShell } from '@/app/components/workbench'
+import ManualBatchDeliverLimitCard from '@/app/components/ManualBatchDeliverLimitCard'
 
 interface LiepinConfig {
   id?: number
@@ -42,6 +43,7 @@ interface LiepinConfig {
   monitorDetailCooldownHours?: number
   monitorRescanGrades?: string
   dailyDeliverLimit?: number
+  manualBatchDeliverLimit?: number
   enableExpectFeed?: number
   enableKeywordSearch?: number
   pendingQueueLimit?: number
@@ -65,6 +67,7 @@ const DEFAULT_LIEPIN_CONFIG: LiepinConfig = {
   monitorDetailCooldownHours: 24,
   monitorRescanGrades: 'S,A',
   dailyDeliverLimit: 30,
+  manualBatchDeliverLimit: 10,
   enableExpectFeed: 0,
   enableKeywordSearch: 1,
   pendingQueueLimit: 120,
@@ -124,6 +127,12 @@ function normalizeLoadedConfig(raw: Partial<LiepinConfig>): LiepinConfig {
       COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.default,
       COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.min,
       COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max
+    ),
+    manualBatchDeliverLimit: clampInt(
+      raw.manualBatchDeliverLimit,
+      COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.default,
+      COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.min,
+      COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.max
     ),
     enableExpectFeed: raw.enableExpectFeed ?? 0,
     enableKeywordSearch: raw.enableKeywordSearch ?? 1,
@@ -217,6 +226,12 @@ export default function LiepinPage() {
           COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.default,
           COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.min,
           COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max
+        ),
+        manualBatchDeliverLimit: clampInt(
+          config.manualBatchDeliverLimit,
+          COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.default,
+          COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.min,
+          COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.max
         ),
         keywords: serializeKeywordsForDb(config.keywords),
       }
@@ -687,6 +702,13 @@ export default function LiepinPage() {
                   </CardContent>
                 )}
               </Card>
+
+              <ManualBatchDeliverLimitCard
+                actionLabel="聊一聊"
+                value={config.manualBatchDeliverLimit}
+                dailyReferenceLimit={config.dailyDeliverLimit ?? 30}
+                onChange={(next) => setConfig((c) => ({ ...c, manualBatchDeliverLimit: next }))}
+              />
             </div>
           )}
         </div>

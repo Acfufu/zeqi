@@ -11,7 +11,7 @@ import { Label } from "@/components/ui/label"
 import { InfoTip, Tooltip } from "@/components/ui/tooltip"
 import PageHeader from "@/app/components/PageHeader"
 import { emitJobFeedbackPrompt } from "@/app/components/FeedbackReasonToast"
-import { isImeSafeEnter } from "@/lib/utils"
+import { createTimeoutSignal, isImeSafeEnter } from "@/lib/utils"
 import BossGreetingConfirmModal, {
   type GreetingDeliveryOptions,
   type GreetingTargetJob,
@@ -20,6 +20,12 @@ import PlatformSingleDeliverModal, {
   type SingleDeliverFailure,
   type SingleDeliverTargetJob,
 } from "@/app/components/workbench/PlatformSingleDeliverModal"
+import BatchDeliverModal, {
+  DEFAULT_MANUAL_BATCH_LIMIT,
+  fetchBatchDeliverStatus,
+  type BatchDeliverSnapshot,
+} from "@/app/components/workbench/BatchDeliverModal"
+import { COLLECTION_LIMIT_BOUNDS, clampInt } from "@/lib/collection-limits"
 import {
   BiRefresh,
   BiDownload,
@@ -44,6 +50,7 @@ import {
   Loader2,
   MoreHorizontal,
   RotateCcw,
+  Send,
   ShieldAlert,
   Sparkles,
   Star,
@@ -1108,6 +1115,115 @@ const AnalysisContent = memo(function AnalysisContent({
   const [greetingModalDraft, setGreetingModalDraft] = useState("")
   const [singleDeliverModalJob, setSingleDeliverModalJob] = useState<SingleDeliverTargetJob | null>(null)
   const [singleDeliverError, setSingleDeliverError] = useState<SingleDeliverFailure | null>(null)
+  const [batchDeliverModal, setBatchDeliverModal] = useState<{ mode: "review" | "monitor"; jobs: BossJob[] } | null>(null)
+  const [manualBatchDeliverLimit, setManualBatchDeliverLimit] = useState<number>(DEFAULT_MANUAL_BATCH_LIMIT)
+  const [batchRunSnapshot, setBatchRunSnapshot] = useState<BatchDeliverSnapshot | null>(null)
+  const [batchStatusDelayed, setBatchStatusDelayed] = useState(false)
+  const [dismissedBatchRunId, setDismissedBatchRunId] = useState<string | null>(null)
+  const prevBatchProgressRef = useRef<{ runId: string | null; successCount: number; state: string | null }>({
+    runId: null,
+    successCount: 0,
+    state: null,
+  })
+
+  useEffect(() => {
+    if (!platformDesc.supportsSingleDeliver) return
+    const controller = new AbortController()
+    fetch(`${API_BASE}/api/${platformDesc.apiPrefix}/config`, { signal: controller.signal, cache: "no-store" })
+      .then((res) => (res.ok ? res.json().catch(() => null) : null))
+      .then((raw) => {
+        if (controller.signal.aborted || !raw) return
+        const cfg = raw?.config ?? raw
+        setManualBatchDeliverLimit(
+          clampInt(
+            cfg?.manualBatchDeliverLimit,
+            COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.default,
+            COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.min,
+            COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.max
+          )
+        )
+      })
+      .catch(() => {})
+    return () => controller.abort()
+  }, [platformDesc.apiPrefix, platformDesc.supportsSingleDeliver, externalRefreshSignal])
+
+  // 同步后台异步批量投递运行态（页面切换/刷新后自动恢复显示，并在有新增成功或完成时刷新列表）
+  useEffect(() => {
+    if (!platformDesc.supportsSingleDeliver) return
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let consecutiveErrors = 0
+
+    const poll = async () => {
+      const timeout = createTimeoutSignal(controller.signal, 4000)
+      try {
+        const snap = await fetchBatchDeliverStatus(platform, timeout.signal)
+        if (controller.signal.aborted) return
+        consecutiveErrors = 0
+        setBatchStatusDelayed(false)
+        if (snap.state !== "IDLE") {
+          setBatchRunSnapshot(snap)
+          const prev = prevBatchProgressRef.current
+          const sameRun = prev.runId === snap.runId
+          const increasedSuccess = sameRun && snap.successCount > prev.successCount
+          const justFinished = sameRun && prev.state === "RUNNING" && snap.state !== "RUNNING"
+          prevBatchProgressRef.current = { runId: snap.runId, successCount: snap.successCount, state: snap.state }
+
+          if (increasedSuccess || justFinished) {
+            const succeededIds = snap.items.filter((x) => x.status === "SUCCESS").map((x) => x.jobId)
+            if (succeededIds.length > 0) {
+              const deliveredSet = new Set(succeededIds)
+              setSelectedIds((cur) => cur.filter((id) => !deliveredSet.has(id)))
+            }
+            if (showJobs) void loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
+            if (showCharts) triggerChartsRefresh(latestViewRef.current.filters)
+            if (externalDrawerJob && succeededIds.includes(externalDrawerJob.id)) {
+              handleOpenJobDetailById(externalDrawerJob.id)
+            }
+            onDataMutated?.()
+          }
+          if (snap.state === "RUNNING") {
+            timer = setTimeout(poll, 1200)
+          }
+        } else {
+          setBatchRunSnapshot(null)
+        }
+      } catch {
+        if (controller.signal.aborted) return
+        consecutiveErrors = Math.min(consecutiveErrors + 1, 3)
+        setBatchStatusDelayed(true)
+        timer = setTimeout(poll, 1200 * 2 ** consecutiveErrors)
+      } finally {
+        timeout.cleanup()
+      }
+    }
+
+    void poll()
+    return () => {
+      controller.abort()
+      if (timer) clearTimeout(timer)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [platform, platformDesc.supportsSingleDeliver, batchRunSnapshot?.runId, batchRunSnapshot?.state])
+
+  const handleStopBackgroundBatch = async (runId: string) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/scoring/${platform}/batch-deliver/stop`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ runId }),
+      })
+      const data = res.ok ? await res.json().catch(() => null) : null
+      if (!data?.snapshot) throw new Error("未收到停止结果")
+      const snapshot = data.snapshot as BatchDeliverSnapshot
+      setBatchRunSnapshot(snapshot.state === "IDLE" ? null : snapshot)
+      if (snapshot.runId !== runId && snapshot.state !== "IDLE") {
+        setActionNotice({ success: false, text: data.message || "当前批次已变更，请查看最新进度" })
+      }
+    } catch {
+      setActionNotice({ success: false, text: "发送停止指令失败，请检查后端连接" })
+    }
+  }
 
   const executeDeliverSingle = async (
     job: GreetingTargetJob,
@@ -2591,6 +2707,87 @@ const AnalysisContent = memo(function AnalysisContent({
               )
             })()}
 
+            {batchStatusDelayed && (
+              <p role="status" className="text-xs text-muted-foreground">批量投递进度暂时无法刷新，正在重试连接。</p>
+            )}
+            {/* 后台批量投递运行态横幅（切页/刷新自动恢复，支持随时查看详情或一键停止） */}
+            {platformDesc.supportsSingleDeliver &&
+              batchRunSnapshot &&
+              batchRunSnapshot.state !== "IDLE" &&
+              (batchRunSnapshot.state === "RUNNING" || batchRunSnapshot.runId !== dismissedBatchRunId) && (
+                <div
+                  className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs ${
+                    batchRunSnapshot.state === "RUNNING"
+                      ? "border-teal-500/45 bg-teal-500/10 text-teal-950 dark:text-teal-100"
+                      : batchRunSnapshot.state === "CIRCUIT_BROKEN"
+                      ? "border-amber-500/45 bg-amber-500/10 text-amber-950 dark:text-amber-100"
+                      : "border-emerald-500/35 bg-emerald-500/10 text-emerald-950 dark:text-emerald-100"
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    {batchRunSnapshot.state === "RUNNING" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0 text-teal-600 dark:text-teal-300" />
+                    ) : batchRunSnapshot.state === "CIRCUIT_BROKEN" ? (
+                      <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                    ) : (
+                      <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    )}
+                    <span className="font-semibold">
+                      {batchRunSnapshot.state === "RUNNING"
+                        ? `后台批量${platformDesc.deliverActionLabel}运行中（${batchRunSnapshot.processed}/${batchRunSnapshot.total}）`
+                        : batchRunSnapshot.state === "CIRCUIT_BROKEN"
+                        ? `后台批量${platformDesc.deliverActionLabel}已触发熔断暂停`
+                        : batchRunSnapshot.state === "STOPPED"
+                        ? `后台批量${platformDesc.deliverActionLabel}已停止`
+                        : `后台批量${platformDesc.deliverActionLabel}已完成`}
+                    </span>
+                    <span className="tabular-nums opacity-85">
+                      成功 {batchRunSnapshot.successCount}
+                      {batchRunSnapshot.failedCount > 0 ? ` · 失败 ${batchRunSnapshot.failedCount}` : ""}
+                      {batchRunSnapshot.skippedCount > 0 ? ` · 未发 ${batchRunSnapshot.skippedCount}` : ""}
+                    </span>
+                    {batchRunSnapshot.state === "RUNNING" && batchRunSnapshot.currentJobName && (
+                      <span className="truncate max-w-[240px] opacity-80">
+                        · 正在处理：{batchRunSnapshot.currentJobName}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setBatchDeliverModal({ mode: "monitor", jobs: [] })}
+                      className="h-7 px-2.5 text-xs bg-white/85 dark:bg-blacksection/70"
+                    >
+                      查看明细
+                    </Button>
+                    {batchRunSnapshot.state === "RUNNING" ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="destructive"
+                        disabled={batchRunSnapshot.stopRequested || !batchRunSnapshot.runId}
+                        onClick={() => {
+                          if (batchRunSnapshot.runId) void handleStopBackgroundBatch(batchRunSnapshot.runId)
+                        }}
+                        className="h-7 px-2.5 text-xs"
+                      >
+                        {batchRunSnapshot.stopRequested ? "停止中…" : "立即停止"}
+                      </Button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setDismissedBatchRunId(batchRunSnapshot.runId)}
+                        className="rounded-lg px-2 py-1 text-[11px] opacity-75 hover:opacity-100 underline"
+                      >
+                        知道了
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
             {/* 批量操作浮条（仅勾选 ≥1 岗时浮现，手动送入 AI 深度分析的核心入口） */}
             {selectedIds.length > 0 && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-500/40 bg-blue-500/10 px-3.5 py-2 text-xs animate-in fade-in duration-150">
@@ -2617,6 +2814,34 @@ const AnalysisContent = memo(function AnalysisContent({
                     <Sparkles className="mr-1 h-3.5 w-3.5" />
                     送入 AI 深度分析 ({selectedIds.length})
                   </Button>
+                  {platformDesc.supportsSingleDeliver && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={batchProcessing || deliveringId != null || selectedJobObjects.length === 0}
+                      onClick={() => {
+                        if (batchRunSnapshot?.state === "RUNNING") {
+                          setBatchDeliverModal({ mode: "monitor", jobs: [] })
+                        } else {
+                          setBatchDeliverModal({ mode: "review", jobs: selectedJobObjects })
+                        }
+                      }}
+                      title={
+                        batchRunSnapshot?.state === "RUNNING"
+                          ? "当前已有后台批量任务运行中，点击查看进度"
+                          : `打开二次确认弹窗，当前平台设置单次最多后台串行${platformDesc.deliverActionLabel} ${manualBatchDeliverLimit} 个岗位（可在平台配置调整，上限 30）`
+                      }
+                      className="h-7 px-2.5 text-xs border-teal-500/40 bg-white/85 dark:bg-blacksection/70 text-teal-700 dark:text-teal-300 hover:bg-teal-500/10"
+                    >
+                      <Send className="mr-1 h-3.5 w-3.5" />
+                      {batchRunSnapshot?.state === "RUNNING"
+                        ? `查看批量进度 (${batchRunSnapshot.processed}/${batchRunSnapshot.total})`
+                        : `批量确认${platformDesc.deliverActionLabel} (${Math.min(selectedJobObjects.length, manualBatchDeliverLimit)}${
+                            selectedJobObjects.length > manualBatchDeliverLimit ? `/${selectedJobObjects.length}` : ""
+                          })`}
+                    </Button>
+                  )}
                   <Button
                     type="button"
                     size="sm"
@@ -3977,6 +4202,27 @@ const AnalysisContent = memo(function AnalysisContent({
         }}
         onConfirm={(target) => void executePlatformSingleDeliver(target)}
       />
+
+      {/* 商业 4 平台受控小批量确认投递弹窗（后端异步串行 · 每条 1-2s · 支持转入后台运行 · 自动熔断） */}
+      {platformDesc.supportsSingleDeliver && (
+        <BatchDeliverModal
+          open={batchDeliverModal != null}
+          mode={batchDeliverModal?.mode ?? "review"}
+          platform={platform}
+          jobs={batchDeliverModal?.jobs ?? []}
+          selectedTrackId={selectedTrackId}
+          configuredMaxCount={manualBatchDeliverLimit}
+          activeSnapshot={batchRunSnapshot}
+          statusDelayed={batchStatusDelayed}
+          onStarted={(snap) => {
+            prevBatchProgressRef.current = { runId: snap.runId, successCount: 0, state: "RUNNING" }
+            setDismissedBatchRunId(null)
+            setBatchRunSnapshot(snap)
+          }}
+          onStopRequested={handleStopBackgroundBatch}
+          onClose={() => setBatchDeliverModal(null)}
+        />
+      )}
     </div>
   )
 })
