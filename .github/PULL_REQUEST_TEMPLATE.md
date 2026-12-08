@@ -1,6 +1,9 @@
 ## 改动说明
 
-<!-- 简述这个 PR 解决了什么问题或新增了什么能力；如关联 Issue，请附上 #编号 -->
+<!-- 简述这个 PR 解决了什么问题或新增了什么能力 -->
+
+<!-- 关联 Issue：仅当本 PR **完整解决**该 Issue 时才写 `Closes #编号`（合并后会自动关闭它）；
+     若只推进了其中一部分，或该 Issue 还留有维护者的待办，请只写 `#编号` 留成引用，不要自动关闭 -->
 
 ## 改动类型
 
@@ -17,7 +20,7 @@
 - 自动化测试（提交前须本地自测通过）：
   - [ ] 后端单测通过（`./gradlew test -x buildFrontend --no-daemon`）
   - [ ] 前端类型检查与静态构建通过（`tsc --noEmit` + `next build`）
-  - [ ] 桌面壳单测通过（如涉及 `desktop/`，`cd desktop/src-tauri && cargo test`）
+  - [ ] 桌面壳单测通过（如涉及 `desktop/`，CI 命令：`cd desktop/src-tauri && cargo test`）
   - [ ] （可选）前端 Lint 自查通过（`eslint .`，CI 当前未启用）
 - 自测验证证据（UI 改动请附脱敏截图，后端/Docker/macOS 改动请附关键测试结果或运行日志）：
   <!-- 请在此粘贴脱敏后的效果截图（可按 Alt + P 隐私遮蔽）或关键测试/运行输出 -->

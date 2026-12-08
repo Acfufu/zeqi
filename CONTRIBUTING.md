@@ -11,7 +11,7 @@
    - 如遇平台页面改版导致采集/解析异常，请附上脱敏后的日志片段（切勿包含个人简历、Cookie、手机号或 API Key）。
 2. **提交代码改进（Pull Request）**：
    - Fork 本仓库并基于 `main` 创建特性/修复分支，Pull Request 请提交到官方仓库 `banbanzhige/zeqi` 的 `main` 分支（请勿误提到个人 Fork 仓库，否则维护者不会收到通知）；
-   - 如解决或实现已有 Issue，请在 PR 描述中写明 `Closes #Issue编号`；
+   - 如关联已有 Issue：仅当本 PR **完整解决**该 Issue 时在描述中写明 `Closes #Issue编号`（合并后自动关闭）；若只推进其中一部分，请仅写 `#Issue编号` 留作引用；
    - 保持改动聚焦，遵守择栖的核心产品原则与架构不变量：
      1. **默认纯采集不乱投**：不新增未经用户确认的自动投递、自动沟通或任何平台账号写操作；对招聘平台一律单向只读同步，不改动用户原账号数据；
      2. **先脱敏再外发**：简历、薪资底线、公司备注与面试记录仅存本机，调用外部大模型或推送 Webhook 前必须先经过本地脱敏；
@@ -22,7 +22,7 @@
    - 提交前运行最小验证清单（与 `.github/workflows/ci.yml` 保持一致）：
      - 后端单测：`.\gradlew.bat test -x buildFrontend --offline --no-daemon`（Linux/macOS 用 `./gradlew`；首次构建或 CI 不带 `--offline` 以拉取依赖）
      - 前端类型检查与静态构建（CI 门禁）：`cd front && node node_modules/typescript/bin/tsc --noEmit && node node_modules/next/dist/bin/next build`
-     - 前端 Lint（建议自查，CI 当前未强制启用）：`cd front && node node_modules/eslint/bin/eslint.js .`
+     - 前端 Lint（建议自查，CI 当前未启用）：`cd front && node node_modules/eslint/bin/eslint.js .`
      - 桌面壳单测（如涉及 `desktop/`）：`cd desktop/src-tauri && cargo test --offline`（首次构建不带 `--offline`，CI 在 Windows runner 上执行 `cargo test`）
 
 ---
