@@ -115,6 +115,15 @@ type PlatformCommSyncState = {
   cooldownRemainingSeconds: number
 }
 
+function commSyncBlockReason(state?: PlatformCommSyncState): string | null {
+  if (!state) return '正在确认平台状态'
+  if (!state.loggedIn && !state.savedSession) return '请先前往对应平台页完成登录'
+  if (state.cooldownRemainingSeconds > 0) {
+    return `防风控冷却中，约 ${state.cooldownRemainingSeconds} 秒后可再次同步`
+  }
+  return null
+}
+
 type WorkspaceItem = {
   platform: PlatformId
   platformLabel: string
@@ -1518,11 +1527,17 @@ function OffersWorkbenchInner() {
                 className="h-9 rounded-full px-4 text-xs whitespace-nowrap bg-primary hover:bg-primary/90 text-primary-foreground shadow-sm"
               >
                 {syncingComm && syncingTarget === 'ALL' ? (
-                  <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                  <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                 ) : (
-                  <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
+                  <RefreshCw className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
                 )}
-                <span>{syncingComm ? '同步进展中...' : '同步全部进展'}</span>
+                <span>
+                  {syncingComm
+                    ? syncingTarget && syncingTarget !== 'ALL'
+                      ? `正在同步${getPlatformDescriptor(syncingTarget).displayName}...`
+                      : '同步全部进展中...'
+                    : '同步全部进展'}
+                </span>
               </Button>
             </div>
           ) : (
@@ -2176,6 +2191,7 @@ function OffersWorkbenchInner() {
             {effectiveCommStates.map((st) => {
               const ready = st.loggedIn || st.savedSession
               const cooling = st.cooldownRemainingSeconds > 0
+              const syncBlockReason = commSyncBlockReason(st)
               const isThisSyncing = syncingComm && (syncingTarget === st.platform || syncingTarget === 'ALL')
               const hasWarn = st.lastStatus === 'ERROR' || st.lastStatus === 'RISK_PAUSED' || st.lastStatus === 'SKIPPED_NOT_LOGGED_IN'
               const isPlatformFiltered = commPlatformFilter === st.platform
@@ -2261,15 +2277,9 @@ function OffersWorkbenchInner() {
                     </button>
                     <button
                       type="button"
-                      disabled={syncingComm || !ready || cooling}
+                      disabled={syncingComm || Boolean(syncBlockReason)}
                       onClick={() => void handleSyncPlatformComm([st.platform])}
-                      title={
-                        !ready
-                          ? '请先前往对应平台页完成登录'
-                          : cooling
-                          ? `防风控冷却中，约 ${st.cooldownRemainingSeconds} 秒后可再次同步`
-                          : `仅同步 ${st.platformLabel} 只读进展`
-                      }
+                      title={syncBlockReason ?? `仅同步 ${st.platformLabel} 只读进展`}
                       className="relative z-10 inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] px-2 py-0.5 text-[11px] font-medium text-foreground/85 hover:border-primary/40 hover:text-primary disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
                     >
                       {isThisSyncing ? (
@@ -2423,38 +2433,57 @@ function OffersWorkbenchInner() {
               <Loader2 className="h-4 w-4 animate-spin" />
               正在加载平台动态...
             </Card>
-          ) : !commFeed || commFeed.items.length === 0 ? (
-            <Card className="py-14 px-6 text-center space-y-2.5">
-              <div className="text-sm font-semibold text-foreground">
-                {commClaimFilter === 'PENDING'
-                  ? '暂无待认领动态'
-                  : commClaimFilter === 'LINKED'
-                  ? '暂无已关联跟进的平台动态'
-                  : commClaimFilter === 'DISMISSED'
-                  ? '暂无已忽略记录'
-                  : '暂无已同步的平台动态'}
-              </div>
-              <div className="text-xs text-muted-foreground max-w-md mx-auto">
-                {commClaimFilter === 'PENDING'
-                  ? '点击右上角「同步全部进展」即可只读拉取已登录平台的最新 HR 回复、投递反馈与面试邀请；有回复的本地岗位会自动推进到「跟进与情报」。'
-                  : '你可以切换其他分类或平台筛选，或点击右上角「同步全部进展」刷新最新状态。'}
-              </div>
-              {commClaimFilter === 'PENDING' && (
-                <div className="pt-1">
-                  <Button
-                    type="button"
-                    size="sm"
-                    disabled={syncingComm}
-                    onClick={() => void handleSyncPlatformComm()}
-                    className="h-8 px-3.5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
-                  >
-                    {syncingComm ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <MessageSquare className="mr-1.5 h-3.5 w-3.5" />}
-                    立即只读同步
-                  </Button>
+          ) : !commFeed || commFeed.items.length === 0 ? (() => {
+            const singlePlatform = commPlatformFilter !== 'ALL' ? commPlatformFilter : null
+            const singleDesc = singlePlatform ? getPlatformDescriptor(singlePlatform) : null
+            const syncBlockReason = singlePlatform
+              ? commSyncBlockReason(effectiveCommStates.find((state) => state.platform === singlePlatform))
+              : null
+            const isSyncingCurrent = syncingComm && (singlePlatform ? syncingTarget === singlePlatform : syncingTarget === 'ALL')
+            return (
+              <Card className="py-14 px-6 text-center space-y-2.5">
+                <div className="text-sm font-semibold text-foreground">
+                  {commClaimFilter === 'PENDING'
+                    ? (singleDesc ? `暂无${singleDesc.displayName}待认领动态` : '暂无待认领动态')
+                    : commClaimFilter === 'LINKED'
+                    ? (singleDesc ? `暂无${singleDesc.displayName}已关联跟进的动态` : '暂无已关联跟进的平台动态')
+                    : commClaimFilter === 'DISMISSED'
+                    ? (singleDesc ? `暂无${singleDesc.displayName}已忽略记录` : '暂无已忽略记录')
+                    : (singleDesc ? `暂无${singleDesc.displayName}已同步动态` : '暂无已同步的平台动态')}
                 </div>
-              )}
-            </Card>
-          ) : (() => {
+                <div id="comm-empty-state-hint" className="text-xs text-muted-foreground max-w-md mx-auto">
+                  {commClaimFilter === 'PENDING'
+                    ? singleDesc
+                      ? syncBlockReason ?? `点击下方按钮，读取「${singleDesc.displayName}」的最新沟通回复、投递反馈与面试邀请。有回复的本地岗位会自动推进到「跟进与情报」。`
+                      : '点击右上角「同步全部进展」即可只读拉取已登录平台的最新 HR 回复、投递反馈与面试邀请；有回复的本地岗位会自动推进到「跟进与情报」。'
+                    : singleDesc
+                    ? `你可以切换其他分类或取消「仅看：${singleDesc.displayName}」，或单独同步该平台刷新最新状态。`
+                    : '你可以切换其他分类或平台筛选，或点击右上角「同步全部进展」刷新最新状态。'}
+                </div>
+                {commClaimFilter === 'PENDING' && (
+                  <div className="pt-1">
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={syncingComm || Boolean(syncBlockReason)}
+                      aria-describedby="comm-empty-state-hint"
+                      onClick={() => void handleSyncPlatformComm(singlePlatform ? [singlePlatform] : undefined)}
+                      className="h-8 px-3.5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
+                    >
+                      {isSyncingCurrent ? (
+                        <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <MessageSquare className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      {isSyncingCurrent
+                        ? (singleDesc ? `正在同步${singleDesc.displayName}...` : '同步全部进展中...')
+                        : (singleDesc ? `立即同步${singleDesc.displayName}进展` : '立即只读同步全部')}
+                    </Button>
+                  </div>
+                )}
+              </Card>
+            )
+          })() : (() => {
             const isPendingTab = commClaimFilter === 'PENDING'
             const baseItems = commFeed.items
             const allItems =
