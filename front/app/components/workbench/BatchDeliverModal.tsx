@@ -106,14 +106,18 @@ function hasDeliveredCrossPlatformMatch(job: BossJob): boolean {
   return job.crossPlatformMatches?.some((match) => isDeliveredStatus(match.deliveryStatus)) ?? false
 }
 
-function isEligibleForQuickSelect(job: BossJob): boolean {
+export function getBatchDeliveryExclusionReason(job: BossJob): string | null {
+  if (job.platformClosed) return "岗位已关闭/停招"
+  if (job.userIgnored || job.observationStatus === "IGNORED") return "岗位已忽略"
+  if (isJobAlreadyDelivered(job)) return `本地已记录「${job.deliveryStatus || "已投递"}」`
+  return null
+}
+
+export function isEligibleForQuickSelect(job: BossJob): boolean {
   return !(
+    getBatchDeliveryExclusionReason(job) ||
     job.aiDeep?.vetoTriggered ||
     job.preScreen?.vetoTriggered ||
-    job.userIgnored ||
-    job.observationStatus === "IGNORED" ||
-    job.platformClosed ||
-    isJobAlreadyDelivered(job) ||
     hasDeliveredCrossPlatformMatch(job)
   )
 }
@@ -192,12 +196,9 @@ function BatchDeliverDialogContent({
     const candidates: BossJob[] = []
     const excluded: Array<{ job: BossJob; reason: string }> = []
     for (const job of jobs) {
-      if (job.platformClosed) {
-        excluded.push({ job, reason: "岗位已关闭/停招" })
-      } else if (job.userIgnored || job.observationStatus === "IGNORED") {
-        excluded.push({ job, reason: "岗位已忽略" })
-      } else if (isJobAlreadyDelivered(job)) {
-        excluded.push({ job, reason: `本地已记录「${job.deliveryStatus || "已投递"}」` })
+      const reason = getBatchDeliveryExclusionReason(job)
+      if (reason) {
+        excluded.push({ job, reason })
       } else {
         candidates.push(job)
       }

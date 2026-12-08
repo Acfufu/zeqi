@@ -23,6 +23,8 @@ import PlatformSingleDeliverModal, {
 import BatchDeliverModal, {
   DEFAULT_MANUAL_BATCH_LIMIT,
   fetchBatchDeliverStatus,
+  getBatchDeliveryExclusionReason,
+  isEligibleForQuickSelect,
   type BatchDeliverSnapshot,
 } from "@/app/components/workbench/BatchDeliverModal"
 import { COLLECTION_LIMIT_BOUNDS, clampInt } from "@/lib/collection-limits"
@@ -1520,7 +1522,23 @@ const AnalysisContent = memo(function AnalysisContent({
     setDrawerTab(tab)
   }
 
-  const allOnPageSelected = items.length > 0 && selectedIds.length === items.length
+  const selectAllCheckboxRef = useRef<HTMLInputElement | null>(null)
+  const selectedJobObjects = useMemo(
+    () => items.filter((j) => selectedIds.includes(j.id)),
+    [items, selectedIds]
+  )
+  const eligibleSelectedCount = useMemo(
+    () => selectedJobObjects.filter(isEligibleForQuickSelect).length,
+    [selectedJobObjects]
+  )
+
+  const allOnPageSelected = items.length > 0 && selectedJobObjects.length === items.length
+  const someOnPageSelected = selectedJobObjects.length > 0 && selectedJobObjects.length < items.length
+  useEffect(() => {
+    if (selectAllCheckboxRef.current) {
+      selectAllCheckboxRef.current.indeterminate = someOnPageSelected
+    }
+  }, [someOnPageSelected])
   const toggleSelectAllOnPage = () => {
     if (allOnPageSelected) {
       setSelectedIds([])
@@ -1558,11 +1576,6 @@ const AnalysisContent = memo(function AnalysisContent({
     }
     onDataMutated?.()
   }
-
-  const selectedJobObjects = useMemo(
-    () => items.filter((j) => selectedIds.includes(j.id)),
-    [items, selectedIds]
-  )
 
   // 当页是否包含多个不同城市：单城求职时自动隐藏重复城市名（如每行重复的「南宁」），跨城/异地时自动展示
   const hasMultipleCitiesOnPage = useMemo(() => {
@@ -2814,34 +2827,56 @@ const AnalysisContent = memo(function AnalysisContent({
                     <Sparkles className="mr-1 h-3.5 w-3.5" />
                     送入 AI 深度分析 ({selectedIds.length})
                   </Button>
-                  {platformDesc.supportsSingleDeliver && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={batchProcessing || deliveringId != null || selectedJobObjects.length === 0}
-                      onClick={() => {
-                        if (batchRunSnapshot?.state === "RUNNING") {
-                          setBatchDeliverModal({ mode: "monitor", jobs: [] })
-                        } else {
-                          setBatchDeliverModal({ mode: "review", jobs: selectedJobObjects })
+                  {platformDesc.supportsSingleDeliver && (() => {
+                    const isBatchRunning = batchRunSnapshot?.state === "RUNNING"
+                    const canReviewSelection = eligibleSelectedCount > 0
+                      || selectedJobObjects.some((job) => getBatchDeliveryExclusionReason(job) === null)
+                    const excludedCount = Math.max(0, selectedJobObjects.length - eligibleSelectedCount)
+                    const batchLabel = isBatchRunning
+                      ? `查看批量进度 (${batchRunSnapshot.processed}/${batchRunSnapshot.total})`
+                      : !canReviewSelection
+                      ? `批量确认${platformDesc.deliverActionLabel} (0可投)`
+                      : eligibleSelectedCount === 0
+                      ? `批量确认${platformDesc.deliverActionLabel} (0推荐 · 需手选)`
+                      : eligibleSelectedCount > manualBatchDeliverLimit
+                      ? `批量确认${platformDesc.deliverActionLabel} (本次${manualBatchDeliverLimit} · ${eligibleSelectedCount}可投)`
+                      : excludedCount > 0
+                      ? `批量确认${platformDesc.deliverActionLabel} (${eligibleSelectedCount}可投)`
+                      : `批量确认${platformDesc.deliverActionLabel} (${eligibleSelectedCount})`
+                    const batchTitle = isBatchRunning
+                      ? "当前已有后台批量任务运行中，点击查看进度"
+                      : !canReviewSelection
+                      ? `当前勾选的 ${selectedJobObjects.length} 个岗位均已投递、已关闭或已忽略`
+                      : eligibleSelectedCount === 0
+                      ? "打开二次确认弹窗，核对默认跳过的岗位后可手动勾选"
+                      : `打开二次确认弹窗：当前已选 ${selectedJobObjects.length} 岗中 ${eligibleSelectedCount} 岗可投${
+                          excludedCount > 0 ? `（${excludedCount} 岗不参与默认勾选）` : ""
+                        }，单次最多后台串行${platformDesc.deliverActionLabel} ${manualBatchDeliverLimit} 岗（可在平台配置调整，上限 30）`
+                    return (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={
+                          batchProcessing ||
+                          deliveringId != null ||
+                          (!isBatchRunning && !canReviewSelection)
                         }
-                      }}
-                      title={
-                        batchRunSnapshot?.state === "RUNNING"
-                          ? "当前已有后台批量任务运行中，点击查看进度"
-                          : `打开二次确认弹窗，当前平台设置单次最多后台串行${platformDesc.deliverActionLabel} ${manualBatchDeliverLimit} 个岗位（可在平台配置调整，上限 30）`
-                      }
-                      className="h-7 px-2.5 text-xs border-teal-500/40 bg-white/85 dark:bg-blacksection/70 text-teal-700 dark:text-teal-300 hover:bg-teal-500/10"
-                    >
-                      <Send className="mr-1 h-3.5 w-3.5" />
-                      {batchRunSnapshot?.state === "RUNNING"
-                        ? `查看批量进度 (${batchRunSnapshot.processed}/${batchRunSnapshot.total})`
-                        : `批量确认${platformDesc.deliverActionLabel} (${Math.min(selectedJobObjects.length, manualBatchDeliverLimit)}${
-                            selectedJobObjects.length > manualBatchDeliverLimit ? `/${selectedJobObjects.length}` : ""
-                          })`}
-                    </Button>
-                  )}
+                        onClick={() => {
+                          if (isBatchRunning) {
+                            setBatchDeliverModal({ mode: "monitor", jobs: [] })
+                          } else {
+                            setBatchDeliverModal({ mode: "review", jobs: selectedJobObjects })
+                          }
+                        }}
+                        title={batchTitle}
+                        className="h-7 px-2.5 text-xs border-teal-500/40 bg-white/85 dark:bg-blacksection/70 text-teal-700 dark:text-teal-300 hover:bg-teal-500/10 tabular-nums"
+                      >
+                        <Send className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
+                        {batchLabel}
+                      </Button>
+                    )
+                  })()}
                   <Button
                     type="button"
                     size="sm"
@@ -2870,6 +2905,7 @@ const AnalysisContent = memo(function AnalysisContent({
                   <tr className="bg-slate-50/95 dark:bg-white/5 border-b border-slate-200 dark:border-white/15 divide-x divide-slate-200/60 dark:divide-white/10 text-xs font-semibold text-slate-600 dark:text-slate-300">
                     <th className="sticky left-0 z-20 w-9 min-w-[36px] bg-slate-50 dark:bg-neutral-900 px-2 py-3 text-center align-middle">
                       <input
+                        ref={selectAllCheckboxRef}
                         type="checkbox"
                         checked={allOnPageSelected}
                         onChange={toggleSelectAllOnPage}
