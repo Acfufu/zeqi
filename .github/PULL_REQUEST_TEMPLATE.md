@@ -12,14 +12,18 @@
 
 ## 验证情况
 
-- 操作系统：
-- 验证范围（如 Boss 直聘 / 智联 / 猎聘 / 51job / AI 参谋 / 桌面端）：
-- 自动化测试：
-  - [ ] 后端单测通过（`./gradlew test -x buildFrontend`）
-  - [ ] 前端类型检查与构建通过（`tsc --noEmit` / `next build`）
-  - [ ] 桌面壳检查通过（如涉及 `desktop/`）
+- 操作系统 / 运行环境：
+- 验证范围（如 Boss 直聘 / 智联 / 猎聘 / 51job / 央国企 / Docker / macOS / 桌面端）：
+- 自动化测试（提交前须本地自测通过）：
+  - [ ] 后端单测通过（`./gradlew test -x buildFrontend --no-daemon`）
+  - [ ] 前端类型检查与静态构建通过（`tsc --noEmit` + `next build`）
+  - [ ] 桌面壳单测通过（如涉及 `desktop/`，`cd desktop/src-tauri && cargo test`）
+  - [ ] （可选）前端 Lint 自查通过（`eslint .`，CI 当前未启用）
+- 自测验证证据（UI 改动请附脱敏截图，后端/Docker/macOS 改动请附关键测试结果或运行日志）：
+  <!-- 请在此粘贴脱敏后的效果截图（可按 Alt + P 隐私遮蔽）或关键测试/运行输出 -->
 
 ## 提交前自查
 
+- [ ] 本次改动已在本机完成自测并附上验证证据，非未经运行的半成品；如收到 Review 意见会跟进处理
 - [ ] 改动已确认不包含任何个人隐私数据（Cookie、API Key、数据库、简历文件、本机绝对路径等）
 - [ ] 改动符合本项目 [授权声明](../LICENSE) 与品牌命名约定（不得引入上游项目名或许可证）
