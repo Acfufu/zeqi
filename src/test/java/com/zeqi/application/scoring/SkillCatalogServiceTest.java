@@ -152,6 +152,112 @@ class SkillCatalogServiceTest {
     }
 
     @Test
+    void builtinCatalogCoversTheThreeThinnestNonTechCategories() {
+        List<CrossIndustrySkillCatalog.SkillDefinition> builtin = CrossIndustrySkillCatalog.builtinSkills();
+        Map<String, Long> byCategory = builtin.stream()
+                .collect(Collectors.groupingBy(CrossIndustrySkillCatalog.SkillDefinition::category, Collectors.counting()));
+        assertTrue(byCategory.get(CrossIndustrySkillCatalog.CAT_ENGINEERING_SUPPLY) >= 23,
+                "制造/供应链/工程应不少于 23 条");
+        assertTrue(byCategory.get(CrossIndustrySkillCatalog.CAT_TRADE_SERVICE) >= 14,
+                "外贸/物流/零售服务应不少于 14 条");
+        assertTrue(byCategory.get(CrossIndustrySkillCatalog.CAT_FINANCE_LEGAL) >= 21,
+                "财务/金融/法务应不少于 21 条");
+        assertTrue(builtin.size() >= 217, "扩充后内置词库应不少于 217 条");
+
+        var byKey = CrossIndustrySkillCatalog.builtinByKey();
+        for (String key : List.of("builtin:eng_npi", "builtin:eng_sqe", "builtin:eng_semi",
+                "builtin:trd_overseas_wh", "builtin:trd_compliance", "builtin:trd_customs",
+                "builtin:fin_internal_ctrl", "builtin:fin_aml_kyc", "builtin:fin_risk_model")) {
+            var def = byKey.get(key);
+            assertNotNull(def, "缺少新增词条: " + key);
+            assertTrue(def.aliases().stream().anyMatch(a -> !a.isEmpty()), key + " 必须有可用别名");
+        }
+    }
+
+    @Test
+    void newNonTechEntriesExtractFromChineseJdsAndTheirOwnAliases() {
+        List<String> extracted = CrossIndustrySkillCatalog.extractSkillsFromText(
+                "负责 NPI 新品导入与试产验证，推动量产爬坡，主导 DFM 评审与 PPAP 签署；"
+                        + "同时管理供应商质量，处理来料检验与 AQL 抽检，跟进海外仓与尾程派送时效。", 20);
+        assertTrue(extracted.contains("新品导入/NPI"), extracted::toString);
+        assertTrue(extracted.contains("供应商质量/SQE"), extracted::toString);
+        assertTrue(extracted.contains("海外仓/本地履约"), extracted::toString);
+
+        List<String> regulated = CrossIndustrySkillCatalog.extractSkillsFromText(
+                "建立反洗钱与可疑交易报送机制，完善客户身份识别；负责海关归类与 AEO 认证，跟踪出口管制与实体清单；"
+                        + "推进内控体系建设与 SOX 合规。", 20);
+        assertTrue(regulated.contains("反洗钱/KYC合规"), regulated::toString);
+        assertTrue(regulated.contains("关务归类/AEO认证"), regulated::toString);
+        assertTrue(regulated.contains("贸易合规/出口管制"), regulated::toString);
+        assertTrue(regulated.contains("内控体系/SOX合规"), regulated::toString);
+    }
+
+    @Test
+    void englishAliasesLetEnglishJdsHitLegacyChineseCanonicalEntries() {
+        Map<String, String> canonicalOf = CrossIndustrySkillCatalog.builtinSkills().stream()
+                .collect(Collectors.toMap(CrossIndustrySkillCatalog.SkillDefinition::skillKey,
+                        CrossIndustrySkillCatalog.SkillDefinition::canonical));
+
+        List<String> finance = CrossIndustrySkillCatalog.extractSkillsFromText(
+                "Own month-end closing and reconcile the general ledger; support payroll and performance management cycles.", 20);
+        assertTrue(finance.contains(canonicalOf.get("builtin:fin_gl")), finance::toString);
+        assertTrue(finance.contains(canonicalOf.get("builtin:hr_comp")), finance::toString);
+
+        List<String> tech = CrossIndustrySkillCatalog.extractSkillsFromText(
+                "Build deep learning models over data mining pipelines and serve them as distributed systems.", 20);
+        assertTrue(tech.contains(canonicalOf.get("builtin:tech_dl")), tech::toString);
+        assertTrue(tech.contains(canonicalOf.get("builtin:tech_data_mining")), tech::toString);
+        assertTrue(tech.contains(canonicalOf.get("builtin:tech_distributed")), tech::toString);
+
+        List<String> supplyChain = CrossIndustrySkillCatalog.extractSkillsFromText(
+                "Lead strategic sourcing and supply chain management, drive lean manufacturing and run freight forwarding for sea freight.", 20);
+        assertTrue(supplyChain.contains(canonicalOf.get("builtin:eng_supply")), supplyChain::toString);
+        assertTrue(supplyChain.contains(canonicalOf.get("builtin:eng_lean")), supplyChain::toString);
+        assertTrue(supplyChain.contains(canonicalOf.get("builtin:trd_freight")), supplyChain::toString);
+
+        // 英文 JD 覆盖率承诺：95% 以上词条至少有一个英文别名
+        long withEnglish = CrossIndustrySkillCatalog.builtinSkills().stream()
+                .filter(def -> def.aliases().stream().anyMatch(a -> a.chars().allMatch(c -> c < 128)))
+                .count();
+        assertTrue(withEnglish * 100 >= CrossIndustrySkillCatalog.builtinSkills().size() * 95,
+                "英文别名覆盖应不低于 95%，当前 " + withEnglish + "/" + CrossIndustrySkillCatalog.builtinSkills().size());
+    }
+
+    @Test
+    void builtinAliasesStayUniquePerEntryAndShortAcronymsKeepWordBoundaries() {
+        Map<String, List<String>> owner = new java.util.HashMap<>();
+        for (var def : CrossIndustrySkillCatalog.builtinSkills()) {
+            for (String alias : def.aliases()) {
+                owner.computeIfAbsent(alias, k -> new ArrayList<>()).add(def.skillKey());
+            }
+        }
+        List<String> shared = owner.entrySet().stream()
+                .filter(e -> e.getValue().size() > 1)
+                .map(e -> e.getKey() + e.getValue().toString())
+                .toList();
+        assertTrue(shared.isEmpty(), "同一别名不得跨词条重复命中: " + shared);
+        assertFalse(owner.getOrDefault("资产管理", List.of()).contains("builtin:fin_risk"),
+                "「资产管理」重复别名应从 fin_risk 移除");
+
+        List<String> shortAscii = CrossIndustrySkillCatalog.builtinByKey().entrySet().stream()
+                .filter(e -> e.getKey().startsWith("builtin:eng_") || e.getKey().startsWith("builtin:trd_")
+                        || e.getKey().startsWith("builtin:fin_"))
+                .flatMap(e -> e.getValue().aliases().stream()
+                        .filter(a -> a.chars().allMatch(c -> c < 128) && a.length() <= 3 && a.length() >= 2)
+                        .map(a -> e.getKey() + "=" + a))
+                .toList();
+        assertFalse(shortAscii.isEmpty(), "本组应包含待校验的短缩写");
+        for (String pair : shortAscii) {
+            String[] parts = pair.split("=", 2);
+            var def = CrossIndustrySkillCatalog.builtinByKey().get(parts[0]);
+            List<String> hit = CrossIndustrySkillCatalog.extractSkillsFromText(
+                    "reviewed the x" + parts[1] + "y option and z" + parts[1] + " list", 30);
+            assertFalse(hit.contains(def.canonical()),
+                    def.skillKey() + " 的短缩写 " + parts[1] + " 不应命中更长拉丁单词: " + hit);
+        }
+    }
+
+    @Test
     void layeredCrudToggleResetAndLivePropagationAcrossMarketScoringAndResumeParser() {
         SkillCatalogService catalogService = createCatalogService("catalog_crud.db");
         SkillCatalogResponse initial = catalogService.getCatalog(null, null, null);
