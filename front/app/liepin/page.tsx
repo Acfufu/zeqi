@@ -17,8 +17,10 @@ import {
   clampInt,
   getCollectionLimitWarnings,
   normalizeCollectionLimits,
+  normalizeWaterlineLimits,
 } from '@/lib/collection-limits'
 import CollectionBudgetPresetsBar from '@/app/components/CollectionBudgetPresetsBar'
+import PendingQueueWaterlineControl from '@/app/components/PendingQueueWaterlineControl'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { PlatformWorkbenchShell } from '@/app/components/workbench'
 
@@ -42,6 +44,8 @@ interface LiepinConfig {
   dailyDeliverLimit?: number
   enableExpectFeed?: number
   enableKeywordSearch?: number
+  pendingQueueLimit?: number
+  pendingQueueResumeLimit?: number
 }
 
 const DEFAULT_LIEPIN_CONFIG: LiepinConfig = {
@@ -63,6 +67,8 @@ const DEFAULT_LIEPIN_CONFIG: LiepinConfig = {
   dailyDeliverLimit: 30,
   enableExpectFeed: 0,
   enableKeywordSearch: 1,
+  pendingQueueLimit: 120,
+  pendingQueueResumeLimit: 90,
 }
 
 function parseKeywordsFromDb(raw?: string): string {
@@ -121,6 +127,7 @@ function normalizeLoadedConfig(raw: Partial<LiepinConfig>): LiepinConfig {
     ),
     enableExpectFeed: raw.enableExpectFeed ?? 0,
     enableKeywordSearch: raw.enableKeywordSearch ?? 1,
+    ...normalizeWaterlineLimits(raw.pendingQueueLimit, raw.pendingQueueResumeLimit),
   }
 }
 
@@ -188,9 +195,11 @@ export default function LiepinPage() {
       setSavingConfig(true)
       setConfigFeedback(null)
       const safeLimits = normalizeCollectionLimits(config, true)
+      const safeWaterline = normalizeWaterlineLimits(config.pendingQueueLimit, config.pendingQueueResumeLimit)
       const payload = {
         ...config,
         ...safeLimits,
+        ...safeWaterline,
         monitorIntervalMinutes: clampInt(
           config.monitorIntervalMinutes,
           COLLECTION_LIMIT_BOUNDS.monitorIntervalMinutes.default,
@@ -446,6 +455,15 @@ export default function LiepinPage() {
                         ...normalizeCollectionLimits({ ...c, ...preset }, true),
                       }))
                     }
+                  />
+
+                  <PendingQueueWaterlineControl
+                    idPrefix="liepin"
+                    pendingQueueLimit={config.pendingQueueLimit}
+                    pendingQueueResumeLimit={config.pendingQueueResumeLimit}
+                    pendingQueueCount={monitorStatus?.pendingQueueCount}
+                    pausedByWaterline={monitorStatus?.pausedByWaterline}
+                    onChange={(next) => setConfig((c) => ({ ...c, ...next }))}
                   />
 
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

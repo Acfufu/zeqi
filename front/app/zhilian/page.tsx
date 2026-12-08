@@ -17,8 +17,10 @@ import {
   clampInt,
   getCollectionLimitWarnings,
   normalizeCollectionLimits,
+  normalizeWaterlineLimits,
 } from '@/lib/collection-limits'
 import CollectionBudgetPresetsBar from '@/app/components/CollectionBudgetPresetsBar'
+import PendingQueueWaterlineControl from '@/app/components/PendingQueueWaterlineControl'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { PlatformWorkbenchShell } from '@/app/components/workbench'
 
@@ -42,6 +44,8 @@ interface ZhilianConfig {
   dailyDeliverLimit?: number
   enableExpectFeed?: number
   enableKeywordSearch?: number
+  pendingQueueLimit?: number
+  pendingQueueResumeLimit?: number
 }
 
 const DEFAULT_ZHILIAN_CONFIG: ZhilianConfig = {
@@ -63,6 +67,8 @@ const DEFAULT_ZHILIAN_CONFIG: ZhilianConfig = {
   dailyDeliverLimit: 30,
   enableExpectFeed: 0,
   enableKeywordSearch: 1,
+  pendingQueueLimit: 120,
+  pendingQueueResumeLimit: 90,
 }
 
 function parseKeywordsFromDb(raw?: string): string {
@@ -121,6 +127,7 @@ function normalizeLoadedConfig(raw: Partial<ZhilianConfig>): ZhilianConfig {
     ),
     enableExpectFeed: raw.enableExpectFeed ?? 0,
     enableKeywordSearch: raw.enableKeywordSearch ?? 1,
+    ...normalizeWaterlineLimits(raw.pendingQueueLimit, raw.pendingQueueResumeLimit),
   }
 }
 
@@ -188,9 +195,11 @@ export default function ZhilianPage() {
       setSavingConfig(true)
       setConfigFeedback(null)
       const safeLimits = normalizeCollectionLimits(config, true)
+      const safeWaterline = normalizeWaterlineLimits(config.pendingQueueLimit, config.pendingQueueResumeLimit)
       const payload = {
         ...config,
         ...safeLimits,
+        ...safeWaterline,
         monitorIntervalMinutes: clampInt(
           config.monitorIntervalMinutes,
           COLLECTION_LIMIT_BOUNDS.monitorIntervalMinutes.default,
@@ -444,6 +453,15 @@ export default function ZhilianPage() {
                         ...normalizeCollectionLimits({ ...c, ...preset }, true),
                       }))
                     }
+                  />
+
+                  <PendingQueueWaterlineControl
+                    idPrefix="zhilian"
+                    pendingQueueLimit={config.pendingQueueLimit}
+                    pendingQueueResumeLimit={config.pendingQueueResumeLimit}
+                    pendingQueueCount={monitorStatus?.pendingQueueCount}
+                    pausedByWaterline={monitorStatus?.pausedByWaterline}
+                    onChange={(next) => setConfig((c) => ({ ...c, ...next }))}
                   />
 
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

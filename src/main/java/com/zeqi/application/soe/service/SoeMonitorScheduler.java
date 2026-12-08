@@ -208,6 +208,21 @@ public class SoeMonitorScheduler {
     }
 
     public Map<String, Object> getStatusSnapshot() {
+        return getStatusSnapshot(true);
+    }
+
+    public Map<String, Object> getStatusSnapshot(boolean detailed) {
+        if (!detailed) {
+            Map<String, Object> summary = new LinkedHashMap<>();
+            summary.put("isRunning", running.get());
+            summary.put("lastScanAt", lastScanAt != null ? lastScanAt.format(DT_FMT) : null);
+            summary.put("pausedByRisk", false);
+            summary.put("lastMessage", lastMessage);
+            summary.put("currentProgressMessage", currentProgressMessage);
+            summary.put("currentProgressCurrent", currentProgressCurrent);
+            summary.put("currentProgressTotal", currentProgressTotal);
+            return summary;
+        }
         SoeConfigDto cfg = soeService.getConfig();
         List<SourceItemView> sources = catalogService.listAllSources();
         long subscribed = sources.stream().filter(SourceItemView::isEnabled).count();

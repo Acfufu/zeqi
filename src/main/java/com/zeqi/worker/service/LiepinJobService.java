@@ -48,6 +48,9 @@ public class LiepinJobService implements JobPlatformService {
     private final PlatformRiskCooldown platformRiskCooldown;
 
     @Autowired(required = false)
+    private com.zeqi.application.scoring.service.PendingQueueCountService pendingQueueCountService;
+
+    @Autowired(required = false)
     private ObjectProvider<PreferenceProfileService> preferenceProfileServiceProvider;
 
     @Autowired(required = false)
@@ -167,6 +170,7 @@ public class LiepinJobService implements JobPlatformService {
         if (monitorCoordinator != null) {
             slotAcquired = monitorCoordinator.tryAcquireBrowserSlot(PLATFORM);
             if (!slotAcquired) {
+                if (pendingQueueCountService != null) pendingQueueCountService.invalidate(PLATFORM);
                 taskState.finish();
                 String active = monitorCoordinator.getActiveBrowserPlatform();
                 rawCb.accept(JobProgressMessage.warning(PLATFORM,
@@ -480,6 +484,7 @@ public class LiepinJobService implements JobPlatformService {
             if (slotAcquired && monitorCoordinator != null) {
                 monitorCoordinator.releaseBrowserSlot(PLATFORM);
             }
+            if (pendingQueueCountService != null) pendingQueueCountService.invalidate(PLATFORM);
             taskState.finish();
         }
     }
@@ -509,6 +514,7 @@ public class LiepinJobService implements JobPlatformService {
         if (monitorCoordinator != null) {
             slotAcquired = monitorCoordinator.tryAcquireBrowserSlot(PLATFORM);
             if (!slotAcquired) {
+                if (pendingQueueCountService != null) pendingQueueCountService.invalidate(PLATFORM);
                 taskState.finish();
                 result.put("success", false);
                 result.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
@@ -579,6 +585,7 @@ public class LiepinJobService implements JobPlatformService {
             if (slotAcquired && monitorCoordinator != null) {
                 monitorCoordinator.releaseBrowserSlot(PLATFORM);
             }
+            if (pendingQueueCountService != null) pendingQueueCountService.invalidate(PLATFORM);
             taskState.finish();
         }
     }

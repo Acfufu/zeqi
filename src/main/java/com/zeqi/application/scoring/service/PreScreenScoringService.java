@@ -689,7 +689,7 @@ public class PreScreenScoringService {
         DimensionScore dRole = scoreRoleSkillFit(job, labels, profile, reasons);
         DimensionScore dGrowth = scorePersonalGrowthFit(job, profile, reasons);
         DimensionScore dSalary = scoreSalaryFit(job, salaryInfo, profile, reasons);
-        DimensionScore dLoc = scoreLocationFit(job, profile, reasons);
+        DimensionScore dLoc = scoreLocationFit(job, normPlatform, profile, reasons);
         DimensionScore dWelfare = scoreWelfareFit(job, labels, reasons);
         DimensionScore dFreshness = scoreJobFreshness(job, recentChanges, now, reasons);
         DimensionScore dCore = scoreRoleCoreness(job, salaryInfo, peerStats, reasons);
@@ -1238,6 +1238,7 @@ public class PreScreenScoringService {
 
     private DimensionScore scoreLocationFit(
             BossJobDataEntity job,
+            String normPlatform,
             PreferenceProfileDto profile,
             List<String> topReasons
     ) {
@@ -1246,6 +1247,7 @@ public class PreScreenScoringService {
         String jd = safe(job.getJobDescription());
         String homeCity = safe(profile.getHomeCity());
         List<String> districts = profile.getPreferredDistricts() != null ? profile.getPreferredDistricts() : Collections.emptyList();
+        List<String> targetRoles = profile.getTargetRoles() != null ? profile.getTargetRoles() : Collections.emptyList();
 
         if (loc.isBlank() && addr.isBlank()) {
             return unknownDimension(ScoringModels.DIM_LOCATION_FIT, "岗位未提供城市与办公地址");
@@ -1258,9 +1260,30 @@ public class PreScreenScoringService {
                 || containsPositiveTerm(jdLower, "居家办公")
                 || containsPositiveTerm(jdLower, "全远程")
                 || containsPositiveTerm(jdLower, "纯远程")
-                || matchesTerm(jdLower, "wfh");
+                || matchesTerm(jdLower, "wfh")
+                || matchesTerm(fullLoc, "remote");
         boolean isHybrid = containsPositiveTerm(jdLower, "混合办公") || matchesTerm(jdLower, "hybrid");
         boolean onsiteOnly = "ONSITE_ONLY".equals(profile.getRemotePreference());
+
+        // M5：跨境/海外岗位地点保护——避免用户仅填写国内城市时被误判为 26 分跨城低分
+        boolean isOverseasJob = ScoringModels.PLATFORM_WPIN.equals(normPlatform)
+                || GeoLocationService.isOverseasJobLocation(job);
+        if (isOverseasJob) {
+            String regionLabel = OverseasLocationCatalog.extractRegionLabel(loc, addr);
+            String displayRegion = regionLabel != null ? regionLabel : (loc.isBlank() ? addr : loc);
+            if (OverseasLocationCatalog.matchesUserOverseasIntent(loc, addr, homeCity, districts, targetRoles)) {
+                double overseasScore = isFullRemote && !onsiteOnly ? 90.0 : 84.0;
+                topReasons.add("海外地点匹配(" + displayRegion + ")");
+                return scoredDimension(ScoringModels.DIM_LOCATION_FIT, overseasScore, "HIGH",
+                        "命中海外/驻外意向地点（" + displayRegion + "）");
+            }
+            if (!onsiteOnly && isFullRemote) {
+                return scoredDimension(ScoringModels.DIM_LOCATION_FIT, 78.0, "MEDIUM",
+                        "海外岗位支持远程办公（" + displayRegion + "）");
+            }
+            return unknownDimension(ScoringModels.DIM_LOCATION_FIT,
+                    "海外/驻外岗位（" + displayRegion + "），你当前仅配置国内常驻城市，不作跨城扣分惩罚");
+        }
 
         double score;
         List<String> notes = new ArrayList<>();
@@ -1670,12 +1693,26 @@ public class PreScreenScoringService {
             riskNotes.add("网申报名已截止");
         }
 
+        // M5：0-Key 驻外/出国求职防坑红线（仅对明确高危红线扣分提醒）
+        boolean overseasJob = ScoringModels.PLATFORM_WPIN.equals(normPlatform)
+                || GeoLocationService.isOverseasJobLocation(job);
+        if (overseasJob) {
+            List<OverseasRiskTagDetector.OverseasRiskTag> overseasRisks = OverseasRiskTagDetector.detect(
+                    job.getJobName(), job.getCompanyName(), job.getJobDescription(), job.getJobLabels(), true);
+            for (OverseasRiskTagDetector.OverseasRiskTag tag : overseasRisks) {
+                if ("HIGH".equalsIgnoreCase(tag.severity())) {
+                    penalty += 18.0;
+                    riskNotes.add(tag.label());
+                }
+            }
+        }
+
         // 负向排雷词独立于硬红线计分，解除红线后仍保留原扣分。
         List<String> excludes = profile != null && profile.getExcludeKeywords() != null
                 ? profile.getExcludeKeywords() : Collections.emptyList();
         if (!excludes.isEmpty()) {
-            String haystack = (safe(job.getCompanyName()) + " " + safe(job.getJobName()) + " " + safe(job.getJobDescription()))
-                    .toLowerCase(Locale.ROOT);
+            String haystack = (safe(job.getCompanyName()) + " " + safe(job.getJobName()) + " "
+                    + safe(job.getJobDescription()) + " " + safe(job.getIndustry())).toLowerCase(Locale.ROOT);
             List<String> matched = new ArrayList<>();
             for (String kw : excludes) {
                 if (kw == null || kw.isBlank()) continue;

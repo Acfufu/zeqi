@@ -8,6 +8,7 @@ import DesktopCloseGuard from "./components/DesktopCloseGuard";
 import { DisclaimerProvider } from "./components/DisclaimerGate";
 import { WhaleEasterEggLayer } from "./components/WhaleThemeArt";
 import { PrivacyProvider } from "./components/PrivacyProvider";
+import FeedbackReasonToast from "./components/FeedbackReasonToast";
 import { ThemeProvider } from "next-themes";
 import { MotionConfig } from "framer-motion";
 import { useLocalStorageValue } from "@/lib/useLocalStorageValue";
@@ -65,6 +66,7 @@ export default function RootLayout({
                     {children}
                   </ContentArea>
                 </div>
+                <FeedbackReasonToast />
               </PrivacyProvider>
             </DisclaimerProvider>
           </MotionConfig>

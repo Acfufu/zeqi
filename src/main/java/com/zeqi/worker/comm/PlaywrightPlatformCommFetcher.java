@@ -48,6 +48,15 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
     private static final Pattern JOB51_ID_PARAM = Pattern.compile("[?&]jobId=(\\d+)");
     private static final Pattern LIEPIN_JOB_ID = Pattern.compile("/job/(\\d+)\\.shtml");
     private static final Pattern BOSS_DETAIL_PATH = Pattern.compile("^/job_detail/([A-Za-z0-9_-]+)\\.html/?$");
+    private static final Pattern CARD_INTERVIEW_PATTERN = Pattern.compile(
+            "面试邀请|向您发起了面试|邀您面试|发起面试|视频面试邀请|线下面试邀请|面试通知"
+    );
+    private static final Pattern CARD_EXCHANGE_CONTACT_PATTERN = Pattern.compile(
+            "交换微信|交换电话|请求交换|换微信|联系方式|加您微信|加个微信|发个微信|微信联系"
+    );
+    private static final Pattern CARD_RESUME_REQUEST_PATTERN = Pattern.compile(
+            "想要一份您的简历|请求发送简历|求一份简历|发送附件简历|发一份简历|发份简历|求简历|投递附件简历"
+    );
     private static final Pattern ZHILIAN_DETAIL_PATH = Pattern.compile("^/jobdetail/([A-Za-z0-9_-]+)\\.html?/?$");
     private static final Pattern ZHILIAN_LEGACY_DETAIL_PATH = Pattern.compile("^/([A-Za-z0-9_-]+)\\.html?/?$");
     private static final DateTimeFormatter FLEX_DT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
@@ -654,6 +663,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 boolean interview = interviewSet.contains(threadKey)
                         || (!isBlank(encryptBossId) && interviewSet.contains(encryptBossId))
                         || (confirmedFromHr && looksLikeInterviewText(preview));
+                int lastMsgType = lastInfo.path("type").asInt(0);
+                String cardType = detectReadOnlyCardType(preview, lastMsgType, interview);
 
                 String commStatus;
                 if (filtered || (confirmedFromHr && isRejectedProgress(preview))) {
@@ -687,7 +698,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                         activityAt,
                         activityLabel,
                         bossDetailUrl,
-                        "BOSS_FRIEND_LIST"
+                        "BOSS_FRIEND_LIST",
+                        cardType
                 ));
             }
         } catch (Exception e) {
@@ -885,7 +897,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                         updatedTime,
                         jobNumber != null ? "https://www.zhaopin.com/jobdetail/" + jobNumber + ".htm"
                                 : "https://i.zhaopin.com/interview",
-                        "ZHILIAN_INTERVIEW"
+                        "ZHILIAN_INTERVIEW",
+                        rejected ? PlatformCommSyncService.CARD_NONE : PlatformCommSyncService.CARD_INTERVIEW_CARD
                 ));
             }
         } catch (Exception e) {
@@ -940,7 +953,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                         activityAt,
                         firstNonBlank(timeText, activityAt != null ? activityAt.format(FLEX_DT_MIN) : null),
                         "https://i.zhaopin.com/im",
-                        "ZHILIAN_IM"
+                        "ZHILIAN_IM",
+                        detectReadOnlyCardType(preview, 0, PlatformCommSyncService.COMM_INTERVIEW_INVITED.equals(commStatus))
                 ));
             }
         } catch (Exception e) {
@@ -1281,7 +1295,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                         firstNonBlank(readText(item, "timeText", "lastTime"),
                                 activityAt != null ? activityAt.format(FLEX_DT_MIN) : null),
                         liepinUrl,
-                        "LIEPIN_IM"
+                        "LIEPIN_IM",
+                        detectReadOnlyCardType(preview, 0, PlatformCommSyncService.COMM_INTERVIEW_INVITED.equals(commStatus))
                 ));
             }
         } catch (Exception e) {
@@ -1335,7 +1350,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                     parseFlexibleDateTime(timeText),
                     timeText,
                     liepinDomUrl,
-                    "LIEPIN_IM_DOM"
+                    "LIEPIN_IM_DOM",
+                    detectReadOnlyCardType(preview, 0, PlatformCommSyncService.COMM_INTERVIEW_INVITED.equals(commStatus))
             ));
         }
         return out;
@@ -1453,6 +1469,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 incoming.externalUrl(), prev.externalUrl());
         String source = "ZHILIAN_FEEDBACK".equals(prev.rawSource()) || "ZHILIAN_FEEDBACK".equals(incoming.rawSource())
                 ? "ZHILIAN_FEEDBACK" : latest.rawSource();
+        String mergedCardType = PlatformCommSyncService.pickHigherPriorityCardType(prev.cardType(), incoming.cardType());
         sink.put(key, new FetchedCommItem(
                 prev.platform(),
                 key,
@@ -1470,8 +1487,34 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 latest.lastActivityAt(),
                 latest.lastActivityLabel(),
                 url,
-                source
+                source,
+                mergedCardType
         ));
+    }
+
+    /**
+     * M4（Issue #4 列表只读版）：仅依据已拦截的列表摘要与消息类型识别卡片事件，严禁点击聊天会话。
+     */
+    public static String detectReadOnlyCardType(String preview, int bossMsgType, boolean isInterview) {
+        if (isInterview) {
+            return PlatformCommSyncService.CARD_INTERVIEW_CARD;
+        }
+        String text = preview != null ? preview.trim() : "";
+        if (!text.isEmpty()) {
+            if (CARD_INTERVIEW_PATTERN.matcher(text).find()) {
+                return PlatformCommSyncService.CARD_INTERVIEW_CARD;
+            }
+            if (CARD_EXCHANGE_CONTACT_PATTERN.matcher(text).find()) {
+                return PlatformCommSyncService.CARD_EXCHANGE_CONTACT;
+            }
+            if (CARD_RESUME_REQUEST_PATTERN.matcher(text).find()) {
+                return PlatformCommSyncService.CARD_RESUME_REQUEST;
+            }
+        }
+        if (bossMsgType == 8) {
+            return PlatformCommSyncService.CARD_INTERVIEW_CARD;
+        }
+        return PlatformCommSyncService.CARD_NONE;
     }
 
     private static void waitUntil(Page page, java.util.function.BooleanSupplier condition, long timeoutMs) {

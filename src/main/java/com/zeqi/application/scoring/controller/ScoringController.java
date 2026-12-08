@@ -22,6 +22,7 @@ import com.zeqi.application.scoring.service.CompanyResearchService;
 import com.zeqi.application.scoring.service.GeoLocationService;
 import com.zeqi.application.scoring.service.JobAnalysisQueueService;
 import com.zeqi.application.scoring.service.JobChangeLogService;
+import com.zeqi.application.scoring.service.JobFeedbackService;
 import com.zeqi.application.scoring.service.MarketInsightService;
 import com.zeqi.application.scoring.service.PreScreenScoringService;
 import com.zeqi.application.scoring.service.PreferenceProfileService;
@@ -87,7 +88,16 @@ public class ScoringController {
     @Autowired(required = false)
     private com.zeqi.application.scoring.service.MarketSampleSummaryService marketSampleSummaryService;
 
-    private static final String PLATFORM_REGEX = "{platform:boss|zhilian|liepin|job51|soe}";
+    @Autowired(required = false)
+    private com.zeqi.application.scoring.service.JobFeedbackService jobFeedbackService;
+
+    @Autowired(required = false)
+    private com.zeqi.application.scoring.service.PendingQueueCountService pendingQueueCountService;
+
+    @Autowired(required = false)
+    private com.zeqi.application.scoring.service.OptionalPlatformVisibilityService optionalPlatformVisibilityService;
+
+    private static final String PLATFORM_REGEX = "{platform:boss|zhilian|liepin|job51|soe|wpin}";
 
     /**
      * 查询所有已接入平台的能力清单（供共享前端工作台按平台能力自适应渲染）
@@ -103,7 +113,62 @@ public class ScoringController {
         resp.put("success", true);
         resp.put("platforms", list);
         resp.put("byPlatform", byKey);
+        if (optionalPlatformVisibilityService != null) {
+            resp.put("enabledOptionalPlatforms", optionalPlatformVisibilityService.getEnabledOptionalPlatforms());
+            resp.put("optionalPlatforms", optionalPlatformVisibilityService.listOptionalPlatformDescriptors());
+        }
         return ResponseEntity.ok(resp);
+    }
+
+    /**
+     * M5：读取拓展/海外平台按需显隐配置（默认关闭，不打扰国内主流程）
+     */
+    @GetMapping("/platforms/visibility")
+    public ResponseEntity<Map<String, Object>> getOptionalPlatformVisibility() {
+        List<String> enabled = optionalPlatformVisibilityService != null
+                ? optionalPlatformVisibilityService.getEnabledOptionalPlatforms() : List.of();
+        List<Map<String, Object>> descriptors = optionalPlatformVisibilityService != null
+                ? optionalPlatformVisibilityService.listOptionalPlatformDescriptors() : List.of();
+        Map<String, Object> resp = new LinkedHashMap<>();
+        resp.put("success", true);
+        resp.put("enabledOptionalPlatforms", enabled);
+        resp.put("optionalPlatforms", descriptors);
+        return ResponseEntity.ok(resp);
+    }
+
+    /**
+     * M5：更新拓展/海外平台按需显隐配置（持久化至 config 表 ENABLED_OPTIONAL_PLATFORMS_JSON）
+     */
+    @PutMapping("/platforms/visibility")
+    public ResponseEntity<Map<String, Object>> updateOptionalPlatformVisibility(
+            @RequestBody(required = false) Map<String, Object> body
+    ) {
+        if (optionalPlatformVisibilityService == null) {
+            return ResponseEntity.status(503).body(Map.of("success", false, "message", "平台显隐服务未就绪"));
+        }
+        try {
+            List<String> updated;
+            if (body != null && body.get("platform") instanceof String singlePlatform) {
+                boolean enabled = Boolean.TRUE.equals(body.get("enabled"));
+                updated = optionalPlatformVisibilityService.toggleOptionalPlatform(singlePlatform, enabled);
+            } else {
+                List<String> list = new ArrayList<>();
+                if (body != null && body.get("enabledOptionalPlatforms") instanceof List<?> rawList) {
+                    for (Object o : rawList) {
+                        if (o != null) list.add(String.valueOf(o));
+                    }
+                }
+                updated = optionalPlatformVisibilityService.setEnabledOptionalPlatforms(list);
+            }
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("success", true);
+            resp.put("enabledOptionalPlatforms", updated);
+            resp.put("optionalPlatforms", optionalPlatformVisibilityService.listOptionalPlatformDescriptors());
+            resp.put("message", "已更新拓展平台显示设置");
+            return ResponseEntity.ok(resp);
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        }
     }
 
     /**
@@ -564,8 +629,24 @@ public class ScoringController {
         PlatformJobAdapter adapter = adapterRegistry.getRequired(normPlatform);
         boolean ok = adapter.updateObservationStatus(id, status);
         if (ok) {
+            if (pendingQueueCountService != null) pendingQueueCountService.invalidate(normPlatform);
             try {
                 var job = adapterRegistry.getScoringViewById(normPlatform, id);
+                if (BossService.OBS_IGNORED.equals(status) && jobFeedbackService != null && body != null
+                        && body.get("reasonCode") != null && !body.get("reasonCode").isBlank()) {
+                    Long trackId = null;
+                    if (body.get("trackId") != null && !body.get("trackId").isBlank()) {
+                        try { trackId = Long.parseLong(body.get("trackId").trim()); } catch (NumberFormatException ignored) {}
+                    }
+                    jobFeedbackService.recordFeedback(JobFeedbackService.FeedbackRecordRequest.builder()
+                            .platform(normPlatform)
+                            .jobId(id)
+                            .trackId(trackId)
+                            .actionType(JobFeedbackService.ACTION_IGNORE)
+                            .reasonCode(body.get("reasonCode"))
+                            .reasonNote(body.get("reasonNote"))
+                            .build());
+                }
                 if (job != null) {
                     if (BossService.OBS_CLOSED_CONFIRMED.equals(status) && jobChangeLogService != null) {
                         jobChangeLogService.recordManualLifecycleChange(
@@ -595,6 +676,48 @@ public class ScoringController {
     }
 
     /**
+     * M3（Issue #5）：记录或补充更新岗位忽略/拉黑原因反馈（不修改岗位 updated_at）
+     */
+    @PostMapping("/feedback")
+    public ResponseEntity<Map<String, Object>> recordJobFeedback(
+            @RequestBody JobFeedbackService.FeedbackRecordRequest req
+    ) {
+        if (jobFeedbackService == null) {
+            return ResponseEntity.status(503).body(Map.of("success", false, "message", "反馈服务未就绪"));
+        }
+        try {
+            var saved = jobFeedbackService.recordFeedback(req);
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("success", saved != null);
+            resp.put("id", saved != null ? saved.getId() : null);
+            resp.put("reasonCode", saved != null ? saved.getReasonCode() : null);
+            resp.put("message", saved != null ? "已记录筛选原因" : "未能记录筛选原因");
+            return ResponseEntity.ok(resp);
+        } catch (Exception e) {
+            log.warn("记录岗位反馈原因失败: {}", e.getMessage());
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "记录反馈失败：" + e.getMessage()));
+        }
+    }
+
+    /**
+     * M3（Issue #5）：查询近 N 天常拒特征分布与确定性一键调优建议（0-Key）
+     */
+    @GetMapping("/feedback/insights")
+    public ResponseEntity<Map<String, Object>> getJobFeedbackInsights(
+            @RequestParam(defaultValue = "30") int days,
+            @RequestParam(required = false) Long trackId
+    ) {
+        if (jobFeedbackService == null) {
+            return ResponseEntity.ok(Map.of("success", true, "insights", Map.of("totalCount", 0)));
+        }
+        var insights = jobFeedbackService.getInsights(days, trackId);
+        Map<String, Object> resp = new LinkedHashMap<>();
+        resp.put("success", true);
+        resp.put("insights", insights);
+        return ResponseEntity.ok(resp);
+    }
+
+    /**
      * 手动标记单个岗位为「已投递」并自动入轨投后漏斗（供外链手动投递或单岗直投复用）
      */
     @PostMapping("/" + PLATFORM_REGEX + "/jobs/{id}/mark-delivered")
@@ -611,6 +734,7 @@ public class ScoringController {
             if (job != null && applicationTrackerService != null) {
                 tracker = applicationTrackerService.ensureAppliedForJob(normPlatform, job);
             }
+            if (pendingQueueCountService != null) pendingQueueCountService.invalidate(normPlatform);
         }
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("success", ok);
@@ -1189,6 +1313,7 @@ public class ScoringController {
             String userNotes = body != null ? body.get("userNotes") : null;
             ApplicationTrackerDto dto = applicationTrackerService.upsertJobTracker(
                     platform, id, stage, interviewRound, nextActionAt, salaryNotes, userNotes, allowResurrect);
+            if (pendingQueueCountService != null) pendingQueueCountService.invalidate(ScoringModels.normalizePlatform(platform));
             resp.put("success", true);
             resp.put("tracker", dto);
             resp.put("message", "已更新跟进状态为「" + dto.getStageLabel() + "」");
@@ -1217,6 +1342,9 @@ public class ScoringController {
     ) {
         Map<String, Object> resp = new LinkedHashMap<>();
         boolean removed = applicationTrackerService.removeJobTracker(platform, id);
+        if (removed && pendingQueueCountService != null) {
+            pendingQueueCountService.invalidate(ScoringModels.normalizePlatform(platform));
+        }
         resp.put("success", true);
         resp.put("removed", removed);
         resp.put("message", removed ? "已移出投后跟进列表" : "该岗位当前不在跟进列表中");

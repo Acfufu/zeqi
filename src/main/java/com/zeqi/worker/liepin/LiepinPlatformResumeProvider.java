@@ -18,7 +18,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
-import java.net.URI;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -440,16 +439,6 @@ public class LiepinPlatformResumeProvider implements PlatformResumeProvider {
     }
 
     private static boolean isLogin(Page page) {
-        String url = PlatformWebReadUtils.safePageUrl(page);
-        if (url.isBlank()) return false;
-        try {
-            URI uri = URI.create(url);
-            String host = uri.getHost() != null ? uri.getHost().toLowerCase(Locale.ROOT) : "";
-            String path = uri.getPath() != null ? uri.getPath().toLowerCase(Locale.ROOT) : "";
-            return "passport.liepin.com".equals(host) || path.equals("/login") || path.startsWith("/login/")
-                    || path.contains("/signin");
-        } catch (Exception e) {
-            return false;
-        }
+        return LiepinPlatformFeedProvider.isLiepinLoginUrl(PlatformWebReadUtils.safePageUrl(page));
     }
 }

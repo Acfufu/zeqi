@@ -41,6 +41,7 @@ import JobTrackSwitcherBar from './components/JobTrackSwitcherBar'
 import CreateJobTrackModal, { type CreateJobTrackPayload } from './components/CreateJobTrackModal'
 import TrackBindingBar, { type TrackMetaDraft } from './components/TrackBindingBar'
 import PersonalBaselineCard, { type SavePersonalBaselinePayload } from './components/PersonalBaselineCard'
+import FeedbackInsightsCard, { type FeedbackTuningSuggestion } from './components/FeedbackInsightsCard'
 import {
   INDUSTRY_SKILL_GROUPS,
   type IndustryTrackPreset,
@@ -716,6 +717,8 @@ export default function PreferencesPage() {
   const [sanitizePreviewTarget, setSanitizePreviewTarget] = useState<SanitizePreviewTarget | null>(null)
   const [tracks, setTracks] = useState<JobTrack[]>([])
   const [selectedTrackId, setSelectedTrackId] = useState<number | null>(null)
+  const [adoptingSuggestionId, setAdoptingSuggestionId] = useState<string | null>(null)
+  const [insightsRefreshSignal, setInsightsRefreshSignal] = useState(0)
   const selectedTrackIdRef = useRef<number | null>(null)
   const [loadedProfileTrackId, setLoadedProfileTrackId] = useState<number | null>(null)
   const loadedProfileTrackIdRef = useRef<number | null>(null)
@@ -1310,6 +1313,58 @@ export default function PreferencesPage() {
       return false
     } finally {
       if (isCurrent()) setSaving(false)
+    }
+  }
+
+  const handleAdoptFeedbackSuggestion = async (suggestion: FeedbackTuningSuggestion): Promise<boolean> => {
+    if (!profile || saving || switchingTrackId !== null || selectedTrackId !== selectedTrackIdRef.current) return false
+    if (suggestion.actionType === 'INFO') {
+      setActiveTab('filters')
+      window.scrollTo({ top: 0, behavior: 'smooth' })
+      return true
+    }
+    setAdoptingSuggestionId(suggestion.id)
+    try {
+      let nextProfile: PreferenceProfile = { ...profile }
+      if (suggestion.actionType === 'RAISE_HARD_FLOOR') {
+        const floorVal = Number(suggestion.suggestedValue)
+        if (Number.isFinite(floorVal) && floorVal > 0) {
+          nextProfile = {
+            ...nextProfile,
+            hardFloorSalaryK: floorVal,
+            expectedSalaryMinK:
+              nextProfile.expectedSalaryMinK != null && nextProfile.expectedSalaryMinK < floorVal
+                ? floorVal
+                : nextProfile.expectedSalaryMinK,
+          }
+        }
+      } else if (suggestion.actionType === 'ENABLE_OUTSOURCE_VETO') {
+        nextProfile = {
+          ...nextProfile,
+          hardVetoRules: {
+            ...nextProfile.hardVetoRules,
+            vetoOutsource: true,
+          },
+        }
+      } else if (suggestion.actionType === 'ADD_EXCLUDE_KEYWORD') {
+        const kw = (suggestion.suggestedValue || '').trim()
+        if (kw) {
+          const exists = (nextProfile.excludeKeywords || []).some(
+            (x) => x.trim().toLowerCase() === kw.toLowerCase()
+          )
+          if (!exists) {
+            nextProfile = {
+              ...nextProfile,
+              excludeKeywords: [...(nextProfile.excludeKeywords || []), kw],
+            }
+          }
+        }
+      }
+      const ok = await handleSave(nextProfile)
+      if (ok) setInsightsRefreshSignal((n) => n + 1)
+      return ok
+    } finally {
+      setAdoptingSuggestionId(null)
     }
   }
 
@@ -2705,6 +2760,15 @@ export default function PreferencesPage() {
           </Card>
         </div>
       )}
+
+      {/* M3：近 30 天常拒特征洞察与可解释一键调优建议 */}
+      <FeedbackInsightsCard
+        key={selectedTrackId ?? 'all'}
+        trackId={selectedTrackId}
+        adoptingId={adoptingSuggestionId}
+        onAdoptSuggestion={handleAdoptFeedbackSuggestion}
+        refreshSignal={insightsRefreshSignal}
+      />
 
       {/* 极简底部保存栏（替代 4 步翻页条，长页面无需滚回顶部保存） */}
       <div className="flex items-center justify-between pt-1 pb-2">

@@ -34,9 +34,10 @@ import java.util.regex.Pattern;
  * T-18B（P2-B）：猎聘只读「自选求职期望探测」与「收藏职位列表拉取」实现。
  * <p>
  * 已按真实 2026 猎聘 C 端校准：
- * 1. 收藏夹入口为 https://c.liepin.com/job/record/favorite，严禁在重定向首页时误抓推荐岗；
- * 2. 职位 ID 优先对齐 Liepin.java 主键口径（JSON jobId 或 job_id 查询参数），确保老岗去重与补抓精准命中；
- * 3. c.liepin.com 冷启短暂 SSO 跳回容错与风控冷却联动。
+ * 1. 自选求职期望入口优先使用 https://c.liepin.com/resume/edit（原 /resume/home 已 404），兼容 api-batch/parallel 批量解包，并以 https://www.liepin.com/zhaopin/ 与个人中心导航发现兜底；
+ * 2. 收藏夹入口为 https://c.liepin.com/job/record/favorite，严禁在重定向首页时误抓推荐岗；
+ * 3. 职位 ID 优先对齐 Liepin.java 主键口径（JSON jobId 或 job_id 查询参数），确保老岗去重与补抓精准命中；
+ * 4. c.liepin.com 冷启短暂 SSO 跳回容错、loginBackUrl 失效识别与风控冷却联动。
  */
 @Slf4j
 @Component
@@ -47,10 +48,25 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final Pattern LIEPIN_JOB_ID_PATTERN = Pattern.compile("/job/(\\d+)\\.shtml");
     private static final Pattern LIEPIN_QUERY_JOB_ID_PATTERN = Pattern.compile("[?&](?:job_id|jobId)=(\\d+)");
+    private static final Pattern LOGIN_BACK_URL_QUERY_PATTERN = Pattern.compile("(?i)(?:^|&)loginbackurl=");
+    private static final Pattern DOM_EXPECT_NOISE_PREFIX = Pattern.compile(
+            "^(?:添加|新增|编辑|管理|全部|推荐|保存|取消|删除|请选择|求职意向|期望职位|期望城市|期望薪资|期望行业|期望地点|工作性质|工作类型|到岗时间|求职状态)");
+    private static final Set<String> NON_CITY_TOKENS = Set.of(
+            "面议", "薪资面议", "不限", "全职", "兼职", "实习", "校招", "社招",
+            "随时到岗", "离职", "在职", "月内到岗", "一周内", "必填", "选填");
+    private static final Set<String> NOISE_API_HOSTS = Set.of(
+            "statistic.liepin.com", "api-wanda.liepin.com", "api-im.liepin.com",
+            "tlog.liepin.com", "log.liepin.com");
+    private static final int LOGIN_SETTLE_POLLS = 10;
 
-    public static final String LIEPIN_RESUME_URL = "https://c.liepin.com/resume/home";
+    public static final String LIEPIN_RESUME_URL = "https://c.liepin.com/resume/edit";
     public static final String LIEPIN_ZHAOPIN_URL = "https://www.liepin.com/zhaopin/";
     public static final String LIEPIN_FAVORITE_URL = "https://c.liepin.com/job/record/favorite";
+    private static final String LIEPIN_NAV_ANCHOR_URL = "https://c.liepin.com/";
+    private static final List<String> LIEPIN_EXPECTATION_ENTRY_URLS = List.of(
+            LIEPIN_RESUME_URL,
+            LIEPIN_ZHAOPIN_URL
+    );
 
     private final PlaywrightManager playwrightManager;
 
@@ -109,65 +125,106 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
 
     private ExpectationDetectionResult detectLiepinExpectationsInTab(Page page) {
         List<CapturedJson> capturedPayloads = new CopyOnWriteArrayList<>();
+        Set<String> observedApiPaths = Collections.synchronizedSet(new LinkedHashSet<>());
         page.onRequestFinished(req -> {
             try {
                 Response resp = req.response();
-                if (resp != null && PlatformWebReadUtils.isAllowedHost(resp.url(), List.of(DOMAIN))) {
+                if (resp != null && isExpectationCandidateResponseUrl(resp.url())) {
+                    String path = PlatformWebReadUtils.stripQueryForLog(resp.url());
+                    if (!path.isBlank() && observedApiPaths.size() < 24) {
+                        observedApiPaths.add(path);
+                    }
                     PlatformWebReadUtils.captureJsonBodySafe(resp, capturedPayloads);
                 }
             } catch (Exception ignored) {}
         });
 
-        page.navigate(LIEPIN_RESUME_URL, new Page.NavigateOptions()
-                .setTimeout(25_000)
-                .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-        PlatformWebReadUtils.waitUntil(page, () -> hasNonEmptyExpectation(capturedPayloads)
-                || isLiepinVerify(page) || isLiepinLogin(page), 7_500);
+        LinkedList<String> candidates = new LinkedList<>(LIEPIN_EXPECTATION_ENTRY_URLS);
+        Set<String> tried = new HashSet<>();
+        List<ExpectationSnapshot> pageSnapshots = new ArrayList<>();
+        ExpectationSnapshot parsed = null;
 
-        if (isLiepinVerify(page)) {
-            recordRisk();
-            return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_LIEPIN, STATUS_RISK_PAUSED,
-                    "探测猎聘自选期望时遇到安全验证，已暂停保护账号");
-        }
-        if (isLiepinLogin(page)) {
-            return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_LIEPIN, STATUS_NOT_LOGGED_IN,
-                    "猎聘登录态已失效，请重新登录");
-        }
+        while (true) {
+            if (candidates.isEmpty()) {
+                if (tried.contains(LIEPIN_NAV_ANCHOR_URL)
+                        || (parsed != null && parsed.authoritativeComplete())) break;
+                candidates.add(LIEPIN_NAV_ANCHOR_URL);
+            }
+            String targetUrl = candidates.pollFirst();
+            if (targetUrl == null || !tried.add(targetUrl)) continue;
 
-        ExpectationSnapshot parsed = readExpectationSnapshot(capturedPayloads);
-        if ((parsed == null || parsed.isEmpty()) && !PlatformWebReadUtils.isPageNotFound(page)) {
-            List<DetectedExpectation> fromDom = extractExpectationsFromDom(page);
-            if (!fromDom.isEmpty()) parsed = new ExpectationSnapshot(fromDom, false);
-        }
-        if (parsed == null || parsed.isEmpty()) {
+            capturedPayloads.clear();
             try {
-                page.navigate(LIEPIN_ZHAOPIN_URL, new Page.NavigateOptions()
-                        .setTimeout(20_000)
+                page.navigate(targetUrl, new Page.NavigateOptions()
+                        .setTimeout(LIEPIN_RESUME_URL.equals(targetUrl) ? 25_000 : 20_000)
                         .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-                PlatformWebReadUtils.waitUntil(page, () -> hasNonEmptyExpectation(capturedPayloads)
-                        || isLiepinVerify(page) || isLiepinLogin(page), 6_000);
+            } catch (com.microsoft.playwright.PlaywrightException e) {
                 if (isLiepinVerify(page)) {
                     recordRisk();
                     return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_LIEPIN, STATUS_RISK_PAUSED,
                             "探测猎聘自选期望时遇到安全验证，已暂停保护账号");
                 }
-                if (isLiepinLogin(page)) {
+                if (waitForStableLiepinLoginRedirect(page)) {
                     return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_LIEPIN, STATUS_NOT_LOGGED_IN,
                             "猎聘登录态已失效，请重新登录");
                 }
-                ExpectationSnapshot second = readExpectationSnapshot(capturedPayloads);
-                if (second != null && (!second.isEmpty() || parsed == null)) parsed = second;
-                if (parsed == null || parsed.isEmpty()) {
-                    List<DetectedExpectation> fromJobsDom = extractExpectationsFromDom(page);
-                    if (!fromJobsDom.isEmpty()) parsed = new ExpectationSnapshot(fromJobsDom, false);
+                log.debug("猎聘自选期望候选入口导航失败（{}），尝试下一入口",
+                        PlatformWebReadUtils.stripQueryForLog(targetUrl));
+                continue;
+            }
+
+            long waitMs = LIEPIN_RESUME_URL.equals(targetUrl) ? 7_500L : 6_000L;
+            java.util.concurrent.atomic.AtomicInteger loginPolls = new java.util.concurrent.atomic.AtomicInteger(0);
+            PlatformWebReadUtils.waitUntil(page, () -> {
+                if (hasNonEmptyExpectation(capturedPayloads)
+                        || PlatformWebReadUtils.isPageNotFound(page)
+                        || isLiepinVerify(page)) {
+                    return true;
                 }
-            } catch (Exception ignored) {}
+                if (isLiepinLogin(page)) {
+                    return loginPolls.incrementAndGet() >= LOGIN_SETTLE_POLLS;
+                }
+                loginPolls.set(0);
+                return false;
+            }, waitMs);
+
+            if (isLiepinVerify(page)) {
+                recordRisk();
+                return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_LIEPIN, STATUS_RISK_PAUSED,
+                        "探测猎聘自选期望时遇到安全验证，已暂停保护账号");
+            }
+            if (isLiepinLogin(page)) {
+                return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_LIEPIN, STATUS_NOT_LOGGED_IN,
+                        "猎聘登录态已失效，请重新登录");
+            }
+
+            ExpectationSnapshot candidate = readExpectationSnapshot(capturedPayloads);
+            boolean pageNotFound = PlatformWebReadUtils.isPageNotFound(page);
+            if ((candidate == null || candidate.isEmpty()) && !pageNotFound) {
+                List<DetectedExpectation> fromDom = extractExpectationsFromDom(page);
+                if (!fromDom.isEmpty()) candidate = new ExpectationSnapshot(fromDom, false);
+            }
+            if (candidate != null) {
+                pageSnapshots.add(candidate);
+                parsed = combinePageExpectations(pageSnapshots);
+                if (!parsed.isEmpty()) break;
+            }
+
+            if (LIEPIN_NAV_ANCHOR_URL.equals(targetUrl) && !pageNotFound) {
+                String navResume = PlatformWebReadUtils.discoverNavUrl(
+                        page,
+                        List.of("在线简历", "我的简历", "编辑简历", "求职意向", "/resume"),
+                        List.of(DOMAIN));
+                if (navResume != null && !tried.contains(navResume)) {
+                    candidates.add(navResume);
+                }
+            }
         }
 
         if (parsed == null || (parsed.isEmpty() && !parsed.authoritativeComplete())) {
             log.info("猎聘自选求职期望未确认（落地页={}，捕获接口={}）",
                     PlatformWebReadUtils.stripQueryForLog(PlatformWebReadUtils.safePageUrl(page)),
-                    PlatformWebReadUtils.summarizeApiPaths(capturedPayloads));
+                    observedApiPaths);
             return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_LIEPIN, STATUS_ERROR,
                     "未能确认猎聘自选期望列表，请确认猎聘简历已配置求职意向后重试");
         }
@@ -256,46 +313,152 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
         return payloads.stream().anyMatch(payload -> parseFavoriteResponse(payload) != null);
     }
 
+    static ExpectationSnapshot combinePageExpectations(List<ExpectationSnapshot> pageSnapshots) {
+        return PlatformFeedSnapshots.bestExpectation(pageSnapshots, snapshot -> snapshot);
+    }
+
     private static ExpectationSnapshot readExpectationSnapshot(List<CapturedJson> payloads) {
         return PlatformFeedSnapshots.bestExpectation(payloads, LiepinPlatformFeedProvider::parseExpectationResponse);
     }
 
     public static ExpectationSnapshot parseExpectationResponse(CapturedJson payload) {
         if (!PlatformWebReadUtils.isAllowedHost(payload.url(), List.of(DOMAIN))) return null;
-        return parseExpectationSnapshot(payload.body(), payload.url(), PlatformFeedSnapshots.isExpectationListUrl(payload.url(), DOMAIN));
+        boolean dedicated = PlatformFeedSnapshots.isExpectationListUrl(payload.url(), DOMAIN)
+                || isLiepinExpectationApiUrl(payload.url());
+        return parseExpectationSnapshot(payload.body(), payload.url(), dedicated);
+    }
+
+    static boolean isExpectationCandidateResponseUrl(String rawUrl) {
+        if (!PlatformWebReadUtils.isAllowedHost(rawUrl, List.of(DOMAIN))) return false;
+        try {
+            URI uri = URI.create(rawUrl.trim());
+            String host = uri.getHost() != null ? uri.getHost().toLowerCase(Locale.ROOT) : "";
+            if (NOISE_API_HOSTS.contains(host) || host.startsWith("static.") || host.startsWith("img.")) {
+                return false;
+            }
+            String path = uri.getPath() != null ? uri.getPath().toLowerCase(Locale.ROOT) : "";
+            return !path.contains("standardtlog")
+                    && !path.contains("/tlog")
+                    && !path.contains("baizhong.op")
+                    && !path.contains("superchat")
+                    && !path.contains("im.get-")
+                    && !path.contains("socket.get-")
+                    && !path.contains("enter-scene.batch-get")
+                    && !path.contains("resume-complete-flag")
+                    && !path.contains("get-intention-tips");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static boolean isLiepinExpectationApiUrl(String rawUrl) {
+        return isLiepinExpectationApiPath(PlatformWebReadUtils.platformPath(rawUrl, DOMAIN));
+    }
+
+    private static boolean isLiepinExpectationApiPath(String lowerPath) {
+        if (lowerPath == null || lowerPath.isEmpty() || lowerPath.contains("tips")) return false;
+        return lowerPath.contains("get-valid-expect-info")
+                || lowerPath.contains("get-expect-info")
+                || lowerPath.contains("get-expect-list")
+                || lowerPath.contains("expect-job-list")
+                || lowerPath.contains("res-expect");
     }
 
     private static ExpectationSnapshot parseExpectationSnapshot(String json, String url, boolean dedicatedEndpoint) {
         if (json == null || json.isBlank()) return null;
         try {
             JsonNode root = MAPPER.readTree(json);
-            if (!validLiepinResponse(root)) return null;
-            JsonNode data = unwrapData(root);
-            if (data == null) return null;
-            List<JsonNode> arrays = new ArrayList<>();
-            collectExpectArrays(data, arrays, 0);
-            ExpectationSnapshot snapshot = PlatformFeedSnapshots.parseExpectationLists(root, data, url, arrays,
-                    dedicatedEndpoint, LiepinPlatformFeedProvider::parseSingleExpectNode);
-            if (snapshot != null && (!snapshot.isEmpty() || snapshot.authoritativeComplete())) return snapshot;
-            JsonNode single = PlatformWebReadUtils.firstObject(data, "expectInfo", "jobExpect", "intention", "resExpect");
-            DetectedExpectation item = parseSingleExpectNode(single);
-            return item == null ? snapshot : new ExpectationSnapshot(List.of(item), false);
+            return parseExpectationSnapshotNode(root, url, dedicatedEndpoint, 0);
         } catch (Exception e) {
             return null;
         }
+    }
+
+    private static ExpectationSnapshot parseExpectationSnapshotNode(
+            JsonNode root, String url, boolean dedicatedEndpoint, int depth) {
+        if (root == null || depth > 3 || !validLiepinResponse(root)) return null;
+        JsonNode data = unwrapData(root);
+        if (data == null) return null;
+
+        List<JsonNode> arrays = new ArrayList<>();
+        collectExpectArrays(data, arrays, 0);
+        ExpectationSnapshot snapshot = PlatformFeedSnapshots.parseExpectationLists(root, data, url, arrays,
+                dedicatedEndpoint, LiepinPlatformFeedProvider::parseSingleExpectNode);
+        if (snapshot != null && (!snapshot.isEmpty() || snapshot.authoritativeComplete())) return snapshot;
+
+        List<DetectedExpectation> singles = new ArrayList<>();
+        collectSingleExpects(data, singles, 0);
+        if (singles.isEmpty() && dedicatedEndpoint && data.isObject()) {
+            DetectedExpectation direct = parseSingleExpectNode(data);
+            if (direct != null) singles.add(direct);
+        }
+        if (!singles.isEmpty()) {
+            Map<String, DetectedExpectation> dedup = new LinkedHashMap<>();
+            for (DetectedExpectation item : singles) dedup.putIfAbsent(item.expectId(), item);
+            return new ExpectationSnapshot(List.copyOf(dedup.values()), false);
+        }
+
+        // 兼容猎聘 api-batch/parallel 批量打包响应（data 为子响应数组或按接口名映射的子响应对象）
+        if (depth < 3) {
+            List<ExpectationSnapshot> batchSnapshots = new ArrayList<>();
+            if (data.isArray()) {
+                for (JsonNode child : data) {
+                    if (child != null && child.isObject() && validLiepinResponse(child)) {
+                        ExpectationSnapshot sub = parseExpectationSnapshotNode(child, url, false, depth + 1);
+                        if (sub != null) batchSnapshots.add(sub);
+                    }
+                }
+            } else if (data.isObject()) {
+                for (var entry : data.properties()) {
+                    JsonNode child = entry.getValue();
+                    if (child != null && child.isObject() && validLiepinResponse(child)) {
+                        boolean subDedicated = entry.getKey() != null
+                                && isLiepinExpectationApiPath(entry.getKey().toLowerCase(Locale.ROOT));
+                        ExpectationSnapshot sub = parseExpectationSnapshotNode(child, url, subDedicated, depth + 1);
+                        if (sub != null) batchSnapshots.add(sub);
+                    }
+                }
+            }
+            if (!batchSnapshots.isEmpty()) {
+                ExpectationSnapshot bestBatch = PlatformFeedSnapshots.bestExpectation(batchSnapshots, s -> s);
+                if (bestBatch != null && (!bestBatch.isEmpty() || snapshot == null)) {
+                    return new ExpectationSnapshot(bestBatch.items(), false);
+                }
+            }
+        }
+        return snapshot;
     }
 
     private static void collectExpectArrays(JsonNode node, List<JsonNode> out, int depth) {
         if (node == null || depth > 3) return;
         if (!node.isObject()) return;
         for (String k : List.of("expectList", "jobExpectList", "expectJobs", "expectations",
-                "intentionList", "resExpects", "expectJobList")) {
+                "intentionList", "resExpects", "resExpectList", "expectJobList",
+                "validExpectList", "expectInfoList", "jobExpects", "expectJobInfos")) {
             JsonNode arr = PlatformWebReadUtils.getFieldIgnoreCase(node, k);
             if (arr != null && arr.isArray()) out.add(arr);
         }
-        for (String nested : List.of("resume", "resumeInfo", "resumeDetail", "userInfo", "resDetail")) {
+        for (String nested : List.of("resume", "resumeInfo", "resumeDetail", "userInfo", "resDetail",
+                "expectData", "expectInfo", "resExpectInfo", "intentionInfo", "result")) {
             JsonNode child = PlatformWebReadUtils.getFieldIgnoreCase(node, nested);
             if (child != null && child.isObject()) collectExpectArrays(child, out, depth + 1);
+        }
+    }
+
+    private static void collectSingleExpects(JsonNode node, List<DetectedExpectation> out, int depth) {
+        if (node == null || depth > 3 || !node.isObject()) return;
+        for (String key : List.of("expectInfo", "jobExpect", "intention", "resExpect",
+                "validExpectInfo", "currentExpect", "expectJob")) {
+            JsonNode obj = PlatformWebReadUtils.getFieldIgnoreCase(node, key);
+            if (obj != null && obj.isObject()) {
+                DetectedExpectation item = parseSingleExpectNode(obj);
+                if (item != null) out.add(item);
+            }
+        }
+        for (String nested : List.of("resume", "resumeInfo", "resumeDetail", "userInfo", "resDetail",
+                "expectData", "resExpectInfo", "intentionInfo", "result")) {
+            JsonNode child = PlatformWebReadUtils.getFieldIgnoreCase(node, nested);
+            if (child != null && child.isObject()) collectSingleExpects(child, out, depth + 1);
         }
     }
 
@@ -303,9 +466,11 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
         if (node == null || !node.isObject()) return null;
         String positionName = PlatformWebReadUtils.firstText(node,
                 "jobTitle", "expectJobTitle", "positionName", "jobTitleName", "expectPosition",
-                "expectJobName", "title");
+                "expectJobName", "expectTitle", "expectJob", "title");
         if (positionName == null || positionName.isBlank()) {
-            JsonNode titles = PlatformWebReadUtils.firstArray(node, "jobTitles", "expectJobTitles", "jobTitleList");
+            JsonNode titles = PlatformWebReadUtils.firstArray(node,
+                    "jobTitles", "expectJobTitles", "jobTitleList", "expectJobTitleList",
+                    "expectJobTitleNames", "jobTitleNames", "expectPositions");
             List<String> names = PlatformWebReadUtils.extractStringList(titles, "name", "title", "label");
             if (!names.isEmpty()) positionName = names.getFirst();
         }
@@ -313,9 +478,12 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
 
         String expectId = PlatformWebReadUtils.firstText(node, "expectId", "id");
         ExpectationCity city = parseExpectationCity(node);
-        String salaryDesc = PlatformWebReadUtils.firstText(node, "salaryDesc", "expectSalary", "salaryShow", "salary");
-        Integer minK = PlatformWebReadUtils.parseOptionalPositiveInt(node, "expectSalaryLower", "minSalary", "lowSalary", "salaryLower");
-        Integer maxK = PlatformWebReadUtils.parseOptionalPositiveInt(node, "expectSalaryUpper", "maxSalary", "highSalary", "salaryUpper");
+        String salaryDesc = PlatformWebReadUtils.firstText(node,
+                "salaryDesc", "expectSalary", "expectSalaryShow", "salaryShow", "salaryText", "salary");
+        Integer minK = PlatformWebReadUtils.parseOptionalPositiveInt(node,
+                "expectSalaryLower", "expectSalaryLow", "expectSalaryMin", "minSalary", "lowSalary", "salaryLower");
+        Integer maxK = PlatformWebReadUtils.parseOptionalPositiveInt(node,
+                "expectSalaryUpper", "expectSalaryHigh", "expectSalaryMax", "maxSalary", "highSalary", "salaryUpper");
         if (minK != null && minK >= 1000) minK = Math.round(minK / 1000f);
         if (maxK != null && maxK >= 1000) maxK = Math.round(maxK / 1000f);
         if ((minK == null || maxK == null) && salaryDesc != null) {
@@ -534,33 +702,57 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
                         if (/^(添加|新增|编辑|管理|全部|推荐)/.test(t)) continue;
                         seen.add(t);
                         out.push(t);
-                        if (out.length >= 6) break;
+                        if (out.length >= 12) break;
                       }
                       return out;
                     }
                     """);
             if (!(raw instanceof List<?> list)) return List.of();
-            List<DetectedExpectation> out = new ArrayList<>();
+            List<String> lines = new ArrayList<>();
             for (Object o : list) {
-                if (!(o instanceof String line) || line.isBlank()) continue;
-                String[] parts = line.split("[·|/\\s]+");
-                String pos = parts.length > 0 ? parts[0].trim() : line.trim();
-                if (pos.length() < 2 || pos.length() > 30) continue;
-                int[] sal = PlatformWebReadUtils.parseSalaryKRange(line);
-                String city = parts.length > 1 && !parts[1].matches(".*\\d.*") ? parts[1].trim() : null;
-                String salDesc = sal != null ? sal[0] + "-" + sal[1] + "K" : null;
-                out.add(new DetectedExpectation(
-                        "liepin:" + pos + "@" + (city != null ? city : "all"),
-                        PlatformWebReadUtils.buildExpectLabel(pos, city, salDesc),
-                        pos, null, city, null, salDesc,
-                        sal != null ? sal[0] : null,
-                        sal != null ? sal[1] : null
-                ));
+                if (o instanceof String line && !line.isBlank()) lines.add(line);
             }
-            return out;
+            return parseDomExpectationLines(lines);
         } catch (Exception e) {
             return List.of();
         }
+    }
+
+    public static List<DetectedExpectation> parseDomExpectationLines(List<String> lines) {
+        if (lines == null || lines.isEmpty()) return List.of();
+        List<DetectedExpectation> out = new ArrayList<>();
+        Set<String> seenIds = new LinkedHashSet<>();
+        for (String raw : lines) {
+            if (raw == null) continue;
+            String line = raw.replaceAll("\\s+", " ").trim();
+            if (line.length() < 2 || line.length() > 80) continue;
+            if (DOM_EXPECT_NOISE_PREFIX.matcher(line).find()) continue;
+            String[] parts = line.split("[·|｜/\\s]+");
+            String pos = parts.length > 0 ? parts[0].trim() : line;
+            if (pos.length() < 2 || pos.length() > 30 || DOM_EXPECT_NOISE_PREFIX.matcher(pos).find()) continue;
+            if (NON_CITY_TOKENS.contains(pos) || pos.matches(".*\\d+\\s*[-~—至]\\s*\\d+.*")) continue;
+            int[] sal = PlatformWebReadUtils.parseSalaryKRange(line);
+            String city = null;
+            if (parts.length > 1) {
+                String cand = parts[1].trim();
+                if (!cand.isEmpty() && cand.length() <= 12 && !cand.matches(".*\\d.*")
+                        && !NON_CITY_TOKENS.contains(cand) && !DOM_EXPECT_NOISE_PREFIX.matcher(cand).find()) {
+                    city = cand;
+                }
+            }
+            String salDesc = sal != null ? sal[0] + "-" + sal[1] + "K" : null;
+            String expectId = "liepin:" + pos + "@" + (city != null ? city : "all");
+            if (!seenIds.add(expectId)) continue;
+            out.add(new DetectedExpectation(
+                    expectId,
+                    PlatformWebReadUtils.buildExpectLabel(pos, city, salDesc),
+                    pos, null, city, null, salDesc,
+                    sal != null ? sal[0] : null,
+                    sal != null ? sal[1] : null
+            ));
+            if (out.size() >= 6) break;
+        }
+        return out;
     }
 
     private List<PlatformFavoriteItem> extractFavoritesFromDom(Page page) {
@@ -658,18 +850,34 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
         }
     }
 
-    private static boolean isLiepinLogin(Page page) {
-        String url = PlatformWebReadUtils.safePageUrl(page);
-        if (url.isBlank()) return false;
+    private static boolean waitForStableLiepinLoginRedirect(Page page) {
+        if (!isLiepinLogin(page)) return false;
+        java.util.concurrent.atomic.AtomicInteger polls = new java.util.concurrent.atomic.AtomicInteger(0);
+        PlatformWebReadUtils.waitUntil(page, () -> !isLiepinLogin(page) || polls.incrementAndGet() >= LOGIN_SETTLE_POLLS, 2_500);
+        return isLiepinLogin(page);
+    }
+
+    static boolean isLiepinLoginUrl(String url) {
+        if (url == null || url.isBlank()) return false;
         try {
-            URI uri = URI.create(url);
+            URI uri = URI.create(url.trim());
             String host = uri.getHost() != null ? uri.getHost().toLowerCase(Locale.ROOT) : "";
             String path = uri.getPath() != null ? uri.getPath().toLowerCase(Locale.ROOT) : "";
-            return "passport.liepin.com".equals(host) || path.equals("/login") || path.startsWith("/login/")
-                    || path.contains("/signin");
+            if ("passport.liepin.com".equals(host) || path.equals("/login") || path.startsWith("/login/")
+                    || path.contains("/signin")) {
+                return true;
+            }
+            String rawQuery = uri.getRawQuery();
+            return ("www.liepin.com".equals(host) || "liepin.com".equals(host))
+                    && (path.isEmpty() || "/".equals(path))
+                    && rawQuery != null && LOGIN_BACK_URL_QUERY_PATTERN.matcher(rawQuery).find();
         } catch (Exception e) {
             return false;
         }
+    }
+
+    private static boolean isLiepinLogin(Page page) {
+        return isLiepinLoginUrl(PlatformWebReadUtils.safePageUrl(page));
     }
 
     private void recordRisk() {

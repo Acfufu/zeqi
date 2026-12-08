@@ -2401,7 +2401,7 @@ public class PlaywrightManager {
         }
         String platform = resolvePlatformByHost(lowerHost);
         if (platform == null) {
-            throw new IllegalArgumentException("仅支持在受控浏览器中打开 Boss直聘、智联招聘、猎聘或 51job 职位页面");
+            throw new IllegalArgumentException("仅支持在受控浏览器中打开 Boss直聘、智联招聘、猎聘、51job 或外聘网职位页面");
         }
         return new ValidatedPlatformUrl(uri.toASCIIString(), platform);
     }
@@ -2411,6 +2411,7 @@ public class PlaywrightManager {
         if (matchesDomain(lowerHost, ZHILIAN_DOMAIN)) return "zhilian";
         if (matchesDomain(lowerHost, LIEPIN_DOMAIN)) return "liepin";
         if (matchesDomain(lowerHost, JOB51_DOMAIN)) return "51job";
+        if (matchesDomain(lowerHost, "wpinjobs.com")) return "wpin";
         return null;
     }
 
@@ -2427,9 +2428,10 @@ public class PlaywrightManager {
         ValidatedPlatformUrl validated = validatePlatformJobUrl(rawUrl);
         String targetPlatform = validated.platform();
         String url = validated.normalizedUrl();
+        boolean usesPlatformAccount = !"wpin".equals(targetPlatform);
 
         if (isInitialized()) {
-            if (!isPlaywrightBusy() && !isPlatformReady(targetPlatform)) {
+            if (usesPlatformAccount && !isPlaywrightBusy() && !isPlatformReady(targetPlatform)) {
                 try {
                     runOnPlaywright(() -> injectSavedCookiesIfPresent(targetPlatform));
                 } catch (Exception e) {
@@ -2448,7 +2450,9 @@ public class PlaywrightManager {
 
         ensureBrowserContextReady();
         runOnPlaywright(() -> {
-            injectSavedCookiesIfPresent(targetPlatform);
+            if (usesPlatformAccount) {
+                injectSavedCookiesIfPresent(targetPlatform);
+            }
             openNewTabOnPlaywrightThread(url);
         });
         return new OpenUrlResult(true, targetPlatform, "CONTROLLED_LAUNCHED", "已拉起受控浏览器并打开职位原页");
@@ -3056,6 +3060,25 @@ public class PlaywrightManager {
         String key = normalizePlatform(platform);
         ensurePlatformReady(key);
         return callOnPlaywright(() -> withTemporaryReadOnlyPage(key, action));
+    }
+
+    /**
+     * M6：免登录受控浏览器页执行入口（供外聘网 wpin 等免登录但需复用浏览器 WAF Cookie 的公开站使用）。
+     * 绝不触发任何商业平台登录检查或账号 Cookie 注入。
+     */
+    public <T> T callWithUnauthenticatedPage(java.util.function.Function<Page, T> action) {
+        ensureBrowserContextReady();
+        return callOnPlaywright(() -> {
+            if (context == null || browserClosed) {
+                throw new IllegalStateException("抓岗浏览器上下文未就绪");
+            }
+            Page tempPage = context.newPage();
+            try {
+                return action.apply(tempPage);
+            } finally {
+                closeQuietly(tempPage, "免登录受控采集临时页");
+            }
+        });
     }
 
     /** 自动任务只使用当前打开且已登录的会话。 */

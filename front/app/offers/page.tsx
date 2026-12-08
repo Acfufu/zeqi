@@ -9,6 +9,7 @@ import { Card } from '@/components/ui/card'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Input } from '@/components/ui/input'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
+import { emitJobFeedbackPrompt } from '@/app/components/FeedbackReasonToast'
 import { FloatingTabBar, FloatingTopBar, floatingTabButtonClass } from '@/app/components/FloatingTopBar'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import SpotlightTour, { type SpotlightStep, useSpotlightTourOnce } from '@/app/components/SpotlightTour'
@@ -20,6 +21,7 @@ import { enqueueAnalysisGroups } from '@/lib/analysis-tasks'
 import { getPlatformDescriptor, type PlatformId } from '@/lib/platforms'
 import { notifyOffersBadgeRefresh, type CommAutoSyncConfig } from '@/lib/offers-badge'
 import CommAutoSyncPopover from './components/CommAutoSyncPopover'
+import CommReplyAdvisorModal, { type CommReplySnapshotRef } from './components/CommReplyAdvisorModal'
 import { trackerStageMeta, TRACKER_STAGES, type ApplicationStage, type ApplicationTracker } from '@/app/boss/analysis/ApplicationTrackerBar'
 import JobIntelPanel, { type ScoreDiff } from '@/app/boss/analysis/JobIntelPanel'
 import NegotiationCard from '@/app/boss/analysis/NegotiationCard'
@@ -81,8 +83,14 @@ type PlatformCommSnapshot = {
   lastActivityAt?: string | null
   lastActivityLabel?: string | null
   externalUrl?: string | null
+  chatUrl?: string | null
   claimStatus: string
   rawSource?: string | null
+  cardType?: string | null
+  cardTypeLabel?: string | null
+  followupState?: string | null
+  followupStateLabel?: string | null
+  manualFollowupLocked?: boolean
   lastSyncedAt?: string | null
   suspectedNoise?: boolean
   noiseReason?: string | null
@@ -430,6 +438,8 @@ function OffersWorkbenchInner() {
   const [syncingComm, setSyncingComm] = useState(false)
   const [syncingTarget, setSyncingTarget] = useState<'ALL' | PlatformId | null>(null)
   const [commClaimFilter, setCommClaimFilter] = useState<CommClaimFilter>('PENDING')
+  const [commFollowupFilter, setCommFollowupFilter] = useState<'ALL' | 'AWAITING_YOU' | 'FOLLOWUP_DUE'>('ALL')
+  const [replyAdvisorSnapshot, setReplyAdvisorSnapshot] = useState<CommReplySnapshotRef | null>(null)
   const [commPlatformFilter, setCommPlatformFilter] = useState<'ALL' | PlatformId>('ALL')
   const commFiltersRef = useRef({ platform: commPlatformFilter, claimStatus: commClaimFilter })
   const [commFeed, setCommFeed] = useState<CommFeedData | null>(null)
@@ -1051,6 +1061,15 @@ function OffersWorkbenchInner() {
             : prev
         )
         setNotice({ ok: true, text: nextStatus === 'IGNORED' ? '已忽略该岗位' : '已恢复该岗位到推荐清单' })
+        if (nextStatus === 'IGNORED') {
+          emitJobFeedbackPrompt({
+            platform: p,
+            jobId: job.id,
+            actionType: 'IGNORE',
+            jobName: job.jobName,
+            companyName: job.companyName,
+          })
+        }
       } else {
         setNotice({ ok: false, text: data.message || '更新岗位状态失败' })
       }
@@ -1073,6 +1092,11 @@ function OffersWorkbenchInner() {
       })
       if (res.ok) {
         setNotice({ ok: true, text: `已将「${name}」加入公司黑名单` })
+        emitJobFeedbackPrompt({
+          platform: commDrawerSnap?.platform || 'boss',
+          actionType: 'BLACKLIST_COMPANY',
+          companyName: name,
+        })
       } else {
         setNotice({ ok: false, text: '加入公司黑名单失败' })
       }
@@ -1851,6 +1875,14 @@ function OffersWorkbenchInner() {
                                   记入一手情报
                                 </button>
                               )}
+                              <button
+                                type="button"
+                                onClick={() => setReplyAdvisorSnapshot(selectedItem.latestComm ?? null)}
+                                className="inline-flex items-center gap-1 rounded-md border border-primary/40 bg-primary/8 px-2 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/15 transition-colors"
+                              >
+                                <MessageSquare className="h-3 w-3" />
+                                回复参谋
+                              </button>
                               {safeHttpUrl(selectedItem.latestComm.externalUrl) && (
                                 <a
                                   href={safeHttpUrl(selectedItem.latestComm.externalUrl)!}
@@ -2252,6 +2284,48 @@ function OffersWorkbenchInner() {
                   </button>
                 )
               })()}
+              {(() => {
+                const feedItems = commFeed?.items ?? []
+                const awaitingCount = feedItems.filter(
+                  (s) => s.followupState === 'AWAITING_YOU' || s.followupState === 'NEEDS_HUMAN'
+                ).length
+                const silentCount = feedItems.filter((s) => s.followupState === 'FOLLOWUP_DUE').length
+                return (
+                  <>
+                    <span className="mx-0.5 h-3.5 w-px bg-border/80 hidden sm:inline-block" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedPendingIds([])
+                        setCommFollowupFilter((cur) => (cur === 'AWAITING_YOU' ? 'ALL' : 'AWAITING_YOU'))
+                      }}
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                        commFollowupFilter === 'AWAITING_YOU'
+                          ? 'border-rose-500/45 bg-rose-500/12 text-rose-700 dark:text-rose-300 font-semibold'
+                          : 'border-slate-200/90 dark:border-white/12 bg-white dark:bg-[#171d29] text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      <span>待我回复</span>
+                      <span className="text-[10.5px] tabular-nums opacity-80">{awaitingCount}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedPendingIds([])
+                        setCommFollowupFilter((cur) => (cur === 'FOLLOWUP_DUE' ? 'ALL' : 'FOLLOWUP_DUE'))
+                      }}
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                        commFollowupFilter === 'FOLLOWUP_DUE'
+                          ? 'border-amber-500/45 bg-amber-500/12 text-amber-700 dark:text-amber-300 font-semibold'
+                          : 'border-slate-200/90 dark:border-white/12 bg-white dark:bg-[#171d29] text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      <span>对方沉默</span>
+                      <span className="text-[10.5px] tabular-nums opacity-80">{silentCount}</span>
+                    </button>
+                  </>
+                )
+              })()}
             </div>
 
             <div className="flex items-center gap-1.5">
@@ -2317,7 +2391,13 @@ function OffersWorkbenchInner() {
             </Card>
           ) : (() => {
             const isPendingTab = commClaimFilter === 'PENDING'
-            const allItems = commFeed.items
+            const baseItems = commFeed.items
+            const allItems =
+              commFollowupFilter === 'AWAITING_YOU'
+                ? baseItems.filter((s) => s.followupState === 'AWAITING_YOU' || s.followupState === 'NEEDS_HUMAN')
+                : commFollowupFilter === 'FOLLOWUP_DUE'
+                ? baseItems.filter((s) => s.followupState === 'FOLLOWUP_DUE')
+                : baseItems
             const actionableItems = isPendingTab ? allItems.filter((s) => !s.suspectedNoise) : allItems
             const noiseItems = isPendingTab ? allItems.filter((s) => Boolean(s.suspectedNoise)) : []
             const collapseNoiseByDefault = isPendingTab && noiseItems.length > 0 && actionableItems.length > 0
@@ -2434,6 +2514,31 @@ function OffersWorkbenchInner() {
                             未读 {snap.unreadCount}
                           </span>
                         )}
+                        {snap.cardType && snap.cardType !== 'NONE' && snap.cardTypeLabel && (
+                          <span className="rounded-full border border-amber-500/35 bg-amber-500/12 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                            {snap.cardTypeLabel}
+                          </span>
+                        )}
+                        {snap.followupState === 'NEEDS_HUMAN' && (
+                          <span className="rounded-full border border-rose-500/35 bg-rose-500/12 px-2 py-0.5 text-[10px] font-semibold text-rose-700 dark:text-rose-300">
+                            需本人处理
+                          </span>
+                        )}
+                        {snap.followupState === 'AWAITING_YOU' && (
+                          <span className="rounded-full border border-sky-500/35 bg-sky-500/12 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300">
+                            待我回复
+                          </span>
+                        )}
+                        {snap.followupState === 'FOLLOWUP_DUE' && (
+                          <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                            对方沉默待跟进
+                          </span>
+                        )}
+                        {snap.followupState === 'DONE' && (
+                          <span className="rounded-full border border-slate-300/80 dark:border-white/15 bg-muted px-2 py-0.5 text-[10px] text-muted-foreground">
+                            已收尾
+                          </span>
+                        )}
                         {snap.matchesTrackKeyword && snap.matchedTrackName && trackColor ? (
                           <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.2 text-[10px] font-medium ${trackColor.badge}`}>
                             <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${trackColor.dot}`} />
@@ -2502,6 +2607,16 @@ function OffersWorkbenchInner() {
                     className="flex flex-wrap sm:flex-nowrap items-center sm:justify-end gap-2 shrink-0 max-w-full"
                     onClick={(e) => e.stopPropagation()}
                   >
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setReplyAdvisorSnapshot(snap)}
+                      className="h-8 rounded-lg px-2.5 text-xs whitespace-nowrap border-border/85 text-foreground/85 hover:border-primary/45 hover:text-primary"
+                    >
+                      <MessageSquare className="mr-1 h-3.5 w-3.5" />
+                      回复参谋
+                    </Button>
                     {isLinked ? (
                       <Button
                         type="button"
@@ -2596,7 +2711,9 @@ function OffersWorkbenchInner() {
                           size="sm"
                           variant="outline"
                           disabled={batchDismissBusy}
-                          onClick={() => void handleBatchDismiss('SUSPECTED_NOISE')}
+                          onClick={() => void (commFollowupFilter === 'ALL'
+                            ? handleBatchDismiss('SUSPECTED_NOISE')
+                            : handleBatchDismiss('IDS', noiseItems.map((item) => item.id)))}
                           className="h-7 rounded-lg px-2.5 text-[11.5px] border-slate-300/80 dark:border-white/15 text-muted-foreground hover:border-rose-500/35 hover:text-rose-600 dark:hover:text-rose-300"
                         >
                           {batchDismissBusy ? (
@@ -2638,7 +2755,9 @@ function OffersWorkbenchInner() {
                       <button
                         type="button"
                         disabled={batchDismissBusy}
-                        onClick={() => void handleBatchDismiss('SUSPECTED_NOISE')}
+                        onClick={() => void (commFollowupFilter === 'ALL'
+                            ? handleBatchDismiss('SUSPECTED_NOISE')
+                            : handleBatchDismiss('IDS', noiseItems.map((item) => item.id)))}
                         className="text-[11.5px] font-medium text-rose-600 dark:text-rose-400 hover:underline disabled:opacity-50 cursor-pointer"
                       >
                         一键全部忽略
@@ -3573,6 +3692,43 @@ function OffersWorkbenchInner() {
           </label>
         )}
       </ConfirmDialog>
+
+      <CommReplyAdvisorModal
+        snapshot={replyAdvisorSnapshot}
+        onClose={() => setReplyAdvisorSnapshot(null)}
+        onFollowupUpdated={(snapId, nextState, nextLabel, locked) => {
+          setCommFeed((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  items: prev.items.map((item) =>
+                    item.id === snapId
+                      ? {
+                          ...item,
+                          followupState: nextState,
+                          followupStateLabel: nextLabel,
+                          manualFollowupLocked: locked,
+                        }
+                      : item
+                  ),
+                }
+              : prev
+          )
+          setWorkspace((prev) => prev ? {
+            ...prev,
+            items: prev.items.map((item) => item.latestComm?.id === snapId ? {
+              ...item,
+              latestComm: {
+                ...item.latestComm,
+                followupState: nextState,
+                followupStateLabel: nextLabel,
+                manualFollowupLocked: locked,
+              },
+            } : item),
+          } : prev)
+          notifyOffersBadgeRefresh()
+        }}
+      />
 
       <SpotlightTour
         open={offersLoopTour.open}

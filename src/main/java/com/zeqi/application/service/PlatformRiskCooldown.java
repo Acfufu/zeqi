@@ -34,4 +34,8 @@ public class PlatformRiskCooldown {
                     return rs.next();
                 }, platform, cutoff);
     }
+
+    public void clear(String platform) {
+        jdbc.update("DELETE FROM platform_risk_cooldown WHERE platform = ?", platform);
+    }
 }

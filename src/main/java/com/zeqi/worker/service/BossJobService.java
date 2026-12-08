@@ -97,6 +97,9 @@ public class BossJobService implements JobPlatformService {
     private final ObjectProvider<PreScreenScoringService> preScreenScoringServiceProvider;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.zeqi.application.scoring.service.PendingQueueCountService pendingQueueCountService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
     private ObjectProvider<com.zeqi.application.scoring.service.JobChangeLogService> jobChangeLogServiceProvider;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -223,6 +226,7 @@ public class BossJobService implements JobPlatformService {
             return null;
         }
         if (monitorCoordinator != null && !monitorCoordinator.tryAcquireBrowserSlot(PLATFORM)) {
+            if (pendingQueueCountService != null) pendingQueueCountService.invalidate(PLATFORM);
             taskState.finish();
             rawCb.accept(JobProgressMessage.warning(PLATFORM, "另一平台正在使用抓取浏览器，请稍候再试"));
             return null;
@@ -710,6 +714,7 @@ public class BossJobService implements JobPlatformService {
             return Map.of("success", false, "message", "当前已有扫描/投递任务在运行中，请稍候或先停止任务");
         }
         if (monitorCoordinator != null && !monitorCoordinator.tryAcquireBrowserSlot(PLATFORM)) {
+            if (pendingQueueCountService != null) pendingQueueCountService.invalidate(PLATFORM);
             taskState.finish();
             return Map.of("success", false, "message", "另一平台正在使用抓取浏览器，请稍候再试");
         }
@@ -782,6 +787,7 @@ public class BossJobService implements JobPlatformService {
 
     private void releaseRun() {
         if (monitorCoordinator != null) monitorCoordinator.releaseBrowserSlot(PLATFORM);
+        if (pendingQueueCountService != null) pendingQueueCountService.invalidate(PLATFORM);
         taskState.finish();
     }
 

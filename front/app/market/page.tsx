@@ -7,6 +7,7 @@ import { FloatingTopBar, FLOATING_SECONDARY_BTN_CLASS } from '@/app/components/F
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import TrackFilterBar from '@/app/components/TrackFilterBar'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
+import { emitJobFeedbackPrompt } from '@/app/components/FeedbackReasonToast'
 import MarketInsightsPanel, {
   type MarketInsightsMetaSnapshot,
   type PlatformBreakdownItem,
@@ -307,6 +308,16 @@ export default function CrossPlatformMarketPage() {
         text: data.message || (nextStatus === 'IGNORED' ? '已忽略该岗位' : '已恢复该岗位'),
       })
       if (res.ok && data.success) {
+        if (nextStatus === 'IGNORED') {
+          emitJobFeedbackPrompt({
+            platform: drawerPlatform,
+            jobId: job.id,
+            trackId: selectedTrackId ?? null,
+            actionType: 'IGNORE',
+            jobName: job.jobName,
+            companyName: job.companyName,
+          })
+        }
         setRefreshSignal((n) => n + 1)
         void handleOpenJobDetail(job.id, drawerPlatform)
       }
@@ -359,6 +370,13 @@ export default function CrossPlatformMarketPage() {
         privacyText: res.ok ? '已加入全局公司黑名单' : '加入黑名单失败',
       })
       if (res.ok) {
+        emitJobFeedbackPrompt({
+          platform: drawerPlatform,
+          trackId: selectedTrackId ?? null,
+          jobId: drawerJob?.companyName?.trim() === name ? drawerJob.id : null,
+          actionType: 'BLACKLIST_COMPANY',
+          companyName: name,
+        })
         setRefreshSignal((n) => n + 1)
       }
     } catch {

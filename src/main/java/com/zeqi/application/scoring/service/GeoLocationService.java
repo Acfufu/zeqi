@@ -225,6 +225,10 @@ public class GeoLocationService {
         if (job == null) {
             return new ResolvedGeo(null, null, PRECISION_NONE, null, null, null);
         }
+        // M5 防漂移红线：海外国家/地区岗位立即返回 PRECISION_NONE，不调高德、不落国内城中心、不污染国内商圈地图
+        if (isOverseasJobLocation(job)) {
+            return new ResolvedGeo(null, null, PRECISION_NONE, null, null, null);
+        }
         String city = normalizeCityName(extractCity(job.getLocation(), job.getCompanyAddress()));
         String district = MarketInsightService.extractDistrict(job);
         String building = extractBuildingOrLandmark(job.getCompanyAddress(), city, district);
@@ -292,6 +296,9 @@ public class GeoLocationService {
 
     public BackfillSummary backfillMissingJobCoordinates(String platform, Set<Long> selectedJobIds) {
         String p = ScoringModels.normalizePlatform(platform);
+        if (isOverseasPlatform(p, adapterRegistry)) {
+            return new BackfillSummary(true, false, 0, 0, 0, 0, 0, "海外招聘平台岗位不进入国内高德地图定位");
+        }
         boolean useAdapter = adapterRegistry != null && adapterRegistry.find(p).isPresent();
         if (!useAdapter && (bossService == null || !ScoringModels.PLATFORM_BOSS.equals(p))) {
             return new BackfillSummary(false, false, 0, 0, 0, 0, 0, ScoringModels.platformLabel(p) + " 服务未就绪");
@@ -308,6 +315,7 @@ public class GeoLocationService {
         for (BossJobDataEntity job : allJobs) {
             if (job == null || job.getId() == null
                     || (selectedJobIds != null && !selectedJobIds.contains(job.getId()))) continue;
+            if (isOverseasJobLocation(job)) continue;
             if (isValidChinaCoord(job.getLongitude(), job.getLatitude())
                     && !SOURCE_AMAP_ESTIMATED.equals(job.getGeoSource())) continue;
             if (safe(job.getCompanyAddress()).isEmpty()) continue;
@@ -784,6 +792,30 @@ public class GeoLocationService {
             if (addr.contains(cityName)) return cityName;
         }
         return "";
+    }
+
+    static boolean isKnownDomesticCity(String location) {
+        String city = extractCity(location, null);
+        return CITY_CENTERS.containsKey(city)
+                || CITY_CENTERS.keySet().stream().anyMatch(known -> city.startsWith(known + "市"));
+    }
+
+    static boolean isOverseasJobLocation(BossJobDataEntity job) {
+        String location = job.getLocation();
+        String address = job.getCompanyAddress();
+        if (OverseasLocationCatalog.isOverseasLocation(location, null)) return true;
+        if (isKnownDomesticCity(location) || (isValidChinaCoord(job.getLongitude(), job.getLatitude())
+                && CITY_CENTERS.containsKey(extractCity(null, address)))) {
+            return false;
+        }
+        return OverseasLocationCatalog.isOverseasLocation(location, address);
+    }
+
+    static boolean isOverseasPlatform(String platform, PlatformJobAdapterRegistry registry) {
+        return ScoringModels.PLATFORM_WPIN.equals(platform)
+                || registry != null && registry.find(platform)
+                .map(adapter -> adapter.capabilities())
+                .map(capabilities -> capabilities.isOverseas()).orElse(false);
     }
 
     public static String normalizeCityName(String raw) {

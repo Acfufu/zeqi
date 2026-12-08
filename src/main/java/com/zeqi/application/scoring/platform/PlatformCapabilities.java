@@ -46,7 +46,13 @@ public class PlatformCapabilities {
     /** 是否需要登录个人招聘平台账号（前 4 商业平台为 true，央国企公开源为 false） */
     @Builder.Default
     private boolean requiresLogin = true;
-    /** 是否支持平台账号自选期望推荐流与收藏夹同步（前 4 商业平台为 true，央国企公开源为 false） */
+    /** 是否支持平台账号自选期望推荐流与收藏夹同步（前 4 商业平台为 true，央国企/海外公开源为 false） */
     @Builder.Default
     private boolean supportsExpectationsSync = true;
+    /** 是否为跨境/海外招聘平台（用于地点评分、地图隔离与人民币大盘口径保护） */
+    @Builder.Default
+    private boolean overseas = false;
+    /** 是否默认收纳在「拓展平台」按需开启（true 表示不在默认侧栏主列表打扰，由用户按需启用） */
+    @Builder.Default
+    private boolean optInByDefault = false;
 }

@@ -12,6 +12,7 @@ import { InlineConfirm } from "@/components/ui/inline-confirm"
 import { API_BASE } from "@/lib/api"
 import { handleControlledJobLinkClick, openInControlledBrowser } from "@/lib/controlled-browser"
 import { usePrivacy } from "@/app/components/PrivacyProvider"
+import { emitJobFeedbackPrompt } from "@/app/components/FeedbackReasonToast"
 import { getPlatformDescriptor, type PlatformId } from "@/lib/platforms"
 import { createSSEWithBackoff } from "@/lib/sse"
 import Radar10DimChart from "./Radar10DimChart"
@@ -1164,6 +1165,16 @@ export default function AiAdvisorPanel({
               ? `已忽略该岗位，可在「${recovery}」随时恢复`
               : "已将该岗位恢复到决策池",
         })
+        if (nextStatus === "IGNORED") {
+          emitJobFeedbackPrompt({
+            platform,
+            jobId: target.jobId,
+            trackId: selectedTrackId ?? null,
+            actionType: "IGNORE",
+            jobName: target.jobName,
+            companyName: target.companyName,
+          })
+        }
         await loadPool(true)
         onDataMutated?.()
       } else {
@@ -1235,6 +1246,16 @@ export default function AiAdvisorPanel({
           : data.message || "岗位状态已更新",
       })
       if (data.success) {
+        if (nextStatus === "IGNORED") {
+          emitJobFeedbackPrompt({
+            platform,
+            jobId: target.id,
+            trackId: selectedTrackId ?? null,
+            actionType: "IGNORE",
+            jobName: target.jobName,
+            companyName: target.companyName,
+          })
+        }
         await loadSelectedReport(target.id)
         await loadPool(true)
         onDataMutated?.()
@@ -1288,6 +1309,13 @@ export default function AiAdvisorPanel({
         privacyText: ok ? "已加入公司黑名单" : "加入公司黑名单失败",
       })
       if (ok) {
+        emitJobFeedbackPrompt({
+          platform,
+          trackId: selectedTrackId ?? null,
+          jobId: jobDetail?.companyName?.trim() === name ? jobDetail.id : null,
+          actionType: "BLACKLIST_COMPANY",
+          companyName: name,
+        })
         await loadPool(true)
         onDataMutated?.()
       }

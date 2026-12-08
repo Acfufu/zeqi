@@ -10,6 +10,7 @@ import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from '@/l
 import { createSSEWithBackoff } from '@/lib/sse'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
+import { emitJobFeedbackPrompt } from '@/app/components/FeedbackReasonToast'
 import OnboardingWizardCard, { type WizardStepRequest } from '@/app/components/OnboardingWizardCard'
 import TrackFilterBar from '@/app/components/TrackFilterBar'
 import { WhaleBannerArt } from '@/app/components/WhaleThemeArt'
@@ -73,6 +74,10 @@ type PlatformSummary = {
   autoGreet: boolean
   pausedByRisk: boolean
   pauseReason?: string | null
+  pausedByWaterline?: boolean
+  pendingQueueCount?: number
+  waterlineLimit?: number
+  waterlineResumeAt?: number
   totalJobs: number
   activeJobs: number
   pendingHighGrade: number
@@ -239,6 +244,7 @@ const PLATFORM_ORDER: Record<PlatformId, number> = {
   liepin: 2,
   job51: 3,
   soe: 4,
+  wpin: 5,
 }
 
 const PLATFORM_BADGE_STYLES: Record<string, string> = {
@@ -248,6 +254,7 @@ const PLATFORM_BADGE_STYLES: Record<string, string> = {
   job51: 'border border-slate-200/90 dark:border-white/12 bg-slate-50/90 dark:bg-white/[0.05] text-slate-600 dark:text-slate-300',
   zhilian: 'border border-slate-200/90 dark:border-white/12 bg-slate-50/90 dark:bg-white/[0.05] text-slate-600 dark:text-slate-300',
   soe: 'border border-amber-700/25 bg-amber-700/10 text-amber-800 dark:text-amber-300',
+  wpin: 'border border-indigo-600/25 bg-indigo-600/10 text-indigo-800 dark:text-indigo-300',
 }
 
 function getGreetingByHour(): string {
@@ -839,6 +846,16 @@ export default function HomeOverviewPage() {
           success: true,
           text: nextStatus === 'IGNORED' ? `已忽略「${job.jobName}」` : `已恢复「${job.jobName}」`,
         })
+        if (nextStatus === 'IGNORED') {
+          emitJobFeedbackPrompt({
+            platform: norm,
+            jobId: job.id,
+            trackId: selectedTrackId ?? null,
+            actionType: 'IGNORE',
+            jobName: job.jobName,
+            companyName: job.companyName,
+          })
+        }
         if (nextStatus === 'IGNORED' && drawerTarget?.platform === norm && drawerTarget?.jobId === job.id) {
           setDrawerTarget(null)
         }
@@ -892,6 +909,13 @@ export default function HomeOverviewPage() {
       })
       if (res.ok) {
         setActionNotice({ success: true, text: `已将「${name}」加入公司黑名单`, privacyText: '已加入公司黑名单' })
+        emitJobFeedbackPrompt({
+          platform: drawerTarget?.platform || 'boss',
+          jobId: drawerTarget?.jobId ?? null,
+          trackId: selectedTrackId ?? null,
+          actionType: 'BLACKLIST_COMPANY',
+          companyName: name,
+        })
         setDrawerTarget(null)
         await fetchOverview(true)
       }
@@ -1861,7 +1885,11 @@ export default function HomeOverviewPage() {
                                 ? ` · 今日网申 ${pf.todayDelivered}`
                                 : ` · 今日 ${pf.todayDelivered}/${pf.dailyGreetLimit || 30}`
                               : ''}
-                            {pf.monitorEnabled ? ' · 监控已开' : ''}
+                            {pf.monitorEnabled
+                              ? pf.pausedByWaterline
+                                ? ` · 水位暂缓(${pf.pendingQueueCount ?? 0}/${pf.waterlineLimit ?? 120})`
+                                : ' · 监控已开'
+                              : ''}
                           </div>
                         </div>
                       </Link>

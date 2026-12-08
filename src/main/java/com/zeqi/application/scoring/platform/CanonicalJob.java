@@ -9,6 +9,12 @@ import lombok.Data;
 import lombok.NoArgsConstructor;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Function;
 
 /**
  * 跨平台标准岗位视图（CanonicalJob）。
@@ -27,6 +33,32 @@ public class CanonicalJob {
     public static final String SOURCE_PLATFORM_EXPECT_FEED = "PLATFORM_EXPECT_FEED";
     public static final String SOURCE_PLATFORM_FAVORITE = "PLATFORM_FAVORITE";
     public static final String SOURCE_SUBSCRIPTION = "SOURCE_SUBSCRIPTION";
+
+    /** 同一岗位键保留最近观测的行，观测时间相同时按行 ID 决定。 */
+    public static <T> List<T> deduplicateByJobKey(
+            List<T> jobs, Function<T, String> key, Function<T, LocalDateTime> observationTime, Function<T, Long> id
+    ) {
+        Comparator<T> byObservation = Comparator.comparing(observationTime, Comparator.nullsFirst(Comparator.naturalOrder()));
+        Comparator<T> byRow = byObservation.thenComparingLong(job -> {
+            Long rowId = id.apply(job);
+            return rowId != null ? rowId : 0L;
+        });
+        Map<String, T> rows = new LinkedHashMap<>();
+        for (T job : jobs) {
+            if (job == null) continue;
+            String jobKey = key.apply(job);
+            if (jobKey == null || jobKey.isBlank()) continue;
+            rows.merge(jobKey, job, (previous, next) -> byRow.compare(next, previous) > 0 ? next : previous);
+        }
+        return new ArrayList<>(rows.values());
+    }
+
+    public static LocalDateTime latestObservation(LocalDateTime lastSeen, LocalDateTime firstSeen, LocalDateTime created) {
+        LocalDateTime latest = lastSeen;
+        if (latest == null || (firstSeen != null && firstSeen.isAfter(latest))) latest = firstSeen;
+        if (latest == null || (created != null && created.isAfter(latest))) latest = created;
+        return latest;
+    }
 
     public static String normalizeSourceType(String raw) {
         if (raw == null || raw.isBlank()) {

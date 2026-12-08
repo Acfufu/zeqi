@@ -146,6 +146,9 @@ public class NotificationDispatchService {
         p.setQuietHoursStart(normalizeHHmm(p.getQuietHoursStart(), "22:30"));
         p.setQuietHoursEnd(normalizeHHmm(p.getQuietHoursEnd(), "08:30"));
         p.setDigestTopN(Math.max(3, Math.min(20, p.getDigestTopN())));
+        p.setDigestReplyOverdueDays(Math.max(1, Math.min(14, p.getDigestReplyOverdueDays())));
+        p.setDigestHrSilentDays(Math.max(1, Math.min(30, p.getDigestHrSilentDays())));
+        p.setDigestTrackerStaleDays(Math.max(1, Math.min(30, p.getDigestTrackerStaleDays())));
 
         List<String> times = new ArrayList<>();
         if (p.getDigestTimes() != null) {

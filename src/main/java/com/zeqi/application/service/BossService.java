@@ -34,6 +34,7 @@ import java.sql.Statement;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Currency;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -139,6 +140,12 @@ public class BossService {
             }
             if (tableExists && !names.contains("default_resume_id")) {
                 statement.executeUpdate("ALTER TABLE boss_config ADD COLUMN default_resume_id INTEGER");
+            }
+            if (tableExists && !names.contains("pending_queue_limit")) {
+                statement.executeUpdate("ALTER TABLE boss_config ADD COLUMN pending_queue_limit INTEGER NOT NULL DEFAULT 120");
+            }
+            if (tableExists && !names.contains("pending_queue_resume_limit")) {
+                statement.executeUpdate("ALTER TABLE boss_config ADD COLUMN pending_queue_resume_limit INTEGER NOT NULL DEFAULT 90");
             }
         } catch (java.sql.SQLException e) {
             throw new IllegalStateException("无法初始化Boss重复沟通配置", e);
@@ -405,6 +412,12 @@ public class BossService {
         if (partial.getEnableKeywordSearch() != null) {
             existing.setEnableKeywordSearch(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(partial.getEnableKeywordSearch()));
         }
+        if (partial.getPendingQueueLimit() != null) {
+            existing.setPendingQueueLimit(partial.getPendingQueueLimit());
+        }
+        if (partial.getPendingQueueResumeLimit() != null) {
+            existing.setPendingQueueResumeLimit(partial.getPendingQueueResumeLimit());
+        }
 
         sanitizeBossCollectionLimits(existing, null);
         existing.setUpdatedAt(now);
@@ -462,8 +475,16 @@ public class BossService {
         Integer rawEnableKeyword = target.getEnableKeywordSearch() != null
                 ? target.getEnableKeywordSearch()
                 : (fallback != null ? fallback.getEnableKeywordSearch() : null);
+        Integer rawPendingLimit = target.getPendingQueueLimit() != null
+                ? target.getPendingQueueLimit()
+                : (fallback != null ? fallback.getPendingQueueLimit() : null);
+        Integer rawPendingResume = target.getPendingQueueResumeLimit() != null
+                ? target.getPendingQueueResumeLimit()
+                : (fallback != null ? fallback.getPendingQueueResumeLimit() : null);
 
         int safeDaily = com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDetailLimit(rawDailyDetail, false);
+        int safePendingLimit = com.zeqi.worker.utils.CollectionLimitPolicy.clampPendingQueueLimit(rawPendingLimit);
+        int safePendingResume = com.zeqi.worker.utils.CollectionLimitPolicy.clampPendingQueueResumeLimit(rawPendingResume, safePendingLimit);
         target.setMonitorIntervalMinutes(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorIntervalMinutes(rawInterval));
         target.setMonitorMaxScan(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorMaxScan(rawMaxScan));
         target.setFullMaxScan(com.zeqi.worker.utils.CollectionLimitPolicy.clampFullMaxScan(rawFullMaxScan));
@@ -475,6 +496,8 @@ public class BossService {
         target.setDailyGreetLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(rawDailyGreet));
         target.setEnableExpectFeed(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(rawEnableExpect));
         target.setEnableKeywordSearch(rawEnableKeyword == null ? 1 : com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(rawEnableKeyword));
+        target.setPendingQueueLimit(safePendingLimit);
+        target.setPendingQueueResumeLimit(safePendingResume);
     }
 
     /**
@@ -576,6 +599,10 @@ public class BossService {
         config.setDailyGreetLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(entity.getDailyGreetLimit()));
         config.setEnableExpectFeed(Integer.valueOf(1).equals(entity.getEnableExpectFeed()));
         config.setEnableKeywordSearch(!Integer.valueOf(0).equals(entity.getEnableKeywordSearch()));
+        int safePendingLimit = com.zeqi.worker.utils.CollectionLimitPolicy.clampPendingQueueLimit(entity.getPendingQueueLimit());
+        config.setPendingQueueLimit(safePendingLimit);
+        config.setPendingQueueResumeLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampPendingQueueResumeLimit(
+                entity.getPendingQueueResumeLimit(), safePendingLimit));
 
         log.info("已从 boss_config 加载Boss配置，并完成括号列表解析");
         return config;
@@ -1874,7 +1901,102 @@ public class BossService {
 
     public record MonthlySalaryRange(double minK, double maxK, int months) {}
 
-    /** 保留小数档位边界，供平台采集筛选使用。 */
+    public record StructuredSalary(
+            String currency,
+            Double minAmount,
+            Double maxAmount,
+            Double rmbMonthlyMinK,
+            Double rmbMonthlyMaxK,
+            int months,
+            boolean openEndedMin,
+            String rawText
+    ) {
+        public boolean isForeignCurrency() {
+            return currency != null && !"CNY".equalsIgnoreCase(currency);
+        }
+    }
+
+    private static final Pattern CURRENCY_CODE_PATTERN = Pattern.compile("(?i)(?<![A-Z])[A-Z]{3}(?![A-Z])");
+    private static final Set<String> ISO_CURRENCY_CODES = Currency.getAvailableCurrencies().stream()
+            .map(Currency::getCurrencyCode)
+            .collect(Collectors.toUnmodifiableSet());
+    private static final Pattern FX_USD_PATTERN = Pattern.compile("(?i)(?:US\\$|美元|美金)");
+    private static final Pattern FX_EUR_PATTERN = Pattern.compile("€|欧元");
+    private static final Pattern FX_GBP_PATTERN = Pattern.compile("£|英镑");
+    private static final Pattern FX_SGD_PATTERN = Pattern.compile("(?i)(?:(?<![A-Z])S\\$|新币|新加坡元)");
+    private static final Pattern FX_HKD_PATTERN = Pattern.compile("(?i)(?:HK\\$|港币|港元)");
+    private static final Pattern FX_AUD_PATTERN = Pattern.compile("(?i)(?:(?<![A-Z])A\\$|澳元|澳币)");
+    private static final Pattern FX_CAD_PATTERN = Pattern.compile("(?i)(?:(?<![A-Z])C\\$|加元|加币)");
+    private static final Pattern FX_OTHER_PATTERN = Pattern.compile(
+            "马币|林吉特|泰铢|越南盾|印尼盾|比索|韩元|里亚尔|瑞郎|[₹₩₽฿₫₱]");
+
+    /**
+     * 识别明确的外币标记。人民币或未注明币种的薪资返回 null。
+     */
+    public static String detectForeignCurrency(String salary) {
+        if (salary == null || salary.isBlank()) return null;
+
+        Matcher codes = CURRENCY_CODE_PATTERN.matcher(salary);
+        while (codes.find()) {
+            String code = codes.group().toUpperCase(Locale.ROOT);
+            if (!"CNY".equals(code) && !"RMB".equals(code) && ISO_CURRENCY_CODES.contains(code)) return code;
+        }
+        if (FX_USD_PATTERN.matcher(salary).find()) return "USD";
+        if (FX_SGD_PATTERN.matcher(salary).find()) return "SGD";
+        if (FX_HKD_PATTERN.matcher(salary).find()) return "HKD";
+        if (FX_AUD_PATTERN.matcher(salary).find()) return "AUD";
+        if (FX_CAD_PATTERN.matcher(salary).find()) return "CAD";
+        if (FX_EUR_PATTERN.matcher(salary).find()) return "EUR";
+        if (FX_GBP_PATTERN.matcher(salary).find()) return "GBP";
+        if (salary.contains("日元")) return "JPY";
+        if (salary.contains("迪拉姆")) return "AED";
+        if (FX_OTHER_PATTERN.matcher(salary).find()) return "OTHER_FX";
+        return salary.contains("$") ? "USD" : null;
+    }
+
+    /**
+     * M5：带币种的结构化薪资解析（供海外岗位卡片展示与大盘口径保护使用）。
+     * 人民币薪资会填充 rmbMonthlyMinK / rmbMonthlyMaxK；外币仅保留原币种与数值区间，绝不混入人民币分位。
+     */
+    public static StructuredSalary parseSalaryWithCurrency(String salary) {
+        if (salary == null || salary.isBlank()) return null;
+        String raw = salary.trim();
+        String fx = detectForeignCurrency(raw);
+        boolean openEnded = raw.contains("以上") || raw.contains("起") || raw.contains("+");
+        if (fx != null) {
+            String normalized = raw.replace(",", "")
+                    .replace("～", "-").replace("~", "-")
+                    .replace("—", "-").replace("–", "-").replace("－", "-")
+                    .replace("至", "-");
+            Matcher mRange = Pattern.compile("(\\d+(?:\\.\\d+)?)\\s*([Kk])?\\s*-\\s*(\\d+(?:\\.\\d+)?)\\s*([Kk])?").matcher(normalized);
+            Matcher mSingle = Pattern.compile("(\\d+(?:\\.\\d+)?)\\s*([Kk])?").matcher(normalized);
+            Double minAmt = null;
+            Double maxAmt = null;
+            if (mRange.find()) {
+                double v1 = Double.parseDouble(mRange.group(1));
+                boolean k1 = mRange.group(2) != null;
+                double v2 = Double.parseDouble(mRange.group(3));
+                boolean k2 = mRange.group(4) != null;
+                if (!k1 && k2 && v1 < 1000) k1 = true;
+                minAmt = k1 ? v1 * 1000.0 : v1;
+                maxAmt = k2 ? v2 * 1000.0 : v2;
+            } else if (mSingle.find()) {
+                double v1 = Double.parseDouble(mSingle.group(1));
+                boolean k1 = mSingle.group(2) != null;
+                minAmt = k1 ? v1 * 1000.0 : v1;
+                maxAmt = minAmt;
+            }
+            return new StructuredSalary(fx, minAmt, maxAmt, null, null, 12, openEnded, raw);
+        }
+        MonthlySalaryRange rmb = parseMonthlySalaryRange(raw);
+        if (rmb == null) {
+            return new StructuredSalary("CNY", null, null, null, null, 12, openEnded, raw);
+        }
+        return new StructuredSalary("CNY", rmb.minK() * 1000.0, rmb.maxK() * 1000.0,
+                rmb.minK(), rmb.maxK(), rmb.months(), openEnded, raw);
+    }
+
+    /** 保留小数档位边界，供平台采集筛选与国内人民币大盘统计使用（外币薪资严格返回 null，防误算为人民币）。 */
     public static MonthlySalaryRange parseMonthlySalaryRange(String salary) {
         if (salary == null) return null;
         String s = salary.trim();
@@ -1882,7 +2004,12 @@ public class BossService {
         if (s.contains("面议") || s.contains("天") || s.contains("日") || s.contains("时") || s.contains("小时")) {
             return null;
         }
-        s = s.replace(" ", "")
+        // M5 防漂移守卫：外币薪资绝不被兜底正则剥掉符号后误算为人民币 K
+        if (detectForeignCurrency(s) != null) {
+            return null;
+        }
+        s = s.replace(" ", "").replace(",", "")
+                .replaceAll("(?i)人民币|RMB|CNY|￥|¥", "")
                 .replace("～", "-").replace("~", "-")
                 .replace("—", "-").replace("–", "-").replace("－", "-")
                 .replace("至", "-");
@@ -1905,6 +2032,7 @@ public class BossService {
         // 先归并复合中文单位（万元→万、千元→千），保留独立“元”作为显式单位，避免 “950元-1.2千元/月” 丢失元单位后错继承“千”
         s = s.replace("/月", "").replace("/年", "")
                 .replace("每月", "").replace("每年", "")
+                .replace("以上", "").replace("起步", "").replace("起", "").replace("+", "")
                 .replace("万元", "万").replace("千元", "千");
 
         Double minValK = null;

@@ -74,4 +74,10 @@ public class LiepinConfig {
 
     /** 是否启用关键词搜索采集 */
     private Boolean enableKeywordSearch = Boolean.TRUE;
+
+    /** 岗位池水位闸暂停上限（0=关闭，默认 120） */
+    private Integer pendingQueueLimit = com.zeqi.worker.utils.CollectionLimitPolicy.DEFAULT_PENDING_QUEUE_LIMIT;
+
+    /** 岗位池水位闸恢复水位（默认 90） */
+    private Integer pendingQueueResumeLimit = com.zeqi.worker.utils.CollectionLimitPolicy.DEFAULT_PENDING_QUEUE_RESUME_LIMIT;
 }

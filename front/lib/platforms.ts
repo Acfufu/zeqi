@@ -6,7 +6,7 @@
  * 严禁在 UI 组件中硬编码 if (platform === ...)。
  */
 
-export type PlatformId = 'boss' | 'zhilian' | 'liepin' | 'job51' | 'soe'
+export type PlatformId = 'boss' | 'zhilian' | 'liepin' | 'job51' | 'soe' | 'wpin'
 
 export type PlatformDeliveryMode =
   | 'CHAT_GREETING'
@@ -29,6 +29,8 @@ export interface PlatformCapabilities {
   scoringEnabled: boolean
   requiresLogin: boolean
   supportsExpectationsSync: boolean
+  overseas?: boolean
+  optInByDefault?: boolean
 }
 
 export interface PlatformDescriptor extends PlatformCapabilities {
@@ -164,7 +166,44 @@ export const PLATFORM_DESCRIPTORS: Record<PlatformId, PlatformDescriptor> = {
     scoringEnabled: true,
     requiresLogin: false,
     supportsExpectationsSync: false,
+    overseas: false,
+    optInByDefault: false,
   },
+  wpin: {
+    platform: 'wpin',
+    displayName: '外聘网',
+    shortLabel: '外聘',
+    routePath: '/wpin',
+    apiPrefix: 'wpin',
+    sseKey: 'wpin',
+    accentHex: '#3730A3',
+    badgeClassName: 'bg-indigo-600/12 text-indigo-800 dark:text-indigo-300 border-indigo-600/25',
+    deliveryMode: 'EXTERNAL_LINK_ONLY',
+    deliverActionLabel: '前往外聘网投递',
+    deliverDoneLabel: '已投递',
+    externalLinkFallbackLabel: '前往外聘网原页',
+    hasHrActiveStatus: false,
+    hasNativeGeoCoords: false,
+    supportsDetailFetch: true,
+    supportsImageResume: false,
+    supportsAutoDeliver: false,
+    supportsSingleDeliver: false,
+    supportsMonitor: true,
+    scoringEnabled: true,
+    requiresLogin: false,
+    supportsExpectationsSync: false,
+    overseas: true,
+    optInByDefault: true,
+  },
+}
+
+export const OPTIONAL_PLATFORMS_CHANGED_EVENT = 'zeqi:optional-platforms-changed'
+
+export function notifyOptionalPlatformsChanged(enabledPlatforms?: string[]): void {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(
+    new CustomEvent(OPTIONAL_PLATFORMS_CHANGED_EVENT, { detail: enabledPlatforms ?? null })
+  )
 }
 
 export function normalizePlatformId(platform?: string | null): PlatformId {
@@ -173,6 +212,7 @@ export function normalizePlatformId(platform?: string | null): PlatformId {
   if (raw === 'zhilian') return 'zhilian'
   if (raw === 'liepin') return 'liepin'
   if (raw === 'soe' || raw === '央国企' || raw === '央国企招聘') return 'soe'
+  if (raw === 'wpin' || raw === 'wpinjobs' || raw === '外聘' || raw === '外聘网') return 'wpin'
   return 'boss'
 }
 

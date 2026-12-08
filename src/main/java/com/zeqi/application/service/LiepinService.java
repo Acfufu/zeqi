@@ -868,6 +868,10 @@ public class LiepinService {
         config.setDailyDeliverLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(entity.getDailyDeliverLimit()));
         config.setEnableExpectFeed(Integer.valueOf(1).equals(entity.getEnableExpectFeed()));
         config.setEnableKeywordSearch(!Integer.valueOf(0).equals(entity.getEnableKeywordSearch()));
+        int safePendingLimit = com.zeqi.worker.utils.CollectionLimitPolicy.clampPendingQueueLimit(entity.getPendingQueueLimit());
+        config.setPendingQueueLimit(safePendingLimit);
+        config.setPendingQueueResumeLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampPendingQueueResumeLimit(
+                entity.getPendingQueueResumeLimit(), safePendingLimit));
         return config;
     }
 
@@ -943,6 +947,8 @@ public class LiepinService {
         if (config.getDailyDeliverLimit() != null) existing.setDailyDeliverLimit(config.getDailyDeliverLimit());
         if (config.getEnableExpectFeed() != null) existing.setEnableExpectFeed(config.getEnableExpectFeed());
         if (config.getEnableKeywordSearch() != null) existing.setEnableKeywordSearch(config.getEnableKeywordSearch());
+        if (config.getPendingQueueLimit() != null) existing.setPendingQueueLimit(config.getPendingQueueLimit());
+        if (config.getPendingQueueResumeLimit() != null) existing.setPendingQueueResumeLimit(config.getPendingQueueResumeLimit());
         sanitizeLiepinCollectionLimits(existing);
         existing.setUpdatedAt(now);
         liepinConfigMapper.updateById(existing);
@@ -965,6 +971,10 @@ public class LiepinService {
         target.setDailyDeliverLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(target.getDailyDeliverLimit()));
         target.setEnableExpectFeed(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(target.getEnableExpectFeed()));
         target.setEnableKeywordSearch(target.getEnableKeywordSearch() == null ? 1 : com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(target.getEnableKeywordSearch()));
+        int safePendingLimit = com.zeqi.worker.utils.CollectionLimitPolicy.clampPendingQueueLimit(target.getPendingQueueLimit());
+        target.setPendingQueueLimit(safePendingLimit);
+        target.setPendingQueueResumeLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampPendingQueueResumeLimit(
+                target.getPendingQueueResumeLimit(), safePendingLimit));
     }
 
     // ==================== Option相关方法 ====================

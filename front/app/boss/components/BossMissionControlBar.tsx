@@ -49,6 +49,11 @@ export interface MonitorStatus {
   browserRunning?: boolean
   pausedByRisk: boolean
   pauseReason?: string | null
+  riskVerifyUrl?: string | null
+  pausedByWaterline?: boolean
+  pendingQueueCount?: number
+  waterlineLimit?: number
+  waterlineResumeAt?: number
   lastScanAt?: string | null
   nextScanAt?: string | null
   lastScannedCount: number

@@ -8,15 +8,21 @@ import com.zeqi.application.notification.dto.NotificationModels.*;
 import com.zeqi.application.scoring.dto.JobTrackModels;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.dto.ScoringModels.JobChangeItemDto;
+import com.zeqi.application.scoring.entity.JobApplicationTrackerEntity;
 import com.zeqi.application.scoring.entity.JobEvaluationEntity;
 import com.zeqi.application.scoring.entity.JobTrackEntity;
+import com.zeqi.application.scoring.entity.PlatformCommSnapshotEntity;
+import com.zeqi.application.scoring.mapper.JobApplicationTrackerMapper;
 import com.zeqi.application.scoring.mapper.JobEvaluationMapper;
+import com.zeqi.application.scoring.mapper.PlatformCommSnapshotMapper;
 import com.zeqi.application.scoring.platform.CanonicalJob;
 import com.zeqi.application.scoring.platform.PlatformJobAdapter;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
+import com.zeqi.application.scoring.service.ApplicationTrackerService;
 import com.zeqi.application.scoring.service.BossRecommendationService;
 import com.zeqi.application.scoring.service.JobChangeLogService;
 import com.zeqi.application.scoring.service.JobTrackService;
+import com.zeqi.application.scoring.service.PlatformCommSyncService;
 import com.zeqi.application.service.BossService;
 import com.zeqi.worker.scheduler.BossMonitorScheduler;
 import com.zeqi.worker.scheduler.Job51MonitorScheduler;
@@ -28,6 +34,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
+import java.time.Duration;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
@@ -59,6 +67,16 @@ public class NotificationRhythmService {
     private static final List<String> INSTANT_EVENT_TYPES = List.of(
             NotificationModels.EVENT_HIGH_SCORE_JOB, NotificationModels.EVENT_AI_UPGRADE_JOB
     );
+    private static final Set<String> TRACKED_COMM_CLAIM_STATUSES = Set.of(
+            PlatformCommSyncService.CLAIM_AUTO_LINKED, PlatformCommSyncService.CLAIM_CLAIMED
+    );
+    private static final Set<String> HR_SILENT_COMM_STATUSES = Set.of(
+            PlatformCommSyncService.COMM_APPLIED, PlatformCommSyncService.COMM_VIEWED, PlatformCommSyncService.COMM_REPLIED
+    );
+    private static final Set<String> STALE_TRACKER_STAGES = Set.of(
+            "APPLIED", "REPLIED", "INTERVIEW_SCHEDULED", "INTERVIEWING"
+    );
+    private static final int MAX_DIGEST_FOLLOWUP_ITEMS = 6;
 
     private final NotificationDispatchService dispatchService;
     private final PlatformJobAdapterRegistry adapterRegistry;
@@ -69,6 +87,11 @@ public class NotificationRhythmService {
     private final Set<String> alertsInFlight = ConcurrentHashMap.newKeySet();
 
     @Autowired(required = false)
+    private PlatformCommSnapshotMapper commSnapshotMapper;
+    @Autowired(required = false)
+    private JobApplicationTrackerMapper trackerMapper;
+
+    @Autowired(required = false)
     private ObjectProvider<BossMonitorScheduler> bossSchedulerProvider;
     @Autowired(required = false)
     private ObjectProvider<ZhilianMonitorScheduler> zhilianSchedulerProvider;
@@ -76,6 +99,14 @@ public class NotificationRhythmService {
     private ObjectProvider<LiepinMonitorScheduler> liepinSchedulerProvider;
     @Autowired(required = false)
     private ObjectProvider<Job51MonitorScheduler> job51SchedulerProvider;
+
+    public void setCommSnapshotMapperForTesting(PlatformCommSnapshotMapper commSnapshotMapper) {
+        this.commSnapshotMapper = commSnapshotMapper;
+    }
+
+    public void setTrackerMapperForTesting(JobApplicationTrackerMapper trackerMapper) {
+        this.trackerMapper = trackerMapper;
+    }
 
     @Autowired
     public NotificationRhythmService(
@@ -469,7 +500,7 @@ public class NotificationRhythmService {
                         NotificationModels.EVENT_DAILY_DIGEST,
                         slotDedupKey,
                         preview.getTitle(),
-                        "本时段无新增岗位、条件异动或平台异常，按策略静默跳过");
+                        "本时段无新增岗位、条件异动、待跟进提醒或平台异常，按策略静默跳过");
                 return DispatchSummary.builder().skipped(true).message("无新增内容，静默跳过本轮简报").outcomes(List.of()).build();
             }
             return dispatchDigestMessage(preview, slotDedupKey, false);
@@ -617,22 +648,50 @@ public class NotificationRhythmService {
             }
         }
 
-        // 3. 平台监控健康巡检
+        // 3. M1（Issue #6）：会话沉默与投后停滞提醒（纯本地 SQL，0-Key）
+        int replyOverdueDays = Math.max(1, Math.min(14, policy.getDigestReplyOverdueDays()));
+        int hrSilentDays = Math.max(1, Math.min(30, policy.getDigestHrSilentDays()));
+        int trackerStaleDays = Math.max(1, Math.min(30, policy.getDigestTrackerStaleDays()));
+
+        List<DigestCommReminderRow> replyOverdueRows = policy.isDigestIncludeCommReminders()
+                ? queryReplyOverdueReminders(now, replyOverdueDays)
+                : List.of();
+        List<DigestCommReminderRow> hrSilentRows = policy.isDigestIncludeCommReminders()
+                ? queryHrSilentReminders(now, hrSilentDays)
+                : List.of();
+        List<DigestTrackerStaleRow> trackerStaleRows = policy.isDigestIncludeTrackerStale()
+                ? queryTrackerStaleReminders(now, trackerStaleDays)
+                : List.of();
+
+        int replyOverdueCount = replyOverdueRows.size();
+        int hrSilentCount = hrSilentRows.size();
+        int trackerStaleCount = trackerStaleRows.size();
+        int totalFollowups = replyOverdueCount + hrSilentCount + trackerStaleCount;
+
+        // 4. 平台监控健康巡检
         List<String> unhealthyPlatforms = inspectUnhealthyPlatforms();
 
-        boolean hasContent = totalNewJobs > 0 || !highlights.isEmpty() || !unhealthyPlatforms.isEmpty();
+        boolean hasContent = totalNewJobs > 0 || !highlights.isEmpty() || !unhealthyPlatforms.isEmpty()
+                || totalFollowups > 0;
         String dateTag = now.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"));
-        String title = String.format("择栖求职简报（%s）· 新增 %d 岗%s",
+        String title = String.format("择栖求职简报（%s）· 新增 %d 岗%s%s",
                 dateTag,
                 totalNewJobs,
-                highScoreCount > 0 ? (" · S/A " + highScoreCount + " 岗") : "");
+                highScoreCount > 0 ? (" · S/A " + highScoreCount + " 岗") : "",
+                totalFollowups > 0 ? (" · 待跟进 " + totalFollowups + " 项") : "");
 
         StringBuilder md = new StringBuilder();
-        md.append("## 🍀 择栖每日求职简报\n");
+        md.append("## 择栖每日求职简报\n");
         md.append("> 统计窗口：").append(windowLabel)
                 .append(" · 新增在招 ").append(totalNewJobs).append(" 岗")
                 .append(" · S/A 优质 ").append(highScoreCount).append(" 岗")
-                .append(" · 涨薪/放宽异动 ").append(highlights.size()).append(" 条\n\n");
+                .append(" · 涨薪/放宽异动 ").append(highlights.size()).append(" 条");
+        if (totalFollowups > 0) {
+            md.append(" · 待回复 ").append(replyOverdueCount)
+                    .append(" / 对方沉默 ").append(hrSilentCount)
+                    .append(" / 投后停滞 ").append(trackerStaleCount);
+        }
+        md.append("\n\n");
 
         if (!topJobs.isEmpty()) {
             md.append(highScoreCount > 0 ? "### 新增优质岗位 TOP " + topJobs.size() : "### 本时段新增岗位（按匹配分排序）")
@@ -658,7 +717,7 @@ public class NotificationRhythmService {
         }
 
         if (!highlights.isEmpty()) {
-            md.append("### 📈 招聘条件异动提醒（涨薪 / 放宽门槛 / 重启）\n");
+            md.append("### 招聘条件异动提醒（涨薪 / 放宽门槛 / 重启）\n");
             for (JobChangeItemDto ch : highlights) {
                 md.append("- **[").append(ScoringModels.platformLabel(ch.getPlatform())).append(" · ")
                         .append(safe(ch.getChangeLabel())).append("]** ")
@@ -668,24 +727,67 @@ public class NotificationRhythmService {
             md.append("\n");
         }
 
+        if (replyOverdueCount > 0 || hrSilentCount > 0) {
+            md.append("### 待跟进沟通提醒\n");
+            if (replyOverdueCount > 0) {
+                md.append("**待我回复（超 ").append(replyOverdueDays).append(" 天未回，共 ").append(replyOverdueCount).append(" 条）**\n");
+                for (DigestCommReminderRow item : replyOverdueRows.stream().limit(MAX_DIGEST_FOLLOWUP_ITEMS).toList()) {
+                    appendCommReminderLine(md, item, "待回复已 " + item.elapsedDays() + " 天");
+                }
+                if (replyOverdueCount > MAX_DIGEST_FOLLOWUP_ITEMS) {
+                    md.append("- 其余 ").append(replyOverdueCount - MAX_DIGEST_FOLLOWUP_ITEMS).append(" 条请打开择栖「面试与 Offer」查看\n");
+                }
+                md.append("\n");
+            }
+            if (hrSilentCount > 0) {
+                md.append("**发出后对方沉默（超 ").append(hrSilentDays).append(" 天未回应，共 ").append(hrSilentCount).append(" 条）**\n");
+                for (DigestCommReminderRow item : hrSilentRows.stream().limit(MAX_DIGEST_FOLLOWUP_ITEMS).toList()) {
+                    appendCommReminderLine(md, item, "对方已沉默 " + item.elapsedDays() + " 天");
+                }
+                if (hrSilentCount > MAX_DIGEST_FOLLOWUP_ITEMS) {
+                    md.append("- 其余 ").append(hrSilentCount - MAX_DIGEST_FOLLOWUP_ITEMS).append(" 条请打开择栖「面试与 Offer」跟进\n");
+                }
+                md.append("\n");
+            }
+        }
+
+        if (trackerStaleCount > 0) {
+            md.append("### 投后停滞提醒（超 ").append(trackerStaleDays).append(" 天无推进或计划到期，共 ").append(trackerStaleCount).append(" 项）\n");
+            for (DigestTrackerStaleRow item : trackerStaleRows.stream().limit(MAX_DIGEST_FOLLOWUP_ITEMS).toList()) {
+                md.append("- **[").append(ScoringModels.platformLabel(item.platform())).append(" · ")
+                        .append(item.stageLabel()).append("]** ")
+                        .append(safe(item.jobName())).append("（").append(safe(item.companyName())).append("）· ")
+                        .append(item.reason()).append("\n");
+            }
+            if (trackerStaleCount > MAX_DIGEST_FOLLOWUP_ITEMS) {
+                md.append("- 其余 ").append(trackerStaleCount - MAX_DIGEST_FOLLOWUP_ITEMS).append(" 项请打开择栖「面试与 Offer」处理\n");
+            }
+            md.append("\n");
+        }
+
         if (!unhealthyPlatforms.isEmpty()) {
-            md.append("### ⚠️ 平台状态巡检提醒\n");
+            md.append("### 平台状态巡检提醒\n");
             for (String alert : unhealthyPlatforms) {
                 md.append("- ").append(alert).append("\n");
             }
         }
 
-        // 在岗隐身版简报（隐藏公司名、薪资数字、岗位直链，锁屏/工位安全）
+        // 在岗隐身版简报（隐藏公司名、薪资数字、HR 姓名与岗位直链，锁屏/工位安全）
         String stealthTitle = String.format("ZeQi 每日信息汇总（%s）", dateTag);
         StringBuilder stealthMd = new StringBuilder();
         stealthMd.append("## ZeQi 周期信息汇总\n");
         stealthMd.append("> 统计窗口：").append(windowLabel).append("\n\n");
         stealthMd.append("- 新采集记录：**").append(totalNewJobs).append("** 条（高匹配 S/A 级 **").append(highScoreCount).append("** 条）\n");
         stealthMd.append("- 条件异动信号：**").append(highlights.size()).append("** 条\n");
+        if (totalFollowups > 0) {
+            stealthMd.append("- 待跟进进度：待回复沟通 **").append(replyOverdueCount)
+                    .append("** 条 · 对方沉默 **").append(hrSilentCount)
+                    .append("** 条 · 投后停滞 **").append(trackerStaleCount).append("** 项\n");
+        }
         if (!unhealthyPlatforms.isEmpty()) {
             stealthMd.append("- 数据源需关注：**").append(unhealthyPlatforms.size()).append("** 个平台连接待确认\n");
         }
-        stealthMd.append("\n> 为保护在岗隐私，已自动隐藏具体企业名称与金额数字；请方便时打开本机择栖查看完整列表。");
+        stealthMd.append("\n> 为保护在岗隐私，已自动隐藏具体企业名称、联系人、链接与金额数字；请方便时打开本机择栖查看完整列表。");
 
         String mdStr = md.toString().trim();
         String stealthMdStr = stealthMd.toString().trim();
@@ -697,6 +799,9 @@ public class NotificationRhythmService {
                 .highScoreCount(highScoreCount)
                 .changeCount(highlights.size())
                 .unhealthyPlatformCount(unhealthyPlatforms.size())
+                .replyOverdueCount(replyOverdueCount)
+                .hrSilentCount(hrSilentCount)
+                .trackerStaleCount(trackerStaleCount)
                 .title(title)
                 .markdown(mdStr)
                 .html(EmailSmtpChannelSender.renderSimpleEmailHtml(title, mdStr))
@@ -754,6 +859,155 @@ public class NotificationRhythmService {
             double score,
             boolean aiDeep
     ) {}
+
+    private record DigestCommReminderRow(
+            String platform,
+            String companyName,
+            String jobName,
+            String externalUrl,
+            long elapsedDays,
+            LocalDateTime lastActivityAt
+    ) {}
+
+    private record DigestTrackerStaleRow(
+            String platform,
+            String companyName,
+            String jobName,
+            String stageLabel,
+            String reason,
+            boolean actionDue,
+            LocalDateTime sortTime
+    ) {}
+
+    private List<DigestCommReminderRow> queryReplyOverdueReminders(LocalDateTime now, int replyOverdueDays) {
+        if (commSnapshotMapper == null) return List.of();
+        LocalDateTime oldest = now.minusDays(30);
+        LocalDateTime cutoff = now.minusDays(replyOverdueDays);
+        List<PlatformCommSnapshotEntity> rows;
+        try {
+            rows = commSnapshotMapper.selectList(new QueryWrapper<PlatformCommSnapshotEntity>()
+                    .eq("last_message_from_hr", 1)
+                    .ge("last_activity_at", oldest)
+                    .le("last_activity_at", cutoff));
+        } catch (Exception e) {
+            log.debug("查询待我回复超时沟通失败: {}", e.getMessage());
+            return List.of();
+        }
+        if (rows == null || rows.isEmpty()) return List.of();
+        List<DigestCommReminderRow> out = new ArrayList<>();
+        for (PlatformCommSnapshotEntity row : rows) {
+            if (row == null || row.getLastActivityAt() == null) continue;
+            if (PlatformCommSyncService.CLAIM_DISMISSED.equalsIgnoreCase(safe(row.getClaimStatus()))) continue;
+            if (PlatformCommSyncService.COMM_REJECTED.equalsIgnoreCase(safe(row.getCommStatus()))) continue;
+            if (PlatformCommSyncService.FOLLOWUP_DONE.equalsIgnoreCase(safe(row.getFollowupState()))) continue;
+            long days = Math.max(1L, Duration.between(row.getLastActivityAt(), now).toDays());
+            out.add(new DigestCommReminderRow(
+                    ScoringModels.normalizePlatform(row.getPlatform()),
+                    notBlank(row.getCompanyName()) ? row.getCompanyName().trim() : "未知公司",
+                    notBlank(row.getJobName()) ? row.getJobName().trim() : "沟通职位",
+                    PlatformCommSyncService.resolveChatUrl(row),
+                    days,
+                    row.getLastActivityAt()
+            ));
+        }
+        out.sort(Comparator.comparing(DigestCommReminderRow::lastActivityAt));
+        return out;
+    }
+
+    private List<DigestCommReminderRow> queryHrSilentReminders(LocalDateTime now, int hrSilentDays) {
+        if (commSnapshotMapper == null) return List.of();
+        LocalDateTime oldest = now.minusDays(Math.max(45, hrSilentDays + 30));
+        LocalDateTime cutoff = now.minusDays(hrSilentDays);
+        List<PlatformCommSnapshotEntity> rows;
+        try {
+            rows = commSnapshotMapper.selectList(new QueryWrapper<PlatformCommSnapshotEntity>()
+                    .eq("last_message_from_hr", 0)
+                    .ge("last_activity_at", oldest)
+                    .le("last_activity_at", cutoff));
+        } catch (Exception e) {
+            log.debug("查询对方沉默沟通失败: {}", e.getMessage());
+            return List.of();
+        }
+        if (rows == null || rows.isEmpty()) return List.of();
+        List<DigestCommReminderRow> out = new ArrayList<>();
+        for (PlatformCommSnapshotEntity row : rows) {
+            if (row == null || row.getLastActivityAt() == null || !PlatformCommSyncService.isConfirmedOutgoing(row)) continue;
+            String claim = row.getClaimStatus() != null ? row.getClaimStatus().trim().toUpperCase(Locale.ROOT) : "";
+            String status = row.getCommStatus() != null ? row.getCommStatus().trim().toUpperCase(Locale.ROOT) : "";
+            if (!TRACKED_COMM_CLAIM_STATUSES.contains(claim)) continue;
+            if (!HR_SILENT_COMM_STATUSES.contains(status)) continue;
+            if (PlatformCommSyncService.FOLLOWUP_DONE.equalsIgnoreCase(safe(row.getFollowupState()))) continue;
+            long days = Math.max(1L, Duration.between(row.getLastActivityAt(), now).toDays());
+            out.add(new DigestCommReminderRow(
+                    ScoringModels.normalizePlatform(row.getPlatform()),
+                    notBlank(row.getCompanyName()) ? row.getCompanyName().trim() : "未知公司",
+                    notBlank(row.getJobName()) ? row.getJobName().trim() : "沟通职位",
+                    PlatformCommSyncService.resolveChatUrl(row),
+                    days,
+                    row.getLastActivityAt()
+            ));
+        }
+        out.sort(Comparator.comparing(DigestCommReminderRow::lastActivityAt));
+        return out;
+    }
+
+    private List<DigestTrackerStaleRow> queryTrackerStaleReminders(LocalDateTime now, int trackerStaleDays) {
+        if (trackerMapper == null) return List.of();
+        List<JobApplicationTrackerEntity> rows;
+        try {
+            rows = trackerMapper.selectList(new QueryWrapper<JobApplicationTrackerEntity>().isNull("removed_at"));
+        } catch (Exception e) {
+            log.debug("查询投后停滞记录失败: {}", e.getMessage());
+            return List.of();
+        }
+        if (rows == null || rows.isEmpty()) return List.of();
+        LocalDateTime cutoff = now.minusDays(trackerStaleDays);
+        List<DigestTrackerStaleRow> out = new ArrayList<>();
+        for (JobApplicationTrackerEntity row : rows) {
+            if (row == null || row.getRemovedAt() != null) continue;
+            String stage = ApplicationTrackerService.normalizeStage(row.getStage());
+            if (!STALE_TRACKER_STAGES.contains(stage)) continue;
+
+            LocalDateTime stageTs = row.getStageUpdatedAt() != null
+                    ? row.getStageUpdatedAt()
+                    : (row.getUpdatedAt() != null ? row.getUpdatedAt() : row.getAppliedAt());
+            boolean stale = stageTs != null && !stageTs.isAfter(cutoff);
+
+            boolean due = ApplicationTrackerService.isNextActionOverdue(row.getNextActionAt(), now);
+            if (!stale && !due) continue;
+
+            List<String> reasons = new ArrayList<>();
+            if (due) {
+                reasons.add("原定计划 " + row.getNextActionAt().trim() + " 已到期");
+            }
+            if (stale) {
+                long staleDays = Math.max(1L, Duration.between(stageTs, now).toDays());
+                reasons.add("已停留 " + staleDays + " 天");
+            }
+            out.add(new DigestTrackerStaleRow(
+                    ScoringModels.normalizePlatform(row.getPlatform()),
+                    notBlank(row.getCompanyName()) ? row.getCompanyName().trim() : "未知公司",
+                    notBlank(row.getJobName()) ? row.getJobName().trim() : "投递岗位",
+                    ApplicationTrackerService.stageLabel(stage),
+                    String.join(" · ", reasons),
+                    due,
+                    stageTs != null ? stageTs : now
+            ));
+        }
+        out.sort(Comparator.comparing(DigestTrackerStaleRow::actionDue).reversed()
+                .thenComparing(DigestTrackerStaleRow::sortTime));
+        return out;
+    }
+
+    private static void appendCommReminderLine(StringBuilder md, DigestCommReminderRow item, String statusNote) {
+        String pLabel = ScoringModels.platformLabel(item.platform());
+        String jobText = safe(item.jobName());
+        String linkPart = notBlank(item.externalUrl())
+                ? "[" + jobText + "](" + item.externalUrl().trim() + ")"
+                : jobText;
+        md.append("- **[").append(pLabel).append("]** ").append(linkPart)
+                .append("（").append(safe(item.companyName())).append("）· ").append(statusNote).append("\n");
+    }
 
     private NotificationMessage buildInstantBatchMessage(
             String platform,

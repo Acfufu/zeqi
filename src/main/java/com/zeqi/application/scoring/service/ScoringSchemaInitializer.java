@@ -69,6 +69,8 @@ public class ScoringSchemaInitializer {
             ensurePlatformExpectationTables(stmt);
             ensureSkillCatalogTable(stmt);
             ensureSoeTables(stmt);
+            ensureJobFeedbackTable(stmt);
+            ensureWpinTables(stmt);
         } catch (SQLException e) {
             throw new IllegalStateException("初始化评分与观测数据库表失败", e);
         }
@@ -355,6 +357,8 @@ public class ScoringSchemaInitializer {
         addColumnIfMissing(stmt, cols, table, "daily_deliver_limit", "INTEGER NOT NULL DEFAULT 30");
         addColumnIfMissing(stmt, cols, table, "enable_expect_feed", "INTEGER NOT NULL DEFAULT 0");
         addColumnIfMissing(stmt, cols, table, "enable_keyword_search", "INTEGER NOT NULL DEFAULT 1");
+        addColumnIfMissing(stmt, cols, table, "pending_queue_limit", "INTEGER NOT NULL DEFAULT 120");
+        addColumnIfMissing(stmt, cols, table, "pending_queue_resume_limit", "INTEGER NOT NULL DEFAULT 90");
     }
 
     private void ensurePreferenceProfileTable(Statement stmt) throws SQLException {
@@ -1185,14 +1189,50 @@ public class ScoringSchemaInitializer {
                     external_url TEXT,
                     claim_status TEXT NOT NULL DEFAULT 'PENDING',
                     raw_source TEXT,
+                    card_type TEXT NOT NULL DEFAULT 'NONE',
+                    followup_state TEXT NOT NULL DEFAULT 'NONE',
+                    manual_followup_locked INTEGER NOT NULL DEFAULT 0,
                     last_synced_at TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
                 """);
+        Set<String> commCols = loadTableColumns(stmt, "platform_comm_snapshot");
+        addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "card_type", "TEXT NOT NULL DEFAULT 'NONE'");
+        addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "followup_state", "TEXT NOT NULL DEFAULT 'NONE'");
+        addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "manual_followup_locked", "INTEGER NOT NULL DEFAULT 0");
+        stmt.executeUpdate("""
+                UPDATE platform_comm_snapshot
+                SET last_message_from_hr = -1,
+                    followup_state = CASE
+                        WHEN manual_followup_locked = 0 AND followup_state IN ('AWAITING_HR', 'FOLLOWUP_DUE') THEN 'NONE'
+                        ELSE followup_state
+                    END
+                WHERE raw_source = 'LIEPIN_IM_DOM' AND last_message_from_hr = 0 AND COALESCE(unread_count, 0) = 0
+                """);
+
         stmt.executeUpdate("CREATE UNIQUE INDEX IF NOT EXISTS uk_platform_comm_thread ON platform_comm_snapshot (platform, external_thread_key)");
         stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_platform_comm_match ON platform_comm_snapshot (platform, matched_job_key, last_synced_at DESC)");
         stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_platform_comm_claim ON platform_comm_snapshot (claim_status, updated_at DESC)");
+
+        // M4（Issue #2A）：AI 沟通回复草稿本地表（纯个人业务表，绝不入 BuildCleanTemplateDb 保留白名单）
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS comm_reply_draft (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    snapshot_id INTEGER NOT NULL,
+                    platform TEXT NOT NULL,
+                    external_thread_key TEXT NOT NULL,
+                    context_paste TEXT,
+                    draft_text TEXT NOT NULL,
+                    strategy_notes TEXT,
+                    risk_tags_json TEXT,
+                    is_risky INTEGER NOT NULL DEFAULT 0,
+                    model_used TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """);
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_comm_draft_snapshot ON comm_reply_draft (snapshot_id, updated_at DESC)");
 
         stmt.executeUpdate("""
                 CREATE TABLE IF NOT EXISTS platform_comm_sync_state (
@@ -1219,6 +1259,8 @@ public class ScoringSchemaInitializer {
         if (!bossCfgCols.isEmpty()) {
             addColumnIfMissing(stmt, bossCfgCols, "boss_config", "enable_expect_feed", "INTEGER NOT NULL DEFAULT 0");
             addColumnIfMissing(stmt, bossCfgCols, "boss_config", "enable_keyword_search", "INTEGER NOT NULL DEFAULT 1");
+            addColumnIfMissing(stmt, bossCfgCols, "boss_config", "pending_queue_limit", "INTEGER NOT NULL DEFAULT 120");
+            addColumnIfMissing(stmt, bossCfgCols, "boss_config", "pending_queue_resume_limit", "INTEGER NOT NULL DEFAULT 90");
         }
 
         stmt.executeUpdate("""
@@ -1405,6 +1447,100 @@ public class ScoringSchemaInitializer {
                     catalog_json TEXT NOT NULL,
                     source_url TEXT,
                     refreshed_at TEXT NOT NULL
+                )
+                """);
+    }
+
+    private void ensureJobFeedbackTable(Statement stmt) throws SQLException {
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS job_feedback_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    platform TEXT NOT NULL,
+                    job_key TEXT NOT NULL,
+                    source_row_id INTEGER,
+                    track_id INTEGER,
+                    action_type TEXT NOT NULL,
+                    reason_code TEXT NOT NULL,
+                    reason_note TEXT,
+                    company_name TEXT,
+                    job_name TEXT,
+                    industry TEXT,
+                    company_scale TEXT,
+                    salary_median_k REAL,
+                    created_at TEXT NOT NULL
+                )
+                """);
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_job_feedback_created ON job_feedback_log (created_at DESC)");
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_job_feedback_reason ON job_feedback_log (reason_code, created_at DESC)");
+    }
+
+    /**
+     * M6：初始化第 6 平台「外聘网（wpin）」岗位与配置表（个人业务表，绝不入 BuildCleanTemplateDb 保留白名单）。
+     */
+    private void ensureWpinTables(Statement stmt) throws SQLException {
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS wpin_data (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_key TEXT NOT NULL UNIQUE,
+                    external_job_id TEXT NOT NULL,
+                    job_name TEXT NOT NULL,
+                    company_name TEXT,
+                    salary TEXT,
+                    location TEXT,
+                    country_region TEXT,
+                    experience TEXT,
+                    degree TEXT,
+                    industry TEXT,
+                    company_scale TEXT,
+                    company_address TEXT,
+                    job_description TEXT,
+                    job_labels TEXT,
+                    visa_support TEXT,
+                    welfare_tags_json TEXT,
+                    risk_flags_json TEXT,
+                    source_url TEXT,
+                    published_at TEXT,
+                    recruitment_status TEXT,
+                    delivery_status TEXT DEFAULT '未投递',
+                    delivered_at TEXT,
+                    delivered_at_unknown INTEGER DEFAULT 0,
+                    first_seen_at TEXT,
+                    last_seen_at TEXT,
+                    seen_count INTEGER DEFAULT 1,
+                    observation_status TEXT DEFAULT 'ACTIVE',
+                    user_ignored INTEGER DEFAULT 0,
+                    user_archived INTEGER DEFAULT 0,
+                    is_baseline INTEGER DEFAULT 0,
+                    closed_at TEXT,
+                    last_detail_fetched_at TEXT,
+                    search_keywords TEXT,
+                    track_ids_json TEXT,
+                    source_type TEXT DEFAULT 'KEYWORD',
+                    created_at TEXT,
+                    updated_at TEXT
+                )
+                """);
+        addColumnIfMissing(stmt, loadTableColumns(stmt, "wpin_data"), "wpin_data", "recruitment_status", "TEXT");
+        stmt.executeUpdate("CREATE UNIQUE INDEX IF NOT EXISTS uk_wpin_job_key ON wpin_data (job_key)");
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_wpin_region ON wpin_data (country_region, last_seen_at DESC)");
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_wpin_obs ON wpin_data (observation_status, user_ignored, user_archived)");
+
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS wpin_config (
+                    id INTEGER PRIMARY KEY,
+                    monitor_enabled INTEGER NOT NULL DEFAULT 0,
+                    monitor_interval_minutes INTEGER NOT NULL DEFAULT 120,
+                    monitor_active_hours TEXT DEFAULT '08:00-23:00',
+                    keywords_json TEXT DEFAULT '[]',
+                    target_regions_json TEXT DEFAULT '[]',
+                    max_jobs_per_keyword INTEGER NOT NULL DEFAULT 40,
+                    detail_budget_per_run INTEGER NOT NULL DEFAULT 15,
+                    daily_detail_budget INTEGER NOT NULL DEFAULT 60,
+                    daily_detail_used INTEGER NOT NULL DEFAULT 0,
+                    daily_detail_date TEXT,
+                    pending_queue_limit INTEGER NOT NULL DEFAULT 0,
+                    pending_queue_resume_limit INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT
                 )
                 """);
     }

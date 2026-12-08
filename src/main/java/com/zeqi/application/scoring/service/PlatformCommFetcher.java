@@ -84,8 +84,33 @@ public interface PlatformCommFetcher {
             LocalDateTime lastActivityAt,
             String lastActivityLabel,
             String externalUrl,
-            String rawSource
-    ) {}
+            String rawSource,
+            String cardType
+    ) {
+        public FetchedCommItem(
+                String platform,
+                String externalThreadKey,
+                String externalJobKey,
+                String companyName,
+                String jobName,
+                String salaryText,
+                String hrName,
+                String hrTitle,
+                String commStatus,
+                String commStatusLabel,
+                int unreadCount,
+                String lastMessagePreview,
+                boolean lastMessageFromHr,
+                LocalDateTime lastActivityAt,
+                String lastActivityLabel,
+                String externalUrl,
+                String rawSource
+        ) {
+            this(platform, externalThreadKey, externalJobKey, companyName, jobName, salaryText,
+                    hrName, hrTitle, commStatus, commStatusLabel, unreadCount, lastMessagePreview,
+                    lastMessageFromHr, lastActivityAt, lastActivityLabel, externalUrl, rawSource, "NONE");
+        }
+    }
 
     /**
      * 单平台拉取批次结果。

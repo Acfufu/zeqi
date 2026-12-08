@@ -48,6 +48,9 @@ public class Job51JobService implements JobPlatformService {
     private final PlatformRiskCooldown platformRiskCooldown;
 
     @Autowired(required = false)
+    private com.zeqi.application.scoring.service.PendingQueueCountService pendingQueueCountService;
+
+    @Autowired(required = false)
     private ObjectProvider<PreferenceProfileService> preferenceProfileServiceProvider;
 
     @Autowired(required = false)
@@ -166,6 +169,7 @@ public class Job51JobService implements JobPlatformService {
         if (monitorCoordinator != null) {
             slotAcquired = monitorCoordinator.tryAcquireBrowserSlot(SCORING_PLATFORM);
             if (!slotAcquired) {
+                if (pendingQueueCountService != null) pendingQueueCountService.invalidate(SCORING_PLATFORM);
                 taskState.finish();
                 String active = monitorCoordinator.getActiveBrowserPlatform();
                 rawCb.accept(JobProgressMessage.warning(PLAYWRIGHT_PLATFORM,
@@ -500,6 +504,7 @@ public class Job51JobService implements JobPlatformService {
             if (slotAcquired && monitorCoordinator != null) {
                 monitorCoordinator.releaseBrowserSlot(SCORING_PLATFORM);
             }
+            if (pendingQueueCountService != null) pendingQueueCountService.invalidate(SCORING_PLATFORM);
             taskState.finish();
         }
     }
@@ -529,6 +534,7 @@ public class Job51JobService implements JobPlatformService {
         if (monitorCoordinator != null) {
             slotAcquired = monitorCoordinator.tryAcquireBrowserSlot(SCORING_PLATFORM);
             if (!slotAcquired) {
+                if (pendingQueueCountService != null) pendingQueueCountService.invalidate(SCORING_PLATFORM);
                 taskState.finish();
                 result.put("success", false);
                 result.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
@@ -599,6 +605,7 @@ public class Job51JobService implements JobPlatformService {
             if (slotAcquired && monitorCoordinator != null) {
                 monitorCoordinator.releaseBrowserSlot(SCORING_PLATFORM);
             }
+            if (pendingQueueCountService != null) pendingQueueCountService.invalidate(SCORING_PLATFORM);
             taskState.finish();
         }
     }

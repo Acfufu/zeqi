@@ -9,6 +9,7 @@ export type OffersBadgeSummary = {
   pendingCount: number
   actionablePendingCount: number
   suspectedNoiseCount: number
+  awaitingReplyCount?: number
   badgeTone: 'urgent' | 'normal' | 'none' | string
   badgeNumber: number
   tooltipSummary: string

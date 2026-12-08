@@ -171,6 +171,10 @@ public class BossConfig {
     private Boolean enableExpectFeed = false;
     /** 是否启用关键词搜索采集（默认开启，作为辅助或独立通道） */
     private Boolean enableKeywordSearch = true;
+    /** 岗位池水位闸暂停上限（0=关闭，默认 120） */
+    private Integer pendingQueueLimit = com.zeqi.worker.utils.CollectionLimitPolicy.DEFAULT_PENDING_QUEUE_LIMIT;
+    /** 岗位池水位闸恢复水位（默认 90） */
+    private Integer pendingQueueResumeLimit = com.zeqi.worker.utils.CollectionLimitPolicy.DEFAULT_PENDING_QUEUE_RESUME_LIMIT;
 
     /**
      * 解析冷却抽检老岗评级配置（null 回退默认 S,A；空字符串或 NONE 表示关闭周期抽检）。

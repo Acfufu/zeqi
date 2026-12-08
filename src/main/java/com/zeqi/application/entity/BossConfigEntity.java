@@ -91,6 +91,10 @@ public class BossConfigEntity {
     private Integer enableExpectFeed;
     /** 是否启用关键词搜索采集（1=开启，0=关闭；默认开启，作为辅助或独立通道） */
     private Integer enableKeywordSearch;
+    /** 岗位池水位闸暂停上限（0=关闭，开启范围 20-500，默认 120） */
+    private Integer pendingQueueLimit;
+    /** 岗位池水位闸恢复水位（滞回下限，默认 90） */
+    private Integer pendingQueueResumeLimit;
     /** 创建时间 */
     private LocalDateTime createdAt;
     /** 更新时间 */

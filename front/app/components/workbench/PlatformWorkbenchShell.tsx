@@ -94,6 +94,10 @@ export interface PlatformWorkbenchShellProps {
     openConfig: () => void
     openJobs: () => void
   }) => ReactNode
+  renderMonitorNotice?: (ctx: {
+    monitorStatus: MonitorStatus | null
+    triggerMonitorRefresh: () => void
+  }) => ReactNode
   /** 配置面板渲染函数 */
   renderConfigPanel: (ctx: {
     monitorStatus: MonitorStatus | null
@@ -128,6 +132,7 @@ export default function PlatformWorkbenchShell({
   onScanStarted,
   renderOverlay,
   renderConfigPanel,
+  renderMonitorNotice,
 }: PlatformWorkbenchShellProps) {
   const desc = getPlatformDescriptor(platform)
 
@@ -765,7 +770,13 @@ export default function PlatformWorkbenchShell({
                   {desc.displayName}
                 </h1>
                 {!desc.requiresLogin ? (
-                  <Tooltip content="公开官方招聘数据源，免登录、零账号风控，不占用浏览器槽位">
+                  <Tooltip
+                    content={
+                      desc.overseas
+                        ? '免登录公开海外招聘源，零账号风控，按需使用受控浏览器采集'
+                        : '公开官方招聘数据源，免登录、零账号风控，不占用浏览器槽位'
+                    }
+                  >
                     <span className="inline-flex items-center gap-1.5 rounded-full border border-teal-500/35 bg-white/85 dark:bg-teal-500/15 px-2.5 py-0.5 text-[11px] font-medium text-teal-700 dark:text-teal-300">
                       <span className="h-1.5 w-1.5 rounded-full bg-teal-500" />
                       免登录 · 公开源
@@ -924,6 +935,8 @@ export default function PlatformWorkbenchShell({
                         className={`inline-flex items-center gap-1 transition-colors cursor-pointer ${
                           monitorStatus?.pausedByRisk
                             ? 'rounded-full bg-amber-500/15 px-2 py-0.2 font-medium text-amber-800 dark:text-amber-300'
+                            : monitorStatus?.pausedByWaterline
+                            ? 'rounded-full bg-sky-500/15 px-2 py-0.2 font-medium text-sky-800 dark:text-sky-300'
                             : monitorStatus?.monitorEnabled || monitorEnabled
                             ? 'rounded-full bg-[#00BEBD]/15 px-2 py-0.2 font-medium text-[#008483] dark:text-[#2dd4bf]'
                             : 'hover:text-[#008483] dark:hover:text-[#2dd4bf]'
@@ -933,6 +946,11 @@ export default function PlatformWorkbenchShell({
                           <>
                             <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
                             监控风控暂停
+                          </>
+                        ) : monitorStatus?.pausedByWaterline ? (
+                          <>
+                            <span className="h-1.5 w-1.5 rounded-full bg-sky-500" />
+                            待处理达水位（{monitorStatus.pendingQueueCount ?? 0}/{monitorStatus.waterlineLimit ?? 120}）
                           </>
                         ) : monitorStatus?.monitorEnabled || monitorEnabled ? (
                           <>
@@ -1517,6 +1535,8 @@ export default function PlatformWorkbenchShell({
           onPoolCountSync={setAdvisorPoolMeta}
         />
       )}
+
+      {renderMonitorNotice?.({ monitorStatus, triggerMonitorRefresh })}
 
       {activeView === 'config' && (
         <div className="space-y-4">

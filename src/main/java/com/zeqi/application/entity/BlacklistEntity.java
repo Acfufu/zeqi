@@ -1,6 +1,7 @@
 package com.zeqi.application.entity;
 
 import com.baomidou.mybatisplus.annotation.IdType;
+import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
 import lombok.Data;
@@ -39,4 +40,20 @@ public class BlacklistEntity {
      * 更新时间
      */
     private LocalDateTime updatedAt;
+
+    /** M3 可选反馈参数（非数据库列） */
+    @TableField(exist = false)
+    private String reasonCode;
+
+    @TableField(exist = false)
+    private String reasonNote;
+
+    @TableField(exist = false)
+    private String platform;
+
+    @TableField(exist = false)
+    private Long jobId;
+
+    @TableField(exist = false)
+    private Long trackId;
 }

@@ -81,6 +81,18 @@ public class PlatformCommSnapshotEntity {
     @TableField("raw_source")
     private String rawSource;
 
+    /** M4：列表级只读卡片类型 EXCHANGE_CONTACT / RESUME_REQUEST / INTERVIEW_CARD / NONE */
+    @TableField("card_type")
+    private String cardType;
+
+    /** M4：跟进状态 AWAITING_YOU / AWAITING_HR / FOLLOWUP_DUE / NEEDS_HUMAN / DONE / NONE */
+    @TableField("followup_state")
+    private String followupState;
+
+    /** M4：1=人工标记锁（需本人处理/已收尾），后台同步不得降级，除非出现更新的 HR 新消息 */
+    @TableField("manual_followup_locked")
+    private Integer manualFollowupLocked;
+
     @TableField("last_synced_at")
     private LocalDateTime lastSyncedAt;
 

@@ -706,7 +706,7 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
 
   const filtersSignature = JSON.stringify(filters)
   const platformsKey =
-    platform === "all" && selectedPlatforms && selectedPlatforms.length > 0 && selectedPlatforms.length < 4
+    platform === "all" && selectedPlatforms && selectedPlatforms.length > 0
       ? [...selectedPlatforms].sort().join(",")
       : ""
 

@@ -234,6 +234,10 @@ class CrossPlatformOverviewP5CTest {
                 && "/liepin?tab=config".equals(a.get("actionHref"))));
 
         // 6. 轻量监控状态聚合接口准确反映 51job 正在运行
+        when(bossMonitor.getStatusSnapshot(false)).thenAnswer(invocation -> bossMonitor.getStatusSnapshot());
+        when(zhilianMonitor.getStatusSnapshot(false)).thenAnswer(invocation -> zhilianMonitor.getStatusSnapshot());
+        when(liepinMonitor.getStatusSnapshot(false)).thenAnswer(invocation -> liepinMonitor.getStatusSnapshot());
+        when(job51Monitor.getStatusSnapshot(false)).thenAnswer(invocation -> job51Monitor.getStatusSnapshot());
         Map<String, Object> monitorSummary = overviewService.getMonitorStatusSummary();
         assertEquals(Boolean.TRUE, monitorSummary.get("anyRunning"));
         Map<String, Object> monitorPlatforms = (Map<String, Object>) monitorSummary.get("platforms");

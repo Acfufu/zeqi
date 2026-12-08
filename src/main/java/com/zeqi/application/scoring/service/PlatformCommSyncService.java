@@ -74,6 +74,18 @@ public class PlatformCommSyncService {
     public static final String CLAIM_PENDING = "PENDING";
     public static final String CLAIM_DISMISSED = "DISMISSED";
 
+    public static final String CARD_NONE = "NONE";
+    public static final String CARD_EXCHANGE_CONTACT = "EXCHANGE_CONTACT";
+    public static final String CARD_RESUME_REQUEST = "RESUME_REQUEST";
+    public static final String CARD_INTERVIEW_CARD = "INTERVIEW_CARD";
+
+    public static final String FOLLOWUP_NONE = "NONE";
+    public static final String FOLLOWUP_AWAITING_YOU = "AWAITING_YOU";
+    public static final String FOLLOWUP_AWAITING_HR = "AWAITING_HR";
+    public static final String FOLLOWUP_FOLLOWUP_DUE = "FOLLOWUP_DUE";
+    public static final String FOLLOWUP_NEEDS_HUMAN = "NEEDS_HUMAN";
+    public static final String FOLLOWUP_DONE = "DONE";
+
     public static final String STATUS_SKIPPED_COOLDOWN = "SKIPPED_COOLDOWN";
 
     public static final List<String> ALL_PLATFORMS = List.of(
@@ -676,6 +688,37 @@ public class PlatformCommSyncService {
         );
     }
 
+    /**
+     * M4：人工切换跟进状态（标记 NEEDS_HUMAN / DONE 时自动上锁防同步降级；重置其他状态时解锁）。
+     */
+    public PlatformCommSnapshotDto updateFollowupState(Long snapshotId, String rawState) {
+        if (snapshotMapper == null || snapshotId == null) {
+            throw new IllegalArgumentException("无效的沟通记录 ID");
+        }
+        String target = normalizeFollowupState(rawState);
+        boolean lock = FOLLOWUP_NEEDS_HUMAN.equals(target) || FOLLOWUP_DONE.equals(target);
+        LocalDateTime now = LocalDateTime.now();
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::primeSnapshotWriteLock,
+                () -> {
+                    PlatformCommSnapshotEntity existing = snapshotMapper.selectById(snapshotId);
+                    if (existing == null) {
+                        throw new IllegalArgumentException("未找到该条平台沟通动态");
+                    }
+                    snapshotMapper.update(null, new UpdateWrapper<PlatformCommSnapshotEntity>()
+                            .eq("id", snapshotId)
+                            .set("followup_state", target)
+                            .set("manual_followup_locked", lock ? 1 : 0)
+                            .set("updated_at", now));
+                    existing.setFollowupState(target);
+                    existing.setManualFollowupLocked(lock ? 1 : 0);
+                    existing.setUpdatedAt(now);
+                    return toDto(existing);
+                }
+        );
+    }
+
     public record EnrichedSnapshotResult(
             PlatformCommSnapshotDto snapshot,
             Long sourceRowId,
@@ -1050,6 +1093,7 @@ public class PlatformCommSyncService {
         int urgentSnapshots = 0;
         int pendingCount = 0;
         int suspectedNoiseCount = 0;
+        int awaitingReplyCount = 0;
 
         if (snapshotMapper != null) {
             LocalDateTime now = LocalDateTime.now();
@@ -1084,6 +1128,13 @@ public class PlatformCommSyncService {
                 boolean hasUnread = dto.getUnreadCount() > 0 && !dto.isSuspectedNoise();
                 boolean isInvite = COMM_INTERVIEW_INVITED.equals(dto.getCommStatus())
                         && (ck == null || !handledInviteKeys.contains(ck));
+                boolean isAwaitingYou = (FOLLOWUP_AWAITING_YOU.equals(dto.getFollowupState())
+                        || FOLLOWUP_NEEDS_HUMAN.equals(dto.getFollowupState()))
+                        && !dto.isSuspectedNoise()
+                        && !COMM_REJECTED.equals(dto.getCommStatus());
+                if (isAwaitingYou) {
+                    awaitingReplyCount++;
+                }
                 if (hasUnread) {
                     unreadThreads++;
                     unreadMessages += dto.getUnreadCount();
@@ -1100,12 +1151,13 @@ public class PlatformCommSyncService {
         int upcomingInterviews = trackerService != null ? trackerService.countUpcomingInterviews(72) : 0;
         int highPriority = urgentSnapshots + upcomingInterviews;
         int actionablePending = Math.max(0, pendingCount - suspectedNoiseCount);
-        String tone = highPriority > 0 ? "urgent" : (pendingCount > 0 ? "normal" : "none");
-        int badgeNum = highPriority > 0 ? highPriority : pendingCount;
+        String tone = highPriority > 0 ? "urgent" : (pendingCount > 0 || awaitingReplyCount > 0 ? "normal" : "none");
+        int badgeNum = highPriority > 0 ? highPriority : Math.max(pendingCount, awaitingReplyCount);
 
         List<String> tipParts = new ArrayList<>();
         if (interviewInvites > 0) tipParts.add(interviewInvites + " 条面试邀请");
         if (unreadThreads > 0) tipParts.add(unreadThreads + " 条 HR 未读");
+        if (awaitingReplyCount > 0) tipParts.add(awaitingReplyCount + " 条待我回复");
         if (upcomingInterviews > 0) tipParts.add(upcomingInterviews + " 场 72h 内面试");
         if (pendingCount > 0) {
             tipParts.add(suspectedNoiseCount > 0
@@ -1123,6 +1175,7 @@ public class PlatformCommSyncService {
                 .pendingCount(pendingCount)
                 .actionablePendingCount(actionablePending)
                 .suspectedNoiseCount(suspectedNoiseCount)
+                .awaitingReplyCount(awaitingReplyCount)
                 .badgeTone(tone)
                 .badgeNumber(badgeNum)
                 .tooltipSummary(tooltip)
@@ -1449,6 +1502,11 @@ public class PlatformCommSyncService {
     ) {
         String preview = clamp(item.lastMessagePreview(), 140);
         String extUrl = !isBlank(item.externalUrl()) ? item.externalUrl().trim() : defaultPlatformCommUrl(platform);
+        String incomingCard = normalizeCardType(item.cardType());
+        if (CARD_NONE.equals(incomingCard)) {
+            incomingCard = PlaywrightPlatformCommFetcher.detectReadOnlyCardType(preview, 0, false);
+        }
+        FollowupResolution followup = resolveFollowupOnSync(existing, item, commStatus, now);
         if (existing == null) {
             PlatformCommSnapshotEntity entity = new PlatformCommSnapshotEntity();
             entity.setPlatform(platform);
@@ -1465,21 +1523,24 @@ public class PlatformCommSyncService {
             entity.setCommStatusLabel(commStatusLabel);
             entity.setUnreadCount(unread);
             entity.setLastMessagePreview(preview);
-            entity.setLastMessageFromHr(item.lastMessageFromHr() ? 1 : 0);
+            entity.setLastMessageFromHr(lastMessageSender(item));
             entity.setLastActivityAt(item.lastActivityAt());
             entity.setLastActivityLabel(clamp(item.lastActivityLabel(), 40));
             entity.setExternalUrl(extUrl);
             entity.setClaimStatus(claimStatus);
             entity.setRawSource(clamp(item.rawSource(), 40));
+            entity.setCardType(incomingCard);
+            entity.setFollowupState(followup.followupState());
+            entity.setManualFollowupLocked(followup.manualLocked() ? 1 : 0);
             entity.setLastSyncedAt(now);
             entity.setCreatedAt(now);
             entity.setUpdatedAt(now);
             snapshotMapper.insert(entity);
             return;
         }
-        boolean updateMessage = !isOlderActivity(item, existing)
-                && (preview != null || existing.getLastMessagePreview() == null);
+        boolean updateMessage = acceptsMessage(existing, item, preview);
         String source = "ZHILIAN_FEEDBACK".equals(existing.getRawSource()) ? existing.getRawSource() : item.rawSource();
+        String mergedCard = updateMessage ? incomingCard : normalizeCardType(existing.getCardType());
         snapshotMapper.update(null, new UpdateWrapper<PlatformCommSnapshotEntity>()
                 .eq("id", existing.getId())
                 .set(!isBlank(item.externalJobKey()), "external_job_key", trimNullable(item.externalJobKey()))
@@ -1494,12 +1555,15 @@ public class PlatformCommSyncService {
                 .set("comm_status_label", commStatusLabel)
                 .set("unread_count", unread)
                 .set(updateMessage, "last_message_preview", preview)
-                .set(updateMessage, "last_message_from_hr", item.lastMessageFromHr() ? 1 : 0)
+                .set(updateMessage, "last_message_from_hr", lastMessageSender(item))
                 .set(updateMessage && item.lastActivityAt() != null, "last_activity_at", item.lastActivityAt())
                 .set(updateMessage, "last_activity_label", clamp(item.lastActivityLabel(), 40))
                 .set("external_url", extUrl)
                 .set("claim_status", claimStatus)
                 .set(!isBlank(source), "raw_source", clamp(source, 40))
+                .set("card_type", mergedCard)
+                .set("followup_state", followup.followupState())
+                .set("manual_followup_locked", followup.manualLocked() ? 1 : 0)
                 .set("last_synced_at", now)
                 .set("updated_at", now));
     }
@@ -1729,6 +1793,25 @@ public class PlatformCommSyncService {
         };
     }
 
+    public static String resolveChatUrl(PlatformCommSnapshotEntity e) {
+        if (e == null) return "";
+        if ("ZHILIAN_IM".equals(e.getRawSource())) {
+            return "https://i.zhaopin.com/im";
+        }
+        String url = !isBlank(e.getExternalUrl()) ? e.getExternalUrl().trim() : "";
+        String platform = ScoringModels.normalizePlatform(e.getPlatform());
+        if (ScoringModels.PLATFORM_BOSS.equals(platform) && url.contains("/web/geek/chat")) {
+            return url;
+        }
+        if (ScoringModels.PLATFORM_LIEPIN.equals(platform) && url.contains("/im")) {
+            return url;
+        }
+        if (ScoringModels.PLATFORM_ZHILIAN.equals(platform) && url.contains("/im")) {
+            return url;
+        }
+        return defaultPlatformCommUrl(platform);
+    }
+
     private static String resolvePreferredExternalUrl(PlatformCommSnapshotEntity e) {
         String p = ScoringModels.normalizePlatform(e.getPlatform());
         String url = !isBlank(e.getExternalUrl()) ? e.getExternalUrl().trim() : "";
@@ -1746,7 +1829,149 @@ public class PlatformCommSyncService {
         return !url.isEmpty() ? url : defaultPlatformCommUrl(p);
     }
 
+    private static final int MESSAGE_FROM_HR = 1;
+    private static final int MESSAGE_FROM_USER = 0;
+    private static final int MESSAGE_SENDER_UNKNOWN = -1;
+
+    private static int lastMessageSender(FetchedCommItem item) {
+        if ("LIEPIN_IM_DOM".equals(item.rawSource()) && item.unreadCount() == 0) return MESSAGE_SENDER_UNKNOWN;
+        return item.lastMessageFromHr() ? MESSAGE_FROM_HR : MESSAGE_FROM_USER;
+    }
+
+    public static boolean isConfirmedOutgoing(PlatformCommSnapshotEntity row) {
+        return Integer.valueOf(MESSAGE_FROM_USER).equals(row.getLastMessageFromHr())
+                && !("LIEPIN_IM_DOM".equals(row.getRawSource())
+                && (row.getUnreadCount() == null || row.getUnreadCount() == 0));
+    }
+
+    private static boolean acceptsMessage(PlatformCommSnapshotEntity existing, FetchedCommItem item, String preview) {
+        return existing == null || (!isOlderActivity(item, existing)
+                && (preview != null || existing.getLastMessagePreview() == null));
+    }
+
+    public record FollowupResolution(String followupState, boolean manualLocked) {}
+
+    public static FollowupResolution resolveFollowupOnSync(
+            PlatformCommSnapshotEntity existing,
+            FetchedCommItem item,
+            String commStatus,
+            LocalDateTime now
+    ) {
+        LocalDateTime refNow = now != null ? now : LocalDateTime.now();
+        boolean locked = existing != null && Integer.valueOf(1).equals(existing.getManualFollowupLocked());
+        if (!acceptsMessage(existing, item, clamp(item.lastMessagePreview(), 140))) {
+            return new FollowupResolution(normalizeFollowupState(existing.getFollowupState()), locked);
+        }
+        if (locked) {
+            String prevState = normalizeFollowupState(existing.getFollowupState());
+            // 若原为人工已收尾，但检测到更新的 HR 新消息且未结束，则自动解锁并提醒「待我回复」
+            if (FOLLOWUP_DONE.equals(prevState)
+                    && hasNewHrMessage(item, existing)
+                    && !COMM_REJECTED.equals(commStatus)) {
+                return new FollowupResolution(FOLLOWUP_AWAITING_YOU, false);
+            }
+            return new FollowupResolution(prevState, true);
+        }
+        if (COMM_REJECTED.equals(commStatus)) {
+            return new FollowupResolution(FOLLOWUP_DONE, false);
+        }
+        // 不依赖平台未读数：只要最近一条来自 HR 且未终态，即标记「待我回复」
+        int sender = lastMessageSender(item);
+        if (sender == MESSAGE_FROM_HR) {
+            return new FollowupResolution(FOLLOWUP_AWAITING_YOU, false);
+        }
+        if (sender == MESSAGE_SENDER_UNKNOWN) {
+            return new FollowupResolution(FOLLOWUP_NONE, false);
+        }
+        if (item.lastActivityAt() != null && !item.lastActivityAt().isAfter(refNow.minusDays(3))) {
+            return new FollowupResolution(FOLLOWUP_FOLLOWUP_DUE, false);
+        }
+        return new FollowupResolution(FOLLOWUP_AWAITING_HR, false);
+    }
+
+    public static String normalizeCardType(String raw) {
+        if (isBlank(raw)) return CARD_NONE;
+        return switch (raw.trim().toUpperCase(Locale.ROOT)) {
+            case CARD_INTERVIEW_CARD -> CARD_INTERVIEW_CARD;
+            case CARD_EXCHANGE_CONTACT -> CARD_EXCHANGE_CONTACT;
+            case CARD_RESUME_REQUEST -> CARD_RESUME_REQUEST;
+            default -> CARD_NONE;
+        };
+    }
+
+    public static String cardTypeLabel(String cardType) {
+        return switch (normalizeCardType(cardType)) {
+            case CARD_INTERVIEW_CARD -> "面试邀请卡片";
+            case CARD_EXCHANGE_CONTACT -> "请求换微信/电话";
+            case CARD_RESUME_REQUEST -> "索要简历";
+            default -> null;
+        };
+    }
+
+    public static String pickHigherPriorityCardType(String a, String b) {
+        String na = normalizeCardType(a);
+        String nb = normalizeCardType(b);
+        return cardTypeRank(nb) >= cardTypeRank(na) ? nb : na;
+    }
+
+    private static int cardTypeRank(String cardType) {
+        return switch (normalizeCardType(cardType)) {
+            case CARD_INTERVIEW_CARD -> 3;
+            case CARD_EXCHANGE_CONTACT -> 2;
+            case CARD_RESUME_REQUEST -> 1;
+            default -> 0;
+        };
+    }
+
+    public static String normalizeFollowupState(String raw) {
+        if (isBlank(raw)) return FOLLOWUP_NONE;
+        return switch (raw.trim().toUpperCase(Locale.ROOT)) {
+            case FOLLOWUP_AWAITING_YOU -> FOLLOWUP_AWAITING_YOU;
+            case FOLLOWUP_AWAITING_HR -> FOLLOWUP_AWAITING_HR;
+            case FOLLOWUP_FOLLOWUP_DUE -> FOLLOWUP_FOLLOWUP_DUE;
+            case FOLLOWUP_NEEDS_HUMAN -> FOLLOWUP_NEEDS_HUMAN;
+            case FOLLOWUP_DONE -> FOLLOWUP_DONE;
+            default -> FOLLOWUP_NONE;
+        };
+    }
+
+    public static String followupStateLabel(String state) {
+        return switch (normalizeFollowupState(state)) {
+            case FOLLOWUP_AWAITING_YOU -> "待我回复";
+            case FOLLOWUP_AWAITING_HR -> "等待对方回复";
+            case FOLLOWUP_FOLLOWUP_DUE -> "对方沉默待跟进";
+            case FOLLOWUP_NEEDS_HUMAN -> "需本人处理";
+            case FOLLOWUP_DONE -> "已收尾";
+            default -> "";
+        };
+    }
+
     private static PlatformCommSnapshotDto toDto(PlatformCommSnapshotEntity e) {
+        String cardType = normalizeCardType(e.getCardType());
+        if (CARD_NONE.equals(cardType)) {
+            cardType = PlaywrightPlatformCommFetcher.detectReadOnlyCardType(e.getLastMessagePreview(), 0, false);
+        }
+        boolean locked = Integer.valueOf(1).equals(e.getManualFollowupLocked());
+        String followupState = normalizeFollowupState(e.getFollowupState());
+        if (!locked) {
+            if (COMM_REJECTED.equals(e.getCommStatus())) {
+                followupState = FOLLOWUP_DONE;
+            } else if (FOLLOWUP_NONE.equals(followupState)) {
+                if (Integer.valueOf(MESSAGE_FROM_HR).equals(e.getLastMessageFromHr())) {
+                    followupState = FOLLOWUP_AWAITING_YOU;
+                } else if (isConfirmedOutgoing(e)) {
+                    followupState = e.getLastActivityAt() != null && !e.getLastActivityAt().isAfter(LocalDateTime.now().minusDays(3))
+                            ? FOLLOWUP_FOLLOWUP_DUE : FOLLOWUP_AWAITING_HR;
+                }
+            } else if ((FOLLOWUP_AWAITING_HR.equals(followupState) || FOLLOWUP_FOLLOWUP_DUE.equals(followupState))
+                    && !isConfirmedOutgoing(e)) {
+                followupState = FOLLOWUP_NONE;
+            } else if (FOLLOWUP_AWAITING_HR.equals(followupState)
+                    && e.getLastActivityAt() != null
+                    && !e.getLastActivityAt().isAfter(LocalDateTime.now().minusDays(3))) {
+                followupState = FOLLOWUP_FOLLOWUP_DUE;
+            }
+        }
         return PlatformCommSnapshotDto.builder()
                 .id(e.getId())
                 .platform(e.getPlatform())
@@ -1771,8 +1996,14 @@ public class PlatformCommSyncService {
                         ? e.getLastActivityLabel()
                         : (e.getLastActivityAt() != null ? e.getLastActivityAt().format(TS_FMT) : null))
                 .externalUrl(resolvePreferredExternalUrl(e))
+                .chatUrl(resolveChatUrl(e))
                 .claimStatus(e.getClaimStatus())
                 .rawSource(e.getRawSource())
+                .cardType(cardType)
+                .cardTypeLabel(cardTypeLabel(cardType))
+                .followupState(followupState)
+                .followupStateLabel(followupStateLabel(followupState))
+                .manualFollowupLocked(locked)
                 .lastSyncedAt(e.getLastSyncedAt() != null ? e.getLastSyncedAt().format(TS_FMT) : null)
                 .build();
     }

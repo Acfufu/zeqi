@@ -121,6 +121,10 @@ public class ZhilianService {
         config.setDailyDeliverLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(entity.getDailyDeliverLimit()));
         config.setEnableExpectFeed(Integer.valueOf(1).equals(entity.getEnableExpectFeed()));
         config.setEnableKeywordSearch(!Integer.valueOf(0).equals(entity.getEnableKeywordSearch()));
+        int safePendingLimit = com.zeqi.worker.utils.CollectionLimitPolicy.clampPendingQueueLimit(entity.getPendingQueueLimit());
+        config.setPendingQueueLimit(safePendingLimit);
+        config.setPendingQueueResumeLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampPendingQueueResumeLimit(
+                entity.getPendingQueueResumeLimit(), safePendingLimit));
         return config;
     }
 
@@ -219,6 +223,8 @@ public class ZhilianService {
             toInsert.setDailyDeliverLimit(incoming.getDailyDeliverLimit());
             toInsert.setEnableExpectFeed(incoming.getEnableExpectFeed());
             toInsert.setEnableKeywordSearch(incoming.getEnableKeywordSearch());
+            toInsert.setPendingQueueLimit(incoming.getPendingQueueLimit());
+            toInsert.setPendingQueueResumeLimit(incoming.getPendingQueueResumeLimit());
             sanitizeZhilianCollectionLimits(toInsert, null);
             toInsert.setCreatedAt(now);
             toInsert.setUpdatedAt(now);
@@ -280,6 +286,20 @@ public class ZhilianService {
         if (patch.getEnableKeywordSearch() != null) {
             patch.setEnableKeywordSearch(CollectionLimitPolicy.normalizeBooleanFlag(patch.getEnableKeywordSearch()));
         }
+        boolean updatesPendingLimit = patch.getPendingQueueLimit() != null;
+        int safePendingLimit = CollectionLimitPolicy.clampPendingQueueLimit(
+                updatesPendingLimit ? patch.getPendingQueueLimit()
+                        : (existing != null ? existing.getPendingQueueLimit() : null));
+        if (updatesPendingLimit) {
+            patch.setPendingQueueLimit(safePendingLimit);
+            Integer rawResume = patch.getPendingQueueResumeLimit() != null
+                    ? patch.getPendingQueueResumeLimit()
+                    : (existing != null ? existing.getPendingQueueResumeLimit() : null);
+            patch.setPendingQueueResumeLimit(CollectionLimitPolicy.clampPendingQueueResumeLimit(rawResume, safePendingLimit));
+        } else if (patch.getPendingQueueResumeLimit() != null) {
+            patch.setPendingQueueResumeLimit(CollectionLimitPolicy.clampPendingQueueResumeLimit(
+                    patch.getPendingQueueResumeLimit(), safePendingLimit));
+        }
 
         boolean updatesDaily = patch.getMonitorDailyDetailLimit() != null;
         int safeDaily = CollectionLimitPolicy.clampDailyDetailLimit(updatesDaily ? patch.getMonitorDailyDetailLimit()
@@ -321,8 +341,14 @@ public class ZhilianService {
                 ? target.getEnableExpectFeed() : (fallback != null ? fallback.getEnableExpectFeed() : null);
         Integer rawEnableKeyword = target.getEnableKeywordSearch() != null
                 ? target.getEnableKeywordSearch() : (fallback != null ? fallback.getEnableKeywordSearch() : null);
+        Integer rawPendingLimit = target.getPendingQueueLimit() != null
+                ? target.getPendingQueueLimit() : (fallback != null ? fallback.getPendingQueueLimit() : null);
+        Integer rawPendingResume = target.getPendingQueueResumeLimit() != null
+                ? target.getPendingQueueResumeLimit() : (fallback != null ? fallback.getPendingQueueResumeLimit() : null);
 
         int safeDaily = com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDetailLimit(rawDaily, true);
+        int safePendingLimit = com.zeqi.worker.utils.CollectionLimitPolicy.clampPendingQueueLimit(rawPendingLimit);
+        int safePendingResume = com.zeqi.worker.utils.CollectionLimitPolicy.clampPendingQueueResumeLimit(rawPendingResume, safePendingLimit);
         target.setMonitorIntervalMinutes(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorIntervalMinutes(rawInterval));
         target.setMonitorMaxScan(com.zeqi.worker.utils.CollectionLimitPolicy.clampMonitorMaxScan(rawMaxScan));
         target.setFullMaxScan(com.zeqi.worker.utils.CollectionLimitPolicy.clampFullMaxScan(rawFullMaxScan));
@@ -336,6 +362,8 @@ public class ZhilianService {
         target.setDailyDeliverLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(rawDailyDeliver));
         target.setEnableExpectFeed(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(rawEnableExpect));
         target.setEnableKeywordSearch(rawEnableKeyword == null ? 1 : com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(rawEnableKeyword));
+        target.setPendingQueueLimit(safePendingLimit);
+        target.setPendingQueueResumeLimit(safePendingResume);
     }
 
     // ========== Option 辅助 ==========

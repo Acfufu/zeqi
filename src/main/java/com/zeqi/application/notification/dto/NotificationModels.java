@@ -274,6 +274,18 @@ public final class NotificationModels {
         @Builder.Default
         private boolean digestSkipWhenEmpty = true;
 
+        // M1（Issue #6）：每日简报会话沉默与投后停滞提醒
+        @Builder.Default
+        private boolean digestIncludeCommReminders = true;
+        @Builder.Default
+        private int digestReplyOverdueDays = 2;
+        @Builder.Default
+        private int digestHrSilentDays = 3;
+        @Builder.Default
+        private boolean digestIncludeTrackerStale = true;
+        @Builder.Default
+        private int digestTrackerStaleDays = 5;
+
         public static NotificationPolicyDto defaults() {
             return NotificationPolicyDto.builder().build();
         }
@@ -334,6 +346,9 @@ public final class NotificationModels {
         private int highScoreCount;
         private int changeCount;
         private int unhealthyPlatformCount;
+        private int replyOverdueCount;
+        private int hrSilentCount;
+        private int trackerStaleCount;
         private String title;
         private String markdown;
         private String html;

@@ -33,7 +33,8 @@ public final class JobTrackModels {
             ScoringModels.PLATFORM_LIEPIN,
             ScoringModels.PLATFORM_JOB51,
             ScoringModels.PLATFORM_ZHILIAN,
-            ScoringModels.PLATFORM_SOE
+            ScoringModels.PLATFORM_SOE,
+            ScoringModels.PLATFORM_WPIN
     );
 
     @Data

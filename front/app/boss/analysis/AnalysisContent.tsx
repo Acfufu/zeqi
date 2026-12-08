@@ -10,6 +10,7 @@ import { Select } from "@/components/ui/select"
 import { Label } from "@/components/ui/label"
 import { InfoTip, Tooltip } from "@/components/ui/tooltip"
 import PageHeader from "@/app/components/PageHeader"
+import { emitJobFeedbackPrompt } from "@/app/components/FeedbackReasonToast"
 import { isImeSafeEnter } from "@/lib/utils"
 import BossGreetingConfirmModal, {
   type GreetingDeliveryOptions,
@@ -816,6 +817,16 @@ const AnalysisContent = memo(function AnalysisContent({
               ? `已将「${job.jobName || "该岗位"}」移出默认推荐池`
               : `已将「${job.jobName || "该岗位"}」恢复到推荐池`,
         })
+        if (nextStatus === "IGNORED") {
+          emitJobFeedbackPrompt({
+            platform,
+            jobId: job.id,
+            trackId: selectedTrackId ?? null,
+            actionType: "IGNORE",
+            jobName: job.jobName,
+            companyName: job.companyName,
+          })
+        }
         if (showJobs) await loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
         if (showCharts) triggerChartsRefresh(latestViewRef.current.filters)
         if (externalDrawerJob && externalDrawerJob.id === job.id) {
@@ -1240,6 +1251,13 @@ const AnalysisContent = memo(function AnalysisContent({
           success: true,
           text: `已将「${name}」加入公司黑名单并同步刷新红线状态`,
           privacyText: "已加入公司黑名单并刷新红线状态",
+        })
+        emitJobFeedbackPrompt({
+          platform,
+          jobId: externalDrawerJob && externalDrawerJob.companyName === name ? externalDrawerJob.id : null,
+          trackId: selectedTrackId ?? null,
+          actionType: "BLACKLIST_COMPANY",
+          companyName: name,
         })
         if (showJobs) await loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
         if (showCharts) triggerChartsRefresh(latestViewRef.current.filters)

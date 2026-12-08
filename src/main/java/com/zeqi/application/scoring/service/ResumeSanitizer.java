@@ -45,8 +45,12 @@ public final class ResumeSanitizer {
                     + "|[\\p{IsHan}\\p{Nd}·]{2,50}(?:小区|公寓|花园|家园|大厦|苑)\\h*" + D + "{1,6}\\h*(?:栋|幢|楼|座|单元|室|层))"
                     + "(?:\\h*[-—,，]?\\h*" + D + "{1,6}\\h*(?:栋|幢|楼|座|单元|室|层|房))*");
     private static final Pattern MESSAGING_ID = Pattern.compile(
-            "(?iu)(?<![a-z0-9])((?:微信|wechat|vx|v信|qq)(?:\\h*(?:号|id|账号))?(?:\\h*[:：=]\\h*|\\h+))"
-                    + "(?!\\[已脱敏)[@＠]?[a-z0-9ａ-ｚ０-９][a-z0-9ａ-ｚ０-９_\\-]{3,31}(?![a-z0-9_\\-])");
+            "(?iu)(?<![a-z0-9])("
+                    + "(?:微信|wechat|vx|v信|qq)(?:\\h*(?:账号|号|id))?(?:\\h*[:：=]\\h*|\\h+)"
+                    + "|(?:(?:微信|v信)(?:\\h*(?:账号|号|id))?|(?:wechat|vx|qq)\\h*(?:账号|号|id))(?=[@＠]?[a-z0-9ａ-ｚ０-９_\\-]{5})"
+                    + "|(?:wechat|vx|qq)(?=[@＠]?[a-z0-9ａ-ｚ０-９_\\-]{5})(?=[a-zａ-ｚ]*[@＠0-9０-９_\\-])"
+                    + ")[@＠]?[a-z0-9ａ-ｚ０-９][a-z0-9ａ-ｚ０-９_\\-]{3,31}(?![a-z0-9ａ-ｚ０-９_\\-])");
+    private static final Pattern WECHAT_ACCOUNT = Pattern.compile("(?i)(?<![a-z0-9_\\-])wxid_[a-z0-9_\\-]{4,}");
 
     // 完整简历增强脱敏：标签型姓名、常见人口学隐私字段、简历顶部孤立中文姓名行
     private static final String NEXT_FIELD_LOOKAHEAD =
@@ -112,6 +116,7 @@ public final class ResumeSanitizer {
         text = LANDLINE_SEP_PATTERN.matcher(text).replaceAll("[已脱敏电话]");
         text = EMAIL_PATTERN.matcher(text).replaceAll("[已脱敏邮箱]");
         text = MESSAGING_ID.matcher(text).replaceAll("$1[已脱敏即时通讯账号]");
+        text = WECHAT_ACCOUNT.matcher(text).replaceAll("[已脱敏即时通讯账号]");
         text = LABELED_ADDRESS.matcher(text).replaceAll("$1[已脱敏住址]");
         text = DETAILED_ADDRESS.matcher(text).replaceAll("[已脱敏住址]");
         return text;
@@ -161,7 +166,8 @@ public final class ResumeSanitizer {
         ReplaceCount land2Res = replaceLiteralWithCount(LANDLINE_SEP_PATTERN, land1Res.text(), "[已脱敏电话]");
         ReplaceCount emailRes = replaceLiteralWithCount(EMAIL_PATTERN, land2Res.text(), "[已脱敏邮箱]");
         ReplaceCount msgRes = replaceGroup1WithCount(MESSAGING_ID, emailRes.text(), "[已脱敏即时通讯账号]");
-        ReplaceCount addr1Res = replaceGroup1WithCount(LABELED_ADDRESS, msgRes.text(), "[已脱敏住址]");
+        ReplaceCount wechatRes = replaceLiteralWithCount(WECHAT_ACCOUNT, msgRes.text(), "[已脱敏即时通讯账号]");
+        ReplaceCount addr1Res = replaceGroup1WithCount(LABELED_ADDRESS, wechatRes.text(), "[已脱敏住址]");
         ReplaceCount addr2Res = replaceLiteralWithCount(DETAILED_ADDRESS, addr1Res.text(), "[已脱敏住址]");
         ReplaceCount nameLabelRes = replaceGroup1WithCount(LABELED_NAME, addr2Res.text(), "[已脱敏姓名]");
         ReplaceCount demoRes = replaceGroup1WithCount(PERSONAL_DEMOGRAPHICS, nameLabelRes.text(), "[已脱敏个人信息]");
@@ -170,7 +176,7 @@ public final class ResumeSanitizer {
         int idCardCount = idRes.count();
         int phoneCount = mobileRes.count() + land1Res.count() + land2Res.count();
         int emailCount = emailRes.count();
-        int messagingCount = msgRes.count();
+        int messagingCount = msgRes.count() + wechatRes.count();
         int addressCount = addr1Res.count() + addr2Res.count();
         int personalInfoCount = nameLabelRes.count() + demoRes.count() + topNameRes.count();
         int totalMasked = idCardCount + phoneCount + emailCount + messagingCount + addressCount + personalInfoCount;

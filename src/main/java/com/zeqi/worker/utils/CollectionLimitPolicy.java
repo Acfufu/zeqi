@@ -52,6 +52,13 @@ public final class CollectionLimitPolicy {
     public static final int SOFT_WARN_DAILY_DELIVER_LIMIT = 60;
     public static final int MAX_DAILY_DELIVER_LIMIT = 100;
 
+    // ==================== 岗位池水位闸（Issue #3 · 商业 4 平台默认 120 停 / 90 复） ====================
+    public static final int DEFAULT_PENDING_QUEUE_LIMIT = 120;
+    public static final int MIN_PENDING_QUEUE_LIMIT = 20;
+    public static final int MAX_PENDING_QUEUE_LIMIT = 500;
+    public static final int DEFAULT_PENDING_QUEUE_RESUME_LIMIT = 90;
+    public static final int MIN_PENDING_QUEUE_RESUME_LIMIT = 10;
+
     // ==================== 深度模式防风控保护 ====================
     public static final boolean DEFAULT_FULL_REFRESH_EXISTING = false;
     /** 深度建库模式单轮累计触发安全验证达此次数时立即熔断暂停，避免账号持续撞风控 */
@@ -118,6 +125,27 @@ public final class CollectionLimitPolicy {
     public static int clampDailyDeliverLimit(Integer raw) {
         if (raw == null) return DEFAULT_DAILY_DELIVER_LIMIT;
         return clamp(raw, MIN_DAILY_DELIVER_LIMIT, MAX_DAILY_DELIVER_LIMIT);
+    }
+
+    /**
+     * 裁剪待处理岗位池水位上限：0 表示关闭，开启时允许 [20, 500]，默认 120。
+     */
+    public static int clampPendingQueueLimit(Integer raw) {
+        if (raw == null) return DEFAULT_PENDING_QUEUE_LIMIT;
+        if (raw <= 0) return 0;
+        return clamp(raw, MIN_PENDING_QUEUE_LIMIT, MAX_PENDING_QUEUE_LIMIT);
+    }
+
+    /**
+     * 裁剪待处理岗位池恢复水位（滞回下限）：关闭时返回 0；开启时强制 < effectiveLimit 且 >= 10。
+     */
+    public static int clampPendingQueueResumeLimit(Integer raw, int effectiveLimit) {
+        if (effectiveLimit <= 0) return 0;
+        int maxResume = Math.max(1, effectiveLimit - 1);
+        int minResume = Math.min(MIN_PENDING_QUEUE_RESUME_LIMIT, maxResume);
+        int fallback = Math.max(minResume, Math.min(maxResume, (int) Math.floor(effectiveLimit * 0.75)));
+        if (raw == null || raw <= 0) return fallback;
+        return clamp(raw, minResume, maxResume);
     }
 
     public static int normalizeBooleanFlag(Integer raw) {

@@ -282,6 +282,9 @@ public class BossConfigController {
         return bossService.getOptionsByType(type);
     }
 
+    @Autowired(required = false)
+    private com.zeqi.application.scoring.service.JobFeedbackService jobFeedbackService;
+
     /**
      * 获取黑名单列表
      */
@@ -302,6 +305,22 @@ public class BossConfigController {
         boolean success = bossService.addBlacklist(type, value);
         if (success) {
             triggerBlacklistScoringRefresh();
+            if (jobFeedbackService != null && "company".equalsIgnoreCase(type) && !value.isBlank()
+                    && (blacklist.getReasonCode() != null && !blacklist.getReasonCode().isBlank()
+                    || blacklist.getJobId() != null)) {
+                try {
+                    jobFeedbackService.recordFeedback(com.zeqi.application.scoring.service.JobFeedbackService.FeedbackRecordRequest.builder()
+                            .platform(blacklist.getPlatform())
+                            .jobId(blacklist.getJobId())
+                            .trackId(blacklist.getTrackId())
+                            .actionType(com.zeqi.application.scoring.service.JobFeedbackService.ACTION_BLACKLIST_COMPANY)
+                            .reasonCode(blacklist.getReasonCode() != null ? blacklist.getReasonCode()
+                                    : com.zeqi.application.scoring.service.JobFeedbackService.REASON_COMPANY_RISK)
+                            .reasonNote(blacklist.getReasonNote())
+                            .companyName(value)
+                            .build());
+                } catch (Exception ignore) {}
+            }
             blacklist.setId(null); // 重新从数据库获取
             return blacklist;
         } else {
@@ -331,7 +350,11 @@ public class BossConfigController {
         return false;
     }
 
+    @Autowired(required = false)
+    private com.zeqi.application.scoring.service.PendingQueueCountService pendingQueueCountService;
+
     private void triggerBlacklistScoringRefresh() {
+        if (pendingQueueCountService != null) pendingQueueCountService.invalidateAll();
         var scoring = preScreenScoringServiceProvider != null ? preScreenScoringServiceProvider.getIfAvailable() : null;
         if (scoring == null) return;
         CompletableFuture.runAsync(() -> {

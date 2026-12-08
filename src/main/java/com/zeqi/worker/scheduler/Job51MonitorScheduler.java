@@ -54,6 +54,14 @@ public class Job51MonitorScheduler {
     @Autowired(required = false)
     private PlatformCommAutoSyncScheduler commAutoSyncScheduler;
 
+    @Autowired(required = false)
+    private com.zeqi.application.scoring.service.PendingQueueCountService pendingQueueCountService;
+
+    private volatile boolean monitorEnabledSnapshot;
+
+    private final com.zeqi.worker.utils.PendingQueueWaterlineGuard waterlineGuard =
+            new com.zeqi.worker.utils.PendingQueueWaterlineGuard();
+
     private volatile boolean pausedByRisk = false;
     private volatile String pauseReason = null;
     private volatile LocalDateTime lastScanAt = null;
@@ -79,7 +87,8 @@ public class Job51MonitorScheduler {
             return;
         }
 
-        if (!Boolean.TRUE.equals(config.getMonitorEnabled())) {
+        monitorEnabledSnapshot = config != null && Boolean.TRUE.equals(config.getMonitorEnabled());
+        if (!monitorEnabledSnapshot) {
             nextScanAt = null;
             return;
         }
@@ -114,6 +123,17 @@ public class Job51MonitorScheduler {
             lastMessage = "51job 当前未勾选参与采集的求职岗位，跳过本轮定时监控";
             scheduleNext(config.getMonitorIntervalMinutes());
             return;
+        }
+
+        if (pendingQueueCountService != null) {
+            Integer pendingCount = com.zeqi.worker.utils.CollectionLimitPolicy.clampPendingQueueLimit(config.getPendingQueueLimit()) > 0
+                    ? pendingQueueCountService.countPendingForPlatform(SCORING_PLATFORM) : null;
+            var wl = waterlineGuard.evaluate(pendingCount, config.getPendingQueueLimit(), config.getPendingQueueResumeLimit());
+            if (wl.shouldPause()) {
+                lastMessage = wl.message();
+                scheduleNext(config.getMonitorIntervalMinutes());
+                return;
+            }
         }
 
         boolean ready;
@@ -234,6 +254,11 @@ public class Job51MonitorScheduler {
     }
 
     public Map<String, Object> getStatusSnapshot() {
+        return getStatusSnapshot(true);
+    }
+
+    public Map<String, Object> getStatusSnapshot(boolean detailed) {
+        if (!detailed) return getCachedStatus();
         Map<String, Object> status = new LinkedHashMap<>();
         Job51Config config = null;
         try {
@@ -241,6 +266,7 @@ public class Job51MonitorScheduler {
         } catch (Exception ignore) {}
 
         boolean monitorEnabled = config != null && Boolean.TRUE.equals(config.getMonitorEnabled());
+        monitorEnabledSnapshot = monitorEnabled;
         boolean autoDeliver = config != null && Boolean.TRUE.equals(config.getAutoDeliver());
         int dailyLimit = config != null && config.getDailyDeliverLimit() != null
                 ? config.getDailyDeliverLimit() : Job51Config.DEFAULT_DAILY_DELIVER_LIMIT;
@@ -314,6 +340,25 @@ public class Job51MonitorScheduler {
         status.put("browserRunning", playwrightManager.isInitialized());
         status.put("pausedByRisk", pausedByRisk);
         status.put("pauseReason", pauseReason);
+        Integer pending = null;
+        if (pendingQueueCountService != null) {
+            if (monitorEnabled && com.zeqi.worker.utils.CollectionLimitPolicy.clampPendingQueueLimit(
+                    config.getPendingQueueLimit()) > 0) {
+                pendingQueueCountService.countPendingForPlatform(SCORING_PLATFORM);
+            }
+            pending = pendingQueueCountService.cachedPendingForPlatform(SCORING_PLATFORM);
+        }
+        Map<String, Object> wlSnap = waterlineGuard.snapshotFields(
+                pending,
+                config != null ? config.getPendingQueueLimit() : null,
+                config != null ? config.getPendingQueueResumeLimit() : null,
+                monitorEnabled);
+        status.putAll(wlSnap);
+        if (!pausedByRisk && Boolean.TRUE.equals(wlSnap.get("pausedByWaterline"))
+                && wlSnap.get("pendingQueueCount") instanceof Integer count) {
+            effectiveLastMessage = com.zeqi.worker.utils.PendingQueueWaterlineGuard.buildPauseMessage(
+                    count, (Integer) wlSnap.get("waterlineLimit"), (Integer) wlSnap.get("waterlineResumeAt"));
+        }
         status.put("lastScanAt", effectiveLastScanAt);
         status.put("nextScanAt", (monitorEnabled && !pausedByRisk && nextScanAt != null) ? nextScanAt.format(DT_FMT) : null);
         status.put("lastScannedCount", effectiveScanned);
@@ -343,6 +388,30 @@ public class Job51MonitorScheduler {
         status.put("monitorRescanGrades", monitorRescanGrades);
         status.put("activeHours", config != null ? config.getMonitorActiveHours() : Job51Config.DEFAULT_MONITOR_ACTIVE_HOURS);
         status.put("intervalMinutes", config != null ? config.getMonitorIntervalMinutes() : Job51Config.DEFAULT_MONITOR_INTERVAL_MINUTES);
+        return status;
+    }
+
+    private Map<String, Object> getCachedStatus() {
+        Map<String, Object> status = new LinkedHashMap<>();
+        BossJobService.RunHistoryItem lastRun = job51JobService.getLastRun();
+        String effectiveLastScanAt = lastScanAt != null ? lastScanAt.format(DT_FMT) : null;
+        String effectiveLastMessage = lastMessage;
+        if (lastRun != null && lastRun.finishedAt() != null
+                && (effectiveLastScanAt == null || lastRun.finishedAt().compareTo(effectiveLastScanAt) >= 0)) {
+            effectiveLastScanAt = lastRun.finishedAt();
+            if (!pausedByRisk && lastRun.summaryMessage() != null && !lastRun.summaryMessage().isBlank()) {
+                effectiveLastMessage = lastRun.summaryMessage();
+            }
+        }
+        status.put("isRunning", job51JobService.isRunning());
+        status.put("lastScanAt", effectiveLastScanAt);
+        status.put("pausedByRisk", pausedByRisk);
+        status.put("lastMessage", effectiveLastMessage);
+        status.put("currentProgressMessage", job51JobService.getCurrentProgressMessage());
+        status.put("currentProgressCurrent", job51JobService.getCurrentProgressCurrent());
+        status.put("currentProgressTotal", job51JobService.getCurrentProgressTotal());
+        Integer pending = pendingQueueCountService == null ? null : pendingQueueCountService.cachedPendingForPlatform(SCORING_PLATFORM);
+        status.putAll(waterlineGuard.cachedSnapshotFields(pending, monitorEnabledSnapshot));
         return status;
     }
 

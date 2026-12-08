@@ -87,6 +87,15 @@ public class OverviewService {
     private com.zeqi.application.soe.service.SoeMonitorScheduler soeMonitorScheduler;
 
     @Autowired(required = false)
+    private com.zeqi.worker.wpin.WpinMonitorScheduler wpinMonitorScheduler;
+
+    @Autowired(required = false)
+    private com.zeqi.application.wpin.service.WpinService wpinService;
+
+    @Autowired(required = false)
+    private OptionalPlatformVisibilityService optionalPlatformVisibilityService;
+
+    @Autowired(required = false)
     private JobTrackService jobTrackService;
 
     @Autowired
@@ -172,6 +181,19 @@ public class OverviewService {
                     "/soe?tab=config", "soe_data", "央国企招聘部分数据源异常，请检查订阅源状态")
     );
 
+    private static final PlatformSpec WPIN_SPEC = new PlatformSpec(ScoringModels.PLATFORM_WPIN, "wpin",
+            "外聘网", "外聘", "/wpin", "/wpin", "wpin_data", "外聘网等待完成安全验证");
+
+    private List<PlatformSpec> visiblePlatformSpecs() {
+        if (optionalPlatformVisibilityService == null
+                || !optionalPlatformVisibilityService.isOptionalPlatformEnabled(ScoringModels.PLATFORM_WPIN)) {
+            return PLATFORM_SPECS;
+        }
+        List<PlatformSpec> visible = new ArrayList<>(PLATFORM_SPECS);
+        visible.add(WPIN_SPEC);
+        return visible;
+    }
+
     public record TaggedPriorityJob(
             String platform,
             String platformLabel,
@@ -184,8 +206,8 @@ public class OverviewService {
     public Map<String, Object> getMonitorStatusSummary() {
         Map<String, Object> byPlatform = new LinkedHashMap<>();
         boolean anyRunning = false;
-        for (PlatformSpec spec : PLATFORM_SPECS) {
-            Map<String, Object> snap = loadMonitorSnapshot(spec.scoringPlatform());
+        for (PlatformSpec spec : visiblePlatformSpecs()) {
+            Map<String, Object> snap = loadMonitorSnapshot(spec.scoringPlatform(), false);
             Map<String, Object> compact = compactMonitorStatus(snap);
             if (Boolean.TRUE.equals(compact.get("isRunning"))) {
                 anyRunning = true;
@@ -224,10 +246,11 @@ public class OverviewService {
         LocalDateTime now = LocalDateTime.now();
         LocalDateTime cutoff7d = now.minusDays(7);
 
+        List<PlatformSpec> platformSpecs = visiblePlatformSpecs();
         Map<String, Map<String, Object>> monitorSnapshots = new LinkedHashMap<>();
         Map<String, Map<String, Object>> platformMonitorStatuses = new LinkedHashMap<>();
-        for (PlatformSpec spec : PLATFORM_SPECS) {
-            Map<String, Object> snap = loadMonitorSnapshot(spec.scoringPlatform());
+        for (PlatformSpec spec : platformSpecs) {
+            Map<String, Object> snap = loadMonitorSnapshot(spec.scoringPlatform(), true);
             monitorSnapshots.put(spec.scoringPlatform(), snap);
             platformMonitorStatuses.put(spec.cardCode(), compactMonitorStatus(snap));
         }
@@ -257,7 +280,7 @@ public class OverviewService {
         int totalGeoExact = 0;
         int totalGeoCount = 0;
 
-        for (PlatformSpec spec : PLATFORM_SPECS) {
+        for (PlatformSpec spec : platformSpecs) {
             Map<String, Object> monitor = monitorSnapshots.getOrDefault(spec.scoringPlatform(), Collections.emptyMap());
             boolean isBoss = ScoringModels.PLATFORM_BOSS.equals(spec.scoringPlatform());
             boolean adapterReady = isBoss || (adapterRegistry != null && adapterRegistry.find(spec.scoringPlatform()).isPresent());
@@ -361,13 +384,14 @@ public class OverviewService {
                     .count();
 
             boolean isSoe = ScoringModels.PLATFORM_SOE.equals(spec.scoringPlatform());
-            boolean requiresLogin = !isSoe;
+            boolean isWpin = ScoringModels.PLATFORM_WPIN.equals(spec.scoringPlatform());
+            boolean requiresLogin = !isSoe && !isWpin;
             int fallbackTodayDelivered = loadFallbackTodayDelivered(spec.scoringPlatform());
             int platformTodayDelivered = toInt(monitor.get("todayDeliveredCount"), fallbackTodayDelivered);
-            int platformDailyLimit = isSoe ? 0 : toInt(
+            int platformDailyLimit = requiresLogin ? toInt(
                     monitor.get("dailyDeliverLimit"),
                     toInt(monitor.get("dailyGreetLimit"), 30)
-            );
+            ) : 0;
             if (isBoss) {
                 bossDailyLimitFallback = platformDailyLimit;
             }
@@ -377,7 +401,7 @@ public class OverviewService {
                     : isPlatformLoggedIn(spec.cardCode()));
             boolean isRunning = Boolean.TRUE.equals(monitor.get("isRunning"));
             boolean monitorEnabled = Boolean.TRUE.equals(monitor.get("monitorEnabled"));
-            boolean autoDeliver = !isSoe && (Boolean.TRUE.equals(monitor.get("autoDeliver"))
+            boolean autoDeliver = requiresLogin && (Boolean.TRUE.equals(monitor.get("autoDeliver"))
                     || Boolean.TRUE.equals(monitor.get("autoGreet")));
             boolean pausedByRisk = Boolean.TRUE.equals(monitor.get("pausedByRisk"));
 
@@ -390,11 +414,11 @@ public class OverviewService {
                 totalGeoExact += pGeo.getExactCount();
                 totalGeoCount += pGeo.getTotalJobCount();
             }
-            if (!isSoe && (loggedIn || monitorEnabled || platformTodayDelivered > 0 || platformTotalJobs > 0)) {
+            if (requiresLogin && (loggedIn || monitorEnabled || platformTodayDelivered > 0 || platformTotalJobs > 0)) {
                 activePlatformsDailyLimit += Math.max(1, platformDailyLimit);
             }
 
-            platforms.add(buildPlatformCard(
+            Map<String, Object> platformCard = buildPlatformCard(
                     spec.cardCode(), spec.displayName(), spec.href(), true,
                     loggedIn, requiresLogin, isRunning, monitorEnabled, autoDeliver,
                     pausedByRisk, stringOrNull(monitor.get("pauseReason")),
@@ -406,7 +430,18 @@ public class OverviewService {
                     monitor.get("currentProgressCurrent"),
                     monitor.get("currentProgressTotal"),
                     monitor.get("runningSeconds")
-            ));
+            );
+            platformCard.put("pausedByWaterline", Boolean.TRUE.equals(monitor.get("pausedByWaterline")));
+            if (monitor.get("pendingQueueCount") instanceof Number n) {
+                platformCard.put("pendingQueueCount", n.intValue());
+            }
+            if (monitor.get("waterlineLimit") instanceof Number n) {
+                platformCard.put("waterlineLimit", n.intValue());
+            }
+            if (monitor.get("waterlineResumeAt") instanceof Number n) {
+                platformCard.put("waterlineResumeAt", n.intValue());
+            }
+            platforms.add(platformCard);
 
             // 1c. 多平台风控熔断告警
             if (pausedByRisk) {
@@ -647,6 +682,7 @@ public class OverviewService {
                 case ScoringModels.PLATFORM_LIEPIN -> liepinService != null ? (int) liepinService.countTodayDeliveredJobs() : 0;
                 case ScoringModels.PLATFORM_JOB51 -> job51Service != null ? (int) job51Service.countTodayDeliveredJobs() : 0;
                 case ScoringModels.PLATFORM_SOE -> soeService != null ? (int) soeService.countTodayDeliveredJobs() : 0;
+                case ScoringModels.PLATFORM_WPIN -> wpinService != null ? (int) wpinService.countTodayDeliveredJobs() : 0;
                 default -> 0;
             };
         } catch (Exception e) {
@@ -654,14 +690,21 @@ public class OverviewService {
         }
     }
 
-    private Map<String, Object> loadMonitorSnapshot(String scoringPlatform) {
+    private Map<String, Object> loadMonitorSnapshot(String scoringPlatform, boolean detailed) {
         try {
             Map<String, Object> snap = switch (scoringPlatform) {
-                case ScoringModels.PLATFORM_BOSS -> bossMonitorScheduler != null ? bossMonitorScheduler.getStatusSnapshot() : null;
-                case ScoringModels.PLATFORM_ZHILIAN -> zhilianMonitorScheduler != null ? zhilianMonitorScheduler.getStatusSnapshot() : null;
-                case ScoringModels.PLATFORM_LIEPIN -> liepinMonitorScheduler != null ? liepinMonitorScheduler.getStatusSnapshot() : null;
-                case ScoringModels.PLATFORM_JOB51 -> job51MonitorScheduler != null ? job51MonitorScheduler.getStatusSnapshot() : null;
-                case ScoringModels.PLATFORM_SOE -> soeMonitorScheduler != null ? soeMonitorScheduler.getStatusSnapshot() : null;
+                case ScoringModels.PLATFORM_BOSS -> bossMonitorScheduler != null
+                        ? (detailed ? bossMonitorScheduler.getStatusSnapshot() : bossMonitorScheduler.getStatusSnapshot(false)) : null;
+                case ScoringModels.PLATFORM_ZHILIAN -> zhilianMonitorScheduler != null
+                        ? (detailed ? zhilianMonitorScheduler.getStatusSnapshot() : zhilianMonitorScheduler.getStatusSnapshot(false)) : null;
+                case ScoringModels.PLATFORM_LIEPIN -> liepinMonitorScheduler != null
+                        ? (detailed ? liepinMonitorScheduler.getStatusSnapshot() : liepinMonitorScheduler.getStatusSnapshot(false)) : null;
+                case ScoringModels.PLATFORM_JOB51 -> job51MonitorScheduler != null
+                        ? (detailed ? job51MonitorScheduler.getStatusSnapshot() : job51MonitorScheduler.getStatusSnapshot(false)) : null;
+                case ScoringModels.PLATFORM_SOE -> soeMonitorScheduler != null
+                        ? (detailed ? soeMonitorScheduler.getStatusSnapshot() : soeMonitorScheduler.getStatusSnapshot(false)) : null;
+                case ScoringModels.PLATFORM_WPIN -> wpinMonitorScheduler != null
+                        ? (detailed ? wpinMonitorScheduler.getStatusSnapshot() : wpinMonitorScheduler.getStatusSnapshot(false)) : null;
                 default -> null;
             };
             return snap != null ? snap : Collections.emptyMap();
@@ -674,7 +717,8 @@ public class OverviewService {
     private static Map<String, Object> compactMonitorStatus(Map<String, Object> snap) {
         Map<String, Object> out = new LinkedHashMap<>();
         for (String key : List.of("isRunning", "lastScanAt", "pausedByRisk", "lastMessage",
-                "currentProgressMessage", "currentProgressCurrent", "currentProgressTotal")) {
+                "currentProgressMessage", "currentProgressCurrent", "currentProgressTotal",
+                "pausedByWaterline", "pendingQueueCount", "waterlineLimit", "waterlineResumeAt")) {
             out.put(key, snap.get(key));
         }
         return out;

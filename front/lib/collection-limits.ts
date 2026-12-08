@@ -11,6 +11,8 @@ export const COLLECTION_LIMIT_BOUNDS = {
   monitorDetailCooldownHours: { min: 1, default: 24, max: 168 },
   monitorIntervalMinutes: { min: 10, default: 30, max: 360 },
   dailyDeliverLimit: { min: 1, default: 30, softWarn: 60, max: 100 },
+  pendingQueueLimit: { min: 20, default: 120, max: 500 },
+  pendingQueueResumeLimit: { min: 10, default: 90 },
 } as const
 
 export type CollectionPresetKey = 'CONSERVATIVE' | 'BALANCED' | 'DEEP_BUILD'
@@ -182,6 +184,27 @@ export function getCollectionLimitWarnings(values: Partial<CollectionLimitValues
 
 export function effectiveDetailClickLimit(configured: number, inRiskCooldown: boolean): number {
   return inRiskCooldown ? Math.min(configured, Math.max(5, Math.floor(configured / 2))) : configured
+}
+
+export function normalizeWaterlineLimits(
+  rawLimit?: number | null,
+  rawResume?: number | null
+): { pendingQueueLimit: number; pendingQueueResumeLimit: number } {
+  const limit = rawLimit == null
+    ? COLLECTION_LIMIT_BOUNDS.pendingQueueLimit.default
+    : rawLimit <= 0
+    ? 0
+    : clampInt(rawLimit, COLLECTION_LIMIT_BOUNDS.pendingQueueLimit.default, COLLECTION_LIMIT_BOUNDS.pendingQueueLimit.min, COLLECTION_LIMIT_BOUNDS.pendingQueueLimit.max)
+  if (limit <= 0) {
+    return { pendingQueueLimit: 0, pendingQueueResumeLimit: 0 }
+  }
+  const maxResume = Math.max(1, limit - 1)
+  const minResume = Math.min(COLLECTION_LIMIT_BOUNDS.pendingQueueResumeLimit.min, maxResume)
+  const fallbackResume = Math.max(minResume, Math.min(maxResume, Math.floor(limit * 0.75)))
+  const resume = rawResume == null || rawResume <= 0
+    ? fallbackResume
+    : clampInt(rawResume, fallbackResume, minResume, maxResume)
+  return { pendingQueueLimit: limit, pendingQueueResumeLimit: resume }
 }
 
 export function formatScanQuotaPhrase(totalCap: number, activeTrackCount: number): string {

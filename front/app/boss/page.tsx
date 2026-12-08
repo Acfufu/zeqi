@@ -26,6 +26,7 @@ import TrackFilterBar, { type SyncedDirectionMeta } from '@/app/components/Track
 import PlatformExpectationsCard, { type ExpectationBindingItem } from '@/app/components/PlatformExpectationsCard'
 import CommercialPlatformTour from '@/app/components/workbench/CommercialPlatformTour'
 import CollectionBudgetPresetsBar from '@/app/components/CollectionBudgetPresetsBar'
+import PendingQueueWaterlineControl from '@/app/components/PendingQueueWaterlineControl'
 import type { JobTrack } from '@/app/preferences/components/job-track-types'
 import { API_BASE } from '@/lib/api'
 import { getPlatformDescriptor, mergeAutoEnabledExpectFeed, normalizePlatformId, type PlatformId } from '@/lib/platforms'
@@ -37,6 +38,7 @@ import {
   formatScanQuotaPhrase,
   getCollectionLimitWarnings,
   normalizeCollectionLimits,
+  normalizeWaterlineLimits,
 } from '@/lib/collection-limits'
 import { fetchBossResumePreview, type BossResumePreview } from './resume-preview'
 
@@ -76,6 +78,8 @@ interface BossConfig {
   dailyGreetLimit?: number
   enableExpectFeed?: number
   enableKeywordSearch?: number
+  pendingQueueLimit?: number
+  pendingQueueResumeLimit?: number
   defaultResumeId?: number | null
 }
 
@@ -171,6 +175,8 @@ export default function BossPage() {
     dailyGreetLimit: 30,
     enableExpectFeed: 0,
     enableKeywordSearch: 1,
+    pendingQueueLimit: 120,
+    pendingQueueResumeLimit: 90,
   })
   const savedExpectFeedRef = useRef(config.enableExpectFeed)
   const applyAutoEnabledExpectFeed = useCallback(() => {
@@ -910,9 +916,14 @@ export default function BossPage() {
         ...(overrides || {}),
       }
       const safeBossLimits = normalizeCollectionLimits(mergedConfig, false)
+      const safeWaterline = normalizeWaterlineLimits(
+        mergedConfig.pendingQueueLimit,
+        mergedConfig.pendingQueueResumeLimit
+      )
       const payload: BossConfig = {
         ...mergedConfig,
         ...safeBossLimits,
+        ...safeWaterline,
         monitorIntervalMinutes: clampInt(
           mergedConfig.monitorIntervalMinutes,
           COLLECTION_LIMIT_BOUNDS.monitorIntervalMinutes.default,
@@ -1388,6 +1399,8 @@ export default function BossPage() {
                   className={`inline-flex items-center gap-1 transition-colors cursor-pointer ${
                     monitorStatus?.pausedByRisk
                       ? 'rounded-full bg-amber-500/15 px-2 py-0.2 font-medium text-amber-800 dark:text-amber-300'
+                      : monitorStatus?.pausedByWaterline
+                      ? 'rounded-full bg-sky-500/15 px-2 py-0.2 font-medium text-sky-800 dark:text-sky-300'
                       : monitorStatus?.monitorEnabled
                       ? 'rounded-full bg-[#00BEBD]/15 px-2 py-0.2 font-medium text-[#008483] dark:text-[#2dd4bf]'
                       : 'hover:text-[#008483] dark:hover:text-[#2dd4bf]'
@@ -1397,6 +1410,11 @@ export default function BossPage() {
                     <>
                       <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
                       监控风控暂停
+                    </>
+                  ) : monitorStatus?.pausedByWaterline ? (
+                    <>
+                      <span className="h-1.5 w-1.5 rounded-full bg-sky-500" />
+                      待处理达水位（{monitorStatus.pendingQueueCount ?? 0}/{monitorStatus.waterlineLimit ?? 120}）
                     </>
                   ) : monitorStatus?.monitorEnabled ? (
                     <>
@@ -2084,6 +2102,15 @@ export default function BossPage() {
                             />
                           </div>
                         </div>
+
+                        <PendingQueueWaterlineControl
+                          idPrefix="boss"
+                          pendingQueueLimit={config.pendingQueueLimit}
+                          pendingQueueResumeLimit={config.pendingQueueResumeLimit}
+                          pendingQueueCount={monitorStatus?.pendingQueueCount}
+                          pausedByWaterline={monitorStatus?.pausedByWaterline}
+                          onChange={(next) => setConfig((prev) => ({ ...prev, ...next }))}
+                        />
                       </>
                     )}
                   </CardContent>

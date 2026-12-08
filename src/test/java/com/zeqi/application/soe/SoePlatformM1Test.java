@@ -66,7 +66,7 @@ class SoePlatformM1Test {
             var field = com.zeqi.application.scoring.controller.ScoringController.class.getDeclaredField("PLATFORM_REGEX");
             field.setAccessible(true);
             String regex = String.valueOf(field.get(null));
-            assertTrue(regex.contains("|soe}"), "ScoringController.PLATFORM_REGEX 必须放行 soe 路由，实际=" + regex);
+            assertTrue(regex.matches(".*[:|]soe[|}].*"), "ScoringController.PLATFORM_REGEX 必须放行 soe 路由，实际=" + regex);
         } catch (ReflectiveOperationException e) {
             fail(e);
         }

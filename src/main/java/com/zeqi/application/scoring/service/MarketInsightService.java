@@ -8,6 +8,7 @@ import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.dto.ScoringModels.PreferenceProfileDto;
 import com.zeqi.application.scoring.entity.JobEvaluationEntity;
 import com.zeqi.application.scoring.mapper.JobEvaluationMapper;
+import com.zeqi.application.scoring.platform.CanonicalJob;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
 import com.zeqi.application.service.BossService;
 import com.zeqi.application.service.ConfigService;
@@ -65,7 +66,8 @@ public class MarketInsightService {
             ScoringModels.PLATFORM_LIEPIN, 4,
             ScoringModels.PLATFORM_ZHILIAN, 3,
             ScoringModels.PLATFORM_JOB51, 2,
-            ScoringModels.PLATFORM_SOE, 1
+            ScoringModels.PLATFORM_SOE, 1,
+            ScoringModels.PLATFORM_WPIN, 1
     );
 
     /**
@@ -556,15 +558,19 @@ public class MarketInsightService {
         );
     }
 
+    private static final List<String> DEFAULT_MARKET_PLATFORMS = ScoringModels.ALL_PLATFORMS.stream()
+            .filter(platform -> !ScoringModels.PLATFORM_WPIN.equals(platform))
+            .toList();
+
     private static List<String> normalizePlatformSelection(List<String> requested) {
         if (requested == null || requested.isEmpty()) {
-            return ScoringModels.ALL_PLATFORMS;
+            return DEFAULT_MARKET_PLATFORMS;
         }
         LinkedHashSet<String> valid = new LinkedHashSet<>();
         for (String raw : requested) {
             if (raw == null || raw.isBlank()) continue;
             if ("all".equalsIgnoreCase(raw.trim())) {
-                return ScoringModels.ALL_PLATFORMS;
+                return DEFAULT_MARKET_PLATFORMS;
             }
             try {
                 valid.add(ScoringModels.normalizePlatform(raw));
@@ -572,7 +578,7 @@ public class MarketInsightService {
                 // 忽略未知平台名
             }
         }
-        return valid.isEmpty() ? ScoringModels.ALL_PLATFORMS : new ArrayList<>(valid);
+        return valid.isEmpty() ? DEFAULT_MARKET_PLATFORMS : new ArrayList<>(valid);
     }
 
     /**
@@ -944,7 +950,7 @@ public class MarketInsightService {
             }
         }
         if (includedPlatforms.isEmpty()) {
-            includedPlatforms.addAll(ScoringModels.ALL_PLATFORMS);
+            includedPlatforms.addAll(DEFAULT_MARKET_PLATFORMS);
         }
 
         int[] sourceBreakdown = countSourceBreakdown(allPreSourceUnique);
@@ -2084,10 +2090,14 @@ public class MarketInsightService {
             for (AggregatedJobEntry entry : entries) {
                 if (entry == null || entry.job() == null) continue;
                 BossJobDataEntity job = entry.job();
+                if (GeoLocationService.isOverseasPlatform(entry.primaryPlatform(), adapterRegistry)
+                        || GeoLocationService.isOverseasJobLocation(job)) continue;
                 GeoLocationService.ResolvedGeo resolved = geoSvc.resolveForJob(job, cacheMap);
                 if (!GeoLocationService.PRECISION_EXACT.equals(resolved.precision())) {
                     entry.sources().stream()
                             .filter(source -> source.job().getId() != null && !safe(source.job().getCompanyAddress()).isEmpty())
+                            .filter(source -> !GeoLocationService.isOverseasPlatform(source.platform(), adapterRegistry))
+                            .filter(source -> !GeoLocationService.isOverseasJobLocation(source.job()))
                             .findFirst().ifPresent(source -> {
                                 Long id = source.job().getId();
                                 backfillJobIds.add(id);
@@ -2522,30 +2532,8 @@ public class MarketInsightService {
     }
 
     static List<BossJobDataEntity> deduplicateByJobKey(List<BossJobDataEntity> jobs) {
-        Map<String, BossJobDataEntity> byKey = new LinkedHashMap<>();
-        for (BossJobDataEntity job : jobs) {
-            if (job == null) continue;
-            String key = BossService.buildBossJobKey(job);
-            if (key.isBlank()) continue;
-            BossJobDataEntity prev = byKey.get(key);
-            if (prev == null || isNewerRow(job, prev)) {
-                byKey.put(key, job);
-            }
-        }
-        return new ArrayList<>(byKey.values());
-    }
-
-    private static boolean isNewerRow(BossJobDataEntity candidate, BossJobDataEntity existing) {
-        LocalDateTime cTs = latestTimestamp(candidate);
-        LocalDateTime eTs = latestTimestamp(existing);
-        if (cTs != null && eTs != null && !cTs.equals(eTs)) {
-            return cTs.isAfter(eTs);
-        }
-        if (cTs != null && eTs == null) return true;
-        if (cTs == null && eTs != null) return false;
-        long cId = candidate.getId() != null ? candidate.getId() : 0L;
-        long eId = existing.getId() != null ? existing.getId() : 0L;
-        return cId > eId;
+        return CanonicalJob.deduplicateByJobKey(jobs, BossService::buildBossJobKey,
+                MarketInsightService::latestTimestamp, BossJobDataEntity::getId);
     }
 
     private static boolean isCurrentlyActiveJob(BossJobDataEntity job, LocalDateTime activeRecencyCutoff, LocalDateTime refNow) {
@@ -2558,14 +2546,7 @@ public class MarketInsightService {
     }
 
     private static LocalDateTime latestTimestamp(BossJobDataEntity job) {
-        LocalDateTime best = job.getLastSeenAt();
-        if (best == null || (job.getFirstSeenAt() != null && job.getFirstSeenAt().isAfter(best))) {
-            best = job.getFirstSeenAt();
-        }
-        if (best == null || (job.getCreatedAt() != null && job.getCreatedAt().isAfter(best))) {
-            best = job.getCreatedAt();
-        }
-        return best;
+        return CanonicalJob.latestObservation(job.getLastSeenAt(), job.getFirstSeenAt(), job.getCreatedAt());
     }
 
     private static boolean hasJdContent(BossJobDataEntity job) {

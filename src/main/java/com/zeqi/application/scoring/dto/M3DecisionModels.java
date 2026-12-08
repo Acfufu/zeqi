@@ -480,8 +480,17 @@ public final class M3DecisionModels {
         private String lastActivityAt;
         private String lastActivityLabel;
         private String externalUrl;
+        /** 原平台聊天/沟通入口链接（用于人工一键跳转复制发送，绝不代发） */
+        private String chatUrl;
         private String claimStatus;
         private String rawSource;
+        /** M4：列表级只读卡片类型（EXCHANGE_CONTACT / RESUME_REQUEST / INTERVIEW_CARD / NONE） */
+        private String cardType;
+        private String cardTypeLabel;
+        /** M4：跟进状态（AWAITING_YOU / AWAITING_HR / FOLLOWUP_DUE / NEEDS_HUMAN / DONE / NONE） */
+        private String followupState;
+        private String followupStateLabel;
+        private boolean manualFollowupLocked;
         private String lastSyncedAt;
         /** 0-Key 轻度降噪：是否命中疑似群发/久远模板问候/用户排除词 */
         private boolean suspectedNoise;
@@ -520,6 +529,8 @@ public final class M3DecisionModels {
         private int actionablePendingCount;
         /** 待认领中的疑似群发数 */
         private int suspectedNoiseCount;
+        /** M4：待我回复 / 需本人处理的会话数（不依赖平台未读数） */
+        private int awaitingReplyCount;
         /** urgent | normal | none */
         private String badgeTone;
         /** 气泡显示数字（urgent 时显示 highPriorityCount，normal 时显示 pendingCount） */
@@ -724,5 +735,79 @@ public final class M3DecisionModels {
         private String aiExecutiveReport;
         private String modelUsed;
         private String generatedAt;
+    }
+
+    // ==================== M4（Issue #2A + #4 轻版）：沟通跟进参谋 ====================
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class CommReplyRiskItemDto {
+        private String code;
+        private String label;
+        private String advice;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class CommReplyTemplateDto {
+        private String code;
+        private String title;
+        private String description;
+        private String draftText;
+        private String strategyNotes;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class CommReplyDraftDto {
+        private Long id;
+        private Long snapshotId;
+        private String platform;
+        private String externalThreadKey;
+        private String contextPaste;
+        private String draftText;
+        private String strategyNotes;
+        @Builder.Default
+        private List<String> riskTags = new ArrayList<>();
+        @Builder.Default
+        private List<CommReplyRiskItemDto> riskItems = new ArrayList<>();
+        private boolean risky;
+        private String modelUsed;
+        private String updatedAt;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class CommReplyGenerateRequest {
+        private String contextPaste;
+        /** 可选用户意图补充（如「想先约下周二下午面试」或「委婉探问薪资带宽」） */
+        private String userGoal;
+        /** 是否尝试调用大模型（false 或未配 Key 时走 0-Key 内置模板） */
+        private Boolean useAi;
+        /** 0-Key 模板编码：FOLLOWUP_PROGRESS / CONFIRM_INTERVIEW / DEFER_SALARY */
+        private String templateCode;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class CommReplySaveRequest {
+        private String contextPaste;
+        private String draftText;
+        private String strategyNotes;
     }
 }

@@ -69,6 +69,11 @@ interface NotificationPolicy {
   digestTimes: string[]
   digestTopN: number
   digestSkipWhenEmpty: boolean
+  digestIncludeCommReminders: boolean
+  digestReplyOverdueDays: number
+  digestHrSilentDays: number
+  digestIncludeTrackerStale: boolean
+  digestTrackerStaleDays: number
 }
 
 type PolicyResponse = Partial<NotificationPolicy> & { revision?: number }
@@ -111,6 +116,9 @@ interface DigestPreview {
   highScoreCount: number
   changeCount: number
   unhealthyPlatformCount: number
+  replyOverdueCount?: number
+  hrSilentCount?: number
+  trackerStaleCount?: number
   title: string
   markdown: string
   html: string
@@ -136,6 +144,11 @@ const DEFAULT_POLICY: NotificationPolicy = {
   digestTimes: ['18:00'],
   digestTopN: 8,
   digestSkipWhenEmpty: true,
+  digestIncludeCommReminders: true,
+  digestReplyOverdueDays: 2,
+  digestHrSilentDays: 3,
+  digestIncludeTrackerStale: true,
+  digestTrackerStaleDays: 5,
 }
 
 const PENDING_POLICY_KEY = 'zeqi:notifications:pending-policy'
@@ -1178,7 +1191,7 @@ export default function NotificationCenterPanel() {
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="min-w-0">
                   <div className="text-[13px] font-medium text-foreground">每日定时简报</div>
-                  <div className="text-xs text-muted-foreground mt-0.5">按设定时刻汇总新岗与涨薪异动</div>
+                  <div className="text-xs text-muted-foreground mt-0.5">按设定时刻汇总新岗、涨薪异动及沟通/投后待跟进提醒</div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <Input
@@ -1267,6 +1280,9 @@ export default function NotificationCenterPanel() {
                       <span className="font-semibold text-foreground">今日简报预览</span>
                       <span className="rounded-full bg-white/90 dark:bg-white/10 px-2 py-0.5 text-[10.5px] text-muted-foreground tabular-nums">
                         新增 {digestPreview.newJobCount} 岗 · S/A {digestPreview.highScoreCount} 岗 · 异动 {digestPreview.changeCount} 条
+                        {(digestPreview.replyOverdueCount ?? 0) > 0 ? ` · 待回复 ${digestPreview.replyOverdueCount}` : ''}
+                        {(digestPreview.hrSilentCount ?? 0) > 0 ? ` · 对方沉默 ${digestPreview.hrSilentCount}` : ''}
+                        {(digestPreview.trackerStaleCount ?? 0) > 0 ? ` · 投后停滞 ${digestPreview.trackerStaleCount}` : ''}
                         {digestPreview.unhealthyPlatformCount > 0 ? ` · 异常平台 ${digestPreview.unhealthyPlatformCount}` : ''}
                       </span>
                     </div>
@@ -1417,7 +1433,7 @@ export default function NotificationCenterPanel() {
                   <div className="flex items-center justify-between gap-3 px-5 py-3">
                     <div>
                       <div className="text-xs font-medium text-foreground">无新内容时不发空简报</div>
-                      <div className="text-[11px] text-muted-foreground">本时段无新增岗位、异动或异常时静默跳过</div>
+                      <div className="text-[11px] text-muted-foreground">本时段无新增岗位、异动、待跟进提醒或异常时静默跳过</div>
                     </div>
                     <Switch
                       size="sm"
@@ -1426,6 +1442,79 @@ export default function NotificationCenterPanel() {
                       onCheckedChange={(checked) => updatePolicy('digestSkipWhenEmpty', checked)}
                       aria-label="无新内容时不发空简报"
                     />
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
+                    <div>
+                      <div className="text-xs font-medium text-foreground">简报汇总「待回复 / 对方沉默」沟通提醒</div>
+                      <div className="text-[11px] text-muted-foreground">纯本地按沟通快照统计，隐身模式下仅输出条数</div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground shrink-0">
+                      <span>待回超</span>
+                      <Input
+                        type="number"
+                        min={1}
+                        max={14}
+                        value={policy.digestReplyOverdueDays}
+                        disabled={!policy.digestEnabled || !policy.digestIncludeCommReminders}
+                        onChange={(e) =>
+                          updatePolicy('digestReplyOverdueDays', Math.max(1, Math.min(14, Number(e.target.value) || 2)))
+                        }
+                        aria-label="待我回复超时天数"
+                        className="h-7 w-14 px-2 text-xs tabular-nums text-center"
+                      />
+                      <span>天 · 沉默超</span>
+                      <Input
+                        type="number"
+                        min={1}
+                        max={30}
+                        value={policy.digestHrSilentDays}
+                        disabled={!policy.digestEnabled || !policy.digestIncludeCommReminders}
+                        onChange={(e) =>
+                          updatePolicy('digestHrSilentDays', Math.max(1, Math.min(30, Number(e.target.value) || 3)))
+                        }
+                        aria-label="对方沉默提醒天数"
+                        className="h-7 w-14 px-2 text-xs tabular-nums text-center"
+                      />
+                      <span>天</span>
+                      <Switch
+                        size="sm"
+                        checked={policy.digestIncludeCommReminders}
+                        disabled={!policy.digestEnabled}
+                        onCheckedChange={(checked) => updatePolicy('digestIncludeCommReminders', checked)}
+                        aria-label="简报包含沟通沉默提醒"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
+                    <div>
+                      <div className="text-xs font-medium text-foreground">简报汇总「投后停滞 / 计划到期」提醒</div>
+                      <div className="text-[11px] text-muted-foreground">提醒久未推进的投递/面试阶段以及已到期的下一步计划</div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground shrink-0">
+                      <span>停滞超</span>
+                      <Input
+                        type="number"
+                        min={1}
+                        max={30}
+                        value={policy.digestTrackerStaleDays}
+                        disabled={!policy.digestEnabled || !policy.digestIncludeTrackerStale}
+                        onChange={(e) =>
+                          updatePolicy('digestTrackerStaleDays', Math.max(1, Math.min(30, Number(e.target.value) || 5)))
+                        }
+                        aria-label="投后阶段停滞天数"
+                        className="h-7 w-14 px-2 text-xs tabular-nums text-center"
+                      />
+                      <span>天</span>
+                      <Switch
+                        size="sm"
+                        checked={policy.digestIncludeTrackerStale}
+                        disabled={!policy.digestEnabled}
+                        onCheckedChange={(checked) => updatePolicy('digestIncludeTrackerStale', checked)}
+                        aria-label="简报包含投后停滞提醒"
+                      />
+                    </div>
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">

@@ -1,17 +1,20 @@
 package com.zeqi.application.scoring.platform;
 
+import com.zeqi.application.service.BossService;
+
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 /**
  * 招聘平台数据与操作适配器契约。
  * <p>
- * 所有平台（boss / zhilian / liepin / job51）通过实现此接口接入统一的
+ * 所有平台（boss / zhilian / liepin / job51 / soe / wpin）通过实现此接口接入统一的
  * 评分、推荐、市场洞察、AI 深度研判、投后漏斗与地理分析引擎。
  */
 public interface PlatformJobAdapter {
 
-    /** 标准化平台标识：boss / zhilian / liepin / job51 */
+    /** 标准化平台标识：boss / zhilian / liepin / job51 / soe / wpin */
     String platform();
 
     /** 平台能力清单（供前后端自适应渲染与逻辑降级） */
@@ -57,5 +60,76 @@ public interface PlatformJobAdapter {
 
     default Set<String> getBlackRecruiters() {
         return Set.of();
+    }
+
+    /**
+     * 统计当前平台待处理未投递岗位数（在招未关闭 + 未忽略/未归档 + 未投递 + 未命中黑名单）。
+     */
+    default int countPendingUndeliveredJobs() {
+        return countPendingUndeliveredJobs(Set.of());
+    }
+
+    /**
+     * 统计当前平台待处理未投递去重岗位数（额外排除已进入活跃投后漏斗的 jobKey）。
+     */
+    default int countPendingUndeliveredJobs(Set<String> activeTrackedJobKeys) {
+        List<CanonicalJob> jobs = listAllJobs();
+        if (jobs == null || jobs.isEmpty()) return 0;
+        Set<String> blackCompanies = getBlackCompanies();
+        Set<String> blackJobs = getBlackJobs();
+        Set<String> blackRecruiters = getBlackRecruiters();
+        Set<String> tracked = activeTrackedJobKeys != null ? activeTrackedJobKeys : Set.of();
+        List<CanonicalJob> latest = CanonicalJob.deduplicateByJobKey(jobs, this::pendingJobKey,
+                job -> CanonicalJob.latestObservation(job.getLastSeenAt(), job.getFirstSeenAt(), job.getCreatedAt()),
+                CanonicalJob::getId);
+        int count = 0;
+        for (CanonicalJob job : latest) {
+            if (Integer.valueOf(1).equals(job.getUserIgnored()) || Integer.valueOf(1).equals(job.getUserArchived())) {
+                continue;
+            }
+            if (BossService.OBS_IGNORED.equals(job.getObservationStatus())
+                    || BossService.OBS_CLOSED_CONFIRMED.equals(job.getObservationStatus())
+                    || BossService.isClosedRecruitmentStatus(job.getRecruitmentStatus())
+                    || isDeliveredStatus(job.getDeliveryStatus())
+                    || tracked.contains(pendingJobKey(job))) {
+                continue;
+            }
+            String recruiter = job.getHrPosition() != null && !job.getHrPosition().isBlank()
+                    ? job.getHrPosition() : job.getHrName();
+            if (!matchesAnyBlacklist(job.getCompanyName(), blackCompanies)
+                    && !matchesAnyBlacklist(job.getJobName(), blackJobs)
+                    && !matchesAnyBlacklist(recruiter, blackRecruiters)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private String pendingJobKey(CanonicalJob job) {
+        if (job.getJobKey() != null && !job.getJobKey().isBlank()) return job.getJobKey().trim();
+        return job.getId() != null ? platform() + ":id:" + job.getId() : null;
+    }
+
+    static boolean isDeliveredStatus(String rawStatus) {
+        if (rawStatus == null || rawStatus.isBlank()) return false;
+        String t = rawStatus.trim();
+        return t.contains("已投递")
+                || t.contains("已打招呼")
+                || t.contains("已沟通")
+                || t.contains("已申请")
+                || t.contains("投递成功")
+                || "DELIVERED".equalsIgnoreCase(t)
+                || "APPLIED".equalsIgnoreCase(t);
+    }
+
+    static boolean matchesAnyBlacklist(String value, Set<String> terms) {
+        if (value == null || value.isBlank() || terms == null || terms.isEmpty()) return false;
+        String lower = value.toLowerCase(Locale.ROOT);
+        for (String term : terms) {
+            if (term != null && !term.isBlank() && lower.contains(term.trim().toLowerCase(Locale.ROOT))) {
+                return true;
+            }
+        }
+        return false;
     }
 }

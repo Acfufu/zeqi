@@ -769,6 +769,31 @@ public class ApplicationTrackerService implements ApplicationRunner {
     private static LocalDateTime parseFlexibleDateTime(String raw) {
         if (raw == null || raw.isBlank()) return null;
         String clean = raw.trim().replace('/', '-').replace('T', ' ');
+        LocalDateTime timestamp = parseActionTimestamp(clean);
+        if (timestamp != null) return timestamp;
+        try {
+            return LocalDate.parse(clean.length() >= 10 ? clean.substring(0, 10) : clean,
+                    DateTimeFormatter.ofPattern("yyyy-M-d")).atTime(10, 0);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    public static boolean isNextActionOverdue(String raw, LocalDateTime now) {
+        if (raw == null || raw.isBlank()) return false;
+        String clean = raw.trim().replace('/', '-').replace('T', ' ');
+        if (clean.contains(" ")) {
+            LocalDateTime timestamp = parseActionTimestamp(clean);
+            return timestamp != null && timestamp.isBefore(now);
+        }
+        try {
+            return LocalDate.parse(clean, DateTimeFormatter.ofPattern("yyyy-M-d")).isBefore(now.toLocalDate());
+        } catch (java.time.format.DateTimeParseException e) {
+            return false;
+        }
+    }
+
+    private static LocalDateTime parseActionTimestamp(String clean) {
         List<DateTimeFormatter> dtFormats = List.of(
                 DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"),
                 DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"),
@@ -779,12 +804,7 @@ public class ApplicationTrackerService implements ApplicationRunner {
                 return LocalDateTime.parse(clean, fmt);
             } catch (Exception ignored) {}
         }
-        try {
-            return LocalDate.parse(clean.length() >= 10 ? clean.substring(0, 10) : clean,
-                    DateTimeFormatter.ofPattern("yyyy-M-d")).atTime(10, 0);
-        } catch (Exception ignored) {
-            return null;
-        }
+        return null;
     }
 
     public static int stageProgressRank(String stage) {

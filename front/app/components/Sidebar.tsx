@@ -7,9 +7,12 @@ import { useTheme } from 'next-themes'
 import {
   Bell,
   Check,
+  ChevronDown,
+  ChevronRight,
   Eye,
   EyeOff,
   FileText,
+  Globe,
   LayoutDashboard,
   Loader2,
   Moon,
@@ -37,6 +40,7 @@ import {
 } from '@/lib/brand'
 import { createSSEWithBackoff } from '@/lib/sse'
 import { OFFERS_BADGE_REFRESH_EVENT, type OffersBadgeSummary } from '@/lib/offers-badge'
+import { OPTIONAL_PLATFORMS_CHANGED_EVENT } from '@/lib/platforms'
 import { fetchUpdateStatus, latestUpdateStatus, type UpdateStatusDto } from '@/lib/updater'
 
 type LoginInfo = { isLoggedIn: boolean; checked: boolean; savedSession?: boolean }
@@ -114,6 +118,34 @@ export default function Sidebar({
 
   // 面试与 Offer 双色分级气泡（纯本地 SQLite 毫秒聚合，随 30 秒心跳与前端事件即时刷新）
   const [offersBadge, setOffersBadge] = useState<OffersBadgeSummary | null>(null)
+  // M5：拓展/海外平台按需显隐状态（默认空，不打扰国内主流程）
+  const [enabledOptionalPlatforms, setEnabledOptionalPlatforms] = useState<string[]>([])
+  const [optionalExpanded, setOptionalExpanded] = useState(false)
+  const fetchOptionalPlatforms = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/scoring/platforms/visibility`, { cache: 'no-store' })
+      if (!res.ok) return
+      const data = await res.json().catch(() => ({}))
+      if (Array.isArray(data.enabledOptionalPlatforms)) {
+        setEnabledOptionalPlatforms(data.enabledOptionalPlatforms)
+      }
+    } catch {
+      // 忽略启动期瞬时连接失败
+    }
+  }, [])
+  useEffect(() => {
+    void fetchOptionalPlatforms()
+    const onChanged = (ev: Event) => {
+      const custom = ev as CustomEvent<string[] | null>
+      if (Array.isArray(custom.detail)) {
+        setEnabledOptionalPlatforms(custom.detail)
+      } else {
+        void fetchOptionalPlatforms()
+      }
+    }
+    window.addEventListener(OPTIONAL_PLATFORMS_CHANGED_EVENT, onChanged)
+    return () => window.removeEventListener(OPTIONAL_PLATFORMS_CHANGED_EVENT, onChanged)
+  }, [fetchOptionalPlatforms])
   const fetchOffersBadge = useCallback(async () => {
     try {
       const res = await fetch(`${API_BASE}/api/scoring/offers/badge-summary`, {
@@ -366,6 +398,19 @@ export default function Sidebar({
       indicatorColor: 'bg-primary',
       requiresLogin: false,
     },
+    ...(enabledOptionalPlatforms.includes('wpin')
+      ? [
+          {
+            code: 'wpin',
+            href: '/wpin',
+            label: '外聘网',
+            activeStyle: 'bg-primary/10 text-primary shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]',
+            indicatorColor: 'bg-primary',
+            requiresLogin: false,
+            overseas: true,
+          },
+        ]
+      : []),
   ]
 
   const settingsItems = [
@@ -725,6 +770,44 @@ export default function Sidebar({
               </Tooltip>
             )
           })}
+
+          {!collapsed && !enabledOptionalPlatforms.includes('wpin') && (
+            <div className="pt-1">
+              <button
+                type="button"
+                onClick={() => setOptionalExpanded((v) => !v)}
+                className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-[11.5px] font-medium text-slate-400 hover:bg-slate-100/80 hover:text-slate-600 dark:text-slate-500 dark:hover:bg-white/[0.05] dark:hover:text-slate-300 transition-colors"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <Globe className="h-3.5 w-3.5" />
+                  拓展平台（出海/海外）
+                </span>
+                {optionalExpanded ? (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5" />
+                )}
+              </button>
+              {optionalExpanded && (
+                <div className="mt-1 space-y-1 pl-2">
+                  <Link
+                    href="/wpin"
+                    className={`flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-xs transition-colors ${
+                      pathname === '/wpin' || pathname.startsWith('/wpin/')
+                        ? 'bg-primary/10 text-primary font-semibold'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100/90 dark:hover:bg-white/[0.06]'
+                    }`}
+                  >
+                    <PlatformBrandLogo platform="wpin" className="h-[18px] w-[18px] rounded-[5px] shrink-0" />
+                    <span className="flex-1 truncate">外聘网</span>
+                    <span className="rounded-full bg-indigo-500/12 px-1.5 py-0.5 text-[9.5px] font-medium text-indigo-700 dark:text-indigo-300">
+                      海外
+                    </span>
+                  </Link>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* 个人与设置分组 */}

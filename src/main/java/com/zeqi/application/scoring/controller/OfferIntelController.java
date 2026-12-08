@@ -4,6 +4,7 @@ import com.zeqi.application.controller.SystemLifecycleController;
 import com.zeqi.application.scoring.dto.M3DecisionModels.*;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.service.ApplicationTrackerService;
+import com.zeqi.application.scoring.service.CommReplyAdvisorService;
 import com.zeqi.application.scoring.service.JobAnalysisQueueService;
 import com.zeqi.application.scoring.service.JobIntelService;
 import com.zeqi.application.scoring.service.OfferDecisionService;
@@ -45,6 +46,9 @@ public class OfferIntelController {
 
     @Autowired(required = false)
     private PlatformCommAutoSyncScheduler commAutoSyncScheduler;
+
+    @Autowired(required = false)
+    private CommReplyAdvisorService commReplyAdvisorService;
 
     @Autowired
     public OfferIntelController(
@@ -624,6 +628,108 @@ public class OfferIntelController {
         } catch (Exception e) {
             log.error("恢复平台沟通动态失败: snapshotId={}", snapshotId, e);
             return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "移回待认领失败"));
+        }
+    }
+
+    @PutMapping("/offers/comm/snapshots/{snapshotId}/followup-state")
+    public ResponseEntity<Map<String, Object>> updateCommFollowupState(
+            @PathVariable Long snapshotId,
+            @RequestBody(required = false) Map<String, String> body
+    ) {
+        if (platformCommSyncService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("success", false, "message", "跨平台沟通同步服务未就绪"));
+        }
+        try {
+            String state = body != null ? body.get("followupState") : null;
+            PlatformCommSnapshotDto updated = platformCommSyncService.updateFollowupState(snapshotId, state);
+            return ResponseEntity.ok(Map.of(
+                    "success", true,
+                    "snapshot", updated,
+                    "message", "已更新跟进标记：" + (updated.getFollowupStateLabel() != null && !updated.getFollowupStateLabel().isBlank()
+                            ? updated.getFollowupStateLabel() : "自动判断")
+            ));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        } catch (Exception e) {
+            log.error("更新沟通跟进状态失败: snapshotId={}", snapshotId, e);
+            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "更新跟进状态失败"));
+        }
+    }
+
+    @GetMapping("/offers/comm/snapshots/{snapshotId}/reply-draft")
+    public ResponseEntity<Map<String, Object>> getCommReplyDraft(@PathVariable Long snapshotId) {
+        if (commReplyAdvisorService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("success", false, "message", "沟通回复参谋服务未就绪"));
+        }
+        try {
+            CommReplyDraftDto draft = commReplyAdvisorService.getLatestDraft(snapshotId);
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("success", true);
+            resp.put("draft", draft);
+            resp.put("templates", commReplyAdvisorService.listBuiltInTemplatesForSnapshot(snapshotId));
+            resp.put("aiConfigured", commReplyAdvisorService.isAiConfigured());
+            return ResponseEntity.ok(resp);
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        } catch (Exception e) {
+            log.error("读取沟通回复草稿失败: snapshotId={}", snapshotId, e);
+            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "读取草稿失败"));
+        }
+    }
+
+    @PostMapping("/offers/comm/snapshots/{snapshotId}/reply-draft/generate")
+    public ResponseEntity<Map<String, Object>> generateCommReplyDraft(
+            @PathVariable Long snapshotId,
+            @RequestBody(required = false) CommReplyGenerateRequest req
+    ) {
+        if (commReplyAdvisorService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("success", false, "message", "沟通回复参谋服务未就绪"));
+        }
+        try {
+            CommReplyDraftDto draft = commReplyAdvisorService.generateDraft(snapshotId, req);
+            return ResponseEntity.ok(Map.of(
+                    "success", true,
+                    "draft", draft,
+                    "aiConfigured", commReplyAdvisorService.isAiConfigured(),
+                    "message", draft.isRisky()
+                            ? "已生成回复草稿（命中敏感话题，请本人核对占位符后人工发送）"
+                            : "已生成回复草稿，可复制后在原平台人工发送"
+            ));
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        } catch (Exception e) {
+            log.error("生成沟通回复草稿失败: snapshotId={}", snapshotId, e);
+            return ResponseEntity.internalServerError().body(Map.of(
+                    "success", false,
+                    "message", UserFriendlyErrorTranslator.translate(e, "生成回复草稿失败")
+            ));
+        }
+    }
+
+    @PutMapping("/offers/comm/snapshots/{snapshotId}/reply-draft")
+    public ResponseEntity<Map<String, Object>> saveCommReplyDraft(
+            @PathVariable Long snapshotId,
+            @RequestBody CommReplySaveRequest req
+    ) {
+        if (commReplyAdvisorService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("success", false, "message", "沟通回复参谋服务未就绪"));
+        }
+        try {
+            CommReplyDraftDto draft = commReplyAdvisorService.saveDraft(snapshotId, req);
+            return ResponseEntity.ok(Map.of(
+                    "success", true,
+                    "draft", draft,
+                    "message", "回复草稿已保存到本地"
+            ));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        } catch (Exception e) {
+            log.error("保存沟通回复草稿失败: snapshotId={}", snapshotId, e);
+            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "保存回复草稿失败"));
         }
     }
 

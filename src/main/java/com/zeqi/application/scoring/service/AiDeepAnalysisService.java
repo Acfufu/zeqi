@@ -1910,9 +1910,9 @@ public class AiDeepAnalysisService {
             }
         }
         if (isNonBlank(research.userNotes())) {
-            sb.append("\n### 六、用户人工核实背调备注（高可信度一手信息）\n");
-            sb.append("以下为用户在社区/内推/沟通中亲自核实的一手补充信息，请高度重视并融入对应维度评分、优缺点、风险提示与反问建议：\n");
-            sb.append(truncate(research.userNotes().trim(), 1500)).append("\n");
+            sb.append("\n### 六、用户人工核实背调备注（高可信度一手信息，已脱敏）\n");
+            sb.append("以下为用户在社区/内推/沟通中亲自核实并经本地脱敏的一手补充信息，请高度重视并融入对应维度评分、优缺点、风险提示与反问建议：\n");
+            sb.append(truncate(ResumeSanitizer.sanitizeForExternalAi(research.userNotes().trim()), 1500)).append("\n");
         }
         if (intelCtx != null && intelCtx.logCount() > 0 && isNonBlank(intelCtx.promptBlock())) {
             sb.append("\n### 七、求职者一线沟通与面试一手情报（最高可信度证据 · 增量重评）\n");
@@ -2151,7 +2151,8 @@ public class AiDeepAnalysisService {
             sb.append("- 公司风评摘要：").append(snapshot.getReputationSummary()).append("\n");
         }
         if (isNonBlank(companyUserNotes)) {
-            sb.append("- 用户人工背调备注（一手核实信息）：").append(truncate(companyUserNotes.trim(), 1200)).append("\n");
+            sb.append("- 用户人工背调备注（一手核实信息，已脱敏）：")
+                    .append(truncate(ResumeSanitizer.sanitizeForExternalAi(companyUserNotes.trim()), 1200)).append("\n");
         }
         if (redFlags != null && !redFlags.isEmpty()) {
             sb.append("- 已识别风险红旗：\n");

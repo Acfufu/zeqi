@@ -120,13 +120,14 @@ public class OfferDecisionService {
     }
 
     private AiService.AiChatResult callLlm(String systemPrompt, String userPrompt, boolean expectJson) {
+        String safeUserPrompt = ResumeSanitizer.sanitizeForExternalAi(userPrompt);
         if (llmCallerOverride != null) {
-            return llmCallerOverride.call(systemPrompt, userPrompt, expectJson, 90);
+            return llmCallerOverride.call(systemPrompt, safeUserPrompt, expectJson, 90);
         }
         if (aiService == null) {
             throw new IllegalStateException("AI 服务未配置，请先在「设置 → AI 模型」中填写模型接口与密钥");
         }
-        return aiService.sendChatCompletion(systemPrompt, userPrompt, expectJson, 90);
+        return aiService.sendChatCompletion(systemPrompt, safeUserPrompt, expectJson, 90);
     }
 
     // ==================== 1. 「面试与 Offer」跨平台统一跟进工作台 ====================
@@ -626,11 +627,22 @@ public class OfferDecisionService {
         if (!card.getNegotiationTips().isEmpty()) {
             user.append("- 系统已识别提醒：").append(String.join("；", card.getNegotiationTips())).append("\n");
         }
+        JobApplicationTrackerEntity tracker = findTracker(p, card.getJobKey());
+        if (tracker != null) {
+            if (isNonBlank(tracker.getSalaryNotes())) {
+                user.append("- 投后薪资备注（已脱敏）：")
+                        .append(ResumeSanitizer.sanitizeForExternalAi(tracker.getSalaryNotes().trim())).append("\n");
+            }
+            if (isNonBlank(tracker.getUserNotes())) {
+                user.append("- 投后人工笔记（已脱敏）：")
+                        .append(ResumeSanitizer.sanitizeForExternalAi(tracker.getUserNotes().trim())).append("\n");
+            }
+        }
         if (intelCtx.logCount() > 0 && isNonBlank(intelCtx.promptBlock())) {
             user.append("\n### 已核实一手情报（已脱敏）\n").append(intelCtx.promptBlock()).append("\n");
         }
 
-        AiService.AiChatResult res = callLlm(systemPrompt, user.toString(), true);
+        AiService.AiChatResult res = callLlm(systemPrompt, ResumeSanitizer.sanitizeForExternalAi(user.toString()), true);
         JSONObject root = parseJsonLenient(res.content());
         return AiNegotiationAdviceDto.builder()
                 .suggestedQuoteRange(cleanStr(root.optString("suggestedQuoteRange", ""), 180))
@@ -1009,6 +1021,11 @@ public class OfferDecisionService {
                 user.append("- 一手核实要点：")
                         .append(ResumeSanitizer.sanitizeForExternalAi(String.join("；", it.getVerifiedIntelHighlights()))).append("\n");
             }
+            JobApplicationTrackerEntity tr = findTracker(it.getPlatform(), it.getJobKey());
+            if (tr != null && isNonBlank(tr.getUserNotes())) {
+                user.append("- 投后人工笔记（已脱敏）：")
+                        .append(ResumeSanitizer.sanitizeForExternalAi(tr.getUserNotes().trim())).append("\n");
+            }
             if (!it.getRedFlags().isEmpty()) {
                 user.append("- 风险红旗：").append(it.getRedFlags().stream()
                         .map(RedFlagDto::getTitle).filter(OfferDecisionService::isNonBlank).limit(3)
@@ -1302,6 +1319,14 @@ public class OfferDecisionService {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    private JobApplicationTrackerEntity findTracker(String platform, String jobKey) {
+        if (trackerMapper == null || !isNonBlank(jobKey)) return null;
+        return trackerMapper.selectOne(new QueryWrapper<JobApplicationTrackerEntity>()
+                .eq("platform", ScoringModels.normalizePlatform(platform))
+                .eq("job_key", jobKey)
+                .isNull("removed_at"));
     }
 
     private static String cleanStr(String s, int maxLen) {

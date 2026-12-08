@@ -87,6 +87,7 @@ class ZhilianWorkbenchP5B1Test {
                         monitor_detail_click_limit INTEGER, full_detail_click_limit INTEGER, full_refresh_existing INTEGER,
                         monitor_daily_detail_limit INTEGER, monitor_detail_cooldown_hours INTEGER, monitor_rescan_grades TEXT,
                         daily_deliver_limit INTEGER, enable_expect_feed INTEGER, enable_keyword_search INTEGER,
+                        pending_queue_limit INTEGER, pending_queue_resume_limit INTEGER,
                         created_at TEXT, updated_at TEXT
                     )
                     """);

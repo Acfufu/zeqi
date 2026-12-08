@@ -48,6 +48,12 @@ const PLATFORM_BADGE_META: Record<PlatformId, PlatformBadgeSpec> = {
     from: "#92400E",
     to: "#78350F",
   },
+  wpin: {
+    char: "外",
+    label: "外聘网",
+    from: "#4338CA",
+    to: "#0F766E",
+  },
 }
 
 /**

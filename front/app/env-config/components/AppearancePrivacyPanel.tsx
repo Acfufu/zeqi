@@ -7,6 +7,7 @@ import {
   Database,
   Eye,
   EyeOff,
+  Globe,
   Loader2,
   Minimize2,
   Monitor,
@@ -17,6 +18,9 @@ import {
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Switch } from '@/components/ui/switch'
+import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
+import { API_BASE } from '@/lib/api'
+import { notifyOptionalPlatformsChanged } from '@/lib/platforms'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import {
   SteamingRiceBowlIcon,
@@ -108,6 +112,56 @@ const emptySubscribe = () => () => {}
 export default function AppearancePrivacyPanel() {
   const { theme, setTheme } = useTheme()
   const { privacyMode, setPrivacyMode } = usePrivacy()
+  const [optionalPlatforms, setOptionalPlatforms] = useState<
+    Array<{ platform: string; displayName: string; shortLabel: string; overseas?: boolean; enabled: boolean }>
+  >([])
+  const [togglingOptional, setTogglingOptional] = useState<string | null>(null)
+  const [optionalNotice, setOptionalNotice] = useState<string | null>(null)
+
+  useEffect(() => {
+    let active = true
+    const load = async () => {
+      try {
+        const res = await fetch(`${API_BASE}/api/scoring/platforms/visibility`, { cache: 'no-store' })
+        if (!res.ok) return
+        const data = await res.json().catch(() => ({}))
+        if (active && Array.isArray(data.optionalPlatforms)) {
+          setOptionalPlatforms(data.optionalPlatforms)
+        }
+      } catch {
+        // 静默忽略
+      }
+    }
+    void load()
+    return () => {
+      active = false
+    }
+  }, [])
+
+  const handleToggleOptionalPlatform = async (platform: string, nextEnabled: boolean) => {
+    if (togglingOptional) return
+    setTogglingOptional(platform)
+    setOptionalNotice(null)
+    try {
+      const res = await fetch(`${API_BASE}/api/scoring/platforms/visibility`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ platform, enabled: nextEnabled }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success) {
+        if (Array.isArray(data.optionalPlatforms)) setOptionalPlatforms(data.optionalPlatforms)
+        notifyOptionalPlatformsChanged(
+          Array.isArray(data.enabledOptionalPlatforms) ? data.enabledOptionalPlatforms : undefined
+        )
+        setOptionalNotice(nextEnabled ? '已固定到左侧「招聘平台」栏，刷新后持久保留' : '已从主侧栏收起到「拓展平台」折叠区')
+      }
+    } catch {
+      setOptionalNotice('保存平台显示设置失败，请检查后端连接')
+    } finally {
+      setTogglingOptional(null)
+    }
+  }
   const { count: whaleRiceCount, feedRice, rankLabel } = useWhaleRiceCounter()
   const mounted = useSyncExternalStore(emptySubscribe, () => true, () => false)
   const [inDesktopApp, setInDesktopApp] = useState(false)
@@ -460,6 +514,56 @@ export default function AppearancePrivacyPanel() {
             <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">
               {closeBehaviorError}
             </p>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* M5：拓展与海外平台管理（按需显隐，零打扰国内主流程） */}
+      <Card className="border-border/80 bg-card/85 shadow-sm">
+        <CardHeader className="pb-3">
+          <div className="flex items-center gap-2">
+            <Globe className="h-4 w-4 text-primary" />
+            <CardTitle className="text-base">拓展与海外平台管理</CardTitle>
+          </div>
+          <p className="text-xs text-muted-foreground mt-1">
+            跨境/海外及细分招聘平台默认收纳在侧栏底部「拓展平台」中，不占用国内主侧栏与首页告警视线；需要看海外/驻外岗位时可随时一键开启。
+          </p>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          {optionalPlatforms.length === 0 ? (
+            <div className="text-xs text-muted-foreground">正在加载拓展平台列表...</div>
+          ) : (
+            optionalPlatforms.map((item) => (
+              <div
+                key={item.platform}
+                className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-background/70 px-4 py-3"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <PlatformBrandLogo platform={item.platform} className="h-8 w-8 rounded-lg shrink-0" />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-semibold text-foreground">{item.displayName}</span>
+                      {item.overseas && (
+                        <span className="rounded-full bg-indigo-500/12 px-2 py-0.5 text-[10.5px] font-medium text-indigo-700 dark:text-indigo-300">
+                          海外/驻外 · 免登录
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-muted-foreground mt-0.5">
+                      中资企业出海与驻外岗位（外链投递），外币薪资与海外地点已与国内行情大盘/地图自动隔离。
+                    </p>
+                  </div>
+                </div>
+                <Switch
+                  checked={item.enabled}
+                  disabled={togglingOptional === item.platform}
+                  onCheckedChange={(checked) => void handleToggleOptionalPlatform(item.platform, checked)}
+                />
+              </div>
+            ))
+          )}
+          {optionalNotice && (
+            <p className="text-xs text-primary">{optionalNotice}</p>
           )}
         </CardContent>
       </Card>

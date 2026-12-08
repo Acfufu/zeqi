@@ -122,6 +122,10 @@ public class Job51Service {
         config.setDailyDeliverLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(entity.getDailyDeliverLimit()));
         config.setEnableExpectFeed(Integer.valueOf(1).equals(entity.getEnableExpectFeed()));
         config.setEnableKeywordSearch(!Integer.valueOf(0).equals(entity.getEnableKeywordSearch()));
+        int safePendingLimit = com.zeqi.worker.utils.CollectionLimitPolicy.clampPendingQueueLimit(entity.getPendingQueueLimit());
+        config.setPendingQueueLimit(safePendingLimit);
+        config.setPendingQueueResumeLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampPendingQueueResumeLimit(
+                entity.getPendingQueueResumeLimit(), safePendingLimit));
         return config;
     }
 
@@ -350,6 +354,8 @@ public class Job51Service {
             toInsert.setDailyDeliverLimit(incoming.getDailyDeliverLimit());
             toInsert.setEnableExpectFeed(incoming.getEnableExpectFeed());
             toInsert.setEnableKeywordSearch(incoming.getEnableKeywordSearch());
+            toInsert.setPendingQueueLimit(incoming.getPendingQueueLimit());
+            toInsert.setPendingQueueResumeLimit(incoming.getPendingQueueResumeLimit());
             sanitizeJob51CollectionLimits(toInsert);
             toInsert.setCreatedAt(now);
             toInsert.setUpdatedAt(now);
@@ -374,6 +380,8 @@ public class Job51Service {
         if (incoming.getDailyDeliverLimit() != null) first.setDailyDeliverLimit(incoming.getDailyDeliverLimit());
         if (incoming.getEnableExpectFeed() != null) first.setEnableExpectFeed(incoming.getEnableExpectFeed());
         if (incoming.getEnableKeywordSearch() != null) first.setEnableKeywordSearch(incoming.getEnableKeywordSearch());
+        if (incoming.getPendingQueueLimit() != null) first.setPendingQueueLimit(incoming.getPendingQueueLimit());
+        if (incoming.getPendingQueueResumeLimit() != null) first.setPendingQueueResumeLimit(incoming.getPendingQueueResumeLimit());
         sanitizeJob51CollectionLimits(first);
         first.setUpdatedAt(now);
         job51ConfigMapper.updateById(first);
@@ -396,6 +404,10 @@ public class Job51Service {
         target.setDailyDeliverLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDeliverLimit(target.getDailyDeliverLimit()));
         target.setEnableExpectFeed(com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(target.getEnableExpectFeed()));
         target.setEnableKeywordSearch(target.getEnableKeywordSearch() == null ? 1 : com.zeqi.worker.utils.CollectionLimitPolicy.normalizeBooleanFlag(target.getEnableKeywordSearch()));
+        int safePendingLimit = com.zeqi.worker.utils.CollectionLimitPolicy.clampPendingQueueLimit(target.getPendingQueueLimit());
+        target.setPendingQueueLimit(safePendingLimit);
+        target.setPendingQueueResumeLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampPendingQueueResumeLimit(
+                target.getPendingQueueResumeLimit(), safePendingLimit));
     }
 
     // ==================== 51job 岗位数据表、观测 Upsert 与持久化预算 ====================
