@@ -7,7 +7,9 @@ import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { Label } from '@/components/ui/label'
 import { InfoTip, Tooltip } from '@/components/ui/tooltip'
+import { CollapsibleSection } from '@/components/ui/collapsible-section'
 import { API_BASE } from '@/lib/api'
+import { COLLECTION_LIMIT_BOUNDS } from '@/lib/collection-limits'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import {
   type JobTrack,
@@ -26,6 +28,7 @@ import {
   RefreshCw,
   RotateCcw,
   Settings2,
+  SlidersHorizontal,
 } from 'lucide-react'
 
 export interface ExpectationBindingItem {
@@ -69,6 +72,41 @@ export interface ExpectationOverviewResponse {
   syncState?: ExpectationSyncState | null
   expectations: ExpectationBindingItem[]
   message?: string | null
+}
+
+/** 后端仅这四个平台的采集链路会按采集比重切分每轮预算（央国企与新接入的 wpin 不读该字段）。 */
+const QUOTA_WEIGHT_PLATFORMS = new Set(['boss', 'liepin', 'job51', 'zhilian'])
+const QUOTA_WEIGHT_LEVELS = [1, 2, 3, 4, 5]
+const QUOTA_SCAN_BUDGET = COLLECTION_LIMIT_BOUNDS.monitorMaxScan.default
+
+/** 复算后端 JobTrackService.allocateFairBudgets：轮转序每方向保底 1，余量按比重取整，缺口再顺序补 1。 */
+function allocateQuotaShares(weights: number[], budget: number): number[] {
+  if (weights.length === 0) return []
+  const normalized = weights.map((w) => Math.max(1, w))
+  const guaranteed = Math.min(budget, normalized.length)
+  const remaining = Math.max(0, budget - guaranteed)
+  const weightSum = normalized.reduce((sum, w) => sum + w, 0)
+  const shares = normalized.map(
+    (w, i) => (i < guaranteed ? 1 : 0) + Math.floor((remaining * w) / weightSum)
+  )
+  let assigned = shares.reduce((sum, s) => sum + s, 0)
+  for (let i = 0; i < shares.length && assigned < budget; i++) {
+    shares[i] += 1
+    assigned += 1
+  }
+  return shares
+}
+
+/** 行尾比重角标：与「分配比重」面板同源渲染，仅在被调高时出现。 */
+function QuotaWeightBadge({ weight }: { weight: number }) {
+  if (weight <= 1) return null
+  return (
+    <Tooltip content={`该方向按 ${weight}x 比重参与每轮采集分配`}>
+      <span className="inline-flex h-5 items-center rounded bg-[#00BEBD]/14 px-1.5 text-[10.5px] font-semibold tabular-nums text-[#008483] dark:text-[#2dd4bf] shrink-0">
+        {weight}x
+      </span>
+    </Tooltip>
+  )
 }
 
 interface PlatformExpectationsCardProps {
@@ -124,6 +162,8 @@ export default function PlatformExpectationsCard({
   const [detecting, setDetecting] = useState(false)
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const [notice, setNotice] = useState<{ success: boolean; text: string } | null>(null)
+  const [quotaOpen, setQuotaOpen] = useState(false)
+  const [quotaWeightEdits, setQuotaWeightEdits] = useState<Record<number, number>>({})
   const latestOverviewRequest = useRef(0)
 
   const loadOverview = useCallback(async () => {
@@ -185,6 +225,35 @@ export default function PlatformExpectationsCard({
   const enabledDirectionCount = useMemo(() => {
     return tracks.filter((t) => boundIdSet.has(t.id) && t.enabled).length
   }, [tracks, boundIdSet])
+
+  // 面板与角标共用同一闸门：后端只在四个平台的采集链路里读 quota_weight，其余页面显示即为假信号
+  const quotaEnabledPlatform = QUOTA_WEIGHT_PLATFORMS.has(platformCode)
+
+  const quotaWeightOf = useCallback(
+    (track: JobTrack) => quotaWeightEdits[track.id] ?? Math.min(5, Math.max(1, track.quotaWeight || 1)),
+    [quotaWeightEdits]
+  )
+
+  // 与后端 listEnabledTracksForPlatform 同序：last_run_at 升序（未跑过的在前）→ priority → id
+  const quotaTracks = useMemo(() => {
+    if (!quotaEnabledPlatform) return []
+    return tracks
+      .filter((t) => boundIdSet.has(t.id) && t.enabled)
+      .sort((a, b) => {
+        const runA = a.lastRunAt ?? ''
+        const runB = b.lastRunAt ?? ''
+        if (runA !== runB) return runA < runB ? -1 : 1
+        const priA = a.priority ?? 100
+        const priB = b.priority ?? 100
+        if (priA !== priB) return priA - priB
+        return a.id - b.id
+      })
+  }, [tracks, boundIdSet, platformCode])
+
+  const quotaShares = useMemo(
+    () => allocateQuotaShares(quotaTracks.map(quotaWeightOf), QUOTA_SCAN_BUDGET),
+    [quotaTracks, quotaWeightOf]
+  )
 
   const persistPlatformTrackBindings = async (nextIds: number[], key: string) => {
     setBusyKey(key)
@@ -310,6 +379,47 @@ export default function PlatformExpectationsCard({
   }
 
   const hasNoneActive = tracks.length > 0 && enabledDirectionCount === 0
+
+  const saveQuotaWeight = async (trackId: number, next: number) => {
+    setBusyKey(`weight-${trackId}`)
+    setNotice(null)
+    try {
+      const res = await fetch(`${API_BASE}/api/tracks/${trackId}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ quotaWeight: next }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || !data.success) {
+        setQuotaWeightEdits((prev) => {
+          const rest = { ...prev }
+          delete rest[trackId]
+          return rest
+        })
+        setNotice({ success: false, text: data.message || '比重没保存上，稍后再试' })
+        return
+      }
+      // 以响应值为准：后端会把越界输入夹回 1..5
+      const saved = typeof data.track?.quotaWeight === 'number' ? data.track.quotaWeight : next
+      setQuotaWeightEdits((prev) => ({ ...prev, [trackId]: saved }))
+    } catch {
+      setQuotaWeightEdits((prev) => {
+        const rest = { ...prev }
+        delete rest[trackId]
+        return rest
+      })
+      setNotice({ success: false, text: '比重没保存上，请检查后端连接' })
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
+  const handleQuotaWeightChange = (trackId: number, next: number) => {
+    if (isRunning || busyKey) return
+    // 面板乐观更新，不调 onTracksMutated：它会触发在途整表重取，把乐观值覆盖回旧比重
+    setQuotaWeightEdits((prev) => ({ ...prev, [trackId]: next }))
+    void saveQuotaWeight(trackId, next)
+  }
 
   return (
     <Card className={enableExpectFeed ? 'border-[#00BEBD]/40' : undefined}>
@@ -480,6 +590,7 @@ export default function PlatformExpectationsCard({
                     <div className="flex items-center gap-2 shrink-0">
                       {track ? (
                         <>
+                          {quotaEnabledPlatform && isEnabled && <QuotaWeightBadge weight={quotaWeightOf(track)} />}
                           <Link
                             href={`/preferences?trackId=${track.id}`}
                             className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/12 px-2 py-1 text-[11px] font-medium text-muted-foreground hover:text-foreground hover:border-teal-400 transition-colors"
@@ -659,6 +770,7 @@ export default function PlatformExpectationsCard({
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
+                      {quotaEnabledPlatform && isEnabled && <QuotaWeightBadge weight={quotaWeightOf(track)} />}
                       <Link
                         href={`/preferences?trackId=${track.id}`}
                         className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/12 px-2 py-1 text-[11px] font-medium text-muted-foreground hover:text-foreground hover:border-teal-400 transition-colors"
@@ -691,6 +803,84 @@ export default function PlatformExpectationsCard({
               })}
             </div>
           </div>
+        )}
+
+        {/* 分区 2.5：分配比重 —— 仅在后端真正按 quota_weight 切分预算的平台、且启用方向 ≥2 个时出现 */}
+        {quotaTracks.length >= 2 && (
+          <CollapsibleSection
+            variant="nested"
+            open={quotaOpen}
+            onOpenChange={setQuotaOpen}
+            icon={<SlidersHorizontal className="h-3.5 w-3.5" />}
+            title="分配比重"
+            summary={`比重 ${quotaTracks.map((t) => `${quotaWeightOf(t)}x`).join(' · ')}`}
+            expandLabel="调整比重"
+            collapseLabel="收起"
+            infoTip={
+              <InfoTip
+                maxWidth={340}
+                content={`每轮采集名额按各方向的比重切分：主投方向调高比重可以多分到名额，额度紧张时会先保证每个方向都能轮到 1 个。列表里的「约 N 岗」按默认每词 ${QUOTA_SCAN_BUDGET} 岗与当前轮转顺序估算，只作参考，实际以每轮采集结果为准。`}
+              />
+            }
+          >
+            <p className="text-[11px] leading-5 text-muted-foreground">
+              主投方向调高比重，可以多分到每轮扫描和详情查看的名额；额度紧张时会先保证每个方向都能轮到。
+            </p>
+            <div className="space-y-1.5">
+              {quotaTracks.map((track, index) => {
+                const weight = quotaWeightOf(track)
+                const rowBusy = busyKey === `weight-${track.id}`
+                const locked = isRunning || Boolean(busyKey)
+                return (
+                  <div
+                    key={track.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/80 dark:border-white/10 bg-white/70 dark:bg-white/[0.03] px-3 py-1.5"
+                  >
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className={`h-2 w-2 rounded-full shrink-0 ${getTrackColorStyle(track.colorTag).dot}`} />
+                      <span className="truncate text-xs font-medium text-foreground">{track.name}</span>
+                      <Tooltip
+                        maxWidth={280}
+                        content={`按默认每词 ${QUOTA_SCAN_BUDGET} 岗、当前轮转顺序估算的每词扫描名额；改过采集上限或本轮已跑过时会有出入，实际以每轮结果为准。`}
+                      >
+                        <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                          约 {quotaShares[index] ?? 0} 岗
+                        </span>
+                      </Tooltip>
+                      {rowBusy && <Loader2 className="h-3 w-3 animate-spin text-teal-600 dark:text-teal-400 shrink-0" />}
+                    </div>
+                    <Tooltip content={isRunning ? '采集运行中，暂不可调整比重' : undefined}>
+                      <span className="flex items-center gap-1">
+                        {QUOTA_WEIGHT_LEVELS.map((level) => {
+                          const active = level === weight
+                          return (
+                            <button
+                              key={level}
+                              type="button"
+                              aria-pressed={active}
+                              aria-disabled={locked || undefined}
+                              aria-label={`设置 ${track.name} 的采集比重为 ${level} 倍`}
+                              onClick={() => {
+                                if (locked || active) return
+                                handleQuotaWeightChange(track.id, level)
+                              }}
+                              className={`inline-flex h-6 w-7 items-center justify-center rounded-md border text-[11px] font-semibold tabular-nums transition-colors ${
+                                active
+                                  ? 'border-[#00BEBD]/45 bg-[#00BEBD]/12 text-[#008483] dark:text-[#2dd4bf]'
+                                  : 'border-slate-200/90 dark:border-white/12 bg-white dark:bg-white/5 text-muted-foreground hover:border-teal-400/70 hover:text-foreground'
+                              } ${locked ? 'opacity-55 cursor-not-allowed' : 'cursor-pointer'}`}
+                            >
+                              {level}x
+                            </button>
+                          )
+                        })}
+                      </span>
+                    </Tooltip>
+                  </div>
+                )
+              })}
+            </div>
+          </CollapsibleSection>
         )}
 
         {/* 分区 3：紧凑双通道开关区（优先平台自选流 + 辅助关键词补搜） */}
