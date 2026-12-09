@@ -188,7 +188,6 @@ export default function PlatformBoundTracksCard({
             sourceText,
             `简历：${resumeLabel}`,
             `关键词：${kws.length > 0 ? kws.join('、') : '未设置'}`,
-            t.quotaWeight > 1 ? `采集比重：${t.quotaWeight}x` : null,
             !t.enabled ? '状态：已暂停（可在「求职意向」恢复）' : null,
             isRunning
               ? '采集运行中，暂不可切换'
@@ -223,17 +222,6 @@ export default function PlatformBoundTracksCard({
                     <span className={`h-2 w-2 rounded-full shrink-0 ${color.dot}`} />
                   )}
                   <span className="max-w-[130px] truncate">{t.name}</span>
-                  {t.quotaWeight > 1 && (
-                    <span
-                      className={`rounded-full px-1.5 py-0 text-[10px] tabular-nums ${
-                        selected
-                          ? 'bg-white/20 text-white'
-                          : 'bg-slate-100 dark:bg-white/10 text-muted-foreground'
-                      }`}
-                    >
-                      {t.quotaWeight}x
-                    </span>
-                  )}
                   {!t.enabled && (
                     <span
                       className={`rounded-full px-1.5 py-0 text-[10px] ${
