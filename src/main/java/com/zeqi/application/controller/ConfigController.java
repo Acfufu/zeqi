@@ -251,6 +251,50 @@ public class ConfigController {
     }
 
     /**
+     * 查询外站采集/投递安全上限解除状态
+     */
+    @GetMapping("/platform-limits-mode")
+    public ResponseEntity<Map<String, Object>> getPlatformLimitsMode() {
+        Map<String, Object> response = new HashMap<>();
+        try {
+            response.put("success", true);
+            response.put("data", configService.getPlatformLimitsMode());
+            return ResponseEntity.ok(response);
+        } catch (Exception e) {
+            log.error("查询外站安全上限模式失败", e);
+            response.put("success", false);
+            response.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "读取安全上限模式失败"));
+            return ResponseEntity.internalServerError().body(response);
+        }
+    }
+
+    /**
+     * 切换外站采集/投递安全上限解除状态（开启需显式确认风险）
+     */
+    @PostMapping("/platform-limits-mode")
+    public ResponseEntity<Map<String, Object>> updatePlatformLimitsMode(@RequestBody(required = false) Map<String, Object> body) {
+        Map<String, Object> response = new HashMap<>();
+        try {
+            boolean unrestricted = body != null && Boolean.TRUE.equals(body.get("unrestricted"));
+            boolean acknowledgedRisk = body != null && Boolean.TRUE.equals(body.get("acknowledgedRisk"));
+            Map<String, Object> data = configService.updatePlatformLimitsMode(unrestricted, acknowledgedRisk);
+            response.put("success", true);
+            response.put("data", data);
+            response.put("message", unrestricted
+                    ? "已解除外站采集与投递安全上限（高风险自负），底层的滑块/验证码熔断与串行停顿仍保持生效"
+                    : "已恢复默认外站采集与投递安全上限保护");
+            return ResponseEntity.ok(response);
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        } catch (Exception e) {
+            log.error("更新外站安全上限模式失败", e);
+            response.put("success", false);
+            response.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "保存安全上限模式失败"));
+            return ResponseEntity.internalServerError().body(response);
+        }
+    }
+
+    /**
      * 健康检查接口
      * @return 服务状态
      */

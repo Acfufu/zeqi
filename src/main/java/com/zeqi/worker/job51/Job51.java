@@ -996,11 +996,14 @@ public class Job51 {
         if (cleanKeyword.isEmpty()) return;
 
         int maxScanForKeyword = mode == ExecutionMode.MONITOR_SCAN
-                ? Math.max(0, Math.min(com.zeqi.worker.utils.CollectionLimitPolicy.MAX_MONITOR_MAX_SCAN,
+                ? Math.max(0, Math.min(com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMaxMonitorScan(),
                         config.getMonitorMaxScan() != null ? config.getMonitorMaxScan() : Job51Config.DEFAULT_MONITOR_MAX_SCAN))
-                : Math.max(0, Math.min(com.zeqi.worker.utils.CollectionLimitPolicy.MAX_FULL_MAX_SCAN,
+                : Math.max(0, Math.min(com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMaxFullScan(),
                         config.getFullMaxScan() != null ? config.getFullMaxScan() : Job51Config.DEFAULT_FULL_MAX_SCAN));
-        int maxPages = mode == ExecutionMode.MONITOR_SCAN ? 5 : 20;
+        int baseMaxPages = mode == ExecutionMode.MONITOR_SCAN ? 5 : 20;
+        int maxPages = com.zeqi.worker.utils.CollectionLimitPolicy.isUnrestrictedPlatformLimitsEnabled()
+                ? Math.max(baseMaxPages, Math.min(500, (maxScanForKeyword + 19) / 20 + 2))
+                : baseMaxPages;
         int scannedForKeyword = 0;
 
         try {
@@ -1452,8 +1455,8 @@ public class Job51 {
                 ? (config.getMonitorDetailClickLimit() != null ? config.getMonitorDetailClickLimit() : Job51Config.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT)
                 : (config.getFullDetailClickLimit() != null ? config.getFullDetailClickLimit() : Job51Config.DEFAULT_FULL_DETAIL_CLICK_LIMIT);
         int maxAllowedRound = activeExecutionMode == ExecutionMode.MONITOR_SCAN
-                ? com.zeqi.worker.utils.CollectionLimitPolicy.MAX_MONITOR_DETAIL_CLICK_LIMIT
-                : com.zeqi.worker.utils.CollectionLimitPolicy.MAX_FULL_DETAIL_CLICK_LIMIT;
+                ? com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMaxMonitorDetailClickLimit()
+                : com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMaxFullDetailClickLimit();
         int roundCap = Math.max(0, Math.min(rawRoundCap, Math.min(maxAllowedRound, dailyCap)));
         if (roundCap <= 0 || dailyCap <= 0) return;
 

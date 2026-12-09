@@ -11,6 +11,7 @@ import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { API_BASE } from '@/lib/api'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
+import UnrestrictedPlatformLimitsCard, { usePlatformLimitsMode } from '@/app/components/UnrestrictedPlatformLimitsCard'
 import { useDisclaimer } from '@/app/components/DisclaimerGate'
 import { PlatformWorkbenchShell } from '@/app/components/workbench'
 import {
@@ -67,6 +68,10 @@ function serializeDraft(cfg: SoeConfig, cities: string[]): string {
     iguopinKeywordFetch: cfg.iguopinKeywordFetch,
     ncssIncludeUnclassified: cfg.ncssIncludeUnclassified,
     ncssIncludePrivate: cfg.ncssIncludePrivate,
+    iguopinMaxScanPerCity: cfg.iguopinMaxScanPerCity,
+    iguopinMaxScanPerKeyword: cfg.iguopinMaxScanPerKeyword,
+    ncssMaxScanPerCity: cfg.ncssMaxScanPerCity,
+    atsMaxJobsPerSource: cfg.atsMaxJobsPerSource,
     deadlineRemindDays: cfg.deadlineRemindDays,
     autoArchiveExpired: cfg.autoArchiveExpired,
   })
@@ -74,6 +79,8 @@ function serializeDraft(cfg: SoeConfig, cities: string[]): string {
 
 export default function SoePage() {
   const { gateActive } = useDisclaimer()
+  const { mode } = usePlatformLimitsMode()
+  const allowHigherLimits = mode?.unrestricted !== false
   const [config, setConfig] = useState<SoeConfig>(DEFAULT_SOE_CONFIG)
   const [citiesInput, setCitiesInput] = useState('')
   const [inheritedCities, setInheritedCities] = useState<string[]>([])
@@ -91,12 +98,23 @@ export default function SoePage() {
   const sourcesRequest = useRef(0)
   const lastConfigSave = useRef(0)
 
-  const loadConfig = useCallback(async () => {
+  const loadConfig = useCallback(async (limitsOnly = false) => {
     try {
       const res = await fetch(`${API_BASE}/api/soe/config`, { cache: 'no-store' })
       const data = await res.json().catch(() => null)
       if (res.ok && data?.success && data.data) {
         const loaded: SoeConfig = { ...DEFAULT_SOE_CONFIG, ...data.data }
+        if (limitsOnly) {
+          const limits = {
+            iguopinMaxScanPerCity: loaded.iguopinMaxScanPerCity,
+            iguopinMaxScanPerKeyword: loaded.iguopinMaxScanPerKeyword,
+            ncssMaxScanPerCity: loaded.ncssMaxScanPerCity,
+            atsMaxJobsPerSource: loaded.atsMaxJobsPerSource,
+          }
+          setConfig((prev) => ({ ...prev, ...limits }))
+          setSavedSnapshot((prev) => ({ ...(prev ?? loaded), ...limits }))
+          return
+        }
         const loadedCities = Array.isArray(loaded.targetCities) ? loaded.targetCities : []
         setConfig(loaded)
         setCitiesInput(loadedCities.join('、'))
@@ -522,6 +540,7 @@ export default function SoePage() {
                 expandLabel="展开微调"
                 collapseLabel="收起"
               >
+                <UnrestrictedPlatformLimitsCard variant="banner" onModeChanged={() => void loadConfig(true)} />
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                   <label className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-background/80 px-3 py-2 cursor-pointer">
                     <div>
@@ -588,6 +607,73 @@ export default function SoePage() {
                     />
                   </div>
                 )}
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
+                  <div className="space-y-1">
+                    <Label className="text-[11px] text-muted-foreground">国聘每城上限</Label>
+                    <Input
+                      type="number"
+                      min={20}
+                      max={allowHigherLimits ? undefined : 400}
+                      value={config.iguopinMaxScanPerCity}
+                      onChange={(e) =>
+                        setConfig((prev) => ({
+                          ...prev,
+                          iguopinMaxScanPerCity: Math.max(20, Number(e.target.value) || 120),
+                        }))
+                      }
+                      className="h-8 text-xs tabular-nums"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[11px] text-muted-foreground">国聘每词上限</Label>
+                    <Input
+                      type="number"
+                      min={20}
+                      max={allowHigherLimits ? undefined : 200}
+                      value={config.iguopinMaxScanPerKeyword}
+                      onChange={(e) =>
+                        setConfig((prev) => ({
+                          ...prev,
+                          iguopinMaxScanPerKeyword: Math.max(20, Number(e.target.value) || 60),
+                        }))
+                      }
+                      className="h-8 text-xs tabular-nums"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[11px] text-muted-foreground">24365 每城上限</Label>
+                    <Input
+                      type="number"
+                      min={20}
+                      max={allowHigherLimits ? undefined : 200}
+                      value={config.ncssMaxScanPerCity}
+                      onChange={(e) =>
+                        setConfig((prev) => ({
+                          ...prev,
+                          ncssMaxScanPerCity: Math.max(20, Number(e.target.value) || 80),
+                        }))
+                      }
+                      className="h-8 text-xs tabular-nums"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[11px] text-muted-foreground">单官网 ATS 上限</Label>
+                    <Input
+                      type="number"
+                      min={20}
+                      max={allowHigherLimits ? undefined : 500}
+                      value={config.atsMaxJobsPerSource}
+                      onChange={(e) =>
+                        setConfig((prev) => ({
+                          ...prev,
+                          atsMaxJobsPerSource: Math.max(20, Number(e.target.value) || 200),
+                        }))
+                      }
+                      className="h-8 text-xs tabular-nums"
+                    />
+                  </div>
+                </div>
               </CollapsibleSection>
             </CardContent>
           </Card>

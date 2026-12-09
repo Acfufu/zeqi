@@ -146,7 +146,8 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
         String subPlatform = source != null && source.getName() != null ? source.getName() : baseUri.getHost();
         String province = source != null ? source.getProvince() : null;
 
-        while (m.find() && dedup.size() < MAX_ITEMS_PER_SOURCE) {
+        int maxItems = com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMax(MAX_ITEMS_PER_SOURCE);
+        while (m.find() && dedup.size() < maxItems) {
             String fullTag = m.group(0);
             String rawHref = m.group(1).trim();
             if (rawHref.startsWith("javascript:") || rawHref.startsWith("mailto:") || rawHref.equals("/") || rawHref.equals("./")) {
@@ -243,7 +244,8 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
         if (items.getLength() == 0) {
             items = doc.getElementsByTagName("entry");
         }
-        for (int i = 0; i < items.getLength() && out.size() < MAX_ITEMS_PER_SOURCE; i++) {
+        int maxItems = com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMax(MAX_ITEMS_PER_SOURCE);
+        for (int i = 0; i < items.getLength() && out.size() < maxItems; i++) {
             if (!(items.item(i) instanceof Element el)) continue;
             String title = cleanHtmlText(childText(el, "title"));
             String link = extractFeedLink(el);

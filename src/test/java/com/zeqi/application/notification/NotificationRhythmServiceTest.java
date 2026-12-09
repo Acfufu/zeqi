@@ -1,26 +1,105 @@
 package com.zeqi.application.notification;
 
+import com.zeqi.application.notification.channel.BarkChannelSender;
+import com.zeqi.application.notification.channel.WeComChannelSender;
+import com.zeqi.application.notification.dto.NotificationModels;
 import com.zeqi.application.notification.dto.NotificationModels.*;
 import com.zeqi.application.notification.service.NotificationDispatchService;
 import com.zeqi.application.notification.service.NotificationRhythmService;
 import com.zeqi.application.scoring.entity.JobApplicationTrackerEntity;
+import com.zeqi.application.scoring.entity.JobEvaluationEntity;
+import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.entity.PlatformCommSnapshotEntity;
 import com.zeqi.application.scoring.mapper.JobApplicationTrackerMapper;
+import com.zeqi.application.scoring.mapper.JobEvaluationMapper;
 import com.zeqi.application.scoring.mapper.PlatformCommSnapshotMapper;
 import com.zeqi.application.scoring.platform.CanonicalJob;
 import com.zeqi.application.scoring.platform.PlatformJobAdapter;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
 import com.zeqi.application.scoring.service.PlatformCommSyncService;
+import com.zeqi.application.service.BossService;
+import org.json.JSONObject;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
 class NotificationRhythmServiceTest {
+
+    @Test
+    void instantPushSplitsLongJobsAndDeduplicatesOnlySuccessfulBatches() throws Exception {
+        var dispatch = mock(NotificationDispatchService.class);
+        var adapter = mock(PlatformJobAdapter.class);
+        var evalMapper = mock(JobEvaluationMapper.class);
+        var policy = NotificationPolicyDto.defaults().toBuilder()
+                .enabled(true).instantEnabled(true).instantDailyMaxBatches(0).instantMaxPerScan(0).build();
+        when(dispatch.getPolicy()).thenReturn(policy);
+        when(dispatch.hasEnabledChannelForScope(NotificationModels.SCOPE_INSTANT_HIGH_SCORE)).thenReturn(true);
+        var sent = DispatchSummary.builder().attemptedChannels(1).sentChannels(1).outcomes(List.of()).build();
+        var failed = DispatchSummary.builder().attemptedChannels(1).failedChannels(1).outcomes(List.of()).build();
+        when(dispatch.dispatch(any(NotificationMessage.class))).thenReturn(sent, failed, sent);
+        when(adapter.platform()).thenReturn("boss");
+
+        List<Long> ids = new ArrayList<>();
+        List<JobEvaluationEntity> evaluations = new ArrayList<>();
+        List<String> dedupKeys = new ArrayList<>();
+        for (long id = 1; id <= 21; id++) {
+            var job = CanonicalJob.builder().id(id).platform("boss").jobKey("row-" + id)
+                    .jobName("测试岗位" + id + "号" + "开发".repeat(60))
+                    .companyName("测试企业".repeat(40)).salary("12-16K").deliveryStatus("未投递")
+                    .jobUrl("https://example.com/" + "p".repeat(550)).build();
+            String jobKey = BossService.buildBossJobKey(job.toScoringView());
+            var evaluation = new JobEvaluationEntity();
+            evaluation.setJobKey(jobKey);
+            evaluation.setTrackId(1L);
+            evaluation.setGrade("S");
+            evaluation.setTotalScore(100 - id / 10.0);
+            evaluation.setEvalStage(ScoringModels.STAGE_PRE_SCREEN);
+            ids.add(id);
+            evaluations.add(evaluation);
+            dedupKeys.add("INSTANT_JOB:boss:" + jobKey);
+            when(adapter.getJobById(id)).thenReturn(job);
+        }
+        when(evalMapper.selectList(any())).thenReturn(evaluations);
+        var service = new NotificationRhythmService(dispatch, new PlatformJobAdapterRegistry(List.of(adapter)),
+                evalMapper, null, null);
+        var now = LocalDateTime.of(2026, 12, 8, 14, 0);
+        var summary = service.evaluateAndPushNewJobs("boss", Map.of(1L, ids), List.of(), now);
+
+        assertEquals(2, summary.getSentChannels());
+        assertEquals(1, summary.getFailedChannels());
+        var messages = ArgumentCaptor.forClass(NotificationMessage.class);
+        verify(dispatch, times(3)).dispatch(messages.capture());
+        assertTrue(messages.getAllValues().get(0).getMarkdown().contains("测试岗位10号"));
+        assertTrue(messages.getAllValues().get(1).getMarkdown().contains("测试岗位20号"));
+        assertTrue(messages.getAllValues().get(2).getMarkdown().contains("测试岗位21号"));
+        for (var message : messages.getAllValues()) {
+            for (boolean stealth : List.of(false, true)) {
+                var bark = new JSONObject(BarkChannelSender.buildPayload(Map.of(), "test-key", message, stealth));
+                var wecom = new JSONObject(WeComChannelSender.buildPayload(message, stealth));
+                assertEquals(message.effectivePlainText(stealth), bark.getString("body"));
+                assertEquals(message.effectiveMarkdown(stealth), wecom.getJSONObject("markdown").getString("content"));
+            }
+        }
+        var marked = ArgumentCaptor.forClass(String.class);
+        verify(dispatch, times(11)).recordJobDedupMarker(marked.capture());
+        List<String> expected = new ArrayList<>(dedupKeys.subList(0, 10));
+        expected.add(dedupKeys.getLast());
+        assertEquals(expected, marked.getAllValues());
+
+        clearInvocations(dispatch);
+        when(dispatch.getPolicy()).thenReturn(policy.toBuilder().instantDailyMaxBatches(1).build());
+        service.evaluateAndPushNewJobs("boss", Map.of(1L, ids), List.of(), now);
+        verify(dispatch).dispatch(any(NotificationMessage.class));
+        verify(dispatch, times(10)).recordJobDedupMarker(anyString());
+    }
 
     @Test
     void dailyDigestAggregatesCommSilentAndTrackerStaleAndSanitizesStealth() {
@@ -151,6 +230,8 @@ class NotificationRhythmServiceTest {
         assertTrue(markdown.contains("公司 " + plainLink + " · 深圳 " + plainLink), markdown);
         assertTrue(markdown.contains("[沟通职位 " + plainLink + "](https://www.zhipin.com/web/geek/chat)"), markdown);
         assertTrue(markdown.contains("跟进职位 " + plainLink + "（跟进公司 " + plainLink + "）"), markdown);
+        assertTrue(markdown.indexOf("待跟进沟通提醒") < markdown.indexOf("本时段新增岗位"), markdown);
+        assertTrue(markdown.indexOf("投后停滞提醒") < markdown.indexOf("本时段新增岗位"), markdown);
         assertFalse(markdown.contains(rawLink), markdown);
         assertFalse(digest.getHtml().contains("href=\"https://example.com/fixture\""), digest.getHtml());
     }

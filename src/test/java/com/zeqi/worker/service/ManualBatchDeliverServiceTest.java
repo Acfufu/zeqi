@@ -8,6 +8,7 @@ import com.zeqi.application.scoring.service.ApplicationTrackerService;
 import com.zeqi.application.scoring.service.ResumeResolutionService.PreviewSelection;
 import com.zeqi.worker.service.ManualBatchDeliverService.BatchDeliverItemRequest;
 import com.zeqi.worker.service.ManualBatchDeliverService.BatchDeliverSnapshot;
+import com.zeqi.worker.utils.CollectionLimitPolicy;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -19,6 +20,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.LongStream;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -119,6 +121,31 @@ class ManualBatchDeliverServiceTest {
             assertTrue(ex.getMessage().contains("单次批量上限"));
         } finally {
             svc.shutdown();
+        }
+    }
+
+    @Test
+    void restoringProtectionStopsAnActiveBatchAtTheDefaultCeiling() throws Exception {
+        List<Long> attempted = new CopyOnWriteArrayList<>();
+        ManualBatchDeliverService svc = service("zhilian",
+                (platform, item) -> {
+                    attempted.add(item.jobId());
+                    if (item.jobId() == 1) CollectionLimitPolicy.setUnrestrictedPlatformLimitsEnabled(false);
+                    return Map.of("success", true);
+                },
+                platform -> 40, ms -> {}, 0L, 0L);
+        try {
+            CollectionLimitPolicy.setUnrestrictedPlatformLimitsEnabled(true);
+            svc.startBatch("zhilian", LongStream.rangeClosed(1, 40).mapToObj(ManualBatchDeliverServiceTest::zhilianItem).toList());
+            var done = awaitTerminal(svc, "zhilian");
+            assertEquals("CIRCUIT_BROKEN", done.state());
+            assertEquals(30, attempted.size());
+            assertEquals(30, done.successCount());
+            assertEquals(10, done.skippedCount());
+            assertTrue(done.circuitBreakReason().contains("已恢复默认安全上限"));
+        } finally {
+            svc.shutdown();
+            CollectionLimitPolicy.setUnrestrictedPlatformLimitsEnabled(false);
         }
     }
 

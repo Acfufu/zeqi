@@ -57,11 +57,11 @@ class PendingQueueWaterlineGuardTest {
         assertFalse(disabled.shouldPause());
         assertFalse(guard.isPaused());
 
-        // 参数区间裁剪
+        // 参数区间裁剪（纯本地水位闸保留 >= 20 下限，不再硬顶 500）
         assertEquals(120, CollectionLimitPolicy.clampPendingQueueLimit(null));
         assertEquals(0, CollectionLimitPolicy.clampPendingQueueLimit(0));
         assertEquals(20, CollectionLimitPolicy.clampPendingQueueLimit(5));
-        assertEquals(500, CollectionLimitPolicy.clampPendingQueueLimit(999));
+        assertEquals(999, CollectionLimitPolicy.clampPendingQueueLimit(999));
         assertEquals(90, CollectionLimitPolicy.clampPendingQueueResumeLimit(null, 120));
         assertEquals(119, CollectionLimitPolicy.clampPendingQueueResumeLimit(150, 120));
     }

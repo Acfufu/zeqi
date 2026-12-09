@@ -13,6 +13,7 @@ import { openInControlledBrowser } from '@/lib/controlled-browser'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import PendingQueueWaterlineControl from '@/app/components/PendingQueueWaterlineControl'
 import ManualBatchDeliverLimitCard from '@/app/components/ManualBatchDeliverLimitCard'
+import UnrestrictedPlatformLimitsCard, { usePlatformLimitsMode } from '@/app/components/UnrestrictedPlatformLimitsCard'
 import { PlatformWorkbenchShell } from '@/app/components/workbench'
 import WpinRegionPicker, { WPIN_TARGET_REGION_LIMIT } from './components/WpinRegionPicker'
 
@@ -74,6 +75,8 @@ function parseRegionTokens(raw: string): string[] {
 }
 
 export default function WpinPage() {
+  const { mode } = usePlatformLimitsMode()
+  const allowHigherLimits = mode?.unrestricted !== false
   const [config, setConfig] = useState<WpinConfig>(DEFAULT_WPIN_CONFIG)
   const [keywordsInput, setKeywordsInput] = useState('')
   const [regionsInput, setRegionsInput] = useState('')
@@ -85,13 +88,23 @@ export default function WpinPage() {
   const [resumeError, setResumeError] = useState<string | null>(null)
   const [resuming, setResuming] = useState(false)
 
-  const loadConfig = useCallback(async () => {
+  const loadConfig = useCallback(async (limitsOnly = false) => {
     try {
       const res = await fetch(`${API_BASE}/api/wpin/config`, { cache: 'no-store' })
       const data = await res.json().catch(() => null)
       if (res.ok && data?.success && data.data) {
         const loaded: WpinConfig = { ...DEFAULT_WPIN_CONFIG, ...data.data }
-        setConfig(loaded)
+        setConfig((prev) => limitsOnly ? {
+          ...prev,
+          keywords: loaded.keywords,
+          targetRegions: loaded.targetRegions,
+          monitorMaxScan: loaded.monitorMaxScan,
+          fullMaxScan: loaded.fullMaxScan,
+          maxJobsPerKeyword: loaded.maxJobsPerKeyword,
+          detailBudgetPerRun: loaded.detailBudgetPerRun,
+          dailyDetailBudget: loaded.dailyDetailBudget,
+          manualBatchDeliverLimit: loaded.manualBatchDeliverLimit,
+        } : loaded)
         setKeywordsInput((loaded.keywords || []).join('、'))
         setRegionsInput((loaded.targetRegions || []).join('、'))
       }
@@ -104,15 +117,15 @@ export default function WpinPage() {
     void loadConfig()
   }, [loadConfig])
 
+  const maxRegions = allowHigherLimits ? 500 : WPIN_TARGET_REGION_LIMIT
   const parsedRegions = useMemo(() => parseRegionTokens(regionsInput), [regionsInput])
-  const regionsOverLimit = parsedRegions.length > WPIN_TARGET_REGION_LIMIT
   const parsedKeywords = useMemo(() => parseTokens(keywordsInput), [keywordsInput])
 
   const toggleRegion = (region: string) => {
     setRegionsInput((raw) => {
       const regions = parseRegionTokens(raw)
       if (regions.includes(region)) return regions.filter((r) => r !== region).join('、')
-      if (regions.length >= WPIN_TARGET_REGION_LIMIT) return raw
+      if (regions.length >= maxRegions) return raw
       return [...regions, region].join('、')
     })
   }
@@ -138,7 +151,7 @@ export default function WpinPage() {
   }
 
   const handleSaveConfig = async (onAfterSave?: () => void) => {
-    if (saving || regionsOverLimit) return
+    if (saving) return
     setSaving(true)
     setSaveNotice(null)
     try {
@@ -199,7 +212,7 @@ export default function WpinPage() {
         <Button
           type="button"
           size="sm"
-          disabled={saving || regionsOverLimit}
+          disabled={saving}
           onClick={() => void handleSaveConfig(triggerMonitorRefresh)}
           className="h-8 rounded-full px-3.5 text-xs"
         >
@@ -283,6 +296,7 @@ export default function WpinPage() {
                   <Label className="text-xs font-medium">目标大洲 / 子区 / 国家（支持多选，留空表示不限海外地区）</Label>
                   <WpinRegionPicker
                     selectedRegions={parsedRegions}
+                    maxRegions={maxRegions}
                     onToggleRegion={toggleRegion}
                     onClearAll={() => setRegionsInput('')}
                   />
@@ -295,8 +309,7 @@ export default function WpinPage() {
                   <Input
                     id="wpin-regions"
                     value={regionsInput}
-                    aria-invalid={regionsOverLimit}
-                    aria-describedby={parsedRegions.length >= WPIN_TARGET_REGION_LIMIT ? 'wpin-region-limit' : undefined}
+                    aria-describedby={parsedRegions.length >= maxRegions ? 'wpin-region-limit' : undefined}
                     onChange={(e) => setRegionsInput(e.target.value)}
                     placeholder="例如：迪拜、胡志明、雅加达（留空则采集全部国家）"
                     className="h-9 text-xs"
@@ -327,6 +340,7 @@ export default function WpinPage() {
                 </CardTitle>
               </CardHeader>
               <CardContent className="space-y-4">
+                <UnrestrictedPlatformLimitsCard variant="banner" onModeChanged={() => void loadConfig(true)} />
                 <div className="flex items-center justify-between rounded-xl border border-border/70 bg-background/70 px-3.5 py-2.5">
                   <div>
                     <div className="text-xs font-semibold text-foreground">开启低频定时巡检</div>
@@ -377,7 +391,7 @@ export default function WpinPage() {
                       id="wpin-monitor-max"
                       type="number"
                       min={10}
-                      max={200}
+                      max={allowHigherLimits ? undefined : 200}
                       value={config.monitorMaxScan}
                       onChange={(e) =>
                         setConfig((prev) => ({
@@ -394,7 +408,7 @@ export default function WpinPage() {
                       id="wpin-full-max"
                       type="number"
                       min={10}
-                      max={300}
+                      max={allowHigherLimits ? undefined : 300}
                       value={config.fullMaxScan}
                       onChange={(e) =>
                         setConfig((prev) => ({
@@ -416,7 +430,7 @@ export default function WpinPage() {
                       id="wpin-max-kw"
                       type="number"
                       min={10}
-                      max={200}
+                      max={allowHigherLimits ? undefined : 200}
                       value={config.maxJobsPerKeyword}
                       onChange={(e) =>
                         setConfig((prev) => ({
@@ -435,7 +449,7 @@ export default function WpinPage() {
                       id="wpin-per-run"
                       type="number"
                       min={0}
-                      max={100}
+                      max={allowHigherLimits ? undefined : 100}
                       value={config.detailBudgetPerRun}
                       onChange={(e) =>
                         setConfig((prev) => ({
@@ -457,7 +471,7 @@ export default function WpinPage() {
                       id="wpin-daily"
                       type="number"
                       min={0}
-                      max={300}
+                      max={allowHigherLimits ? undefined : 300}
                       value={config.dailyDetailBudget}
                       onChange={(e) =>
                         setConfig((prev) => ({

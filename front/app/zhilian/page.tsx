@@ -18,12 +18,14 @@ import {
   getCollectionLimitWarnings,
   normalizeCollectionLimits,
   normalizeWaterlineLimits,
+  readPlatformBudgets,
 } from '@/lib/collection-limits'
 import CollectionBudgetPresetsBar from '@/app/components/CollectionBudgetPresetsBar'
 import PendingQueueWaterlineControl from '@/app/components/PendingQueueWaterlineControl'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { PlatformWorkbenchShell } from '@/app/components/workbench'
 import ManualBatchDeliverLimitCard from '@/app/components/ManualBatchDeliverLimitCard'
+import UnrestrictedPlatformLimitsCard, { usePlatformLimitsMode } from '@/app/components/UnrestrictedPlatformLimitsCard'
 
 interface ZhilianConfig {
   id?: number
@@ -98,7 +100,6 @@ function serializeKeywordsForDb(display?: string): string {
 }
 
 function normalizeLoadedConfig(raw: Partial<ZhilianConfig>): ZhilianConfig {
-  const safeLimits = normalizeCollectionLimits(raw, true)
   return {
     ...DEFAULT_ZHILIAN_CONFIG,
     ...raw,
@@ -114,7 +115,7 @@ function normalizeLoadedConfig(raw: Partial<ZhilianConfig>): ZhilianConfig {
       COLLECTION_LIMIT_BOUNDS.monitorIntervalMinutes.max
     ),
     monitorActiveHours: raw.monitorActiveHours || '09:00-21:00',
-    ...safeLimits,
+    ...readPlatformBudgets(raw, true),
     monitorDetailCooldownHours: clampInt(
       raw.monitorDetailCooldownHours,
       COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.default,
@@ -122,18 +123,6 @@ function normalizeLoadedConfig(raw: Partial<ZhilianConfig>): ZhilianConfig {
       COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.max
     ),
     monitorRescanGrades: raw.monitorRescanGrades || 'S,A',
-    dailyDeliverLimit: clampInt(
-      raw.dailyDeliverLimit,
-      COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.default,
-      COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.min,
-      COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max
-    ),
-    manualBatchDeliverLimit: clampInt(
-      raw.manualBatchDeliverLimit,
-      COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.default,
-      COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.min,
-      COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.max
-    ),
     enableExpectFeed: raw.enableExpectFeed ?? 0,
     enableKeywordSearch: raw.enableKeywordSearch ?? 1,
     ...normalizeWaterlineLimits(raw.pendingQueueLimit, raw.pendingQueueResumeLimit),
@@ -141,6 +130,8 @@ function normalizeLoadedConfig(raw: Partial<ZhilianConfig>): ZhilianConfig {
 }
 
 export default function ZhilianPage() {
+  const { mode, unrestricted: unrestrictedLimits } = usePlatformLimitsMode()
+  const allowHigherLimits = mode?.unrestricted !== false
   const [config, setConfig] = useState<ZhilianConfig>(DEFAULT_ZHILIAN_CONFIG)
   // 独立记录后端已持久化的生效配置，避免草稿未保存时顶栏错误宣称「纯采集」却仍触发已保存的自动投递
   const [savedConfig, setSavedConfig] = useState<ZhilianConfig>(DEFAULT_ZHILIAN_CONFIG)
@@ -158,7 +149,7 @@ export default function ZhilianPage() {
     [config, savedConfig, configLoaded]
   )
 
-  const fetchConfig = useCallback(async (signal?: AbortSignal) => {
+  const fetchConfig = useCallback(async (signal?: AbortSignal, limitsOnly = false) => {
     try {
       setConfigLoadError(null)
       const res = await fetch(`${API_BASE}/api/zhilian/config`, { cache: 'no-store', signal })
@@ -170,6 +161,12 @@ export default function ZhilianPage() {
       const data = await res.json()
       if (signal?.aborted) return false
       if (data.config) {
+        if (limitsOnly) {
+          const budgets = readPlatformBudgets(data.config, true)
+          setConfig((prev) => ({ ...prev, ...budgets }))
+          setSavedConfig((prev) => ({ ...prev, ...budgets }))
+          return true
+        }
         const normalized = normalizeLoadedConfig(data.config)
         setConfig(normalized)
         savedExpectFeedRef.current = normalized.enableExpectFeed
@@ -203,7 +200,7 @@ export default function ZhilianPage() {
     try {
       setSavingConfig(true)
       setConfigFeedback(null)
-      const safeLimits = normalizeCollectionLimits(config, true)
+      const safeLimits = readPlatformBudgets(config, true)
       const safeWaterline = normalizeWaterlineLimits(config.pendingQueueLimit, config.pendingQueueResumeLimit)
       const payload = {
         ...config,
@@ -220,18 +217,6 @@ export default function ZhilianPage() {
           COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.default,
           COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.min,
           COLLECTION_LIMIT_BOUNDS.monitorDetailCooldownHours.max
-        ),
-        dailyDeliverLimit: clampInt(
-          config.dailyDeliverLimit,
-          COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.default,
-          COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.min,
-          COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max
-        ),
-        manualBatchDeliverLimit: clampInt(
-          config.manualBatchDeliverLimit,
-          COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.default,
-          COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.min,
-          COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.max
         ),
         keywords: serializeKeywordsForDb(config.keywords),
       }
@@ -459,13 +444,18 @@ export default function ZhilianPage() {
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="space-y-3.5">
+                  <UnrestrictedPlatformLimitsCard
+                    variant="banner"
+                    onModeChanged={() => void fetchConfig(undefined, true)}
+                  />
+
                   <CollectionBudgetPresetsBar
                     values={config}
                     inRiskCooldown={Boolean(monitorStatus?.inRiskCooldown)}
                     onApplyPreset={(preset) =>
                       setConfig((c) => ({
                         ...c,
-                        ...normalizeCollectionLimits({ ...c, ...preset }, true),
+                        ...normalizeCollectionLimits({ ...c, ...preset }, true, unrestrictedLimits),
                       }))
                     }
                   />
@@ -485,13 +475,13 @@ export default function ZhilianPage() {
                         <Label htmlFor="zhilianMonitorMaxScan" className="text-xs font-medium whitespace-nowrap">
                           增量快扫每词上限（岗）
                         </Label>
-                        <InfoTip content="每次增量快扫或定时监控按关键词逐词最多扫描的岗位数（硬上限 150，日常建议 30~80）。" />
+                        <InfoTip content="每次增量快扫或定时监控按关键词逐词最多扫描的岗位数（默认保护上限 150，解除安全上限后可自定义更高值）。" />
                       </div>
                       <Input
                         id="zhilianMonitorMaxScan"
                         type="number"
                         min={COLLECTION_LIMIT_BOUNDS.monitorMaxScan.min}
-                        max={COLLECTION_LIMIT_BOUNDS.monitorMaxScan.max}
+                        max={allowHigherLimits ? undefined : COLLECTION_LIMIT_BOUNDS.monitorMaxScan.max}
                         value={config.monitorMaxScan ?? 40}
                         onChange={(e) => {
                           const v = Number(e.target.value)
@@ -500,7 +490,7 @@ export default function ZhilianPage() {
                         onBlur={() =>
                           setConfig((c) => ({
                             ...c,
-                            ...normalizeCollectionLimits(c, true),
+                            ...normalizeCollectionLimits(c, true, allowHigherLimits),
                           }))
                         }
                         className="h-8 w-24 text-right tabular-nums"
@@ -512,13 +502,13 @@ export default function ZhilianPage() {
                         <Label htmlFor="zhilianFullMaxScan" className="text-xs font-medium whitespace-nowrap">
                           深度建库每词上限（岗）
                         </Label>
-                        <InfoTip content="深度建库采集按关键词逐词最多翻页/滚动采集的岗位数（范围 20~300，默认 120），截断尾部低相关岗位。" />
+                        <InfoTip content="深度建库采集按关键词逐词最多翻页/滚动采集的岗位数（默认保护 20~300，解除安全上限后可自定义更高值）。" />
                       </div>
                       <Input
                         id="zhilianFullMaxScan"
                         type="number"
                         min={COLLECTION_LIMIT_BOUNDS.fullMaxScan.min}
-                        max={COLLECTION_LIMIT_BOUNDS.fullMaxScan.max}
+                        max={allowHigherLimits ? undefined : COLLECTION_LIMIT_BOUNDS.fullMaxScan.max}
                         value={config.fullMaxScan ?? 120}
                         onChange={(e) => {
                           const v = Number(e.target.value)
@@ -527,7 +517,7 @@ export default function ZhilianPage() {
                         onBlur={() =>
                           setConfig((c) => ({
                             ...c,
-                            ...normalizeCollectionLimits(c, true),
+                            ...normalizeCollectionLimits(c, true, allowHigherLimits),
                           }))
                         }
                         className="h-8 w-24 text-right tabular-nums"
@@ -554,7 +544,7 @@ export default function ZhilianPage() {
                         <Input
                           type="number"
                           min={COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.minOther}
-                          max={COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.max}
+                          max={allowHigherLimits ? undefined : COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.max}
                           value={config.monitorDetailClickLimit ?? 25}
                           onChange={(e) => {
                             const v = Number(e.target.value)
@@ -563,7 +553,7 @@ export default function ZhilianPage() {
                           onBlur={() =>
                             setConfig((c) => ({
                               ...c,
-                              ...normalizeCollectionLimits(c, true),
+                              ...normalizeCollectionLimits(c, true, allowHigherLimits),
                             }))
                           }
                         />
@@ -571,12 +561,12 @@ export default function ZhilianPage() {
                       <div className="space-y-1.5">
                         <div className="flex h-5 items-center gap-1.5">
                           <Label className="text-xs">深度单轮详情上限</Label>
-                          <InfoTip content="深度建库采集单轮最多补抓详情页次数（0~150，且不高于每日上限）。" />
+                          <InfoTip content="深度建库采集单轮最多补抓详情页次数（默认保护 0~150，解除安全上限后可自定义更高值，且不高于每日上限）。" />
                         </div>
                         <Input
                           type="number"
                           min={COLLECTION_LIMIT_BOUNDS.fullDetailClickLimit.minOther}
-                          max={COLLECTION_LIMIT_BOUNDS.fullDetailClickLimit.max}
+                          max={allowHigherLimits ? undefined : COLLECTION_LIMIT_BOUNDS.fullDetailClickLimit.max}
                           value={config.fullDetailClickLimit ?? 60}
                           onChange={(e) => {
                             const v = Number(e.target.value)
@@ -585,7 +575,7 @@ export default function ZhilianPage() {
                           onBlur={() =>
                             setConfig((c) => ({
                               ...c,
-                              ...normalizeCollectionLimits(c, true),
+                              ...normalizeCollectionLimits(c, true, allowHigherLimits),
                             }))
                           }
                         />
@@ -600,7 +590,7 @@ export default function ZhilianPage() {
                         <Input
                           type="number"
                           min={COLLECTION_LIMIT_BOUNDS.monitorDailyDetailLimit.minOther}
-                          max={COLLECTION_LIMIT_BOUNDS.monitorDailyDetailLimit.max}
+                          max={allowHigherLimits ? undefined : COLLECTION_LIMIT_BOUNDS.monitorDailyDetailLimit.max}
                           value={config.monitorDailyDetailLimit ?? 150}
                           onChange={(e) => {
                             const v = Number(e.target.value)
@@ -609,7 +599,7 @@ export default function ZhilianPage() {
                           onBlur={() =>
                             setConfig((c) => ({
                               ...c,
-                              ...normalizeCollectionLimits(c, true),
+                              ...normalizeCollectionLimits(c, true, allowHigherLimits),
                             }))
                           }
                         />
@@ -638,9 +628,9 @@ export default function ZhilianPage() {
                       </div>
                     </div>
 
-                    {getCollectionLimitWarnings(config).length > 0 && (
+                    {getCollectionLimitWarnings(config, unrestrictedLimits).length > 0 && (
                       <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-800 dark:text-amber-300 leading-relaxed space-y-0.5">
-                        {getCollectionLimitWarnings(config).map((w) => (
+                        {getCollectionLimitWarnings(config, unrestrictedLimits).map((w) => (
                           <div key={w}>· {w}</div>
                         ))}
                       </div>
@@ -687,7 +677,7 @@ export default function ZhilianPage() {
                       <Input
                         type="number"
                         min={1}
-                        max={100}
+                        max={allowHigherLimits ? undefined : COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max}
                         value={config.dailyDeliverLimit ?? 30}
                         onChange={(e) =>
                           setConfig((c) => ({
@@ -696,6 +686,11 @@ export default function ZhilianPage() {
                           }))
                         }
                       />
+                      {(config.dailyDeliverLimit ?? 30) > COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max && (
+                        <p className="text-[11px] text-rose-700 dark:text-rose-300 leading-4">
+                          高风险提醒：已超过默认安全上限（{COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max}），风险需自行承担。
+                        </p>
+                      )}
                     </div>
                   </CardContent>
                 )}

@@ -674,11 +674,14 @@ public class ZhiLian {
 
     private void collectByKeyword(String keyword, String searchUrl, ExecutionMode mode, boolean effectiveAutoDeliver) {
         int maxScanForKeyword = mode == ExecutionMode.MONITOR_SCAN
-                ? Math.max(0, Math.min(com.zeqi.worker.utils.CollectionLimitPolicy.MAX_MONITOR_MAX_SCAN,
+                ? Math.max(0, Math.min(com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMaxMonitorScan(),
                         config.getMonitorMaxScan() != null ? config.getMonitorMaxScan() : ZhilianConfig.DEFAULT_MONITOR_MAX_SCAN))
-                : Math.max(0, Math.min(com.zeqi.worker.utils.CollectionLimitPolicy.MAX_FULL_MAX_SCAN,
+                : Math.max(0, Math.min(com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMaxFullScan(),
                         config.getFullMaxScan() != null ? config.getFullMaxScan() : ZhilianConfig.DEFAULT_FULL_MAX_SCAN));
-        int maxPages = mode == ExecutionMode.MONITOR_SCAN ? 5 : 20;
+        int baseMaxPages = mode == ExecutionMode.MONITOR_SCAN ? 5 : 20;
+        int maxPages = com.zeqi.worker.utils.CollectionLimitPolicy.isUnrestrictedPlatformLimitsEnabled()
+                ? Math.max(baseMaxPages, Math.min(500, (maxScanForKeyword + 19) / 20 + 2))
+                : baseMaxPages;
         int scannedForKeyword = 0;
 
         keywordApiBatch.clear();
@@ -868,7 +871,10 @@ public class ZhiLian {
             int maxScanForKeyword,
             boolean effectiveAutoDeliver
     ) {
-        int maxScrollRounds = mode == ExecutionMode.MONITOR_SCAN ? 5 : 25;
+        int baseScrollRounds = mode == ExecutionMode.MONITOR_SCAN ? 5 : 25;
+        int maxScrollRounds = com.zeqi.worker.utils.CollectionLimitPolicy.isUnrestrictedPlatformLimitsEnabled()
+                ? Math.max(baseScrollRounds, Math.min(500, (maxScanForKeyword + 14) / 15 + 3))
+                : baseScrollRounds;
         int cooldownHours = config.getMonitorDetailCooldownHours() != null
                 ? config.getMonitorDetailCooldownHours() : ZhilianConfig.DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS;
         LocalDateTime cooldownCutoff = LocalDateTime.now().minusHours(Math.max(1, cooldownHours));
@@ -1587,8 +1593,8 @@ public class ZhiLian {
                 ? (config.getMonitorDetailClickLimit() != null ? config.getMonitorDetailClickLimit() : ZhilianConfig.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT)
                 : (config.getFullDetailClickLimit() != null ? config.getFullDetailClickLimit() : ZhilianConfig.DEFAULT_FULL_DETAIL_CLICK_LIMIT);
         int maxAllowedRound = activeExecutionMode == ExecutionMode.MONITOR_SCAN
-                ? com.zeqi.worker.utils.CollectionLimitPolicy.MAX_MONITOR_DETAIL_CLICK_LIMIT
-                : com.zeqi.worker.utils.CollectionLimitPolicy.MAX_FULL_DETAIL_CLICK_LIMIT;
+                ? com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMaxMonitorDetailClickLimit()
+                : com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMaxFullDetailClickLimit();
         int roundCap = Math.max(0, Math.min(rawRoundCap, Math.min(maxAllowedRound, dailyCap)));
         if (roundCap <= 0 || dailyCap <= 0) return;
 

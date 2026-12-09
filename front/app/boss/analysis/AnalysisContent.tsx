@@ -27,7 +27,7 @@ import BatchDeliverModal, {
   isEligibleForQuickSelect,
   type BatchDeliverSnapshot,
 } from "@/app/components/workbench/BatchDeliverModal"
-import { COLLECTION_LIMIT_BOUNDS, clampInt } from "@/lib/collection-limits"
+import { COLLECTION_LIMIT_BOUNDS, UNRESTRICTED_LIMIT_MAX, clampInt } from "@/lib/collection-limits"
 import {
   BiRefresh,
   BiDownload,
@@ -1141,7 +1141,7 @@ const AnalysisContent = memo(function AnalysisContent({
             cfg?.manualBatchDeliverLimit,
             COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.default,
             COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.min,
-            COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.max
+            UNRESTRICTED_LIMIT_MAX
           )
         )
       })
@@ -2851,7 +2851,7 @@ const AnalysisContent = memo(function AnalysisContent({
                       ? "打开二次确认弹窗，核对默认跳过的岗位后可手动勾选"
                       : `打开二次确认弹窗：当前已选 ${selectedJobObjects.length} 岗中 ${eligibleSelectedCount} 岗可投${
                           excludedCount > 0 ? `（${excludedCount} 岗不参与默认勾选）` : ""
-                        }，单次最多后台串行${platformDesc.deliverActionLabel} ${manualBatchDeliverLimit} 岗（可在平台配置调整，上限 30）`
+                        }，单次最多后台串行${platformDesc.deliverActionLabel} ${manualBatchDeliverLimit} 岗（可在「平台配置」中调整）`
                     return (
                       <Button
                         type="button"

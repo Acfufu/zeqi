@@ -32,6 +32,7 @@ import { FloatingTabBar, FloatingTopBar, floatingTabButtonClass } from '@/app/co
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { AiAdvisorPromptSettingsCard } from '@/app/boss/analysis/AiAdvisorPromptSettings'
 import AiAdvisorPolicyCard from './components/AiAdvisorPolicyCard'
+import UnrestrictedPlatformLimitsCard from '@/app/components/UnrestrictedPlatformLimitsCard'
 import GlobalBlacklistPanel from './components/GlobalBlacklistPanel'
 import SkillCatalogPanel from './components/SkillCatalogPanel'
 import AppearancePrivacyPanel from './components/AppearancePrivacyPanel'
@@ -1180,6 +1181,9 @@ export default function EnvConfig() {
         <div className="space-y-5">
           {/* 1. AI 参谋自动入池策略（全平台共享，即改即存） */}
           <AiAdvisorPolicyCard />
+
+          {/* 1.5 外站采集与投递安全上限护栏（全平台共享，高风险二次确认解锁） */}
+          <UnrestrictedPlatformLimitsCard variant="card" />
 
           {/* 2. 自动打招呼 AI 话术模板与试跑 */}
           <fieldset disabled={loading || saving || !savedGreeting} className="min-w-0">

@@ -46,6 +46,7 @@ public class WpinService {
 
     public static final long CONFIG_ROW_ID = 1L;
     public static final int MAX_TARGET_REGIONS = 30;
+    private static final int MAX_KEYWORDS = 12;
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     private final WpinJobMapper jobMapper;
@@ -83,19 +84,19 @@ public class WpinService {
                 .monitorEnabled(Integer.valueOf(1).equals(row.getMonitorEnabled()))
                 .monitorIntervalMinutes(clampInt(row.getMonitorIntervalMinutes(), 120, 30, 1440))
                 .monitorActiveHours(isNonBlank(row.getMonitorActiveHours()) ? row.getMonitorActiveHours().trim() : "08:00-23:00")
-                .keywords(parseStringList(row.getKeywordsJson()))
-                .targetRegions(parseStringList(row.getTargetRegionsJson()))
-                .maxJobsPerKeyword(clampInt(row.getMaxJobsPerKeyword(), 60, 10, 200))
-                .detailBudgetPerRun(clampInt(row.getDetailBudgetPerRun(), 30, 0, 100))
-                .dailyDetailBudget(clampInt(row.getDailyDetailBudget(), 150, 0, 300))
+                .keywords(cleanList(parseStringList(row.getKeywordsJson()), maxConfiguredKeywords()))
+                .targetRegions(cleanList(parseStringList(row.getTargetRegionsJson()), maxConfiguredRegions()))
+                .maxJobsPerKeyword(clampInt(row.getMaxJobsPerKeyword(), 60, 10, CollectionLimitPolicy.effectiveMax(200)))
+                .detailBudgetPerRun(clampInt(row.getDetailBudgetPerRun(), 30, 0, CollectionLimitPolicy.effectiveMax(100)))
+                .dailyDetailBudget(clampInt(row.getDailyDetailBudget(), 150, 0, CollectionLimitPolicy.effectiveMax(300)))
                 .dailyDetailUsed(dailyUsed)
                 .dailyDetailDate(today)
                 .pendingQueueLimit(limit)
                 .pendingQueueResumeLimit(resume)
                 .enableExpectFeed(Integer.valueOf(1).equals(row.getEnableExpectFeed()))
                 .enableKeywordSearch(!Integer.valueOf(0).equals(row.getEnableKeywordSearch()))
-                .monitorMaxScan(clampInt(row.getMonitorMaxScan(), 40, 10, 200))
-                .fullMaxScan(clampInt(row.getFullMaxScan(), 100, 10, 300))
+                .monitorMaxScan(clampInt(row.getMonitorMaxScan(), 40, 10, CollectionLimitPolicy.effectiveMax(200)))
+                .fullMaxScan(clampInt(row.getFullMaxScan(), 100, 10, CollectionLimitPolicy.effectiveMax(300)))
                 .manualBatchDeliverLimit(CollectionLimitPolicy.clampManualBatchDeliverLimit(row.getManualBatchDeliverLimit()))
                 .build();
     }
@@ -104,20 +105,19 @@ public class WpinService {
         WpinConfigDto in = req != null ? req : WpinConfigDto.builder().build();
         int interval = clampInt(in.getMonitorIntervalMinutes(), 120, 30, 1440);
         String activeHours = isNonBlank(in.getMonitorActiveHours()) ? in.getMonitorActiveHours().trim() : "08:00-23:00";
-        List<String> keywords = cleanList(in.getKeywords(), 12);
-        List<String> regions = cleanList(in.getTargetRegions(), MAX_TARGET_REGIONS + 1);
-        if (regions.size() > MAX_TARGET_REGIONS) {
-            throw new IllegalArgumentException("最多可保存 " + MAX_TARGET_REGIONS + " 项地区，请移除部分选项后重试");
-        }
-        int maxJobs = clampInt(in.getMaxJobsPerKeyword(), 60, 10, 200);
-        int perRun = clampInt(in.getDetailBudgetPerRun(), 30, 0, 100);
-        int dailyBudget = clampInt(in.getDailyDetailBudget(), 150, 0, 300);
+        int maxKeywords = maxConfiguredKeywords();
+        List<String> keywords = cleanList(in.getKeywords(), maxKeywords);
+        int maxRegions = maxConfiguredRegions();
+        List<String> regions = cleanList(in.getTargetRegions(), maxRegions + 1);
+        int maxJobs = clampInt(in.getMaxJobsPerKeyword(), 60, 10, CollectionLimitPolicy.effectiveMax(200));
+        int perRun = clampInt(in.getDetailBudgetPerRun(), 30, 0, CollectionLimitPolicy.effectiveMax(100));
+        int dailyBudget = clampInt(in.getDailyDetailBudget(), 150, 0, CollectionLimitPolicy.effectiveMax(300));
         int limit = normalizeWpinWaterlineLimit(in.getPendingQueueLimit());
         int resume = limit > 0
                 ? CollectionLimitPolicy.clampPendingQueueResumeLimit(in.getPendingQueueResumeLimit(), limit)
                 : 0;
-        int monitorMaxScan = clampInt(in.getMonitorMaxScan(), 40, 10, 200);
-        int fullMaxScan = clampInt(in.getFullMaxScan(), 100, 10, 300);
+        int monitorMaxScan = clampInt(in.getMonitorMaxScan(), 40, 10, CollectionLimitPolicy.effectiveMax(200));
+        int fullMaxScan = clampInt(in.getFullMaxScan(), 100, 10, CollectionLimitPolicy.effectiveMax(300));
         int batchLimit = CollectionLimitPolicy.clampManualBatchDeliverLimit(in.getManualBatchDeliverLimit());
 
         if (configMapper != null) {
@@ -125,12 +125,17 @@ public class WpinService {
             try {
                 WpinConfigEntity existing = configMapper.selectById(CONFIG_ROW_ID);
                 WpinConfigEntity row = existing != null ? existing : new WpinConfigEntity();
+                String previousRegions = row.getTargetRegionsJson();
+                if (regions.size() > maxRegions
+                        && !regions.equals(cleanList(parseStringList(previousRegions), maxRegions + 1))) {
+                    throw new IllegalArgumentException("最多可保存 " + maxRegions + " 项地区，请移除部分选项后重试");
+                }
                 row.setId(CONFIG_ROW_ID);
                 row.setMonitorEnabled(in.isMonitorEnabled() ? 1 : 0);
                 row.setMonitorIntervalMinutes(interval);
                 row.setMonitorActiveHours(activeHours);
-                row.setKeywordsJson(writeJson(keywords));
-                row.setTargetRegionsJson(writeJson(regions));
+                row.setKeywordsJson(keepInactiveChoices(row.getKeywordsJson(), keywords, maxKeywords));
+                row.setTargetRegionsJson(keepInactiveChoices(previousRegions, cleanList(regions, maxRegions), maxRegions));
                 row.setMaxJobsPerKeyword(maxJobs);
                 row.setDetailBudgetPerRun(perRun);
                 row.setDailyDetailBudget(dailyBudget);
@@ -156,6 +161,19 @@ public class WpinService {
         return getConfig();
     }
 
+    private static int maxConfiguredKeywords() {
+        return CollectionLimitPolicy.isUnrestrictedPlatformLimitsEnabled() ? 200 : MAX_KEYWORDS;
+    }
+
+    private static int maxConfiguredRegions() {
+        return CollectionLimitPolicy.isUnrestrictedPlatformLimitsEnabled() ? 500 : MAX_TARGET_REGIONS;
+    }
+
+    private static String keepInactiveChoices(String saved, List<String> effective, int max) {
+        // 仅保存其他设置时保留暂时停用的选项，重新解除限制后可恢复使用。
+        return saved != null && effective.equals(cleanList(parseStringList(saved), max)) ? saved : writeJson(effective);
+    }
+
     public void enableExpectFeedOnly() {
         WpinConfigDto current = getConfig();
         if (!current.isEnableExpectFeed()) {
@@ -178,7 +196,7 @@ public class WpinService {
                 row.setUpdatedAt(LocalDateTime.now());
                 return configMapper.insert(row) > 0;
             }
-            int limit = Math.min(dailyLimit, clampInt(row.getDailyDetailBudget(), 150, 0, 300));
+            int limit = Math.min(dailyLimit, clampInt(row.getDailyDetailBudget(), 150, 0, CollectionLimitPolicy.effectiveMax(300)));
             int current = today.equals(row.getDailyDetailDate()) && row.getDailyDetailUsed() != null
                     ? Math.max(0, row.getDailyDetailUsed()) : 0;
             if (current >= limit) return false;

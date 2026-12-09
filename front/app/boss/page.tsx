@@ -28,6 +28,7 @@ import CommercialPlatformTour from '@/app/components/workbench/CommercialPlatfor
 import CollectionBudgetPresetsBar from '@/app/components/CollectionBudgetPresetsBar'
 import PendingQueueWaterlineControl from '@/app/components/PendingQueueWaterlineControl'
 import ManualBatchDeliverLimitCard from '@/app/components/ManualBatchDeliverLimitCard'
+import UnrestrictedPlatformLimitsCard, { usePlatformLimitsMode } from '@/app/components/UnrestrictedPlatformLimitsCard'
 import type { JobTrack } from '@/app/preferences/components/job-track-types'
 import { API_BASE } from '@/lib/api'
 import { getPlatformDescriptor, mergeAutoEnabledExpectFeed, normalizePlatformId, type PlatformId } from '@/lib/platforms'
@@ -36,10 +37,12 @@ import {
   COLLECTION_LIMIT_BOUNDS,
   clampInt,
   effectiveDetailClickLimit,
+  effectiveLimitMax,
   formatScanQuotaPhrase,
   getCollectionLimitWarnings,
   normalizeCollectionLimits,
   normalizeWaterlineLimits,
+  UNRESTRICTED_LIMIT_MAX,
 } from '@/lib/collection-limits'
 import { fetchBossResumePreview, type BossResumePreview } from './resume-preview'
 
@@ -186,6 +189,8 @@ export default function BossPage() {
     savedExpectFeedRef.current = 1
     setConfig((prev) => mergeAutoEnabledExpectFeed(prev, previousSaved))
   }, [])
+  const { mode, unrestricted: unrestrictedLimits } = usePlatformLimitsMode()
+  const allowHigherLimits = mode?.unrestricted !== false
   const [showMonitorAdvanced, setShowMonitorAdvanced] = useState(false)
   const [savedCollectionConfig, setSavedCollectionConfig] = useState(() => ({
     ...normalizeCollectionLimits({}, false),
@@ -196,7 +201,7 @@ export default function BossPage() {
     if (observedAt < latestCollectionConfigSignalRef.current) return
     latestCollectionConfigSignalRef.current = observedAt
     setSavedCollectionConfig({
-      ...normalizeCollectionLimits(source, false),
+      ...normalizeCollectionLimits(source, false, true),
       monitorPreferLatestSort: source.monitorPreferLatestSort ?? 0,
     })
   }
@@ -689,13 +694,24 @@ export default function BossPage() {
     }
   }, [applyEffectiveAutoGreet, applyLoginStatus])
 
-  const fetchAllData = async (signal?: AbortSignal) => {
+  const fetchAllData = async (signal?: AbortSignal, limitsOnly = false) => {
     const requestStartedAt = performance.now()
     try {
       const response = await fetch(`${API_BASE}/api/boss/config`, { cache: 'no-store', signal })
       if (signal?.aborted) return
       const data = await response.json()
       if (signal?.aborted) return
+      if (limitsOnly) {
+        if (!response.ok || !data.config) throw new Error('读取采集和投递额度失败')
+        applySavedCollectionConfig(data.config, requestStartedAt)
+        setConfig((prev) => ({
+          ...prev,
+          ...normalizeCollectionLimits(data.config, false, true),
+          dailyGreetLimit: data.config.dailyGreetLimit ?? COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.default,
+          manualBatchDeliverLimit: data.config.manualBatchDeliverLimit ?? COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.default,
+        }))
+        return
+      }
 
       const fetchedResumeImage: ResumeImageInfo = data.resumeImage?.exists
         ? data.resumeImage
@@ -738,7 +754,7 @@ export default function BossPage() {
           ? Boolean(matchedExplicit.hasImageResume)
           : Boolean(fetchedResolved?.hasImage || fetchedResumeImage.exists)
 
-        const safeBossLimits = normalizeCollectionLimits(data.config, false)
+        const safeBossLimits = normalizeCollectionLimits(data.config, false, true)
         setConfig({
           ...data.config,
           allowRepeatChat: data.config.allowRepeatChat ?? 0,
@@ -766,18 +782,8 @@ export default function BossPage() {
           ),
           monitorRescanGrades: data.config.monitorRescanGrades ?? 'S,A',
           monitorPreferLatestSort: data.config.monitorPreferLatestSort ?? 0,
-          dailyGreetLimit: clampInt(
-            data.config.dailyGreetLimit,
-            COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.default,
-            COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.min,
-            COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max
-          ),
-          manualBatchDeliverLimit: clampInt(
-            data.config.manualBatchDeliverLimit,
-            COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.default,
-            COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.min,
-            COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.max
-          ),
+          dailyGreetLimit: data.config.dailyGreetLimit ?? COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.default,
+          manualBatchDeliverLimit: data.config.manualBatchDeliverLimit ?? COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.default,
         })
         // 将后端存储的关键词（可能是 JSON 数组或括号列表）转为展示用逗号分隔文本
         const toDisplayKeywords = (raw?: string): string => {
@@ -923,7 +929,7 @@ export default function BossPage() {
         ...config,
         ...(overrides || {}),
       }
-      const safeBossLimits = normalizeCollectionLimits(mergedConfig, false)
+      const safeBossLimits = normalizeCollectionLimits(mergedConfig, false, true)
       const safeWaterline = normalizeWaterlineLimits(
         mergedConfig.pendingQueueLimit,
         mergedConfig.pendingQueueResumeLimit
@@ -948,13 +954,13 @@ export default function BossPage() {
           mergedConfig.dailyGreetLimit,
           COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.default,
           COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.min,
-          COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max
+          UNRESTRICTED_LIMIT_MAX
         ),
         manualBatchDeliverLimit: clampInt(
           mergedConfig.manualBatchDeliverLimit,
           COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.default,
           COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.min,
-          COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.max
+          UNRESTRICTED_LIMIT_MAX
         ),
         // 显式传 0 表示清除 Boss 覆盖、恢复自动跟随「简历中心」全局默认
         defaultResumeId:
@@ -979,7 +985,8 @@ export default function BossPage() {
       if (response.ok) {
         const savedAt = performance.now()
         savedExpectFeedRef.current = payload.enableExpectFeed
-        applySavedCollectionConfig(payload, savedAt)
+        const saved: BossConfig | null = await response.json().catch(() => null)
+        if (saved) applySavedCollectionConfig(saved, savedAt)
         applyEffectiveAutoGreet(payload.autoGreet === 1, savedAt)
         // 后台非阻塞同步 Cookie（扫描运行中由后端直接跳过并返回，绝不阻塞保存反馈）
         void fetch(`${API_BASE}/api/cookie/save?platform=boss`, {
@@ -1241,7 +1248,7 @@ export default function BossPage() {
 
   const countdownText = formatNextScanCountdown(monitorStatus?.nextScanAt, nowClockMs)
   const selectedRescanGrades = parseRescanGrades(config.monitorRescanGrades)
-  const collectionLimitWarnings = getCollectionLimitWarnings(config)
+  const collectionLimitWarnings = getCollectionLimitWarnings(config, unrestrictedLimits)
   const toggleRescanGrade = (grade: string) => {
     const exists = selectedRescanGrades.includes(grade)
     const next = exists
@@ -2138,13 +2145,18 @@ export default function BossPage() {
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="space-y-3.5">
+                  <UnrestrictedPlatformLimitsCard
+                    variant="banner"
+                    onModeChanged={() => void fetchAllData(undefined, true)}
+                  />
+
                   <CollectionBudgetPresetsBar
                     values={config}
                     inRiskCooldown={Boolean(monitorStatus?.inRiskCooldown)}
                     onApplyPreset={(preset) =>
                       setConfig((prev) => ({
                         ...prev,
-                        ...normalizeCollectionLimits({ ...prev, ...preset }, false),
+                        ...normalizeCollectionLimits({ ...prev, ...preset }, false, unrestrictedLimits),
                       }))
                     }
                   />
@@ -2164,13 +2176,13 @@ export default function BossPage() {
                         <Label htmlFor="monitorMaxScan" className="text-xs font-medium whitespace-nowrap">
                           增量快扫每词上限（岗）
                         </Label>
-                        <InfoTip content="增量快扫/定时监控按每个关键词逐词最多扫 N 岗（范围 5~150，老岗走 0 点击刷新，多轨轮转时自动平摊）。" />
+                        <InfoTip content="增量快扫/定时监控按每个关键词逐词最多扫 N 岗（默认保护 5~150，老岗走 0 点击刷新，多轨轮转时自动平摊；解除安全上限后可自定义更高值）。" />
                       </div>
                       <Input
                         id="monitorMaxScan"
                         type="number"
                         min={COLLECTION_LIMIT_BOUNDS.monitorMaxScan.min}
-                        max={COLLECTION_LIMIT_BOUNDS.monitorMaxScan.max}
+                        max={allowHigherLimits ? undefined : COLLECTION_LIMIT_BOUNDS.monitorMaxScan.max}
                         value={config.monitorMaxScan ?? 40}
                         onChange={e => {
                           const v = Number(e.target.value)
@@ -2179,7 +2191,7 @@ export default function BossPage() {
                         onBlur={() =>
                           setConfig(prev => ({
                             ...prev,
-                            ...normalizeCollectionLimits(prev, false),
+                            ...normalizeCollectionLimits(prev, false, allowHigherLimits),
                           }))
                         }
                         className="h-8 w-24 text-right tabular-nums"
@@ -2191,13 +2203,13 @@ export default function BossPage() {
                         <Label htmlFor="fullMaxScan" className="text-xs font-medium whitespace-nowrap">
                           深度建库每词上限（岗）
                         </Label>
-                        <InfoTip content="深度建库采集按每个关键词逐词最多滚动加载 N 岗（范围 20~300，默认 120），截断 300+ 尾部低相关岗位，多轨时自动平摊。" />
+                        <InfoTip content="深度建库采集按每个关键词逐词最多滚动加载 N 岗（默认保护 20~300，默认 120；解除安全上限后可自定义更高值）。" />
                       </div>
                       <Input
                         id="fullMaxScan"
                         type="number"
                         min={COLLECTION_LIMIT_BOUNDS.fullMaxScan.min}
-                        max={COLLECTION_LIMIT_BOUNDS.fullMaxScan.max}
+                        max={allowHigherLimits ? undefined : COLLECTION_LIMIT_BOUNDS.fullMaxScan.max}
                         value={config.fullMaxScan ?? 120}
                         onChange={e => {
                           const v = Number(e.target.value)
@@ -2206,7 +2218,7 @@ export default function BossPage() {
                         onBlur={() =>
                           setConfig(prev => ({
                             ...prev,
-                            ...normalizeCollectionLimits(prev, false),
+                            ...normalizeCollectionLimits(prev, false, allowHigherLimits),
                           }))
                         }
                         className="h-8 w-24 text-right tabular-nums"
@@ -2263,7 +2275,7 @@ export default function BossPage() {
                           id="monitorDetailClickLimit"
                           type="number"
                           min={COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.minBoss}
-                          max={COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.max}
+                          max={allowHigherLimits ? undefined : COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.max}
                           value={config.monitorDetailClickLimit ?? 25}
                           onChange={(e) => {
                             const v = Number(e.target.value)
@@ -2272,7 +2284,7 @@ export default function BossPage() {
                           onBlur={() =>
                             setConfig((prev) => ({
                               ...prev,
-                              ...normalizeCollectionLimits(prev, false),
+                              ...normalizeCollectionLimits(prev, false, allowHigherLimits),
                             }))
                           }
                         />
@@ -2285,14 +2297,14 @@ export default function BossPage() {
                           </Label>
                           <InfoTip
                             maxWidth={320}
-                            content="深度建库采集整轮共享的详情页点开次数上限（2~150，不高于每日上限；超额自动记断点顺延，默认跳过已有完整 JD 老岗）。触发风控后 24 小时内自动减半。"
+                            content="深度建库采集整轮共享的详情页点开次数上限（默认保护 2~150，不高于每日上限；解除安全上限后可自定义更高值）。触发风控后 24 小时内自动减半。"
                           />
                         </div>
                         <Input
                           id="fullDetailClickLimit"
                           type="number"
                           min={COLLECTION_LIMIT_BOUNDS.fullDetailClickLimit.minBoss}
-                          max={COLLECTION_LIMIT_BOUNDS.fullDetailClickLimit.max}
+                          max={allowHigherLimits ? undefined : COLLECTION_LIMIT_BOUNDS.fullDetailClickLimit.max}
                           value={config.fullDetailClickLimit ?? 60}
                           onChange={(e) => {
                             const v = Number(e.target.value)
@@ -2301,7 +2313,7 @@ export default function BossPage() {
                           onBlur={() =>
                             setConfig((prev) => ({
                               ...prev,
-                              ...normalizeCollectionLimits(prev, false),
+                              ...normalizeCollectionLimits(prev, false, allowHigherLimits),
                             }))
                           }
                         />
@@ -2315,7 +2327,7 @@ export default function BossPage() {
                             </Label>
                             <InfoTip
                               maxWidth={320}
-                              content="当日快扫、定时监控与深度建库共享的详情点击总保险丝（2~300，持久化落库重启不重置）。建议 100~240，过高易增加 Boss 滑块验证频率。"
+                              content="当日快扫、定时监控与深度建库共享的详情点击总保险丝（默认保护 2~300，解除安全上限后可自定义更高值，持久化落库重启不重置）。"
                             />
                           </div>
                           <span className="text-[11px] text-muted-foreground tabular-nums">
@@ -2326,7 +2338,7 @@ export default function BossPage() {
                           id="monitorDailyDetailLimit"
                           type="number"
                           min={COLLECTION_LIMIT_BOUNDS.monitorDailyDetailLimit.minBoss}
-                          max={COLLECTION_LIMIT_BOUNDS.monitorDailyDetailLimit.max}
+                          max={allowHigherLimits ? undefined : COLLECTION_LIMIT_BOUNDS.monitorDailyDetailLimit.max}
                           value={config.monitorDailyDetailLimit ?? 150}
                           onChange={(e) => {
                             const v = Number(e.target.value)
@@ -2335,7 +2347,7 @@ export default function BossPage() {
                           onBlur={() =>
                             setConfig((prev) => ({
                               ...prev,
-                              ...normalizeCollectionLimits(prev, false),
+                              ...normalizeCollectionLimits(prev, false, allowHigherLimits),
                             }))
                           }
                         />
@@ -2524,7 +2536,7 @@ export default function BossPage() {
                         id="dailyGreetLimit"
                         type="number"
                         min={COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.min}
-                        max={COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max}
+                        max={allowHigherLimits ? undefined : COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max}
                         value={config.dailyGreetLimit ?? 30}
                         onChange={e => {
                           const v = Number(e.target.value)
@@ -2537,11 +2549,16 @@ export default function BossPage() {
                               prev.dailyGreetLimit,
                               30,
                               COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.min,
-                              COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max
+                              effectiveLimitMax(COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max, allowHigherLimits)
                             ),
                           }))
                         }
                       />
+                      {(config.dailyGreetLimit ?? 30) > COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max && (
+                        <p className="text-[11px] text-rose-700 dark:text-rose-300 leading-4">
+                          高风险提醒：已超过默认安全上限（{COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.max}），高频外发极易触发风控或封号，风险需自行承担。
+                        </p>
+                      )}
                     </div>
 
                     <div className="rounded-xl border border-[#d7e0ec]/80 dark:border-white/10 bg-[#f8fafc] dark:bg-white/[0.03] p-4 flex items-center justify-between gap-3">

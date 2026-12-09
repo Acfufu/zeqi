@@ -85,7 +85,6 @@ export default function PendingQueueWaterlineControl({
               id={`${idPrefix}PendingLimit`}
               type="number"
               min={COLLECTION_LIMIT_BOUNDS.pendingQueueLimit.min}
-              max={COLLECTION_LIMIT_BOUNDS.pendingQueueLimit.max}
               value={limitDraft ?? normalized.pendingQueueLimit}
               onChange={(e) => {
                 setLimitDraft(e.target.value)
@@ -95,7 +94,7 @@ export default function PendingQueueWaterlineControl({
                 }
               }}
               onBlur={() => setLimitDraft(null)}
-              className="w-20 h-7 text-right tabular-nums text-xs"
+              className="w-24 h-7 text-right tabular-nums text-xs"
             />
           </div>
           <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/70 dark:border-white/10 bg-white/80 dark:bg-white/[0.03] px-3 py-2">

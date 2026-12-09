@@ -140,12 +140,12 @@ public class NotificationDispatchService {
         if (!List.of("S", "A", "CUSTOM").contains(grade)) grade = "S";
         p.setInstantMinGrade(grade);
         p.setInstantMinScore(Math.max(40.0, Math.min(98.0, p.getInstantMinScore())));
-        p.setInstantMaxPerScan(Math.max(1, Math.min(20, p.getInstantMaxPerScan())));
-        p.setInstantDailyMaxBatches(Math.max(1, Math.min(50, p.getInstantDailyMaxBatches())));
+        p.setInstantMaxPerScan(Math.max(0, Math.min(1_000_000, p.getInstantMaxPerScan())));
+        p.setInstantDailyMaxBatches(Math.max(0, Math.min(1_000_000, p.getInstantDailyMaxBatches())));
         p.setAlertCooldownMinutes(Math.max(5, Math.min(720, p.getAlertCooldownMinutes())));
         p.setQuietHoursStart(normalizeHHmm(p.getQuietHoursStart(), "22:30"));
         p.setQuietHoursEnd(normalizeHHmm(p.getQuietHoursEnd(), "08:30"));
-        p.setDigestTopN(Math.max(3, Math.min(20, p.getDigestTopN())));
+        p.setDigestTopN(Math.max(0, Math.min(1_000_000, p.getDigestTopN())));
         p.setDigestReplyOverdueDays(Math.max(1, Math.min(14, p.getDigestReplyOverdueDays())));
         p.setDigestHrSilentDays(Math.max(1, Math.min(30, p.getDigestHrSilentDays())));
         p.setDigestTrackerStaleDays(Math.max(1, Math.min(30, p.getDigestTrackerStaleDays())));
@@ -555,7 +555,7 @@ public class NotificationDispatchService {
     }
 
     public List<DeliveryLogDto> listRecentLogs(int limit) {
-        int safeLimit = Math.max(1, Math.min(100, limit));
+        int safeLimit = Math.max(1, Math.min(500, limit));
         List<NotificationDeliveryLogEntity> rows = logMapper.selectList(
                 new QueryWrapper<NotificationDeliveryLogEntity>()
                         .ne("event_type", NotificationModels.EVENT_JOB_DEDUP)

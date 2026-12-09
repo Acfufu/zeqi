@@ -381,6 +381,7 @@ public class ManualBatchDeliverService {
 
     private void executeRun(ActiveRun run) {
         int consecutiveFailures = 0;
+        int sendAttempts = 0;
         String breakReason = null;
         try {
             for (int i = 0; i < run.items.size(); i++) {
@@ -402,11 +403,18 @@ public class ManualBatchDeliverService {
                         markRemainingSkipped(run, i, "已手动停止队列，未发送");
                         break;
                     }
+                    int currentCeiling = CollectionLimitPolicy.effectiveMaxManualBatchDeliverLimit();
+                    if (sendAttempts >= currentCeiling) {
+                        run.circuitBreakReason = "已恢复默认安全上限，本批达到 " + currentCeiling + " 次发送，已停止余下投递。";
+                        markRemainingSkipped(run, i, "已恢复默认安全上限，未发送");
+                        break;
+                    }
                     run.currentJobId = item.request.jobId();
                     run.currentJobName = item.request.jobName();
                     item.message = "正在发送…";
                     item.status = "SENDING";
 
+                    sendAttempts++;
                     Map<String, Object> res = invoker.deliver(run.platform, item.request);
                     boolean unconfirmed = flag(res, "unconfirmed");
                     boolean loginExpired = flag(res, "loginExpired");

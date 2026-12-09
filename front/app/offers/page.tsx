@@ -540,7 +540,7 @@ function OffersWorkbenchInner() {
         icon: <Scale className="h-3.5 w-3.5" />,
         title: '同时推进多岗时，来这里横向对比',
         description:
-          '一键把 2～5 个意向岗位放进对比表，拉通年包、有效时薪与各维度短板，帮你谈薪并做最终入职决策。',
+          '一键把多个意向岗位放进对比表，拉通年包、有效时薪与各维度短板，帮你谈薪并做最终入职决策。',
         primaryLabel: '知道了',
         onPrimaryClick: offersLoopTour.dismiss,
         onCutoutClick: () => {
@@ -1251,10 +1251,6 @@ function OffersWorkbenchInner() {
     setCompareRefs((prev) => {
       if (prev.some((r) => offerKey(r) === key)) {
         return prev.filter((r) => offerKey(r) !== key)
-      }
-      if (prev.length >= 5) {
-        setNotice({ ok: false, text: '单次最多支持横向对比 5 个岗位' })
-        return prev
       }
       return [...prev, { platform, jobId, jobKey, trackId }]
     })
@@ -2877,7 +2873,7 @@ function OffersWorkbenchInner() {
           <Card className="p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2.5">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-semibold text-foreground">对比篮子（{compareRefs.length}/5）：</span>
+                <span className="text-xs font-semibold text-foreground">对比篮子（已选 {compareRefs.length} 岗）：</span>
                 {compareRefs.map((ref, idx) => {
                   const key = compositeKey(ref.platform, ref.jobId)
                   const info =
@@ -2911,15 +2907,13 @@ function OffersWorkbenchInner() {
                     </span>
                   )
                 })}
-                {compareRefs.length < 5 && (
-                  <button
-                    type="button"
-                    onClick={() => openPicker('compare')}
-                    className="inline-flex items-center gap-1 rounded-full border border-dashed border-primary/50 px-2.5 py-0.5 text-xs font-medium text-primary hover:bg-primary/10"
-                  >
-                    <Plus className="h-3 w-3" /> 添加岗位
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => openPicker('compare')}
+                  className="inline-flex items-center gap-1 rounded-full border border-dashed border-primary/50 px-2.5 py-0.5 text-xs font-medium text-primary hover:bg-primary/10"
+                >
+                  <Plus className="h-3 w-3" /> 添加岗位
+                </button>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -3004,7 +2998,7 @@ function OffersWorkbenchInner() {
             </Card>
           ) : !comparison || comparison.items.length === 0 ? (
             <Card className="py-14 text-center space-y-3">
-              <div className="text-sm font-semibold text-foreground">请勾选 2~5 个意向或 Offer 岗位开始横向对比</div>
+              <div className="text-sm font-semibold text-foreground">请勾选 2 个及以上意向或 Offer 岗位开始横向对比</div>
               <div className="text-xs text-muted-foreground">
                 支持跨 Boss / 猎聘 / 51job / 智联同屏对比现金总包、折算有效时薪、10 维雷达图与风险盲区
               </div>

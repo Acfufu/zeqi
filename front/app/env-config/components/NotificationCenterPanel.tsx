@@ -1600,7 +1600,7 @@ export default function NotificationCenterPanel() {
                     <span className="text-xs font-medium text-foreground">频控上限与冷却参数</span>
                     {!showAdvanced && (
                       <span className="text-[11px] text-muted-foreground tabular-nums truncate">
-                        单日上限 {policy.instantDailyMaxBatches} 批 · 告警冷却 {policy.alertCooldownMinutes} 分钟
+                        单日上限 {policy.instantDailyMaxBatches === 0 ? '不限' : `${policy.instantDailyMaxBatches} 批`} · 单轮 {policy.instantMaxPerScan === 0 ? '不限' : `${policy.instantMaxPerScan} 岗`} · 简报 {policy.digestTopN === 0 ? '不限' : `Top ${policy.digestTopN}`} · 告警冷却 {policy.alertCooldownMinutes} 分钟
                       </span>
                     )}
                   </div>
@@ -1613,24 +1613,128 @@ export default function NotificationCenterPanel() {
                     <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
                       <div>
                         <div className="text-xs font-medium text-foreground">即时推送单日上限</div>
-                        <div className="text-[11px] text-muted-foreground">同轮多岗自动合并，超限后转入每日简报</div>
+                        <div className="text-[11px] text-muted-foreground">同轮多岗自动合并，超限后转入每日简报；设为 0 或点「不限」解除每日批数封顶</div>
                       </div>
                       <div className="inline-flex items-center gap-1.5 text-xs text-muted-foreground shrink-0">
-                        <Input
-                          type="number"
-                          min={1}
-                          max={50}
-                          value={policy.instantDailyMaxBatches}
+                        <button
+                          type="button"
                           disabled={!policy.instantEnabled}
-                          onChange={(e) =>
-                            updatePolicy('instantDailyMaxBatches', Math.max(1, Math.min(50, Number(e.target.value) || 5)))
-                          }
-                          aria-label="即时推送单日上限"
-                          className="h-7 w-16 px-2 text-xs tabular-nums text-center"
-                        />
-                        <span>批 / 天</span>
+                          onClick={() => updatePolicy('instantDailyMaxBatches', policy.instantDailyMaxBatches === 0 ? 5 : 0)}
+                          className={`h-7 rounded-lg border px-2 text-[11px] font-medium transition-colors ${
+                            policy.instantDailyMaxBatches === 0
+                              ? 'border-amber-500/60 bg-amber-500/15 text-amber-800 dark:text-amber-200'
+                              : 'border-slate-200 dark:border-white/15 bg-white dark:bg-white/[0.03] text-muted-foreground hover:text-foreground'
+                          }`}
+                        >
+                          {policy.instantDailyMaxBatches === 0 ? '已不限' : '不限'}
+                        </button>
+                        {policy.instantDailyMaxBatches > 0 && (
+                          <>
+                            <Input
+                              type="number"
+                              min={1}
+                              value={policy.instantDailyMaxBatches}
+                              disabled={!policy.instantEnabled}
+                              onChange={(e) => {
+                                const raw = Number(e.target.value)
+                                if (Number.isFinite(raw) && raw >= 1) {
+                                  updatePolicy('instantDailyMaxBatches', Math.min(1_000_000, Math.trunc(raw)))
+                                }
+                              }}
+                              aria-label="即时推送单日上限"
+                              className="h-7 w-16 px-2 text-xs tabular-nums text-center"
+                            />
+                            <span>批 / 天</span>
+                          </>
+                        )}
                       </div>
                     </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
+                      <div>
+                        <div className="text-xs font-medium text-foreground">单轮扫描即时推送上限</div>
+                        <div className="text-[11px] text-muted-foreground">每轮快扫最多汇总推送的高分岗条数（默认 8 岗，支持自定义或不限）</div>
+                      </div>
+                      <div className="inline-flex items-center gap-1.5 text-xs text-muted-foreground shrink-0">
+                        <button
+                          type="button"
+                          disabled={!policy.instantEnabled}
+                          onClick={() => updatePolicy('instantMaxPerScan', policy.instantMaxPerScan === 0 ? 8 : 0)}
+                          className={`h-7 rounded-lg border px-2 text-[11px] font-medium transition-colors ${
+                            policy.instantMaxPerScan === 0
+                              ? 'border-amber-500/60 bg-amber-500/15 text-amber-800 dark:text-amber-200'
+                              : 'border-slate-200 dark:border-white/15 bg-white dark:bg-white/[0.03] text-muted-foreground hover:text-foreground'
+                          }`}
+                        >
+                          {policy.instantMaxPerScan === 0 ? '已不限' : '不限'}
+                        </button>
+                        {policy.instantMaxPerScan > 0 && (
+                          <>
+                            <Input
+                              type="number"
+                              min={1}
+                              value={policy.instantMaxPerScan}
+                              disabled={!policy.instantEnabled}
+                              onChange={(e) => {
+                                const raw = Number(e.target.value)
+                                if (Number.isFinite(raw) && raw >= 1) {
+                                  updatePolicy('instantMaxPerScan', Math.min(1_000_000, Math.trunc(raw)))
+                                }
+                              }}
+                              aria-label="单轮扫描即时推送上限"
+                              className="h-7 w-16 px-2 text-xs tabular-nums text-center"
+                            />
+                            <span>岗 / 轮</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
+                      <div>
+                        <div className="text-xs font-medium text-foreground">每日简报展示岗位数</div>
+                        <div className="text-[11px] text-muted-foreground">每份定时简报最多列出的高分岗条数（默认 8 岗，支持自定义或不限）</div>
+                      </div>
+                      <div className="inline-flex items-center gap-1.5 text-xs text-muted-foreground shrink-0">
+                        <button
+                          type="button"
+                          disabled={!policy.digestEnabled}
+                          onClick={() => updatePolicy('digestTopN', policy.digestTopN === 0 ? 8 : 0)}
+                          className={`h-7 rounded-lg border px-2 text-[11px] font-medium transition-colors ${
+                            policy.digestTopN === 0
+                              ? 'border-amber-500/60 bg-amber-500/15 text-amber-800 dark:text-amber-200'
+                              : 'border-slate-200 dark:border-white/15 bg-white dark:bg-white/[0.03] text-muted-foreground hover:text-foreground'
+                          }`}
+                        >
+                          {policy.digestTopN === 0 ? '已不限' : '不限'}
+                        </button>
+                        {policy.digestTopN > 0 && (
+                          <>
+                            <Input
+                              type="number"
+                              min={1}
+                              value={policy.digestTopN}
+                              disabled={!policy.digestEnabled}
+                              onChange={(e) => {
+                                const raw = Number(e.target.value)
+                                if (Number.isFinite(raw) && raw >= 1) {
+                                  updatePolicy('digestTopN', Math.min(1_000_000, Math.trunc(raw)))
+                                }
+                              }}
+                              aria-label="每日简报展示岗位数"
+                              className="h-7 w-16 px-2 text-xs tabular-nums text-center"
+                            />
+                            <span>岗 / 份</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {(policy.instantDailyMaxBatches === 0 || policy.instantDailyMaxBatches > 50 || policy.instantMaxPerScan === 0 || policy.digestTopN === 0) && (
+                      <div className="px-5 py-2.5 bg-amber-500/10 text-[11.5px] leading-5 text-amber-900 dark:text-amber-200">
+                        提醒：当前推送频控高于默认推荐值或已设为「不限」，高频扫岗时消息会更密集，也请注意所配邮箱 / 机器人通道自身的频率或字数限制。
+                      </div>
+                    )}
 
                     <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
                       <div>

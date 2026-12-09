@@ -679,7 +679,10 @@ public class WpinCollector {
                 String taskLabel = isNonBlank(task.sourceExpectLabel())
                         ? ("自选期望·" + task.sourceExpectLabel())
                         : (isNonBlank(task.keyword()) ? task.keyword() : "最新综合出海岗");
-                for (int pageNo = 1; pageNo <= MAX_LIST_PAGES_PER_KEYWORD; pageNo++) {
+                int maxListPages = com.zeqi.worker.utils.CollectionLimitPolicy.isUnrestrictedPlatformLimitsEnabled()
+                        ? Math.max(MAX_LIST_PAGES_PER_KEYWORD, Math.min(500, (perTaskCap + 9) / 10 + 2))
+                        : MAX_LIST_PAGES_PER_KEYWORD;
+                for (int pageNo = 1; pageNo <= maxListPages; pageNo++) {
                     if (stopRequested != null && stopRequested.getAsBoolean()) break;
                     if (kwScanned >= perTaskCap) break;
                     if (!isNonBlank(nextListUrl)) break;

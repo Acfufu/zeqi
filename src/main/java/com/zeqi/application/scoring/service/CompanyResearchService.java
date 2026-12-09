@@ -25,6 +25,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.*;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 公司级联网背调与 14 天缓存服务（company_research_cache）。
@@ -51,10 +52,24 @@ public class CompanyResearchService {
     private static final ObjectMapper MAPPER = new ObjectMapper()
             .registerModule(new JavaTimeModule())
             .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+    private static final int RESEARCH_LOCK_STRIPE_COUNT = 64;
 
+    private final ReentrantLock[] researchLockStripes = initResearchLockStripes();
     private final CompanyResearchCacheMapper cacheMapper;
     private final JobEvaluationMapper evaluationMapper;
     private final WebSearchService webSearchService;
+
+    private static ReentrantLock[] initResearchLockStripes() {
+        ReentrantLock[] locks = new ReentrantLock[RESEARCH_LOCK_STRIPE_COUNT];
+        for (int i = 0; i < locks.length; i++) {
+            locks[i] = new ReentrantLock();
+        }
+        return locks;
+    }
+
+    private ReentrantLock lockForResearchKey(String key) {
+        return researchLockStripes[Math.floorMod(key.hashCode(), researchLockStripes.length)];
+    }
 
     @Autowired(required = false)
     private PlatformTransactionManager transactionManager;
@@ -283,21 +298,50 @@ public class CompanyResearchService {
             String cityHint,
             boolean forceRefresh
     ) {
+        return getOrResearchCompany(companyName, industry, cityHint, forceRefresh, null);
+    }
+
+    CompanyResearchContext getOrResearchCompany(
+            String companyName,
+            String industry,
+            String cityHint,
+            boolean forceRefresh,
+            LocalDateTime refreshRequestedAt
+    ) {
         String normalizedName = normalizeCompanyName(companyName);
         cityHint = GeoLocationService.extractCity(cityHint, null);
         if (normalizedName.isBlank()) {
             return buildLocalFallbackContext("", industry, cityHint, 0, List.of("缺少公司名称，跳过联网背调"));
         }
 
-        LocalDateTime now = LocalDateTime.now();
         String exactKey = companyResearchKey(normalizedName, industry, cityHint);
+        // 并发研判同一家公司时按主体键串行合并，避免缓存未命中时重复触发多次联网背调
+        ReentrantLock lock = lockForResearchKey(canonicalEntityNameForCacheShare(normalizedName));
+        lock.lock();
+        try {
+            return getOrResearchCompanyLocked(normalizedName, industry, cityHint, exactKey, forceRefresh, refreshRequestedAt);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private CompanyResearchContext getOrResearchCompanyLocked(
+            String normalizedName,
+            String industry,
+            String cityHint,
+            String exactKey,
+            boolean forceRefresh,
+            LocalDateTime refreshRequestedAt
+    ) {
+        LocalDateTime now = LocalDateTime.now();
         CompanyResearchCacheEntity existing = findCachedEntity(exactKey);
         // 人工背调备注严格按精确主体键读取，绝不从跨平台回退缓存行继承（清空精确行后也不会重新读回）
         String existingNotes = existing != null && existing.getUserNotes() != null ? existing.getUserNotes().trim() : "";
         LocalDateTime existingNotesAt = existing != null ? existing.getUserNotesUpdatedAt() : null;
 
         CompanyResearchCacheEntity evidenceCache = existing;
-        if (!forceRefresh && !hasUsablePublicCache(existing, now)) {
+        boolean mayReuseCache = !forceRefresh || refreshRequestedAt != null;
+        if (mayReuseCache && !hasUsablePublicCache(existing, now)) {
             CompanyResearchCacheEntity sharedPublic = findCrossPlatformFallbackCache(normalizedName, industry, cityHint, now);
             if (sharedPublic != null) {
                 evidenceCache = sharedPublic;
@@ -305,11 +349,16 @@ public class CompanyResearchService {
         }
         boolean searchConfigured = webSearchService != null && webSearchService.isConfigured();
 
-        // 命中有效 14 天公开联网缓存（且非强制刷新）直接复用，同时严格保留当前岗位的精确主体键与精确人工备注
-        if (!forceRefresh && evidenceCache != null && evidenceCache.getExpiresAt() != null && evidenceCache.getExpiresAt().isAfter(now)) {
+        if (mayReuseCache && evidenceCache != null && evidenceCache.getExpiresAt() != null
+                && evidenceCache.getExpiresAt().isAfter(now)) {
             CompanySnapshotDto cachedSnap = parseSnapshot(evidenceCache.getSnapshotJson());
             List<EvidenceItemDto> cachedEvidences = parseEvidences(evidenceCache.getEvidencesJson());
-            if (cachedSnap != null && cachedSnap.isWebSearchEnabled() && !cachedEvidences.isEmpty()) {
+            // 批量任务共用入队时间。先获得锁的任务刷新，其余只接受此次入队后生成的证据。
+            LocalDateTime cachedUpdatedAt = cachedSnap != null && cachedSnap.getUpdatedAt() != null
+                    ? cachedSnap.getUpdatedAt() : evidenceCache.getUpdatedAt();
+            if (cachedSnap != null && cachedSnap.isWebSearchEnabled() && !cachedEvidences.isEmpty()
+                    && (!forceRefresh || (cachedUpdatedAt != null
+                            && !cachedUpdatedAt.isBefore(refreshRequestedAt)))) {
                 List<RedFlagDto> cachedRisks = parseRedFlags(evidenceCache.getRedFlagsJson());
                 if (WebSearchService.PROVIDER_LLM_NATIVE.equals(cachedSnap.getSearchProvider())) {
                     revalidateNativeCitations(cachedEvidences, cachedRisks, normalizedName);

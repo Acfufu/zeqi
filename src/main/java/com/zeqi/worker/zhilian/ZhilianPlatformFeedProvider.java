@@ -268,7 +268,9 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
             boolean completeRows = true;
             boolean truncated = false;
             boolean sawResponse = false;
-            for (int index = 1; index <= FAVORITE_MAX_PAGES; index++) {
+            int maxPages = com.zeqi.worker.utils.CollectionLimitPolicy.isUnrestrictedPlatformLimitsEnabled()
+                    ? 50 : FAVORITE_MAX_PAGES;
+            for (int index = 1; index <= maxPages; index++) {
                 String url = endpoint + "?pageIndex=" + index + "&pageSize=20";
                 List<CapturedJson> payloads = PlatformWebReadUtils.fetchCandidateJsonInPage(page, List.of(url));
                 if (isZhilianVerify(page) || isZhilianLogin(page)) break;
@@ -285,7 +287,7 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
                 if (completeRows && !truncated && current.confirmsEnd(items.size(), true)) {
                     return new FavoriteSnapshot(List.copyOf(items.values()), false, true);
                 }
-                if (!truncated || before == items.size() || index == FAVORITE_MAX_PAGES) break;
+                if (!truncated || before == items.size() || index == maxPages) break;
                 page.waitForTimeout(500);
             }
             if (sawResponse || isZhilianVerify(page) || isZhilianLogin(page)) {

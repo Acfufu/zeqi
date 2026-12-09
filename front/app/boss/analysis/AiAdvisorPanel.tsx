@@ -89,6 +89,7 @@ export type AiAdvisorPolicy = {
   autoEnabled: boolean
   autoGrades: string[]
   dailyLimit: number
+  concurrency?: number
   onlyUndelivered: boolean
   todayAnalyzedCount: number
   todayQuotaUsed?: number
@@ -347,6 +348,7 @@ export default function AiAdvisorPanel({
     autoEnabled: false,
     autoGrades: ["S", "A"],
     dailyLimit: 10,
+    concurrency: 1,
     onlyUndelivered: true,
     todayAnalyzedCount: 0,
     eligibleUnanalyzedCount: 0,
@@ -1396,7 +1398,7 @@ export default function AiAdvisorPanel({
               </label>
             </div>
 
-            <Tooltip content="点击前往「设置 → AI 策略与提示词」调整入池等级与每日上限">
+            <Tooltip content="点击前往「设置 → AI 策略与提示词」调整入池等级、每日上限与并发数">
               <Link
                 href="/env-config?tab=ai-policy"
                 className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-white/5 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground hover:border-violet-400/60 hover:text-violet-700 dark:hover:text-violet-300 transition-colors tabular-nums"
@@ -1404,8 +1406,14 @@ export default function AiAdvisorPanel({
                 <span>{policy.autoGrades.join("/")} 级</span>
                 <span className="opacity-40">·</span>
                 <span>
-                  今日 <strong className="text-foreground">{policy.todayQuotaUsed ?? policy.todayAnalyzedCount}</strong>/{policy.dailyLimit} 岗
+                  今日 <strong className="text-foreground">{policy.todayQuotaUsed ?? policy.todayAnalyzedCount}</strong>/{policy.dailyLimit === 0 ? "不限" : `${policy.dailyLimit} 岗`}
                 </span>
+                {(policy.concurrency ?? 1) > 1 && (
+                  <>
+                    <span className="opacity-40">·</span>
+                    <span>{policy.concurrency} 并发</span>
+                  </>
+                )}
               </Link>
             </Tooltip>
 

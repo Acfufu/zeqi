@@ -334,7 +334,10 @@ public final class Phase3Models {
         private boolean autoEnabled;
         @Builder.Default
         private List<String> autoGrades = new ArrayList<>(); // 如 ["S", "A"] 或 ["S"]
-        private int dailyLimit;
+        /** 每日 AI 研判上限：0 表示不限，正整数表示自定义上限（默认 10） */
+        private Integer dailyLimit;
+        /** AI 深度研判队列并发数（范围 1-32，默认 1） */
+        private Integer concurrency;
         private boolean onlyUndelivered;
         private int todayAnalyzedCount;
         private int todayQuotaUsed;

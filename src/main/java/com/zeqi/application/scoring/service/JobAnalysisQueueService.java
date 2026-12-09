@@ -30,13 +30,13 @@ import java.io.IOException;
 import java.time.LocalDateTime;
 import java.util.*;
 import java.util.concurrent.*;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Phase 3：持久化 AI 深度分析异步队列与 SSE 实时进度服务（job_analysis_task）。
  * <p>
  * 关键特性：
- * 1. 单工作线程低并发消费，保护本地兼容网关 / 第三方中转站账号池配额不过热；
+ * 1. 按配置并发消费，默认使用一个工作线程；
  * 2. 同岗位活动任务（QUEUED/COLLECTING/ANALYZING）自动去重，防止用户重复点击连烧 Token；
  * 3. 应用重启自动将上次意外中断的 COLLECTING/ANALYZING 任务标记为 FAILED（可一键重试），并恢复未执行的 QUEUED 队列；
  * 4. 全程通过 SSE 实时推送状态流转（QUEUED → COLLECTING → ANALYZING → DONE / FAILED / CANCELLED）。
@@ -55,6 +55,7 @@ public class JobAnalysisQueueService {
 
     static final List<String> ACTIVE_STATUSES = List.of(STATUS_QUEUED, STATUS_COLLECTING, STATUS_ANALYZING);
     private static final int DEFAULT_LIST_LIMIT = 30;
+    private static final int MAX_LIST_LIMIT = 500;
 
     private static final ObjectMapper MAPPER = new ObjectMapper()
             .registerModule(new JavaTimeModule())
@@ -80,6 +81,9 @@ public class JobAnalysisQueueService {
     @Autowired(required = false)
     private com.zeqi.worker.scheduler.PlatformMonitorCoordinator monitorCoordinator;
 
+    @Autowired(required = false)
+    private com.zeqi.application.service.ConfigService configService;
+
     private long resolveTrackId(Long requestedTrackId) {
         if (requestedTrackId != null && requestedTrackId > 0) return requestedTrackId;
         return jobTrackService != null
@@ -101,14 +105,17 @@ public class JobAnalysisQueueService {
                 ? bossService.getBossJobById(id) : null;
     }
 
-    private final ExecutorService workerExecutor = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "ai-deep-analysis-worker");
+    private final AtomicInteger workerThreadSeq = new AtomicInteger(0);
+    private final ExecutorService workerExecutor = Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "ai-deep-analysis-worker-" + workerThreadSeq.incrementAndGet());
         t.setDaemon(true);
         return t;
     });
-    private final AtomicBoolean workerScheduled = new AtomicBoolean(false);
+    private final AtomicInteger activeWorkerLoops = new AtomicInteger(0);
+    private volatile int configuredConcurrency = AiAdvisorService.DEFAULT_CONCURRENCY;
     private final Set<Long> cancelledTaskIds = ConcurrentHashMap.newKeySet();
     private final List<SseEmitter> sseEmitters = new CopyOnWriteArrayList<>();
+    private final Object broadcastLock = new Object();
     private volatile boolean autoDispatchEnabled = true;
 
     public record EnqueueResult(
@@ -135,8 +142,21 @@ public class JobAnalysisQueueService {
         this.autoDispatchEnabled = enabled;
     }
 
+    public int getConcurrency() {
+        return AiAdvisorService.clampConcurrency(configuredConcurrency);
+    }
+
+    public void setConcurrency(int concurrency) {
+        this.configuredConcurrency = AiAdvisorService.clampConcurrency(concurrency);
+        triggerWorker();
+    }
+
     @PostConstruct
     public void onStartup() {
+        if (configService != null) {
+            this.configuredConcurrency = AiAdvisorService.parseConcurrency(
+                    configService.getConfigValue(AiAdvisorService.CFG_CONCURRENCY));
+        }
         int recovered = recoverInterruptedTasks();
         if (recovered > 0) {
             log.warn("启动恢复：已将 {} 条上次异常中断的 AI 深度分析任务标为 FAILED（可重试）", recovered);
@@ -150,6 +170,13 @@ public class JobAnalysisQueueService {
     public void onShutdown() {
         workerExecutor.shutdownNow();
         closeAllEmitters();
+        try {
+            if (!workerExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
+                log.warn("AI 研判工作线程在关停等待期内尚未退出");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     /** 停机前主动结束 AI 分析任务 SSE 长连接，避免 Tomcat 优雅停机等待超时 */
@@ -233,7 +260,10 @@ public class JobAnalysisQueueService {
                     List<String> keywords = track != null ? JobTrackService.resolveTrackKeywords(
                             track, jobTrackService.getProfileForTrack(effectiveTrackId)) : List.of();
                     LocalDateTime now = LocalDateTime.now();
-                    int limit = dailyLimit == null ? batchLimit : Math.min(batchLimit, dailyLimit - advisorQuotaUsed(now));
+                    int quota = dailyLimit == null
+                            ? AiAdvisorService.UNLIMITED_DAILY_LIMIT : AiAdvisorService.normalizeDailyLimit(dailyLimit);
+                    int limit = quota == AiAdvisorService.UNLIMITED_DAILY_LIMIT
+                            ? batchLimit : Math.min(batchLimit, quota - advisorQuotaUsed(now));
                     if (limit <= 0) {
                         return new EnqueueResult(List.of(), 0, 0, "今日 AI 研判额度已用完或已被活动任务占用");
                     }
@@ -298,12 +328,14 @@ public class JobAnalysisQueueService {
         if (result.queuedTasks().size() == 1) {
             broadcastTaskUpdate(result.queuedTasks().getFirst(), null, null);
         } else if (result.queuedTasks().size() > 1 && !sseEmitters.isEmpty()) {
-            try {
-                Map<String, Object> snapshot = queueSnapshot();
-                snapshot.put("batchEnqueued", true);
-                broadcastRawEvent("snapshot", MAPPER.writeValueAsString(snapshot));
-            } catch (Exception e) {
-                log.debug("推送批量队列快照失败: {}", e.getMessage());
+            synchronized (broadcastLock) {
+                try {
+                    Map<String, Object> snapshot = queueSnapshot();
+                    snapshot.put("batchEnqueued", true);
+                    broadcastRawEvent("snapshot", MAPPER.writeValueAsString(snapshot));
+                } catch (Exception e) {
+                    log.debug("推送批量队列快照失败: {}", e.getMessage());
+                }
             }
         }
         if (!result.queuedTasks().isEmpty() && autoDispatchEnabled) {
@@ -396,7 +428,7 @@ public class JobAnalysisQueueService {
 
     public List<AnalysisTaskDto> listRecentTasks(int limit) {
         if (taskMapper == null) return Collections.emptyList();
-        int cap = Math.max(1, Math.min(100, limit > 0 ? limit : DEFAULT_LIST_LIMIT));
+        int cap = Math.max(1, Math.min(MAX_LIST_LIMIT, limit > 0 ? limit : DEFAULT_LIST_LIMIT));
         QueryWrapper<JobAnalysisTaskEntity> qw = new QueryWrapper<>();
         qw.orderByDesc("id").last("LIMIT " + cap);
         return taskMapper.selectList(qw).stream().map(JobAnalysisQueueService::toDto).toList();
@@ -465,14 +497,16 @@ public class JobAnalysisQueueService {
      */
     public SseEmitter subscribe() {
         SseEmitter emitter = new SseEmitter(0L);
-        sseEmitters.add(emitter);
         emitter.onCompletion(() -> sseEmitters.remove(emitter));
         emitter.onTimeout(() -> sseEmitters.remove(emitter));
         emitter.onError(e -> sseEmitters.remove(emitter));
-        try {
-            emitter.send(SseEmitter.event().name("snapshot").data(MAPPER.writeValueAsString(queueSnapshot())));
-        } catch (Exception e) {
-            sseEmitters.remove(emitter);
+        synchronized (broadcastLock) {
+            try {
+                emitter.send(SseEmitter.event().name("snapshot").data(MAPPER.writeValueAsString(queueSnapshot())));
+                sseEmitters.add(emitter);
+            } catch (Exception e) {
+                emitter.completeWithError(e);
+            }
         }
         return emitter;
     }
@@ -496,9 +530,21 @@ public class JobAnalysisQueueService {
     }
 
     private void triggerWorker() {
+        if (!autoDispatchEnabled || workerExecutor.isShutdown()) return;
         if (monitorCoordinator != null && monitorCoordinator.isMaintenanceFrozen()) return;
-        if (workerScheduled.compareAndSet(false, true)) {
-            workerExecutor.submit(this::drainQueueLoop);
+        long queued = countQueuedTasks();
+        while (queued > 0) {
+            int current = activeWorkerLoops.get();
+            if (current >= getConcurrency()) return;
+            if (activeWorkerLoops.compareAndSet(current, current + 1)) {
+                try {
+                    workerExecutor.submit(this::drainQueueLoop);
+                    queued--;
+                } catch (RejectedExecutionException e) {
+                    activeWorkerLoops.decrementAndGet();
+                    return;
+                }
+            }
         }
     }
 
@@ -508,16 +554,16 @@ public class JobAnalysisQueueService {
 
     private void drainQueueLoop() {
         try {
-            while (processNextQueuedTaskOnce()) {
-                // 继续顺序消费下一条排队任务
+            while (!workerExecutor.isShutdown()
+                    && activeWorkerLoops.get() <= getConcurrency()
+                    && processNextQueuedTaskOnce()) {
+                // 继续消费下一条排队任务
             }
         } catch (Throwable t) {
             log.error("AI 分析队列消费循环异常", t);
         } finally {
-            workerScheduled.set(false);
-            if (autoDispatchEnabled && hasQueuedTasks()) {
-                triggerWorker();
-            }
+            activeWorkerLoops.decrementAndGet();
+            triggerWorker();
         }
     }
 
@@ -563,8 +609,10 @@ public class JobAnalysisQueueService {
             }
 
             boolean forceRefresh = Integer.valueOf(1).equals(task.getForceRefreshCompany());
-            CompanyResearchService.CompanyResearchContext research =
-                    companyResearchService.getOrResearchCompany(job.getCompanyName(), job.getIndustry(), job.getLocation(), forceRefresh);
+            CompanyResearchService.CompanyResearchContext research = forceRefresh
+                    ? companyResearchService.getOrResearchCompany(
+                            job.getCompanyName(), job.getIndustry(), job.getLocation(), true, task.getCreatedAt())
+                    : companyResearchService.getOrResearchCompany(job.getCompanyName(), job.getIndustry(), job.getLocation(), false);
 
             if (cancelledTaskIds.contains(taskId)) {
                 markTaskTerminal(task, STATUS_CANCELLED, "用户已取消");
@@ -666,23 +714,29 @@ public class JobAnalysisQueueService {
         task.setFinishedAt(finishedAt);
     }
 
-    private boolean hasQueuedTasks() {
-        if (taskMapper == null) return false;
+    private long countQueuedTasks() {
+        if (taskMapper == null) return 0L;
         Long cnt = taskMapper.selectCount(new QueryWrapper<JobAnalysisTaskEntity>().eq("status", STATUS_QUEUED));
-        return cnt != null && cnt > 0;
+        return cnt != null ? cnt : 0L;
+    }
+
+    private boolean hasQueuedTasks() {
+        return countQueuedTasks() > 0L;
     }
 
     private void broadcastTaskUpdate(AnalysisTaskDto task, Double totalScore, String grade) {
         if (sseEmitters.isEmpty() || task == null) return;
-        try {
-            Map<String, Object> payload = new LinkedHashMap<>();
-            payload.put("task", task);
-            payload.put("summary", getQueueSummary());
-            if (totalScore != null) payload.put("totalScore", totalScore);
-            if (grade != null) payload.put("grade", grade);
-            broadcastRawEvent("task-update", MAPPER.writeValueAsString(payload));
-        } catch (Exception e) {
-            log.debug("序列化 AI 队列 SSE 事件失败: {}", e.getMessage());
+        synchronized (broadcastLock) {
+            try {
+                Map<String, Object> payload = new LinkedHashMap<>();
+                payload.put("task", task);
+                payload.put("summary", getQueueSummary());
+                if (totalScore != null) payload.put("totalScore", totalScore);
+                if (grade != null) payload.put("grade", grade);
+                broadcastRawEvent("task-update", MAPPER.writeValueAsString(payload));
+            } catch (Exception e) {
+                log.debug("序列化 AI 队列 SSE 事件失败: {}", e.getMessage());
+            }
         }
     }
 
@@ -690,7 +744,9 @@ public class JobAnalysisQueueService {
         List<SseEmitter> dead = new ArrayList<>();
         for (SseEmitter emitter : sseEmitters) {
             try {
-                emitter.send(SseEmitter.event().name(eventName).data(jsonData));
+                synchronized (emitter) {
+                    emitter.send(SseEmitter.event().name(eventName).data(jsonData));
+                }
             } catch (Exception e) {
                 if (e instanceof AsyncRequestNotUsableException
                         || e instanceof ClientAbortException

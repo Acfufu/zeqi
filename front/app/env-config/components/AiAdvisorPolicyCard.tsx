@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useState } from 'react'
-import { Loader2, Sparkles } from 'lucide-react'
+import { AlertTriangle, Loader2, Sparkles } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -14,7 +14,10 @@ type AdvisorPolicy = {
   autoEnabled: boolean
   autoGrades: string[]
   onlyUndelivered: boolean
+  /** 0 表示不限，正整数表示自定义每日研判上限 */
   dailyLimit: number
+  /** AI 深度研判并发数（1–32，默认 1） */
+  concurrency: number
   todayAnalyzedCount: number
   todayQuotaUsed?: number
 }
@@ -24,12 +27,36 @@ const DEFAULT_POLICY: AdvisorPolicy = {
   autoGrades: ['S', 'A'],
   onlyUndelivered: true,
   dailyLimit: 10,
+  concurrency: 1,
   todayAnalyzedCount: 0,
   todayQuotaUsed: 0,
 }
 
+const SOFT_WARN_DAILY_LIMIT = 50
+const MAX_CONCURRENCY = 32
+const SOFT_WARN_CONCURRENCY = 5
+const CONCURRENCY_PRESETS = [1, 2, 4, 8] as const
+
+function parseDailyLimit(raw: unknown, fallback: number): number {
+  if (raw === 0 || raw === '0') return 0
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return fallback
+  const t = Math.trunc(n)
+  if (t < 0) return fallback
+  return t === 0 ? 0 : Math.min(1_000_000, t)
+}
+
+function parseConcurrency(raw: unknown, fallback: number): number {
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return fallback
+  return Math.max(1, Math.min(MAX_CONCURRENCY, Math.trunc(n)))
+}
+
 export default function AiAdvisorPolicyCard() {
   const [policy, setPolicy] = useState<AdvisorPolicy>(DEFAULT_POLICY)
+  const [dailyDraft, setDailyDraft] = useState<string | null>(null)
+  const [lastPositiveLimit, setLastPositiveLimit] = useState<number>(10)
+  const [concurrencyDraft, setConcurrencyDraft] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [feedback, setFeedback] = useState<{ success: boolean; text: string } | null>(null)
@@ -43,13 +70,17 @@ export default function AiAdvisorPolicyCard() {
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         const data = await res.json()
         if (!cancelled && data?.policy) {
+          const dailyLimit = parseDailyLimit(data.policy.dailyLimit, 10)
+          const concurrency = parseConcurrency(data.policy.concurrency, 1)
+          if (dailyLimit > 0) setLastPositiveLimit(dailyLimit)
           setPolicy({
             autoEnabled: Boolean(data.policy.autoEnabled),
             autoGrades: Array.isArray(data.policy.autoGrades) && data.policy.autoGrades.length > 0
               ? data.policy.autoGrades
               : ['S', 'A'],
             onlyUndelivered: data.policy.onlyUndelivered !== false,
-            dailyLimit: Number(data.policy.dailyLimit) || 10,
+            dailyLimit,
+            concurrency,
             todayAnalyzedCount: Number(data.policy.todayAnalyzedCount ?? 0),
             todayQuotaUsed: Number(data.policy.todayQuotaUsed ?? data.policy.todayAnalyzedCount ?? 0),
           })
@@ -70,6 +101,7 @@ export default function AiAdvisorPolicyCard() {
 
   const savePolicy = async (patch: Partial<AdvisorPolicy>) => {
     const next: AdvisorPolicy = { ...policy, ...patch }
+    if (next.dailyLimit > 0) setLastPositiveLimit(next.dailyLimit)
     setPolicy(next)
     setSaving(true)
     setFeedback(null)
@@ -82,17 +114,22 @@ export default function AiAdvisorPolicyCard() {
           autoGrades: next.autoGrades,
           onlyUndelivered: next.onlyUndelivered,
           dailyLimit: next.dailyLimit,
+          concurrency: next.concurrency,
         }),
       })
       const data = await res.json().catch(() => ({}))
       if (res.ok && data?.success) {
         if (data.policy) {
+          const savedLimit = parseDailyLimit(data.policy.dailyLimit, next.dailyLimit)
+          const savedConcurrency = parseConcurrency(data.policy.concurrency, next.concurrency)
+          if (savedLimit > 0) setLastPositiveLimit(savedLimit)
           setPolicy((prev) => ({
             ...prev,
             autoEnabled: Boolean(data.policy.autoEnabled),
             autoGrades: Array.isArray(data.policy.autoGrades) ? data.policy.autoGrades : next.autoGrades,
             onlyUndelivered: data.policy.onlyUndelivered !== false,
-            dailyLimit: Number(data.policy.dailyLimit) || next.dailyLimit,
+            dailyLimit: savedLimit,
+            concurrency: savedConcurrency,
             todayAnalyzedCount: Number(data.policy.todayAnalyzedCount ?? prev.todayAnalyzedCount),
             todayQuotaUsed: Number(data.policy.todayQuotaUsed ?? prev.todayQuotaUsed ?? 0),
           }))
@@ -109,6 +146,9 @@ export default function AiAdvisorPolicyCard() {
   }
 
   const gradesValue = policy.autoGrades.join(',')
+  const isUnlimitedDaily = policy.dailyLimit === 0
+  const isHighDaily = isUnlimitedDaily || policy.dailyLimit > SOFT_WARN_DAILY_LIMIT
+  const isHighConcurrency = policy.concurrency > SOFT_WARN_CONCURRENCY
 
   return (
     <Card className="animate-in fade-in slide-in-from-bottom-4 duration-300">
@@ -116,13 +156,13 @@ export default function AiAdvisorPolicyCard() {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <CardTitle className="flex flex-wrap items-center gap-2 text-base">
             <Sparkles className="h-4 w-4 text-violet-600 dark:text-violet-400 shrink-0" />
-            <span>AI 参谋自动入池策略</span>
+            <span>AI 参谋自动入池与并发策略</span>
             <span className="rounded-full bg-violet-500/12 text-violet-700 dark:text-violet-300 px-2 py-0.5 text-[11px] font-medium">
               全平台共享 · 即改即存
             </span>
             <InfoTip
               maxWidth={360}
-              content="控制增量快扫 / 定时监控捕获新岗位后，是否自动把命中指定初筛等级的岗位送入「AI 参谋」后台队列深度研判；今日额度由所有平台自动与手动任务共同计数。"
+              content="控制增量快扫 / 定时监控捕获新岗位后，是否自动把命中指定初筛等级的岗位送入「AI 参谋」后台队列深度研判；今日额度由所有平台自动与手动任务共同计数，可自定义任意每日上限或设为不限。"
             />
           </CardTitle>
 
@@ -142,7 +182,7 @@ export default function AiAdvisorPolicyCard() {
       </CardHeader>
 
       <CardContent className="space-y-4">
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div className="space-y-1.5">
             <div className="flex items-center gap-1.5">
               <Label htmlFor="advisorAutoGrades" className="text-xs font-medium">
@@ -172,34 +212,6 @@ export default function AiAdvisorPolicyCard() {
 
           <div className="space-y-1.5">
             <div className="flex items-center gap-1.5">
-              <Label htmlFor="advisorDailyLimit" className="text-xs font-medium">
-                每日 AI 研判额度上限（1–50 岗）
-              </Label>
-              <InfoTip content="防止单日批量扫岗消耗过多大模型 Token；今日已用额度实时展示在右侧。" />
-            </div>
-            <div className="flex items-center gap-2">
-              <Input
-                id="advisorDailyLimit"
-                type="number"
-                min={1}
-                max={50}
-                value={policy.dailyLimit}
-                disabled={loading || saving}
-                onChange={(e) => {
-                  const v = Math.max(1, Math.min(50, Number(e.target.value) || 10))
-                  setPolicy((prev) => ({ ...prev, dailyLimit: v }))
-                }}
-                onBlur={() => void savePolicy({ dailyLimit: policy.dailyLimit })}
-                className="h-9 w-24 text-center text-xs tabular-nums"
-              />
-              <span className="text-xs text-muted-foreground tabular-nums">
-                今日已用 <strong className="text-foreground">{policy.todayQuotaUsed ?? policy.todayAnalyzedCount}</strong> / {policy.dailyLimit} 岗
-              </span>
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <div className="flex items-center gap-1.5">
               <Label className="text-xs font-medium">仅分析未投递岗位</Label>
               <InfoTip content="开启后跳过已投递或已沟通的岗位，把 AI 额度集中在待决策机会上。" />
             </div>
@@ -216,7 +228,134 @@ export default function AiAdvisorPolicyCard() {
               />
             </div>
           </div>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-1.5">
+              <Label htmlFor="advisorDailyLimit" className="text-xs font-medium">
+                每日 AI 研判额度上限（默认 10 岗 · 支持自定义或不限）
+              </Label>
+              <InfoTip content="留作日常 Token 成本防线，现支持输入任意正整数（如 100 / 500）或切换为「不限」；今日已用额度实时展示在右侧。" />
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={loading || saving}
+                onClick={() => {
+                  setDailyDraft(null)
+                  const nextLimit = isUnlimitedDaily ? Math.max(1, lastPositiveLimit || 10) : 0
+                  void savePolicy({ dailyLimit: nextLimit })
+                }}
+                className={`h-9 rounded-xl border px-3 text-xs font-medium transition-colors shrink-0 ${
+                  isUnlimitedDaily
+                    ? 'border-amber-500/60 bg-amber-500/15 text-amber-800 dark:text-amber-200'
+                    : 'border-slate-200/80 dark:border-white/10 bg-white dark:bg-white/[0.03] text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                {isUnlimitedDaily ? '当前：不限（点此恢复限额）' : '设为不限'}
+              </button>
+              {!isUnlimitedDaily && (
+                <Input
+                  id="advisorDailyLimit"
+                  type="number"
+                  min={1}
+                  value={dailyDraft ?? policy.dailyLimit}
+                  disabled={loading || saving}
+                  onChange={(e) => {
+                    setDailyDraft(e.target.value)
+                    const raw = Number(e.target.value)
+                    if (Number.isFinite(raw) && raw >= 1) {
+                      setPolicy((prev) => ({ ...prev, dailyLimit: Math.min(1_000_000, Math.trunc(raw)) }))
+                    }
+                  }}
+                  onBlur={() => {
+                    const parsed = dailyDraft !== null ? Number(dailyDraft) : policy.dailyLimit
+                    setDailyDraft(null)
+                    const nextLimit = Number.isFinite(parsed) && parsed >= 1
+                      ? Math.min(1_000_000, Math.trunc(parsed))
+                      : 10
+                    void savePolicy({ dailyLimit: nextLimit })
+                  }}
+                  className="h-9 w-24 text-center text-xs tabular-nums"
+                />
+              )}
+              <span className="text-xs text-muted-foreground tabular-nums">
+                今日已用 <strong className="text-foreground">{policy.todayQuotaUsed ?? policy.todayAnalyzedCount}</strong> / {isUnlimitedDaily ? '不限' : `${policy.dailyLimit} 岗`}
+              </span>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-1.5">
+              <Label htmlFor="advisorConcurrency" className="text-xs font-medium">
+                AI 研判队列并发数（默认 1，可调 1–{MAX_CONCURRENCY}）
+              </Label>
+              <InfoTip content="控制后台同时执行几个岗位的 AI 深度分析。提高并发可显著加速批量研判，同公司联网背调会自动去重合并；但并发过高可能触发模型 API 429 限流，请结合自身接口速率设置。" />
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                id="advisorConcurrency"
+                type="number"
+                min={1}
+                max={MAX_CONCURRENCY}
+                value={concurrencyDraft ?? policy.concurrency}
+                disabled={loading || saving}
+                onChange={(e) => {
+                  setConcurrencyDraft(e.target.value)
+                  const raw = Number(e.target.value)
+                  if (Number.isFinite(raw) && raw >= 1) {
+                    setPolicy((prev) => ({ ...prev, concurrency: parseConcurrency(raw, 1) }))
+                  }
+                }}
+                onBlur={() => {
+                  const parsed = concurrencyDraft !== null ? Number(concurrencyDraft) : policy.concurrency
+                  setConcurrencyDraft(null)
+                  void savePolicy({ concurrency: parseConcurrency(parsed, 1) })
+                }}
+                className="h-9 w-20 text-center text-xs tabular-nums"
+              />
+              <div className="flex items-center gap-1">
+                {CONCURRENCY_PRESETS.map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    disabled={loading || saving}
+                    onClick={() => {
+                      setConcurrencyDraft(null)
+                      void savePolicy({ concurrency: n })
+                    }}
+                    className={`h-8 rounded-lg border px-2 text-[11px] font-medium tabular-nums transition-colors ${
+                      policy.concurrency === n
+                        ? 'border-violet-500/60 bg-violet-500/12 text-violet-700 dark:text-violet-300'
+                        : 'border-slate-200/80 dark:border-white/10 bg-white dark:bg-white/[0.03] text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    {n} 并发
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
         </div>
+
+        {(isHighDaily || isHighConcurrency) && (
+          <div className="flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11.5px] leading-5 text-amber-900 dark:text-amber-200">
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+            <div className="space-y-0.5">
+              {isHighDaily && (
+                <p>
+                  {isUnlimitedDaily
+                    ? '当前每日 AI 研判额度已设为「不限」：单日大量扫描新岗时会持续调用所配大模型并消耗对应 Token / 联网费用，请留意个人账单。'
+                    : `当前每日 AI 研判上限（${policy.dailyLimit} 岗）高于日常推荐阈值（${SOFT_WARN_DAILY_LIMIT} 岗），批量研判将消耗较多 Token，请留意 API 余额。`}
+                </p>
+              )}
+              {isHighConcurrency && (
+                <p>
+                  当前并发数较高（{policy.concurrency} 并发，建议 ≤ {SOFT_WARN_CONCURRENCY}）：若上游 API 速率受限可能出现 429 报错并增加本机资源占用；同公司联网背调已自动合并去重。
+                </p>
+              )}
+            </div>
+          </div>
+        )}
 
         {feedback && (
           <div

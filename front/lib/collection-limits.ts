@@ -1,6 +1,63 @@
 /**
- * 四平台统一的采集数量上限、3 档一键预设与联动裁剪工具（与后端 CollectionLimitPolicy 严格对齐）。
+ * 四平台统一的采集数量上限、3 档一键预设、联动裁剪与外站安全上限解锁工具（与后端 CollectionLimitPolicy 严格对齐）。
  */
+
+import { API_BASE } from '@/lib/api'
+
+export const UNRESTRICTED_LIMIT_MAX = 100_000
+export const PLATFORM_LIMITS_MODE_EVENT = 'zeqi:platform-limits-mode-changed'
+
+export interface PlatformLimitsMode {
+  unrestricted: boolean
+  acknowledgedAt: string | null
+}
+
+export async function fetchPlatformLimitsMode(signal?: AbortSignal): Promise<PlatformLimitsMode | null> {
+  try {
+    const res = await fetch(`${API_BASE}/api/config/platform-limits-mode`, { cache: 'no-store', signal })
+    if (!res.ok) return null
+    const payload = await res.json()
+    const data = payload.data
+    if (!payload.success || typeof data?.unrestricted !== 'boolean') return null
+    return {
+      unrestricted: data.unrestricted,
+      acknowledgedAt: typeof data?.acknowledgedAt === 'string' ? data.acknowledgedAt : null,
+    }
+  } catch {
+    return null
+  }
+}
+
+export async function savePlatformLimitsMode(
+  unrestricted: boolean,
+  acknowledgedRisk: boolean
+): Promise<{ ok: boolean; data?: PlatformLimitsMode; message?: string }> {
+  try {
+    const res = await fetch(`${API_BASE}/api/config/platform-limits-mode`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ unrestricted, acknowledgedRisk }),
+    })
+    const payload = await res.json().catch(() => ({}))
+    if (!res.ok || !payload?.success || typeof payload?.data?.unrestricted !== 'boolean') {
+      return { ok: false, message: payload?.message || '更新安全上限模式失败' }
+    }
+    const mode: PlatformLimitsMode = {
+      unrestricted: payload.data.unrestricted,
+      acknowledgedAt: typeof payload?.data?.acknowledgedAt === 'string' ? payload.data.acknowledgedAt : null,
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent<PlatformLimitsMode>(PLATFORM_LIMITS_MODE_EVENT, { detail: mode }))
+    }
+    return { ok: true, data: mode, message: payload?.message }
+  } catch {
+    return { ok: false, message: '无法连接后端服务，请稍后重试' }
+  }
+}
+
+export function effectiveLimitMax(safeMax: number, unrestricted: boolean): number {
+  return unrestricted ? UNRESTRICTED_LIMIT_MAX : safeMax
+}
 
 export const COLLECTION_LIMIT_BOUNDS = {
   monitorMaxScan: { min: 5, default: 40, softWarn: 100, max: 150 },
@@ -12,7 +69,7 @@ export const COLLECTION_LIMIT_BOUNDS = {
   monitorIntervalMinutes: { min: 10, default: 30, max: 360 },
   dailyDeliverLimit: { min: 1, default: 30, softWarn: 60, max: 100 },
   manualBatchDeliverLimit: { min: 1, default: 10, softWarn: 15, max: 30 },
-  pendingQueueLimit: { min: 20, default: 120, max: 500 },
+  pendingQueueLimit: { min: 20, default: 120, softWarn: 500, max: 500 },
   pendingQueueResumeLimit: { min: 10, default: 90 },
 } as const
 
@@ -25,6 +82,20 @@ export interface CollectionLimitValues {
   fullDetailClickLimit: number
   monitorDailyDetailLimit: number
   fullRefreshExisting?: number
+}
+
+type PlatformBudgetValues = CollectionLimitValues & {
+  dailyDeliverLimit: number
+  manualBatchDeliverLimit: number
+}
+
+/** 平台配置接口已按实时保护模式裁剪，只在这里补默认值和数值边界。 */
+export function readPlatformBudgets(input: Partial<PlatformBudgetValues>, allowZeroDetail: boolean): PlatformBudgetValues {
+  return {
+    ...normalizeCollectionLimits(input, allowZeroDetail, true),
+    dailyDeliverLimit: clampInt(input.dailyDeliverLimit, COLLECTION_LIMIT_BOUNDS.dailyDeliverLimit.default, 1, UNRESTRICTED_LIMIT_MAX),
+    manualBatchDeliverLimit: clampInt(input.manualBatchDeliverLimit, COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.default, 1, UNRESTRICTED_LIMIT_MAX),
+  }
 }
 
 export interface CollectionPresetSpec {
@@ -88,7 +159,8 @@ export function clampInt(raw: number | undefined | null, fallback: number, min: 
  */
 export function normalizeCollectionLimits(
   input: Partial<CollectionLimitValues>,
-  allowZeroDetail: boolean
+  allowZeroDetail: boolean,
+  unrestricted = false
 ): CollectionLimitValues {
   const detailMin = allowZeroDetail
     ? COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.minOther
@@ -98,32 +170,32 @@ export function normalizeCollectionLimits(
     input.monitorMaxScan,
     COLLECTION_LIMIT_BOUNDS.monitorMaxScan.default,
     COLLECTION_LIMIT_BOUNDS.monitorMaxScan.min,
-    COLLECTION_LIMIT_BOUNDS.monitorMaxScan.max
+    effectiveLimitMax(COLLECTION_LIMIT_BOUNDS.monitorMaxScan.max, unrestricted)
   )
   const fullMaxScan = clampInt(
     input.fullMaxScan,
     COLLECTION_LIMIT_BOUNDS.fullMaxScan.default,
     COLLECTION_LIMIT_BOUNDS.fullMaxScan.min,
-    COLLECTION_LIMIT_BOUNDS.fullMaxScan.max
+    effectiveLimitMax(COLLECTION_LIMIT_BOUNDS.fullMaxScan.max, unrestricted)
   )
   const monitorDailyDetailLimit = clampInt(
     input.monitorDailyDetailLimit,
     COLLECTION_LIMIT_BOUNDS.monitorDailyDetailLimit.default,
     detailMin,
-    COLLECTION_LIMIT_BOUNDS.monitorDailyDetailLimit.max
+    effectiveLimitMax(COLLECTION_LIMIT_BOUNDS.monitorDailyDetailLimit.max, unrestricted)
   )
 
   const rawMonitorDetail = clampInt(
     input.monitorDetailClickLimit,
     COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.default,
     detailMin,
-    COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.max
+    effectiveLimitMax(COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.max, unrestricted)
   )
   const rawFullDetail = clampInt(
     input.fullDetailClickLimit,
     COLLECTION_LIMIT_BOUNDS.fullDetailClickLimit.default,
     detailMin,
-    COLLECTION_LIMIT_BOUNDS.fullDetailClickLimit.max
+    effectiveLimitMax(COLLECTION_LIMIT_BOUNDS.fullDetailClickLimit.max, unrestricted)
   )
 
   return {
@@ -154,7 +226,7 @@ export function matchCollectionPreset(
   return 'CUSTOM'
 }
 
-export function getCollectionLimitWarnings(values: Partial<CollectionLimitValues>): string[] {
+export function getCollectionLimitWarnings(values: Partial<CollectionLimitValues>, unrestricted = false): string[] {
   const warnings: string[] = []
   const monitorMaxScan = values.monitorMaxScan ?? COLLECTION_LIMIT_BOUNDS.monitorMaxScan.default
   const fullMaxScan = values.fullMaxScan ?? COLLECTION_LIMIT_BOUNDS.fullMaxScan.default
@@ -162,6 +234,15 @@ export function getCollectionLimitWarnings(values: Partial<CollectionLimitValues
   const fullDetail = values.fullDetailClickLimit ?? COLLECTION_LIMIT_BOUNDS.fullDetailClickLimit.default
   const dailyDetail = values.monitorDailyDetailLimit ?? COLLECTION_LIMIT_BOUNDS.monitorDailyDetailLimit.default
 
+  if (unrestricted && (
+    monitorMaxScan > COLLECTION_LIMIT_BOUNDS.monitorMaxScan.max ||
+    fullMaxScan > COLLECTION_LIMIT_BOUNDS.fullMaxScan.max ||
+    monitorDetail > COLLECTION_LIMIT_BOUNDS.monitorDetailClickLimit.max ||
+    fullDetail > COLLECTION_LIMIT_BOUNDS.fullDetailClickLimit.max ||
+    dailyDetail > COLLECTION_LIMIT_BOUNDS.monitorDailyDetailLimit.max
+  )) {
+    warnings.push('已突破默认安全硬上限（高风险自负）：过高采集与详情频率极易触发滑块、限流或账号异常，请审慎使用并随时留意浏览器状态')
+  }
   if (monitorMaxScan > COLLECTION_LIMIT_BOUNDS.monitorMaxScan.softWarn) {
     warnings.push(`增量快扫每词上限偏高（当前 ${monitorMaxScan}，建议 ≤ ${COLLECTION_LIMIT_BOUNDS.monitorMaxScan.softWarn}）`)
   }
@@ -195,7 +276,7 @@ export function normalizeWaterlineLimits(
     ? COLLECTION_LIMIT_BOUNDS.pendingQueueLimit.default
     : rawLimit <= 0
     ? 0
-    : clampInt(rawLimit, COLLECTION_LIMIT_BOUNDS.pendingQueueLimit.default, COLLECTION_LIMIT_BOUNDS.pendingQueueLimit.min, COLLECTION_LIMIT_BOUNDS.pendingQueueLimit.max)
+    : clampInt(rawLimit, COLLECTION_LIMIT_BOUNDS.pendingQueueLimit.default, COLLECTION_LIMIT_BOUNDS.pendingQueueLimit.min, UNRESTRICTED_LIMIT_MAX)
   if (limit <= 0) {
     return { pendingQueueLimit: 0, pendingQueueResumeLimit: 0 }
   }

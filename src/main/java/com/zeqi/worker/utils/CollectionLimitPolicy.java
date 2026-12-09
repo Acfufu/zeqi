@@ -10,6 +10,53 @@ public final class CollectionLimitPolicy {
 
     private CollectionLimitPolicy() {}
 
+    public static final String CFG_UNRESTRICTED_PLATFORM_LIMITS = "UNRESTRICTED_PLATFORM_LIMITS";
+    public static final String CFG_UNRESTRICTED_PLATFORM_LIMITS_ACK_AT = "UNRESTRICTED_PLATFORM_LIMITS_ACK_AT";
+    /** 解除上限模式下的防整型溢出边界（兼顾公平配额切分计算与“实质无上限”语义） */
+    public static final int UNRESTRICTED_MAX_VALUE = 100_000;
+
+    private static volatile boolean unrestrictedPlatformLimitsEnabled = false;
+
+    public static boolean isUnrestrictedPlatformLimitsEnabled() {
+        return unrestrictedPlatformLimitsEnabled;
+    }
+
+    public static void setUnrestrictedPlatformLimitsEnabled(boolean enabled) {
+        unrestrictedPlatformLimitsEnabled = enabled;
+    }
+
+    public static int effectiveMaxMonitorScan() {
+        return unrestrictedPlatformLimitsEnabled ? UNRESTRICTED_MAX_VALUE : MAX_MONITOR_MAX_SCAN;
+    }
+
+    public static int effectiveMaxFullScan() {
+        return unrestrictedPlatformLimitsEnabled ? UNRESTRICTED_MAX_VALUE : MAX_FULL_MAX_SCAN;
+    }
+
+    public static int effectiveMaxMonitorDetailClickLimit() {
+        return unrestrictedPlatformLimitsEnabled ? UNRESTRICTED_MAX_VALUE : MAX_MONITOR_DETAIL_CLICK_LIMIT;
+    }
+
+    public static int effectiveMaxFullDetailClickLimit() {
+        return unrestrictedPlatformLimitsEnabled ? UNRESTRICTED_MAX_VALUE : MAX_FULL_DETAIL_CLICK_LIMIT;
+    }
+
+    public static int effectiveMaxDailyDetailLimit() {
+        return unrestrictedPlatformLimitsEnabled ? UNRESTRICTED_MAX_VALUE : MAX_DAILY_DETAIL_LIMIT;
+    }
+
+    public static int effectiveMaxDailyDeliverLimit() {
+        return unrestrictedPlatformLimitsEnabled ? UNRESTRICTED_MAX_VALUE : MAX_DAILY_DELIVER_LIMIT;
+    }
+
+    public static int effectiveMaxManualBatchDeliverLimit() {
+        return unrestrictedPlatformLimitsEnabled ? UNRESTRICTED_MAX_VALUE : MAX_MANUAL_BATCH_DELIVER_LIMIT;
+    }
+
+    public static int effectiveMax(int safeMax) {
+        return unrestrictedPlatformLimitsEnabled ? UNRESTRICTED_MAX_VALUE : safeMax;
+    }
+
     // ==================== 每词扫描数量上限 ====================
     public static final int MIN_MONITOR_MAX_SCAN = 5;
     public static final int DEFAULT_MONITOR_MAX_SCAN = 40;
@@ -88,25 +135,25 @@ public final class CollectionLimitPolicy {
 
     public static int clampMonitorMaxScan(Integer raw) {
         if (raw == null) return DEFAULT_MONITOR_MAX_SCAN;
-        return clamp(raw, MIN_MONITOR_MAX_SCAN, MAX_MONITOR_MAX_SCAN);
+        return clamp(raw, MIN_MONITOR_MAX_SCAN, effectiveMaxMonitorScan());
     }
 
     public static int clampFullMaxScan(Integer raw) {
         if (raw == null) return DEFAULT_FULL_MAX_SCAN;
-        return clamp(raw, MIN_FULL_MAX_SCAN, MAX_FULL_MAX_SCAN);
+        return clamp(raw, MIN_FULL_MAX_SCAN, effectiveMaxFullScan());
     }
 
     public static int clampDailyDetailLimit(Integer raw, boolean allowZero) {
         int min = allowZero ? MIN_DETAIL_CLICK_OTHER : MIN_DETAIL_CLICK_BOSS;
         if (raw == null) return DEFAULT_DAILY_DETAIL_LIMIT;
-        return clamp(raw, min, MAX_DAILY_DETAIL_LIMIT);
+        return clamp(raw, min, effectiveMaxDailyDetailLimit());
     }
 
     public static int clampMonitorDetailClickLimit(Integer raw, boolean allowZero, int effectiveDailyLimit) {
         int min = allowZero ? MIN_DETAIL_CLICK_OTHER : MIN_DETAIL_CLICK_BOSS;
         int base = raw == null
                 ? DEFAULT_MONITOR_DETAIL_CLICK_LIMIT
-                : clamp(raw, min, MAX_MONITOR_DETAIL_CLICK_LIMIT);
+                : clamp(raw, min, effectiveMaxMonitorDetailClickLimit());
         return capByDailyLimit(base, effectiveDailyLimit, allowZero);
     }
 
@@ -114,7 +161,7 @@ public final class CollectionLimitPolicy {
         int min = allowZero ? MIN_DETAIL_CLICK_OTHER : MIN_DETAIL_CLICK_BOSS;
         int base = raw == null
                 ? DEFAULT_FULL_DETAIL_CLICK_LIMIT
-                : clamp(raw, min, MAX_FULL_DETAIL_CLICK_LIMIT);
+                : clamp(raw, min, effectiveMaxFullDetailClickLimit());
         return capByDailyLimit(base, effectiveDailyLimit, allowZero);
     }
 
@@ -130,24 +177,24 @@ public final class CollectionLimitPolicy {
 
     public static int clampDailyDeliverLimit(Integer raw) {
         if (raw == null) return DEFAULT_DAILY_DELIVER_LIMIT;
-        return clamp(raw, MIN_DAILY_DELIVER_LIMIT, MAX_DAILY_DELIVER_LIMIT);
+        return clamp(raw, MIN_DAILY_DELIVER_LIMIT, effectiveMaxDailyDeliverLimit());
     }
 
     /**
-     * 裁剪单次手动勾选批量确认投递上限：范围 [1, 30]，默认 10。
+     * 裁剪单次手动勾选批量确认投递上限：默认保护范围 [1, 30]，解除安全上限后允许自定义更高值。
      */
     public static int clampManualBatchDeliverLimit(Integer raw) {
         if (raw == null) return DEFAULT_MANUAL_BATCH_DELIVER_LIMIT;
-        return clamp(raw, MIN_MANUAL_BATCH_DELIVER_LIMIT, MAX_MANUAL_BATCH_DELIVER_LIMIT);
+        return clamp(raw, MIN_MANUAL_BATCH_DELIVER_LIMIT, effectiveMaxManualBatchDeliverLimit());
     }
 
     /**
-     * 裁剪待处理岗位池水位上限：0 表示关闭，开启时允许 [20, 500]，默认 120。
+     * 裁剪待处理岗位池水位上限：0 表示关闭，开启时允许任意 >= 20 的正整数（默认 120，纯本地不设硬顶）。
      */
     public static int clampPendingQueueLimit(Integer raw) {
         if (raw == null) return DEFAULT_PENDING_QUEUE_LIMIT;
         if (raw <= 0) return 0;
-        return clamp(raw, MIN_PENDING_QUEUE_LIMIT, MAX_PENDING_QUEUE_LIMIT);
+        return clamp(raw, MIN_PENDING_QUEUE_LIMIT, UNRESTRICTED_MAX_VALUE);
     }
 
     /**

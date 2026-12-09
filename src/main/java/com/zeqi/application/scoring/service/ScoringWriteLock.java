@@ -27,7 +27,7 @@ public final class ScoringWriteLock {
         return executeInWriteTransaction(transactionManager, writeLockPrimer, action, null);
     }
 
-    static <T> T executeInWriteTransaction(
+    public static <T> T executeInWriteTransaction(
             PlatformTransactionManager transactionManager,
             Runnable writeLockPrimer,
             Supplier<T> action,

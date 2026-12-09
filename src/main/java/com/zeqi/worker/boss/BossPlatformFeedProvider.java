@@ -197,7 +197,9 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
 
         // 策略 1（实机校准主路径）：同源只读请求 /wapi/zprelation/interaction/geekGetJob?page=N&tag=4&isActive=true
         // 注意：Boss 实测 tag=4 代表“我感兴趣的/收藏”，且必须带 isActive=true（否则返回空），响应数组字段为 zpData.cardList
-        for (int p = 1; p <= FAVORITE_MAX_PAGES; p++) {
+        int maxPages = com.zeqi.worker.utils.CollectionLimitPolicy.isUnrestrictedPlatformLimitsEnabled()
+                ? 50 : FAVORITE_MAX_PAGES;
+        for (int p = 1; p <= maxPages; p++) {
             String apiUrl = "/wapi/zprelation/interaction/geekGetJob?page=" + p + "&tag=4&isActive=true";
             List<String> bodies = fetchCandidateJsonInPage(page, List.of(apiUrl));
             if (isBossSecurityVerify(page)) {
@@ -226,7 +228,7 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
             }
             if (!Boolean.TRUE.equals(result.hasMore())) break;
             truncated = true;
-            if (p < FAVORITE_MAX_PAGES) page.waitForTimeout(500);
+            if (p < maxPages) page.waitForTimeout(500);
         }
 
         boolean favoriteTabClicked = false;

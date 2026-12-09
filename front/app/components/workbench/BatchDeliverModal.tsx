@@ -4,7 +4,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react"
 import Link from "next/link"
 import { Button } from "@/components/ui/button"
 import { API_BASE } from "@/lib/api"
-import { COLLECTION_LIMIT_BOUNDS, clampInt } from "@/lib/collection-limits"
+import { COLLECTION_LIMIT_BOUNDS, UNRESTRICTED_LIMIT_MAX, clampInt, fetchPlatformLimitsMode } from "@/lib/collection-limits"
 import { getPlatformDescriptor, type PlatformId } from "@/lib/platforms"
 import { createTimeoutSignal } from "@/lib/utils"
 import { fetchBossResumePreview, type BossResumePreview } from "@/app/boss/resume-preview"
@@ -189,7 +189,7 @@ function BatchDeliverDialogContent({
     configuredMaxCount,
     COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.default,
     COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.min,
-    COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.max
+    UNRESTRICTED_LIMIT_MAX
   )
 
   const { candidateJobs, hardExcluded } = useMemo(() => {
@@ -208,6 +208,7 @@ function BatchDeliverDialogContent({
 
   const [viewMode, setViewMode] = useState<"review" | "monitor">(mode)
   const [batchLimit, setBatchLimit] = useState<number>(initialLimit)
+  const [unrestrictedLimits, setUnrestrictedLimits] = useState(initialLimit > MAX_MANUAL_BATCH_LIMIT)
   const [dailyLimit, setDailyLimit] = useState<number | null>(null)
   const [todayDeliveredCount, setTodayDeliveredCount] = useState<number | null>(null)
 
@@ -245,22 +246,26 @@ function BatchDeliverDialogContent({
       let fallbackSayHi = ""
       let defaultSendImg = false
       let resolvedBatchLimit = initialLimit
+      let isUnrestricted = false
 
       try {
-        const [cfgRes, statusRes] = await Promise.allSettled([
+        const [cfgRes, statusRes, modeRes] = await Promise.allSettled([
           fetch(`${API_BASE}/api/${desc.apiPrefix}/config`, { signal: controller.signal, cache: "no-store" }),
           fetch(`${API_BASE}/api/${desc.apiPrefix}/monitor/status`, { signal: controller.signal, cache: "no-store" }),
+          fetchPlatformLimitsMode(controller.signal),
         ])
         if (controller.signal.aborted) return
 
+        isUnrestricted = modeRes.status === "fulfilled" && modeRes.value?.unrestricted === true
+
         if (cfgRes.status === "fulfilled" && cfgRes.value.ok) {
           const rawCfg = await cfgRes.value.json().catch(() => ({}))
-          const cfg = rawCfg?.config ?? rawCfg ?? {}
+          const cfg = rawCfg?.config ?? rawCfg?.data ?? rawCfg ?? {}
           resolvedBatchLimit = clampInt(
             cfg.manualBatchDeliverLimit,
-            COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.default,
+            initialLimit,
             COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.min,
-            COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.max
+            UNRESTRICTED_LIMIT_MAX
           )
           const rawDaily = isBoss ? cfg.dailyGreetLimit : cfg.dailyDeliverLimit
           if (typeof rawDaily === "number" && Number.isFinite(rawDaily) && rawDaily > 0) {
@@ -284,6 +289,7 @@ function BatchDeliverDialogContent({
       }
 
       if (controller.signal.aborted) return
+      setUnrestrictedLimits(isUnrestricted || resolvedBatchLimit > MAX_MANUAL_BATCH_LIMIT)
       setBatchLimit(resolvedBatchLimit)
       setCheckedIds((prev) => {
         if (prev.size <= resolvedBatchLimit) return prev
@@ -736,7 +742,7 @@ function BatchDeliverDialogContent({
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-900 dark:text-amber-200">
                   <span className="flex items-center gap-1.5">
                     <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                    当前候选共 {candidateJobs.length} 岗，超过当前平台设置的单次上限（{batchLimit} 岗，可在「平台配置」中调整，最高 {MAX_MANUAL_BATCH_LIMIT} 岗）。
+                    当前候选共 {candidateJobs.length} 岗，超过当前平台设置的单次上限（{batchLimit} 岗，可在「平台配置」中调整{unrestrictedLimits ? "，已解除默认上限" : `，默认最高 ${MAX_MANUAL_BATCH_LIMIT} 岗`}）。
                   </span>
                   <button
                     type="button"
@@ -968,7 +974,7 @@ function BatchDeliverDialogContent({
             {isRunning
               ? "关闭窗口不会中断后台发送"
               : viewMode === "review"
-              ? "单次上限可在当前「平台配置」中调整（1–30）"
+              ? (unrestrictedLimits ? "单次上限可在当前「平台配置」中自定义（已解除默认上限，风险自负）" : "单次上限可在当前「平台配置」中调整（默认 1–30）")
               : "已发送岗位会自动同步到投后追踪"}
           </span>
           <div className="flex items-center gap-2">

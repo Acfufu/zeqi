@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.zeqi.application.entity.ConfigEntity;
 import com.zeqi.application.mapper.ConfigMapper;
+import com.zeqi.application.scoring.service.AiAdvisorService;
 import com.zeqi.application.scoring.service.ScoringWriteLock;
 import com.zeqi.application.entity.LiepinConfigEntity;
 import com.zeqi.application.service.LiepinService;
@@ -13,7 +14,9 @@ import com.zeqi.application.service.Job51Service;
 import com.zeqi.worker.boss.BossConfig;
 import com.zeqi.worker.job51.Job51Config;
 import com.zeqi.worker.liepin.LiepinConfig;
+import com.zeqi.worker.utils.CollectionLimitPolicy;
 import com.zeqi.worker.zhilian.ZhilianConfig;
+import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -45,6 +48,23 @@ public class ConfigService {
 
     @Autowired(required = false)
     private PlatformTransactionManager transactionManager;
+
+    @PostConstruct
+    public void syncRuntimePolicyFlags() {
+        try {
+            CollectionLimitPolicy.setUnrestrictedPlatformLimitsEnabled(
+                    Boolean.TRUE.equals(getPlatformLimitsMode().get("unrestricted")));
+        } catch (Exception e) {
+            CollectionLimitPolicy.setUnrestrictedPlatformLimitsEnabled(false);
+            log.debug("初始化运行期外站上限模式失败（忽略并保持默认安全上限）: {}", e.getMessage());
+        }
+    }
+
+    private static boolean isTruthyFlag(String raw) {
+        if (raw == null) return false;
+        String trimmed = raw.trim();
+        return "1".equals(trimmed) || "true".equalsIgnoreCase(trimmed);
+    }
 
     private void lockConfigWrites() {
         configMapper.update(null, new UpdateWrapper<ConfigEntity>().setSql("id = id").apply("1 = 0"));
@@ -133,9 +153,13 @@ public class ConfigService {
     }
 
     public Map<String, String> getAiGatewaySettings() {
+        return getConfigValues(List.of("BASE_URL", "API_KEY", "MODEL"));
+    }
+
+    private Map<String, String> getConfigValues(List<String> keys) {
         Map<String, String> values = new HashMap<>();
         for (ConfigEntity item : configMapper.selectList(new LambdaQueryWrapper<ConfigEntity>()
-                .in(ConfigEntity::getConfigKey, "BASE_URL", "API_KEY", "MODEL"))) {
+                .in(ConfigEntity::getConfigKey, keys))) {
             values.put(item.getConfigKey(), item.getConfigValue());
         }
         return values;
@@ -147,6 +171,12 @@ public class ConfigService {
      * @return 成功写入的配置数量
      */
     public int batchUpdateConfigs(Map<String, String> configMap) {
+        return batchUpdateConfigs(configMap, null);
+    }
+
+    /** 带 afterCommit 的保存要求整批写入成功，再在写锁内应用运行配置。 */
+    public int batchUpdateConfigs(Map<String, String> configMap, Runnable afterCommit) {
+        configMap.keySet().forEach(key -> validateConfigKey(key, afterCommit != null));
         return ScoringWriteLock.executeInWriteTransaction(
                 transactionManager,
                 this::lockConfigWrites,
@@ -157,14 +187,27 @@ public class ConfigService {
                     for (Map.Entry<String, String> entry : configMap.entrySet()) {
                         if (upsertConfig(entry.getKey(), entry.getValue())) {
                             updateCount++;
+                        } else if (afterCommit != null) {
+                            throw new IllegalStateException("未能完整保存设置，请重试");
                         } else if ("BASE_URL".equals(entry.getKey()) || "API_KEY".equals(entry.getKey())) {
                             throw new IllegalStateException("无法保存完整的大模型网关配置");
                         }
                     }
 
                     return updateCount;
-                }
+                },
+                afterCommit == null ? null : updated -> afterCommit.run()
         );
+    }
+
+    private static void validateConfigKey(String key, boolean advisorPolicySave) {
+        String limitsPrefix = CollectionLimitPolicy.CFG_UNRESTRICTED_PLATFORM_LIMITS;
+        if (key != null && key.regionMatches(true, 0, limitsPrefix, 0, limitsPrefix.length())) {
+            throw new IllegalArgumentException("请从外站采集与投递安全上限设置切换模式");
+        }
+        if (AiAdvisorService.CFG_CONCURRENCY.equals(key) && !advisorPolicySave) {
+            throw new IllegalArgumentException("请从 AI 参谋策略设置调整并发数");
+        }
     }
 
     /**
@@ -174,6 +217,7 @@ public class ConfigService {
      * @return 是否写入成功
      */
     public boolean updateConfig(String configKey, String configValue) {
+        validateConfigKey(configKey, false);
         return ScoringWriteLock.executeInWriteTransaction(
                 transactionManager,
                 this::lockConfigWrites,
@@ -248,6 +292,7 @@ public class ConfigService {
      * @return 是否创建成功
      */
     public boolean createConfig(ConfigEntity config) {
+        validateConfigKey(config.getConfigKey(), false);
         return ScoringWriteLock.executeInWriteTransaction(
                 transactionManager,
                 this::lockConfigWrites,
@@ -334,5 +379,50 @@ public class ConfigService {
         out.put("accepted", true);
         out.put("acceptedAt", acceptedAt);
         return out;
+    }
+
+    /**
+     * 查询外站采集/投递安全上限是否已由用户显式解除（默认关闭，保护普通求职者账号）。
+     */
+    public Map<String, Object> getPlatformLimitsMode() {
+        Map<String, String> saved = getConfigValues(List.of(
+                CollectionLimitPolicy.CFG_UNRESTRICTED_PLATFORM_LIMITS,
+                CollectionLimitPolicy.CFG_UNRESTRICTED_PLATFORM_LIMITS_ACK_AT));
+        String acknowledgedAt = saved.get(CollectionLimitPolicy.CFG_UNRESTRICTED_PLATFORM_LIMITS_ACK_AT);
+        boolean unrestricted = isTruthyFlag(saved.get(CollectionLimitPolicy.CFG_UNRESTRICTED_PLATFORM_LIMITS))
+                && acknowledgedAt != null && !acknowledgedAt.isBlank();
+        return platformLimitsMode(unrestricted, acknowledgedAt);
+    }
+
+    private static Map<String, Object> platformLimitsMode(boolean unrestricted, String acknowledgedAt) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("unrestricted", unrestricted);
+        out.put("acknowledgedAt", unrestricted ? acknowledgedAt : null);
+        return out;
+    }
+
+    /**
+     * 切换外站采集/投递安全上限解除状态：开启时必须显式确认高风险告知，关闭后立即恢复默认安全护栏。
+     */
+    public Map<String, Object> updatePlatformLimitsMode(boolean unrestricted, boolean acknowledgedRisk) {
+        if (unrestricted && !acknowledgedRisk) {
+            throw new IllegalArgumentException("解除外站采集与投递安全上限前，请先阅读并勾选确认高风险提示");
+        }
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockConfigWrites,
+                () -> {
+                    String now = LocalDateTime.now().withNano(0).toString();
+                    if ((unrestricted && !upsertConfig(CollectionLimitPolicy.CFG_UNRESTRICTED_PLATFORM_LIMITS_ACK_AT, now))
+                            || !upsertConfig(CollectionLimitPolicy.CFG_UNRESTRICTED_PLATFORM_LIMITS, unrestricted ? "1" : "0")) {
+                        throw new IllegalStateException("未能保存安全上限模式，请重试");
+                    }
+                    return platformLimitsMode(unrestricted, now);
+                },
+                saved -> {
+                    CollectionLimitPolicy.setUnrestrictedPlatformLimitsEnabled(unrestricted);
+                    log.warn("外站采集/投递安全上限模式已切换: unrestricted={}", unrestricted);
+                }
+        );
     }
 }

@@ -33,14 +33,20 @@ public class AiAdvisorService {
     public static final String CFG_AUTO_ENABLED = "AI_ADVISOR_AUTO_ENABLED";
     public static final String CFG_AUTO_GRADES = "AI_ADVISOR_AUTO_GRADES";
     public static final String CFG_DAILY_LIMIT = "AI_ADVISOR_DAILY_LIMIT";
+    public static final String CFG_CONCURRENCY = "AI_ADVISOR_CONCURRENCY";
     public static final String CFG_ONLY_UNDELIVERED = "AI_ADVISOR_ONLY_UNDELIVERED";
     public static final String CFG_SCORING_STYLE = "AI_ADVISOR_SCORING_STYLE";
     public static final String CFG_STAGE1_PROMPT = "AI_ADVISOR_STAGE1_PROMPT";
     public static final String CFG_STAGE2_PROMPT = "AI_ADVISOR_STAGE2_PROMPT";
 
     public static final int DEFAULT_DAILY_LIMIT = 10;
-    public static final int MIN_DAILY_LIMIT = 1;
-    public static final int MAX_DAILY_LIMIT = 50;
+    public static final int UNLIMITED_DAILY_LIMIT = 0;
+    public static final int SOFT_WARN_DAILY_LIMIT = 50;
+    public static final int DEFAULT_CONCURRENCY = 1;
+    public static final int MIN_CONCURRENCY = 1;
+    public static final int SOFT_WARN_CONCURRENCY = 5;
+    public static final int MAX_CONCURRENCY = 32;
+    private static final int POLICY_PREVIEW_ELIGIBLE_CAP = 500;
 
     private final ConfigService configService;
     private final BossService bossService;
@@ -149,6 +155,7 @@ public class AiAdvisorService {
         boolean autoEnabled = parseBool(configService != null ? configService.getConfigValue(CFG_AUTO_ENABLED) : null, false);
         List<String> autoGrades = parseGrades(configService != null ? configService.getConfigValue(CFG_AUTO_GRADES) : null);
         int dailyLimit = parseDailyLimit(configService != null ? configService.getConfigValue(CFG_DAILY_LIMIT) : null);
+        int concurrency = parseConcurrency(configService != null ? configService.getConfigValue(CFG_CONCURRENCY) : null);
         boolean onlyUndelivered = parseBool(configService != null ? configService.getConfigValue(CFG_ONLY_UNDELIVERED) : null, true);
 
         long effectiveTrackId = (requestedTrackId != null && requestedTrackId > 0) ? requestedTrackId : resolveDefaultTrackId();
@@ -163,11 +170,14 @@ public class AiAdvisorService {
                 .autoEnabled(autoEnabled)
                 .autoGrades(autoGrades)
                 .dailyLimit(dailyLimit)
+                .concurrency(concurrency)
                 .onlyUndelivered(onlyUndelivered)
                 .todayAnalyzedCount(todayAnalyzed)
                 .todayQuotaUsed(jobAnalysisQueueService != null ? jobAnalysisQueueService.advisorQuotaUsed(LocalDateTime.now()) : todayAnalyzed)
                 .eligibleUnanalyzedCount(eligibleIds.size())
-                .eligibleJobIds(eligibleIds.size() > 50 ? new ArrayList<>(eligibleIds.subList(0, 50)) : eligibleIds)
+                .eligibleJobIds(eligibleIds.size() > POLICY_PREVIEW_ELIGIBLE_CAP
+                        ? new ArrayList<>(eligibleIds.subList(0, POLICY_PREVIEW_ELIGIBLE_CAP))
+                        : eligibleIds)
                 .build();
     }
 
@@ -180,15 +190,27 @@ public class AiAdvisorService {
             return getPolicy(platform);
         }
         List<String> normalizedGrades = normalizeGradesList(req.getAutoGrades());
-        int clampedLimit = Math.max(MIN_DAILY_LIMIT, Math.min(MAX_DAILY_LIMIT, req.getDailyLimit() > 0 ? req.getDailyLimit() : DEFAULT_DAILY_LIMIT));
+        Integer concurrency = req.getConcurrency();
 
         if (configService != null) {
             Map<String, String> map = new LinkedHashMap<>();
             map.put(CFG_AUTO_ENABLED, req.isAutoEnabled() ? "1" : "0");
             map.put(CFG_AUTO_GRADES, String.join(",", normalizedGrades));
-            map.put(CFG_DAILY_LIMIT, String.valueOf(clampedLimit));
             map.put(CFG_ONLY_UNDELIVERED, req.isOnlyUndelivered() ? "1" : "0");
-            configService.batchUpdateConfigs(map);
+            if (req.getDailyLimit() != null) {
+                map.put(CFG_DAILY_LIMIT, String.valueOf(normalizeDailyLimit(req.getDailyLimit())));
+            }
+            if (concurrency != null) {
+                int normalizedConcurrency = clampConcurrency(concurrency);
+                map.put(CFG_CONCURRENCY, String.valueOf(normalizedConcurrency));
+                configService.batchUpdateConfigs(map, () -> {
+                    if (jobAnalysisQueueService != null) jobAnalysisQueueService.setConcurrency(normalizedConcurrency);
+                });
+            } else {
+                configService.batchUpdateConfigs(map);
+            }
+        } else if (jobAnalysisQueueService != null && concurrency != null) {
+            jobAnalysisQueueService.setConcurrency(concurrency);
         }
         return getPolicy(platform);
     }
@@ -588,10 +610,17 @@ public class AiAdvisorService {
         }
 
         int cap = overrideLimit != null && overrideLimit > 0
-                ? Math.min(overrideLimit, MAX_DAILY_LIMIT)
-                : MAX_DAILY_LIMIT;
+                ? overrideLimit
+                : Integer.MAX_VALUE;
 
-        List<Long> eligible = policy.getEligibleJobIds();
+        long effectiveTrackId = (requestedTrackId != null && requestedTrackId > 0) ? requestedTrackId : resolveDefaultTrackId();
+        Map<String, JobEvaluationEntity> preMap = loadStageMap(normPlatform, ScoringModels.STAGE_PRE_SCREEN, effectiveTrackId);
+        Map<String, JobEvaluationEntity> aiMap = loadStageMap(normPlatform, ScoringModels.STAGE_AI_DEEP, effectiveTrackId);
+        Set<String> activeKeys = loadActiveTaskJobKeys(normPlatform, effectiveTrackId);
+        List<Long> eligible = findEligibleJobIds(
+                normPlatform, policy.getAutoGrades(), policy.isOnlyUndelivered(),
+                preMap, aiMap, activeKeys, candidateJobIds, requestedTrackId
+        );
         if (eligible == null || eligible.isEmpty()) {
             resp.put("success", true);
             resp.put("queuedCount", 0);
@@ -600,7 +629,8 @@ public class AiAdvisorService {
             return resp;
         }
 
-        JobAnalysisQueueService.EnqueueResult result = jobAnalysisQueueService.enqueueAdvisorJobs(normPlatform, eligible, policy.getDailyLimit(), cap, requestedTrackId);
+        int effectiveDailyLimit = policy.getDailyLimit() != null ? policy.getDailyLimit() : DEFAULT_DAILY_LIMIT;
+        JobAnalysisQueueService.EnqueueResult result = jobAnalysisQueueService.enqueueAdvisorJobs(normPlatform, eligible, effectiveDailyLimit, cap, requestedTrackId);
 
         resp.put("success", true);
         resp.put("queuedCount", result.queuedTasks().size());
@@ -608,10 +638,13 @@ public class AiAdvisorService {
         resp.put("tasks", result.queuedTasks());
         resp.put("summary", jobAnalysisQueueService.getQueueSummary());
         resp.put("policy", getPolicy(normPlatform, candidateJobIds, requestedTrackId));
+        String quotaLabel = effectiveDailyLimit <= 0
+                ? "今日额度不限"
+                : "受今日额度上限 " + effectiveDailyLimit + " 保护";
         resp.put("message", result.queuedTasks().isEmpty()
                 ? result.message()
-                : String.format("已自动筛选 %d 个 %s 级待研判岗位送入 AI 参谋队列（受今日额度上限 %d 保护）",
-                        result.queuedTasks().size(), String.join("/", policy.getAutoGrades()), policy.getDailyLimit()));
+                : String.format("已自动筛选 %d 个 %s 级待研判岗位送入 AI 参谋队列（%s）",
+                        result.queuedTasks().size(), String.join("/", policy.getAutoGrades()), quotaLabel));
         log.info("AI 参谋条件入池: platform={}, trackId={}, autoTrigger={}, queued={}, eligibleTotal={}, grades={}",
                 normPlatform, requestedTrackId, onlyWhenAutoEnabled, result.queuedTasks().size(), eligible.size(), policy.getAutoGrades());
         return resp;
@@ -849,12 +882,29 @@ public class AiAdvisorService {
         return list.isEmpty() ? List.of("S", "A") : list;
     }
 
-    private static int parseDailyLimit(String raw) {
+    public static int parseDailyLimit(String raw) {
         if (raw == null || raw.isBlank()) return DEFAULT_DAILY_LIMIT;
         try {
-            return Math.max(MIN_DAILY_LIMIT, Math.min(MAX_DAILY_LIMIT, Integer.parseInt(raw.trim())));
+            return normalizeDailyLimit(Integer.parseInt(raw.trim()));
         } catch (NumberFormatException e) {
             return DEFAULT_DAILY_LIMIT;
         }
+    }
+
+    public static int normalizeDailyLimit(int value) {
+        return value < 0 ? DEFAULT_DAILY_LIMIT : Math.min(1_000_000, value);
+    }
+
+    public static int parseConcurrency(String raw) {
+        if (raw == null || raw.isBlank()) return DEFAULT_CONCURRENCY;
+        try {
+            return clampConcurrency(Integer.parseInt(raw.trim()));
+        } catch (NumberFormatException e) {
+            return DEFAULT_CONCURRENCY;
+        }
+    }
+
+    public static int clampConcurrency(int value) {
+        return Math.max(MIN_CONCURRENCY, Math.min(MAX_CONCURRENCY, value));
     }
 }

@@ -36,6 +36,7 @@ import org.springframework.stereotype.Service;
 
 import java.net.URI;
 import java.time.Duration;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -78,6 +79,7 @@ public class NotificationRhythmService {
             "APPLIED", "REPLIED", "INTERVIEW_SCHEDULED", "INTERVIEWING"
     );
     private static final int MAX_DIGEST_FOLLOWUP_ITEMS = 6;
+    private static final int INSTANT_BATCH_SIZE = 10;
 
     private final NotificationDispatchService dispatchService;
     private final PlatformJobAdapterRegistry adapterRegistry;
@@ -160,7 +162,7 @@ public class NotificationRhythmService {
             return DispatchSummary.builder().skipped(true).message("免打扰时段，已转入每日简报").outcomes(List.of()).build();
         }
         int todayBatches = dispatchService.countSentBatchesToday(INSTANT_EVENT_TYPES, now.toLocalDate());
-        if (todayBatches >= policy.getInstantDailyMaxBatches()) {
+        if (policy.getInstantDailyMaxBatches() > 0 && todayBatches >= policy.getInstantDailyMaxBatches()) {
             return DispatchSummary.builder().skipped(true).message("已达今日即时推送上限，后续好岗转入简报").outcomes(List.of()).build();
         }
 
@@ -209,19 +211,36 @@ public class NotificationRhythmService {
         hits.sort((a, b) -> compareEvaluations(b.eval(), a.eval()));
 
         int totalMatched = hits.size();
-        List<QualifiedPushCandidate> topHits = hits.size() > policy.getInstantMaxPerScan()
+        List<QualifiedPushCandidate> topHits = (policy.getInstantMaxPerScan() > 0 && hits.size() > policy.getInstantMaxPerScan())
                 ? hits.subList(0, policy.getInstantMaxPerScan())
                 : hits;
 
-        NotificationMessage msg = buildInstantBatchMessage(normPlatform, topHits, totalMatched, now);
-        DispatchSummary summary = dispatchService.dispatch(msg);
-        if (summary.getSentChannels() > 0) {
-            for (QualifiedPushCandidate c : topHits) {
-                dispatchService.recordJobDedupMarker(NotificationDispatchService.instantJobDedupKey(
-                        normPlatform, BossService.buildBossJobKey(c.job())));
+        int remainingBatches = policy.getInstantDailyMaxBatches() == 0
+                ? Integer.MAX_VALUE : policy.getInstantDailyMaxBatches() - todayBatches;
+        List<DispatchSummary> results = new ArrayList<>();
+        for (int start = 0; start < topHits.size() && remainingBatches > 0; start += INSTANT_BATCH_SIZE) {
+            int end = Math.min(start + INSTANT_BATCH_SIZE, topHits.size());
+            List<QualifiedPushCandidate> batch = topHits.subList(start, end);
+            int remaining = end == topHits.size() || remainingBatches == 1 ? totalMatched - end : 0;
+            DispatchSummary result = dispatchService.dispatch(buildInstantBatchMessage(normPlatform, batch, remaining, now));
+            results.add(result);
+            if (result.isSkipped()) break;
+            if (result.getSentChannels() > 0) {
+                remainingBatches--;
+                for (QualifiedPushCandidate c : batch) {
+                    dispatchService.recordJobDedupMarker(NotificationDispatchService.instantJobDedupKey(
+                            normPlatform, BossService.buildBossJobKey(c.job())));
+                }
             }
         }
-        return summary;
+        if (results.size() == 1) return results.getFirst();
+        return DispatchSummary.builder()
+                .attemptedChannels(results.stream().mapToInt(DispatchSummary::getAttemptedChannels).sum())
+                .sentChannels(results.stream().mapToInt(DispatchSummary::getSentChannels).sum())
+                .failedChannels(results.stream().mapToInt(DispatchSummary::getFailedChannels).sum())
+                .message("已处理 " + results.size() + " 批高分岗位推送")
+                .outcomes(results.stream().flatMap(result -> result.getOutcomes().stream()).toList())
+                .build();
     }
 
     // ==================== 节奏 1B：AI 深度研判升档补推 ====================
@@ -312,7 +331,7 @@ public class NotificationRhythmService {
             return DispatchSummary.builder().skipped(true).message("未达到高分即时阈值").outcomes(List.of()).build();
         }
         int todayBatches = dispatchService.countSentBatchesToday(INSTANT_EVENT_TYPES, now.toLocalDate());
-        if (todayBatches >= policy.getInstantDailyMaxBatches()) {
+        if (policy.getInstantDailyMaxBatches() > 0 && todayBatches >= policy.getInstantDailyMaxBatches()) {
             return DispatchSummary.builder().skipped(true).message("已达今日即时推送上限").outcomes(List.of()).build();
         }
 
@@ -626,8 +645,10 @@ public class NotificationRhythmService {
                 .filter(r -> "S".equalsIgnoreCase(r.grade()) || "A".equalsIgnoreCase(r.grade()))
                 .toList();
         int highScoreCount = highScoreJobs.size();
-        List<DigestJobRow> topJobs = (highScoreJobs.isEmpty() ? newJobs : highScoreJobs).stream()
-                .limit(policy.getDigestTopN()).toList();
+        List<DigestJobRow> digestCandidates = highScoreJobs.isEmpty() ? newJobs : highScoreJobs;
+        List<DigestJobRow> topJobs = policy.getDigestTopN() > 0
+                ? digestCandidates.stream().limit(policy.getDigestTopN()).toList()
+                : digestCandidates;
 
         // 2. 跨 4 平台高价值异动（涨薪 / 放宽门槛 / 停招重启）
         List<JobChangeItemDto> highlights = new ArrayList<>();
@@ -694,40 +715,6 @@ public class NotificationRhythmService {
         }
         md.append("\n\n");
 
-        if (!topJobs.isEmpty()) {
-            md.append(highScoreCount > 0 ? "### 新增优质岗位 TOP " + topJobs.size() : "### 本时段新增岗位（按匹配分排序）")
-                    .append("\n");
-            for (int i = 0; i < topJobs.size(); i++) {
-                DigestJobRow r = topJobs.get(i);
-                String pLabel = ScoringModels.platformLabel(r.platform());
-                String gradeTag = !"-".equals(r.grade())
-                        ? (safeMarkdownText(r.grade()) + "级 " + String.format("%.0f分", r.score()) + (r.aiDeep() ? "·AI" : ""))
-                        : "待评分";
-                md.append(i + 1).append(". **").append(formatJobLink(r.job())).append("** `")
-                        .append(safeMarkdownText(r.job().getSalary())).append("` `").append(gradeTag).append("`\n");
-                md.append("   > ").append(pLabel);
-                if (notBlank(r.trackName())) md.append(" · ").append(safeMarkdownText(r.trackName()));
-                md.append(" · ").append(safeMarkdownText(r.job().getCompanyName()));
-                if (notBlank(r.job().getLocation())) md.append(" · ").append(safeMarkdownText(r.job().getLocation()));
-                if (notBlank(r.job().getHrActiveStatus())) md.append(" | HR: ").append(safeMarkdownText(r.job().getHrActiveStatus()));
-                md.append("\n");
-            }
-            md.append("\n");
-        } else {
-            md.append("> 本统计窗口暂未发现新增岗位，持续保持低风控节奏巡检中。\n\n");
-        }
-
-        if (!highlights.isEmpty()) {
-            md.append("### 招聘条件异动提醒（涨薪 / 放宽门槛 / 重启）\n");
-            for (JobChangeItemDto ch : highlights) {
-                md.append("- **[").append(ScoringModels.platformLabel(ch.getPlatform())).append(" · ")
-                        .append(safeMarkdownText(ch.getChangeLabel())).append("]** ")
-                        .append(safeMarkdownText(ch.getJobName())).append("（").append(safeMarkdownText(ch.getCompanyName())).append("）：")
-                        .append(safeMarkdownText(ch.getSummary())).append("\n");
-            }
-            md.append("\n");
-        }
-
         if (replyOverdueCount > 0 || hrSilentCount > 0) {
             md.append("### 待跟进沟通提醒\n");
             if (replyOverdueCount > 0) {
@@ -766,11 +753,45 @@ public class NotificationRhythmService {
             md.append("\n");
         }
 
+        if (!highlights.isEmpty()) {
+            md.append("### 招聘条件异动提醒（涨薪 / 放宽门槛 / 重启）\n");
+            for (JobChangeItemDto ch : highlights) {
+                md.append("- **[").append(ScoringModels.platformLabel(ch.getPlatform())).append(" · ")
+                        .append(safeMarkdownText(ch.getChangeLabel())).append("]** ")
+                        .append(safeMarkdownText(ch.getJobName())).append("（").append(safeMarkdownText(ch.getCompanyName())).append("）：")
+                        .append(safeMarkdownText(ch.getSummary())).append("\n");
+            }
+            md.append("\n");
+        }
+
         if (!unhealthyPlatforms.isEmpty()) {
             md.append("### 平台状态巡检提醒\n");
             for (String alert : unhealthyPlatforms) {
                 md.append("- ").append(alert).append("\n");
             }
+            md.append("\n");
+        }
+
+        if (!topJobs.isEmpty()) {
+            md.append(highScoreCount > 0 ? "### 新增优质岗位 TOP " + topJobs.size() : "### 本时段新增岗位（按匹配分排序）")
+                    .append("\n");
+            for (int i = 0; i < topJobs.size(); i++) {
+                DigestJobRow r = topJobs.get(i);
+                String pLabel = ScoringModels.platformLabel(r.platform());
+                String gradeTag = !"-".equals(r.grade())
+                        ? (safeMarkdownText(r.grade()) + "级 " + String.format("%.0f分", r.score()) + (r.aiDeep() ? "·AI" : ""))
+                        : "待评分";
+                md.append(i + 1).append(". **").append(formatJobLink(r.job())).append("** `")
+                        .append(safeMarkdownText(r.job().getSalary())).append("` `").append(gradeTag).append("`\n");
+                md.append("   > ").append(pLabel);
+                if (notBlank(r.trackName())) md.append(" · ").append(safeMarkdownText(r.trackName()));
+                md.append(" · ").append(safeMarkdownText(r.job().getCompanyName()));
+                if (notBlank(r.job().getLocation())) md.append(" · ").append(safeMarkdownText(r.job().getLocation()));
+                if (notBlank(r.job().getHrActiveStatus())) md.append(" | HR: ").append(safeMarkdownText(r.job().getHrActiveStatus()));
+                md.append("\n");
+            }
+        } else {
+            md.append("> 本统计窗口暂未发现新增岗位，持续保持低风控节奏巡检中。\n");
         }
 
         // 在岗隐身版简报（隐藏公司名、薪资数字、HR 姓名与岗位直链，锁屏/工位安全）
@@ -1009,7 +1030,7 @@ public class NotificationRhythmService {
     private NotificationMessage buildInstantBatchMessage(
             String platform,
             List<QualifiedPushCandidate> hits,
-            int totalMatched,
+            int remaining,
             LocalDateTime now
     ) {
         String pLabel = ScoringModels.platformLabel(platform);
@@ -1019,10 +1040,10 @@ public class NotificationRhythmService {
                         safe(hits.get(0).job().getJobName()),
                         safe(hits.get(0).job().getSalary()),
                         pLabel)
-                : String.format("%s 发现 %d 个高匹配新岗", pLabel, totalMatched);
+                : String.format("%s 发现 %d 个高匹配新岗", pLabel, hits.size());
 
         StringBuilder md = new StringBuilder();
-        md.append("## 🍀 ").append(pLabel).append("命中 ").append(totalMatched).append(" 个高匹配新岗\n");
+        md.append("## 🍀 ").append(pLabel).append("高匹配新岗 ").append(hits.size()).append(" 个\n");
         md.append("> 时间：").append(now.format(TS_FMT))
                 .append(" · 已按你的评分红线自动过滤（0-Key 实时筛选）\n\n");
 
@@ -1030,32 +1051,45 @@ public class NotificationRhythmService {
             QualifiedPushCandidate c = hits.get(i);
             String scoreStr = c.eval().getTotalScore() != null ? String.format("%.0f分", c.eval().getTotalScore()) : "-";
             md.append(i + 1).append(". **").append(formatJobLink(c.job())).append("** `")
-                    .append(safe(c.job().getSalary())).append("` `")
-                    .append(safe(c.eval().getGrade())).append("级 ").append(scoreStr).append("`\n");
-            md.append("   > ").append(safe(c.job().getCompanyName()));
-            if (notBlank(c.trackName())) md.append(" · 方向: ").append(c.trackName());
-            if (notBlank(c.job().getLocation())) md.append(" · ").append(c.job().getLocation().trim());
-            if (notBlank(c.job().getHrActiveStatus())) md.append(" | HR: ").append(c.job().getHrActiveStatus().trim());
+                    .append(safeMarkdownText(c.job().getSalary())).append("` `")
+                    .append(safeMarkdownText(c.eval().getGrade())).append("级 ").append(scoreStr).append("`\n");
+            md.append("   > ").append(safeMarkdownText(c.job().getCompanyName()));
+            if (notBlank(c.trackName())) md.append(" · 方向: ").append(safeMarkdownText(c.trackName()));
+            if (notBlank(c.job().getLocation())) md.append(" · ").append(safeMarkdownText(c.job().getLocation()));
+            if (notBlank(c.job().getHrActiveStatus())) md.append(" | HR: ").append(safeMarkdownText(c.job().getHrActiveStatus()));
             md.append("\n");
         }
-        if (totalMatched > hits.size()) {
-            md.append("\n> 其余 ").append(totalMatched - hits.size()).append(" 个高分新岗已自动收录，请在择栖工作台查看。");
+        if (remaining > 0) {
+            md.append("\n> 另有 ").append(remaining).append(" 个高分新岗可在择栖工作台查看。");
         }
 
-        String stealthTitle = String.format("ZeQi · 新增 %d 条高匹配线索", totalMatched);
+        String stealthTitle = String.format("ZeQi · 新增 %d 条高匹配线索", hits.size());
         StringBuilder stealthMd = new StringBuilder();
         stealthMd.append("## ZeQi 实时线索提醒\n");
         stealthMd.append("> 时间：").append(now.format(TS_FMT)).append("\n\n");
         for (int i = 0; i < hits.size(); i++) {
             QualifiedPushCandidate c = hits.get(i);
             String scoreStr = c.eval().getTotalScore() != null ? String.format("%.0f分", c.eval().getTotalScore()) : "-";
-            stealthMd.append(i + 1).append(". 方向「").append(c.trackName()).append("」· ")
-                    .append(maskIndustryLabel(c.job().getIndustry())).append(" · ")
+            stealthMd.append(i + 1).append(". 方向「").append(compactInstantField(c.trackName(), 42)).append("」· ")
+                    .append(safeMarkdownText(maskIndustryLabel(c.job().getIndustry()))).append(" · ")
                     .append(safe(c.eval().getGrade())).append("级 (").append(scoreStr).append(")\n");
         }
         stealthMd.append("\n> 已启用在岗隐身脱敏，请方便时打开本机择栖查看完整岗位。");
 
         String mdStr = md.toString().trim();
+        // 固定每批十条。长链接或字段超出短消息通道容量时，优先保留每条岗位的摘要。
+        if (mdStr.length() > 1500 || mdStr.getBytes(StandardCharsets.UTF_8).length > 3800) {
+            StringBuilder compact = new StringBuilder("## ").append(pLabel).append("高匹配新岗\n");
+            for (int i = 0; i < hits.size(); i++) {
+                QualifiedPushCandidate c = hits.get(i);
+                compact.append(i + 1).append(". ").append(compactInstantField(c.job().getJobName(), 42))
+                        .append(" · ").append(compactInstantField(c.job().getCompanyName(), 24))
+                        .append(" · ").append(compactInstantField(c.job().getSalary(), 16))
+                        .append(" · ").append(compactInstantField(c.eval().getGrade(), 4)).append("级\n");
+            }
+            if (remaining > 0) compact.append("\n> 另有 ").append(remaining).append(" 个高分新岗。");
+            mdStr = compact.append("\n> 打开择栖查看完整岗位详情。").toString();
+        }
         String stealthMdStr = stealthMd.toString().trim();
         String batchKey = "HIGH_SCORE_BATCH:" + UUID.randomUUID();
         String firstLink = hits.size() == 1 ? hits.get(0).job().getJobUrl() : null;
@@ -1073,6 +1107,14 @@ public class NotificationRhythmService {
                 .linkUrl(firstLink)
                 .groupTag("择栖高分岗")
                 .build();
+    }
+
+    private static String compactInstantField(String value, int maxLength) {
+        String text = safeMarkdownText(value);
+        if (text.length() <= maxLength) return text;
+        int end = maxLength - 1;
+        if (Character.isHighSurrogate(text.charAt(end - 1))) end--;
+        return text.substring(0, end) + "…";
     }
 
     private List<String> inspectUnhealthyPlatforms() {

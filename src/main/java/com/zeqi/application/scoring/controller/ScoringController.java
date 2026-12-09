@@ -1170,10 +1170,14 @@ public class ScoringController {
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("success", true);
         resp.put("policy", saved);
+        int limit = saved.getDailyLimit() != null ? saved.getDailyLimit() : AiAdvisorService.DEFAULT_DAILY_LIMIT;
+        int concurrency = saved.getConcurrency() != null ? saved.getConcurrency() : AiAdvisorService.DEFAULT_CONCURRENCY;
+        String limitText = limit <= 0 ? "每日不限" : String.format("每日上限 %d 岗", limit);
+        String concurrencyText = concurrency > 1 ? String.format("，并发 %d", concurrency) : "";
         resp.put("message", saved.isAutoEnabled()
-                ? String.format("已开启自动研判入池（命中 %s 级新岗，每日上限 %d 岗）",
-                        String.join("/", saved.getAutoGrades()), saved.getDailyLimit())
-                : "已保存 AI 参谋入池策略（自动入池已关闭）");
+                ? String.format("已开启自动研判入池（命中 %s 级新岗，%s%s）",
+                        String.join("/", saved.getAutoGrades()), limitText, concurrencyText)
+                : String.format("已保存 AI 参谋入池策略（自动入池已关闭，%s%s）", limitText, concurrencyText));
         return ResponseEntity.ok(resp);
     }
 

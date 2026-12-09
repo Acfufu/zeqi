@@ -195,12 +195,14 @@ export const WPIN_REGION_TREE: WpinContinentNode[] = [
 
 interface WpinRegionPickerProps {
   selectedRegions: string[]
+  maxRegions?: number
   onToggleRegion: (token: string) => void
   onClearAll: () => void
 }
 
 export default function WpinRegionPicker({
   selectedRegions,
+  maxRegions = WPIN_TARGET_REGION_LIMIT,
   onToggleRegion,
   onClearAll,
 }: WpinRegionPickerProps) {
@@ -209,7 +211,7 @@ export default function WpinRegionPicker({
   const [searchQuery, setSearchQuery] = useState('')
 
   const selectedSet = useMemo(() => new Set(selectedRegions), [selectedRegions])
-  const limitReached = selectedRegions.length >= WPIN_TARGET_REGION_LIMIT
+  const limitReached = selectedRegions.length >= maxRegions
 
   const activeContinent = useMemo(
     () => WPIN_REGION_TREE.find((c) => c.id === activeContinentId) ?? WPIN_REGION_TREE[0],
@@ -277,7 +279,7 @@ export default function WpinRegionPicker({
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/25 px-3 py-2">
         <div className="flex flex-wrap items-center gap-1.5 min-w-0">
           <span className="text-[11px] font-medium text-muted-foreground shrink-0">
-            已选 {selectedRegions.length} / {WPIN_TARGET_REGION_LIMIT}
+            已选 {selectedRegions.length} / {maxRegions}
           </span>
           {selectedRegions.length === 0 ? (
             <span className="inline-flex items-center gap-1 rounded-full border border-teal-500/30 bg-teal-500/10 px-2 py-0.5 text-[11px] font-medium text-teal-700 dark:text-teal-300">
@@ -316,7 +318,7 @@ export default function WpinRegionPicker({
       </div>
       {limitReached && (
         <p id="wpin-region-limit" role="status" className="text-xs text-amber-700 dark:text-amber-300">
-          最多可保存 {WPIN_TARGET_REGION_LIMIT} 项地区，请移除已有选项后再添加。
+          当前最多启用 {maxRegions} 项地区，达到上限后可先移除已有选项。
         </p>
       )}
 

@@ -880,11 +880,14 @@ public class Liepin {
         if (cleanKeyword.isEmpty()) return;
 
         int maxScanForKeyword = mode == ExecutionMode.MONITOR_SCAN
-                ? Math.max(0, Math.min(com.zeqi.worker.utils.CollectionLimitPolicy.MAX_MONITOR_MAX_SCAN,
+                ? Math.max(0, Math.min(com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMaxMonitorScan(),
                         config.getMonitorMaxScan() != null ? config.getMonitorMaxScan() : LiepinConfig.DEFAULT_MONITOR_MAX_SCAN))
-                : Math.max(0, Math.min(com.zeqi.worker.utils.CollectionLimitPolicy.MAX_FULL_MAX_SCAN,
+                : Math.max(0, Math.min(com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMaxFullScan(),
                         config.getFullMaxScan() != null ? config.getFullMaxScan() : LiepinConfig.DEFAULT_FULL_MAX_SCAN));
-        int modeMaxPages = mode == ExecutionMode.MONITOR_SCAN ? 5 : 20;
+        int baseModeMaxPages = mode == ExecutionMode.MONITOR_SCAN ? 5 : 20;
+        int modeMaxPages = com.zeqi.worker.utils.CollectionLimitPolicy.isUnrestrictedPlatformLimitsEnabled()
+                ? Math.max(baseModeMaxPages, Math.min(500, (maxScanForKeyword + 19) / 20 + 2))
+                : baseModeMaxPages;
         int scannedForKeyword = 0;
         int consecutiveEmptyPages = 0;
 
@@ -1266,8 +1269,8 @@ public class Liepin {
                 ? (config.getMonitorDetailClickLimit() != null ? config.getMonitorDetailClickLimit() : LiepinConfig.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT)
                 : (config.getFullDetailClickLimit() != null ? config.getFullDetailClickLimit() : LiepinConfig.DEFAULT_FULL_DETAIL_CLICK_LIMIT);
         int maxAllowedRound = activeExecutionMode == ExecutionMode.MONITOR_SCAN
-                ? com.zeqi.worker.utils.CollectionLimitPolicy.MAX_MONITOR_DETAIL_CLICK_LIMIT
-                : com.zeqi.worker.utils.CollectionLimitPolicy.MAX_FULL_DETAIL_CLICK_LIMIT;
+                ? com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMaxMonitorDetailClickLimit()
+                : com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMaxFullDetailClickLimit();
         int roundCap = Math.max(0, Math.min(rawRoundCap, Math.min(maxAllowedRound, dailyCap)));
         if (roundCap <= 0 || dailyCap <= 0) return;
 

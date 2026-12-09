@@ -583,14 +583,14 @@ public class Boss {
 
     private int resolveMonitorMaxScan() {
         if (config != null && config.getMonitorMaxScan() != null) {
-            return Math.max(0, Math.min(com.zeqi.worker.utils.CollectionLimitPolicy.MAX_MONITOR_MAX_SCAN, config.getMonitorMaxScan()));
+            return Math.max(0, Math.min(com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMaxMonitorScan(), config.getMonitorMaxScan()));
         }
         return BossConfig.DEFAULT_MONITOR_MAX_SCAN;
     }
 
     private int resolveFullMaxScan() {
         if (config != null && config.getFullMaxScan() != null) {
-            return Math.max(0, Math.min(com.zeqi.worker.utils.CollectionLimitPolicy.MAX_FULL_MAX_SCAN, config.getFullMaxScan()));
+            return Math.max(0, Math.min(com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMaxFullScan(), config.getFullMaxScan()));
         }
         return BossConfig.DEFAULT_FULL_MAX_SCAN;
     }

@@ -874,7 +874,10 @@ public class PlatformExpectationService {
             int dailyLimit = CollectionLimitPolicy.clampDailyDetailLimit(
                     bossCfg != null ? bossCfg.getMonitorDailyDetailLimit() : null, false);
             LocalDate today = LocalDate.now();
-            int cap = Math.min(FAVORITE_MAX_DETAIL_BACKFILL_PER_SYNC, missingJdQueue.size());
+            int backfillLimit = CollectionLimitPolicy.isUnrestrictedPlatformLimitsEnabled()
+                    ? missingJdQueue.size()
+                    : FAVORITE_MAX_DETAIL_BACKFILL_PER_SYNC;
+            int cap = Math.min(backfillLimit, missingJdQueue.size());
             for (int i = 0; i < cap; i++) {
                 BossBackfillCandidate cand = missingJdQueue.get(i);
                 if (!bossService.reserveDetailAttempt(today, dailyLimit)) {
@@ -943,7 +946,8 @@ public class PlatformExpectationService {
             msg.append("；补抓途中遇到登录失效或安全验证已提前停止");
         } else if (stoppedByBudget) {
             msg.append("；今日详情总配额已满，其余 ").append(remainingMissing).append(" 条可在明日再次同步收藏时补抓");
-        } else if (missingJdQueue.size() > FAVORITE_MAX_DETAIL_BACKFILL_PER_SYNC && remainingMissing > 0) {
+        } else if (!CollectionLimitPolicy.isUnrestrictedPlatformLimitsEnabled()
+                && missingJdQueue.size() > FAVORITE_MAX_DETAIL_BACKFILL_PER_SYNC && remainingMissing > 0) {
             msg.append("；为保护账号单次最多补抓 ").append(FAVORITE_MAX_DETAIL_BACKFILL_PER_SYNC)
                     .append(" 条，其余 ").append(remainingMissing).append(" 条已入库列表，可再次同步收藏继续补抓");
         } else if (remainingMissing > 0) {
@@ -1166,7 +1170,10 @@ public class PlatformExpectationService {
             int dailyLimit = store.resolveDailyDetailLimit();
             missingJdQueue.sort(Comparator.comparing(candidate -> candidate.row().detailAttemptedAt(),
                     Comparator.nullsFirst(Comparator.naturalOrder())));
-            int cap = Math.min(FAVORITE_MAX_DETAIL_BACKFILL_PER_SYNC, missingJdQueue.size());
+            int backfillLimit = CollectionLimitPolicy.isUnrestrictedPlatformLimitsEnabled()
+                    ? missingJdQueue.size()
+                    : FAVORITE_MAX_DETAIL_BACKFILL_PER_SYNC;
+            int cap = Math.min(backfillLimit, missingJdQueue.size());
             for (int i = 0; i < cap; i++) {
                 GenericBackfillCandidate candidate = missingJdQueue.get(i);
                 if (!store.reserveDetailAttempt(dailyLimit)) {
@@ -1233,7 +1240,8 @@ public class PlatformExpectationService {
             msg.append("；补抓途中遇到登录失效或安全验证已提前停止");
         } else if (stoppedByBudget) {
             msg.append("；今日详情总配额已满，其余 ").append(remainingMissing).append(" 条可在明日再次同步收藏时补抓");
-        } else if (missingJdQueue.size() > FAVORITE_MAX_DETAIL_BACKFILL_PER_SYNC && remainingMissing > 0) {
+        } else if (!CollectionLimitPolicy.isUnrestrictedPlatformLimitsEnabled()
+                && missingJdQueue.size() > FAVORITE_MAX_DETAIL_BACKFILL_PER_SYNC && remainingMissing > 0) {
             msg.append("；为保护账号单次最多补抓 ").append(FAVORITE_MAX_DETAIL_BACKFILL_PER_SYNC)
                     .append(" 条，其余 ").append(remainingMissing).append(" 条已入库列表，可再次同步收藏继续补抓");
         } else if (remainingMissing > 0) {

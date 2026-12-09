@@ -659,10 +659,7 @@ public class OfferDecisionService {
 
     public OfferCompareResponse compareOffers(OfferCompareRequest req) {
         if (req == null || req.getItems() == null || req.getItems().isEmpty()) {
-            throw new IllegalArgumentException("请至少选择 1 个岗位进行对比（建议 2~5 个）");
-        }
-        if (req.getItems().size() > 5) {
-            throw new IllegalArgumentException("单次最多支持横向对比 5 个岗位");
+            throw new IllegalArgumentException("请至少选择 1 个岗位进行对比（建议 2 个及以上）");
         }
 
         String focusMode = M3DecisionModels.normalizeFocusMode(req.getFocusMode());
