@@ -261,7 +261,7 @@ class SkillCatalogServiceTest {
     @Test
     void genericProjectBoilerplateMustNotClaimNicheEngineeringOrTradeEntries() {
         String boilerplate = ("负责软件交付的项目管理与跨部门协作，编制项目进度计划并跟踪关键路径，"
-                + "参与供应商 sourcing 比选与总体规划评审。").toLowerCase(Locale.ROOT);
+                + "组织系统质量验收，参与供应商 sourcing 比选与总体规划评审。").toLowerCase(Locale.ROOT);
         List<String> nicheEntries = List.of("建筑/规划设计", "施工组织/进度管理", "外贸寻源/验货");
         for (String canonical : nicheEntries) {
             assertFalse(CrossIndustrySkillCatalog.matchesProfileSkill(boilerplate, canonical),
@@ -296,12 +296,27 @@ class SkillCatalogServiceTest {
         assertTrue(CrossIndustrySkillCatalog.matchesProfileSkill(factoryQc, "供应商质量/SQE"), "正控：应归入供应商质量/SQE");
         assertFalse(CrossIndustrySkillCatalog.matchesProfileSkill(factoryQc, "客服管理/质检体系"),
                 "产线品质检验不应标成客服质检体系");
+
+        String broadEnglishNoise = "we offer competitive compensation and benefits; build scalable ai application "
+                + "services, optimize ad bidding, run demand forecasting, and work on autonomous route planning";
+        assertTrue(CrossIndustrySkillCatalog.matchesProfileSkill(broadEnglishNoise, "AI应用"),
+                "正控：英文 AI 研发岗应归入技术类 AI应用");
+        assertFalse(CrossIndustrySkillCatalog.matchesProfileSkill(broadEnglishNoise, "薪酬绩效"),
+                "英文 JD 通用福利话术 competitive compensation 不应标成 HR 薪酬绩效");
+        assertFalse(CrossIndustrySkillCatalog.matchesProfileSkill(broadEnglishNoise, "AI产品/大模型应用"),
+                "ai application 不应把纯技术开发岗标成 AI 产品");
+        assertFalse(CrossIndustrySkillCatalog.matchesProfileSkill(broadEnglishNoise, "政企大项目/招投标"),
+                "广告竞价语境的 ad bidding 不应标成政企招投标");
+        assertFalse(CrossIndustrySkillCatalog.matchesProfileSkill(broadEnglishNoise, "财务分析/预算"),
+                "非财务语境的 demand forecasting 不应标成财务分析/预算");
+        assertFalse(CrossIndustrySkillCatalog.matchesProfileSkill(broadEnglishNoise, "物流网络规划"),
+                "自动驾驶/路径规划语境的 route planning 不应标成物流网络规划");
     }
 
     @Test
     void qualifiedPhrasesAndBareAcronymsHitTheirOwnEntries() {
         String acronyms = "solid sqe background, esg disclosure, sap grc and itgc controls, "
-                + "supplier sourcing and overseas sourcing, ielts teaching plus 留学规划";
+                + "supplier sourcing and overseas sourcing, ielts teaching";
         for (String canonical : List.of("供应商质量/SQE", "ESG/可持续披露", "IT审计/数据审计",
                 "外贸寻源/验货", "留学/考研/升学规划")) {
             assertTrue(CrossIndustrySkillCatalog.matchesProfileSkill(acronyms, canonical),
@@ -309,11 +324,15 @@ class SkillCatalogServiceTest {
         }
 
         String qualified = "corporate training and employee training design, user retention dashboards, "
-                + "customer renewal and insurance claims, saas product roadmap, study abroad consulting";
+                + "customer renewal and insurance claims, saas product roadmap, study abroad consulting, "
+                + "compensation & benefits and total rewards, ai product strategy, tender bidding and bid management, "
+                + "financial forecasting, logistics network and delivery routing, 负责工程验收与竣工验收";
         for (String canonical : List.of("培训体系/企业文化", "用户增长/留存", "客户成功/体验管理",
-                "保险精算/核保理赔", "B端/SaaS产品", "留学/考研/升学规划")) {
+                "保险精算/核保理赔", "B端/SaaS产品", "留学/考研/升学规划",
+                "薪酬绩效", "AI产品/大模型应用", "政企大项目/招投标", "财务分析/预算",
+                "物流网络规划", "施工组织/进度管理")) {
             assertTrue(CrossIndustrySkillCatalog.matchesProfileSkill(qualified, canonical),
-                    canonical + " 应能被收窄后的限定英文短语命中");
+                    canonical + " 应能被收窄后的限定英文短语或行业词命中");
         }
     }
 
