@@ -168,6 +168,11 @@ pub fn run() {
                     .store(true, Ordering::SeqCst);
                 stop_backend_gracefully(app_handle, true);
             }
+            // 主窗口隐藏到托盘后，macOS 点击 Dock 图标只派发 Reopen 而不重建窗口，需显式唤回。
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                show_and_focus_main(app_handle);
+            }
         });
 }
 
