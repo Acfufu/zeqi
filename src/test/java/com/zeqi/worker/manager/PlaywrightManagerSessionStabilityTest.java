@@ -6,9 +6,12 @@ import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Playwright;
 import com.microsoft.playwright.PlaywrightException;
+import com.microsoft.playwright.Response;
 import com.microsoft.playwright.Route;
 import com.microsoft.playwright.TimeoutError;
 import com.microsoft.playwright.options.Cookie;
+import com.zeqi.application.config.ZeQiRuntimeProperties;
+import com.zeqi.application.diagnostics.BrowserDiagnosticsService;
 import com.zeqi.application.entity.CookieEntity;
 import com.zeqi.application.service.ConfigService;
 import com.zeqi.application.service.CookieService;
@@ -17,19 +20,26 @@ import com.zeqi.worker.job51.Job51;
 import com.zeqi.worker.job51.Job51Config;
 import com.zeqi.worker.liepin.Liepin;
 import com.zeqi.worker.liepin.LiepinConfig;
+import com.zeqi.worker.scheduler.PlatformMonitorCoordinator;
 import com.zeqi.worker.zhilian.ZhiLian;
 import com.zeqi.worker.zhilian.ZhilianConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
@@ -435,7 +445,7 @@ class PlaywrightManagerSessionStabilityTest {
     }
 
     @Test
-    void lazyStandbyLogoutPersistsPendingCookieClearAndFlushesOnNextBrowserLaunch() {
+    void lazyStandbyLogoutPersistsPendingCookieClearAndFlushesOnNextBrowserLaunch(@TempDir Path dataRoot) {
         AtomicReference<String> pendingJson = new AtomicReference<>();
         ConfigService configService = mock(ConfigService.class);
         when(configService.getConfigValue(PlaywrightManager.CONFIG_KEY_PENDING_COOKIE_CLEAR))
@@ -449,6 +459,9 @@ class PlaywrightManagerSessionStabilityTest {
         when(cookieService.clearCookieByPlatform(eq("boss"), anyString())).thenReturn(true);
 
         PlaywrightManager pmBeforeRestart = new PlaywrightManager();
+        var runtime = new ZeQiRuntimeProperties();
+        runtime.setDataDir(dataRoot.toString());
+        ReflectionTestUtils.setField(pmBeforeRestart, "runtimeProperties", runtime);
         ReflectionTestUtils.setField(pmBeforeRestart, "configService", configService);
         ReflectionTestUtils.setField(pmBeforeRestart, "cookieService", cookieService);
         try {
@@ -585,5 +598,245 @@ class PlaywrightManagerSessionStabilityTest {
         ZhiLian.RunSummary zlSummary = zhilian.execute(ZhiLian.ExecutionMode.MONITOR_SCAN, false);
         assertTrue(zlSummary.hitLoginExpired(), "智联命中登录重定向应标为 hitLoginExpired");
         assertFalse(zlSummary.hitSecurityVerify(), "智联普通登录失效不应误记为风控安全验证");
+    }
+
+    @Test
+    void proxyLaunchArgsRespectDirectVsSystemMode() {
+        List<String> directArgs = PlaywrightManager.buildBrowserLaunchArgs(
+                BrowserLauncherResolver.BrowserProxyMode.DIRECT, false);
+        assertTrue(directArgs.contains("--no-proxy-server"));
+        assertTrue(directArgs.contains("--proxy-bypass-list=*"));
+        assertTrue(directArgs.contains("--window-size=1280,820"));
+
+        List<String> systemArgs = PlaywrightManager.buildBrowserLaunchArgs(
+                BrowserLauncherResolver.BrowserProxyMode.SYSTEM, true);
+        assertFalse(systemArgs.contains("--no-proxy-server"), "SYSTEM 代理模式不能附带 --no-proxy-server");
+        assertFalse(systemArgs.contains("--proxy-bypass-list=*"), "SYSTEM 代理模式不能覆写系统代理绕过列表");
+        assertFalse(systemArgs.contains("--window-size=1280,820"));
+    }
+
+    @Test
+    void launchBrowserWithCandidatesAutoFallsBackAndRecordsDiagnosticEvent(@org.junit.jupiter.api.io.TempDir java.nio.file.Path tempDir) {
+        var diagService = new com.zeqi.application.diagnostics.BrowserDiagnosticsService();
+        var props = new com.zeqi.application.config.ZeQiRuntimeProperties();
+        props.setDataDir(tempDir.resolve("data").toString());
+
+        BrowserContext mockCtx = mock(BrowserContext.class);
+        when(mockCtx.pages()).thenReturn(List.of());
+        com.microsoft.playwright.Browser mockBrowser = mock(com.microsoft.playwright.Browser.class);
+        when(mockBrowser.version()).thenReturn("136.0.7103.93");
+        when(mockCtx.browser()).thenReturn(mockBrowser);
+
+        List<BrowserLauncherResolver.BrowserSource> triedSources = new java.util.ArrayList<>();
+        List<java.nio.file.Path> triedProfileDirs = new java.util.ArrayList<>();
+
+        PlaywrightManager pm = new PlaywrightManager() {
+            @Override
+            BrowserContext openPersistentContextCandidate(
+                    BrowserLauncherResolver.ResolvedBrowser candidate,
+                    java.nio.file.Path userDataDir,
+                    List<String> launchArgs
+            ) {
+                triedSources.add(candidate.source());
+                triedProfileDirs.add(userDataDir);
+                if (candidate.source() == BrowserLauncherResolver.BrowserSource.SYSTEM_CHROME) {
+                    throw new RuntimeException("simulated CDP incompatible Chrome");
+                }
+                return mockCtx;
+            }
+        };
+        ReflectionTestUtils.setField(pm, "runtimeProperties", props);
+        ReflectionTestUtils.setField(pm, "diagnosticsService", diagService);
+
+        var chromeCandidate = new BrowserLauncherResolver.ResolvedBrowser(
+                BrowserLauncherResolver.BrowserSource.SYSTEM_CHROME, tempDir.resolve("chrome.exe"));
+        var bundledCandidate = new BrowserLauncherResolver.ResolvedBrowser(
+                BrowserLauncherResolver.BrowserSource.BUNDLED_CHROME, tempDir.resolve("bundled/chrome.exe"));
+
+        try {
+            // SYSTEM_FIRST: 首选 SYSTEM_CHROME 启动失败后自动回退 BUNDLED_CHROME，并各自使用隔离目录
+            pm.launchBrowserWithCandidatesOnPlaywrightThread(
+                    List.of(chromeCandidate, bundledCandidate),
+                    new ConfigService.BrowserSettingsSnapshot(BrowserLauncherResolver.BrowserEngineMode.SYSTEM_FIRST,
+                            "", BrowserLauncherResolver.BrowserProxyMode.SYSTEM)
+            );
+            assertEquals(List.of(
+                    BrowserLauncherResolver.BrowserSource.SYSTEM_CHROME,
+                    BrowserLauncherResolver.BrowserSource.BUNDLED_CHROME
+            ), triedSources);
+            assertEquals(props.resolveBrowserDataDir(BrowserLauncherResolver.BrowserSource.SYSTEM_CHROME), triedProfileDirs.get(0));
+            assertEquals(props.resolveBrowserDataDir(BrowserLauncherResolver.BrowserSource.BUNDLED_CHROME), triedProfileDirs.get(1));
+            assertEquals(BrowserLauncherResolver.BrowserSource.BUNDLED_CHROME, pm.getActiveBrowser().source());
+            assertEquals(BrowserLauncherResolver.BrowserProxyMode.SYSTEM, pm.getActiveProxyMode());
+            assertEquals("136.0.7103.93", pm.getActiveBrowserVersion());
+
+            var events = diagService.getRecentEvents(10);
+            assertTrue(events.stream().anyMatch(e ->
+                            com.zeqi.application.diagnostics.BrowserDiagnosticsService.CAT_BROWSER_FALLBACK.equals(e.category())
+                                    && "FALLBACK_NEXT".equals(e.code())),
+                    "候选内核启动失败回退时必须记录 BROWSER_FALLBACK 事件");
+            assertTrue(events.stream().anyMatch(e ->
+                            com.zeqi.application.diagnostics.BrowserDiagnosticsService.CAT_BROWSER_LAUNCH.equals(e.category())
+                                    && "LAUNCH_OK".equals(e.code())),
+                    "回退内核拉起成功后必须记录 BROWSER_LAUNCH 事件");
+
+            // 锁定模式 SYSTEM_CHROME 失败时不得静默回退到内置内核
+            IllegalStateException lockedEx = assertThrows(IllegalStateException.class, () ->
+                    pm.launchBrowserWithCandidatesOnPlaywrightThread(
+                            List.of(chromeCandidate, bundledCandidate),
+                            new ConfigService.BrowserSettingsSnapshot(BrowserLauncherResolver.BrowserEngineMode.SYSTEM_CHROME,
+                                    "", BrowserLauncherResolver.BrowserProxyMode.DIRECT)
+                    ));
+            assertTrue(lockedEx.getMessage().contains("仅使用本机 Google Chrome"));
+        } finally {
+            pm.destroy();
+        }
+    }
+
+    @Test
+    void otherProfileLogoutMarkerMustBeStoredBeforeClearingCurrentSession(@TempDir Path dataRoot) throws Exception {
+        Files.createDirectory(dataRoot.resolve("browser-data-custom-0a0b0c0d0e0f1234"));
+        var runtime = new ZeQiRuntimeProperties();
+        runtime.setDataDir(dataRoot.toString());
+        ConfigService config = mock(ConfigService.class);
+        when(config.updateConfig(eq(PlaywrightManager.CONFIG_KEY_PENDING_COOKIE_CLEAR), anyString())).thenReturn(true);
+        CookieService cookies = mock(CookieService.class);
+        PlaywrightManager pm = new PlaywrightManager();
+        ReflectionTestUtils.setField(pm, "configService", config);
+        ReflectionTestUtils.setField(pm, "runtimeProperties", runtime);
+        ReflectionTestUtils.setField(pm, "cookieService", cookies);
+        try {
+            assertThrows(IllegalStateException.class, () -> pm.logout("boss"));
+            verify(config).updateConfig(eq(PlaywrightManager.CONFIG_KEY_PENDING_PROFILE_COOKIE_CLEARS),
+                    contains("browser-data-custom-0a0b0c0d0e0f1234"));
+            verify(cookies, never()).clearCookieByPlatform(anyString(), anyString());
+        } finally {
+            pm.destroy();
+        }
+    }
+
+    @Test
+    void failedOtherProfileCleanupBlocksPlatformPageAndOldCookie(@TempDir Path profile) {
+        ConfigService config = mock(ConfigService.class);
+        when(config.getConfigValue(PlaywrightManager.CONFIG_KEY_PENDING_PROFILE_COOKIE_CLEARS))
+                .thenReturn("{\"" + profile.getFileName() + "\":[\"boss\"]}");
+        BrowserContext context = mock(BrowserContext.class);
+        when(context.cookies()).thenReturn(List.of(cookie("wt2", "fixture", ".zhipin.com", -1)));
+        doThrow(new PlaywrightException("fixture clear failed")).when(context)
+                .clearCookies(any(BrowserContext.ClearCookiesOptions.class));
+        PlaywrightManager pm = new PlaywrightManager();
+        pm.setContextForTest(context);
+        setActiveSession(pm, profile);
+        ReflectionTestUtils.setField(pm, "configService", config);
+        try {
+            pm.flushPendingCookieClearsOnPlaywrightThread();
+            pm.setLoginStatus("boss", true);
+            assertFalse(pm.isLoggedIn("boss"));
+            assertThrows(IllegalStateException.class, () -> pm.ensurePlatformReady("boss"));
+            verify(context, never()).newPage();
+            verify(config, never()).updateConfig(eq(PlaywrightManager.CONFIG_KEY_PENDING_PROFILE_COOKIE_CLEARS), anyString());
+        } finally {
+            pm.destroy();
+        }
+    }
+
+    @Test
+    void returningToOlderProfileUsesNewerValidSnapshot(@TempDir Path profile) throws Exception {
+        BrowserProfileState.recordSyncTimestamp(profile, "boss", 1_700_000_000_000L);
+        CookieService cookies = mock(CookieService.class);
+        CookieEntity newer = new CookieEntity();
+        newer.setUpdatedAt(LocalDateTime.ofInstant(Instant.ofEpochMilli(1_700_000_080_000L), ZoneId.systemDefault()));
+        newer.setCookieValue("""
+                [{"name":"wt2","value":"latest-fixture","domain":".zhipin.com","path":"/"}]
+                """);
+        when(cookies.getCookieByPlatform("boss")).thenReturn(newer);
+        BrowserContext context = mock(BrowserContext.class);
+        when(context.cookies()).thenReturn(List.of(cookie("wt2", "old-fixture", ".zhipin.com", -1)));
+        PlaywrightManager pm = new PlaywrightManager();
+        pm.setContextForTest(context);
+        setActiveSession(pm, profile);
+        ReflectionTestUtils.setField(pm, "cookieService", cookies);
+        try {
+            assertTrue(pm.injectSavedCookiesIfMissingAuth("boss"));
+            verify(context).addCookies(argThat(items -> items.stream().anyMatch(c -> "latest-fixture".equals(c.value))));
+            assertEquals(1_700_000_080_000L, BrowserProfileState.syncTimestamp(profile, "boss"));
+            assertFalse(pm.injectSavedCookiesIfMissingAuth("boss"));
+        } finally {
+            pm.destroy();
+        }
+    }
+
+    @Test
+    void restartWaitsForInteractiveLoginAndFlushesRotatedCookiesWithoutWaitingForInterval() {
+        CookieService cookies = mock(CookieService.class);
+        when(cookies.saveOrUpdateCookie(eq("boss"), anyString(), anyString())).thenReturn(true);
+        BrowserContext context = mock(BrowserContext.class);
+        when(context.cookies()).thenReturn(List.of(cookie("wt2", "before-fixture", ".zhipin.com", -1)));
+        PlaywrightManager pm = new PlaywrightManager();
+        pm.setContextForTest(context);
+        ReflectionTestUtils.setField(pm, "cookieService", cookies);
+        ReflectionTestUtils.setField(pm, "playwright", mock(Playwright.class));
+        ReflectionTestUtils.setField(pm, "bossPage", mock(Page.class));
+        ReflectionTestUtils.setField(pm, "initializedPlatforms", new java.util.HashSet<>(Set.of("boss")));
+        try {
+            pm.markLoginInteractionActive("boss");
+            assertThrows(IllegalStateException.class, pm::restartBrowserIfIdle);
+            verify(context, never()).close();
+            pm.setLoginStatus("boss", true);
+            assertTrue(pm.syncAuthCookiesIfRotated("boss", "login", true));
+            when(context.cookies()).thenReturn(List.of(cookie("wt2", "after-fixture", ".zhipin.com", -1)));
+            assertFalse(pm.syncAuthCookiesIfRotated("boss", "monitor", false));
+            assertTrue(pm.restartBrowserIfIdle().restarted());
+            verify(cookies).saveOrUpdateCookie(eq("boss"), contains("after-fixture"), eq("pre-restart backup"));
+        } finally {
+            pm.destroy();
+        }
+    }
+
+    @Test
+    void foregroundOperationAndBrowserMaintenanceExcludeEachOther() {
+        var coordinator = new PlatformMonitorCoordinator();
+        assertTrue(coordinator.tryBeginForegroundBrowserOperation());
+        assertFalse(coordinator.tryAcquireBrowserMaintenanceLock());
+        coordinator.endForegroundBrowserOperation();
+        assertTrue(coordinator.tryAcquireBrowserMaintenanceLock());
+        assertFalse(coordinator.tryBeginForegroundBrowserOperation());
+        coordinator.releaseBrowserMaintenanceLock();
+        assertTrue(coordinator.tryBeginForegroundBrowserOperation());
+        coordinator.endForegroundBrowserOperation();
+    }
+
+    @Test
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    void responseListenerUsesHeadersAndBusinessSamplingOnlyUsesAlreadyReadText() {
+        var diagnostics = new BrowserDiagnosticsService();
+        var pm = new PlaywrightManager();
+        ReflectionTestUtils.setField(pm, "diagnosticsService", diagnostics);
+        Page page = mock(Page.class);
+        var listener = org.mockito.ArgumentCaptor.forClass(java.util.function.Consumer.class);
+        try {
+            ReflectionTestUtils.invokeMethod(pm, "attachDiagnosticResponseListener", "boss", page);
+            verify(page).onResponse(listener.capture());
+            Response response = mock(Response.class);
+            String url = "https://www.zhipin.com/wapi/fixture";
+            when(response.url()).thenReturn(url);
+            when(response.status()).thenReturn(200, 429);
+            listener.getValue().accept(response);
+            listener.getValue().accept(response);
+            verify(response, never()).text();
+            pm.recordConsumedPlatformApiResponse("boss", url, "{\"code\":37}");
+            assertEquals(List.of("API_CODE_37", "HTTP_429"), diagnostics.getRecentEvents(10).stream()
+                    .map(BrowserDiagnosticsService.DiagnosticEvent::code).toList());
+        } finally {
+            pm.destroy();
+        }
+    }
+
+    private static void setActiveSession(PlaywrightManager pm, Path profile) {
+        ReflectionTestUtils.setField(pm, "playwright", mock(Playwright.class));
+        ReflectionTestUtils.setField(pm, "activeBrowserSession", new PlaywrightManager.ActiveBrowserSession(
+                new BrowserLauncherResolver.ResolvedBrowser(BrowserLauncherResolver.BrowserSource.SYSTEM_CHROME,
+                        profile.resolve("chrome.exe")), profile, BrowserLauncherResolver.BrowserProxyMode.DIRECT,
+                "151", ConfigService.DEFAULT_BROWSER_SETTINGS, false));
     }
 }

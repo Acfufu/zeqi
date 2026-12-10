@@ -134,7 +134,11 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
                     if (!path.isBlank() && observedApiPaths.size() < 24) {
                         observedApiPaths.add(path);
                     }
-                    PlatformWebReadUtils.captureJsonBodySafe(resp, capturedPayloads);
+                    PlatformWebReadUtils.captureJsonBodySafe(resp, capturedPayloads, payload -> {
+                        if (playwrightManager != null) {
+                            playwrightManager.recordConsumedPlatformApiResponse("liepin", payload.url(), payload.body());
+                        }
+                    });
                 }
             } catch (Exception ignored) {}
         });
@@ -249,7 +253,11 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
             try {
                 Response resp = req.response();
                 if (resp != null && PlatformFeedSnapshots.isFavoriteListUrl(resp.url(), DOMAIN)) {
-                    PlatformWebReadUtils.captureJsonBodySafe(resp, capturedPayloads);
+                    PlatformWebReadUtils.captureJsonBodySafe(resp, capturedPayloads, payload -> {
+                        if (playwrightManager != null) {
+                            playwrightManager.recordConsumedPlatformApiResponse("liepin", payload.url(), payload.body());
+                        }
+                    });
                 }
             } catch (Exception ignored) {}
         });

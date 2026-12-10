@@ -115,7 +115,11 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
             try {
                 Response resp = req.response();
                 if (resp != null && PlatformWebReadUtils.isAllowedHost(resp.url(), List.of(DOMAIN))) {
-                    PlatformWebReadUtils.captureJsonBodySafe(resp, capturedPayloads);
+                    PlatformWebReadUtils.captureJsonBodySafe(resp, capturedPayloads, payload -> {
+                        if (playwrightManager != null) {
+                            playwrightManager.recordConsumedPlatformApiResponse("51job", payload.url(), payload.body());
+                        }
+                    });
                 }
             } catch (Exception ignored) {}
         });
@@ -248,7 +252,11 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
             try {
                 Response resp = req.response();
                 if (resp != null && PlatformFeedSnapshots.isFavoriteListUrl(resp.url(), DOMAIN)) {
-                    PlatformWebReadUtils.captureJsonBodySafe(resp, capturedPayloads);
+                    PlatformWebReadUtils.captureJsonBodySafe(resp, capturedPayloads, payload -> {
+                        if (playwrightManager != null) {
+                            playwrightManager.recordConsumedPlatformApiResponse("51job", payload.url(), payload.body());
+                        }
+                    });
                 }
             } catch (Exception ignored) {}
         });

@@ -103,6 +103,9 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
                 String url = resp.url();
                 if (resp.status() == 200 && url != null && isExpectationCandidateUrl(url)) {
                     String body = resp.text();
+                    if (playwrightManager != null) {
+                        playwrightManager.recordConsumedPlatformApiResponse(ScoringModels.PLATFORM_BOSS, url, body);
+                    }
                     if (parseExpectationSnapshot(body) != null) {
                         capturedPayloads.add(body);
                     }
@@ -172,6 +175,9 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
                 String url = resp.url();
                 if (resp.status() == 200 && url != null && isFavoriteCandidateUrl(url)) {
                     String body = resp.text();
+                    if (playwrightManager != null) {
+                        playwrightManager.recordConsumedPlatformApiResponse(ScoringModels.PLATFORM_BOSS, url, body);
+                    }
                     if (body != null && body.startsWith("{")) {
                         capturedPayloads.add(body);
                     }

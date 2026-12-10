@@ -117,7 +117,11 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
             try {
                 Response resp = req.response();
                 if (resp != null && PlatformWebReadUtils.isAllowedHost(resp.url(), List.of(DOMAIN))) {
-                    PlatformWebReadUtils.captureJsonBodySafe(resp, capturedPayloads);
+                    PlatformWebReadUtils.captureJsonBodySafe(resp, capturedPayloads, payload -> {
+                        if (playwrightManager != null) {
+                            playwrightManager.recordConsumedPlatformApiResponse("zhilian", payload.url(), payload.body());
+                        }
+                    });
                 }
             } catch (Exception ignored) {}
         });
@@ -199,7 +203,11 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
             try {
                 Response resp = req.response();
                 if (resp != null && PlatformFeedSnapshots.isFavoriteListUrl(resp.url(), DOMAIN)) {
-                    PlatformWebReadUtils.captureJsonBodySafe(resp, capturedPayloads);
+                    PlatformWebReadUtils.captureJsonBodySafe(resp, capturedPayloads, payload -> {
+                        if (playwrightManager != null) {
+                            playwrightManager.recordConsumedPlatformApiResponse("zhilian", payload.url(), payload.body());
+                        }
+                    });
                 }
             } catch (Exception ignored) {}
         });

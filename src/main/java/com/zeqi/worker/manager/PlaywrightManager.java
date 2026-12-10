@@ -5,9 +5,17 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.zeqi.application.config.ZeQiRuntimeProperties;
+import com.zeqi.application.diagnostics.BrowserDiagnosticsService;
+import com.zeqi.application.diagnostics.DiagnosticLogSanitizer;
 import com.zeqi.application.entity.CookieEntity;
 import com.zeqi.application.service.ConfigService;
+import com.zeqi.application.service.ConfigService.BrowserSettingsSnapshot;
 import com.zeqi.application.service.CookieService;
+import com.zeqi.worker.scheduler.PlatformMonitorCoordinator;
+import com.zeqi.worker.manager.BrowserLauncherResolver.BrowserEngineMode;
+import com.zeqi.worker.manager.BrowserLauncherResolver.BrowserProxyMode;
+import com.zeqi.worker.manager.BrowserLauncherResolver.BrowserSource;
+import com.zeqi.worker.manager.BrowserLauncherResolver.ResolvedBrowser;
 import com.microsoft.playwright.*;
 import com.microsoft.playwright.options.Cookie;
 import com.microsoft.playwright.options.WaitUntilState;
@@ -21,11 +29,13 @@ import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Component;
 import org.springframework.scheduling.annotation.Scheduled;
 
+import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -109,6 +119,7 @@ public class PlaywrightManager {
     // 空集合表示读取成功且失效时浏览器已无旧鉴权 Cookie，此后任意新颁发的有效凭证均可自动恢复在线。
     private static final String UNKNOWN_REJECTED_AUTH = "*";
     static final String CONFIG_KEY_PENDING_COOKIE_CLEAR = "PENDING_COOKIE_CLEAR_PLATFORMS_JSON";
+    static final String CONFIG_KEY_PENDING_PROFILE_COOKIE_CLEARS = "PENDING_OTHER_PROFILE_COOKIE_CLEARS_JSON";
     private final Map<String, Set<String>> rejectedAuthCookieIds = new ConcurrentHashMap<>();
     private final Object pendingCookieClearLock = new Object();
     private volatile Set<String> pendingCookieClearPlatforms;
@@ -120,8 +131,11 @@ public class PlaywrightManager {
     // 持久化上下文启动时自带的空白页：创建第一个业务页后立即关闭，避免空白页长期挂起 CDP
     private final List<Page> startupBlankPages = new ArrayList<>();
 
-    // 当前拉起浏览器所使用的实际来源与路径（供诊断与日志使用）
-    private volatile BrowserLauncherResolver.ResolvedBrowser activeBrowser;
+    // 当前拉起浏览器所使用的实际来源、路径、版本、代理模式与隔离 Profile 目录（供设置页与诊断面板展示）
+    private volatile ActiveBrowserSession activeBrowserSession;
+    private volatile Set<String> activeProfilePendingClears = Set.of();
+    private volatile String expectedCloseReason;
+    private final Map<String, Long> lastApiAnomalyThrottleMs = new ConcurrentHashMap<>();
 
     // 登录状态监听器
     private final List<Consumer<LoginStatusChange>> loginStatusListeners = new CopyOnWriteArrayList<>();
@@ -216,22 +230,197 @@ public class PlaywrightManager {
     @Autowired(required = false)
     private ZeQiRuntimeProperties runtimeProperties;
 
+    @Autowired(required = false)
+    private PlatformMonitorCoordinator monitorCoordinator;
+
+    @Autowired(required = false)
+    private BrowserDiagnosticsService diagnosticsService;
+
     private ZeQiRuntimeProperties getRuntimeProperties() {
         return runtimeProperties != null ? runtimeProperties : new ZeQiRuntimeProperties();
     }
 
     public Path getUserDataDir() {
-        return getRuntimeProperties().resolveBrowserDataDir();
+        ActiveBrowserSession session = activeBrowserSession;
+        if (session != null) {
+            return session.profileDir();
+        }
+        return resolveConfiguredBrowserCandidates().stream()
+                .findFirst()
+                .map(this::previewProfileDirectory)
+                .orElseGet(() -> getRuntimeProperties().resolveBrowserDataDir());
+    }
+
+    public String previewBrowserProfileDirName(ResolvedBrowser browser) {
+        return previewProfileDirectory(browser).getFileName().toString();
+    }
+
+    private Path previewProfileDirectory(ResolvedBrowser browser) {
+        try {
+            return BrowserProfileState.profileDirectory(getRuntimeProperties(), browser, false);
+        } catch (IOException e) {
+            return getRuntimeProperties().resolveDataRoot().resolve(browser.profileDirName());
+        }
+    }
+
+    private BrowserSettingsSnapshot getConfiguredBrowserSettings() {
+        if (configService == null) {
+            return ConfigService.DEFAULT_BROWSER_SETTINGS;
+        }
+        try {
+            return Objects.requireNonNullElse(configService.getBrowserSettingsSnapshot(), ConfigService.DEFAULT_BROWSER_SETTINGS);
+        } catch (Exception e) {
+            log.debug("读取浏览器配置失败，使用默认策略");
+            return ConfigService.DEFAULT_BROWSER_SETTINGS;
+        }
+    }
+
+    public List<ResolvedBrowser> resolveConfiguredBrowserCandidates() {
+        BrowserSettingsSnapshot settings = getConfiguredBrowserSettings();
+        return BrowserLauncherResolver.resolveBrowserCandidates(
+                getRuntimeProperties(), settings.engineMode(), settings.customPath()
+        );
+    }
+
+    public record ActiveBrowserSession(
+            ResolvedBrowser browser, Path profileDir, BrowserProxyMode proxyMode, String version,
+            BrowserSettingsSnapshot launchConfigSnapshot, boolean fellBack
+    ) {}
+
+    public ActiveBrowserSession getActiveBrowserSession() {
+        return activeBrowserSession;
+    }
+
+    public ResolvedBrowser getActiveBrowser() {
+        ActiveBrowserSession session = activeBrowserSession;
+        return session != null ? session.browser() : null;
     }
 
     public String getActiveBrowserDescription() {
-        BrowserLauncherResolver.ResolvedBrowser resolved = activeBrowser;
-        return resolved != null ? resolved.describe() : null;
+        ActiveBrowserSession session = activeBrowserSession;
+        if (session == null) {
+            return null;
+        }
+        String label = session.browser().source().getLabel();
+        return session.version() != null ? label + " " + session.version() : label;
     }
 
     public String getActiveBrowserSource() {
-        BrowserLauncherResolver.ResolvedBrowser resolved = activeBrowser;
+        ResolvedBrowser resolved = getActiveBrowser();
         return resolved != null ? resolved.source().name() : null;
+    }
+
+    public String getActiveBrowserVersion() {
+        ActiveBrowserSession session = activeBrowserSession;
+        return session != null ? session.version() : null;
+    }
+
+    public BrowserLauncherResolver.BrowserProxyMode getActiveProxyMode() {
+        ActiveBrowserSession session = activeBrowserSession;
+        return session != null ? session.proxyMode() : null;
+    }
+
+    public String getActiveProfileDirName() {
+        ActiveBrowserSession session = activeBrowserSession;
+        return session != null ? session.profileDir().getFileName().toString() : null;
+    }
+
+    /**
+     * 检查当前是否有采集、同步、登录或退出任务正在占用受控浏览器。
+     */
+    public String getBrowserBusyReason() {
+        if (monitorCoordinator != null) {
+            String activePlatform = monitorCoordinator.getActiveBrowserPlatform();
+            if (activePlatform != null && !activePlatform.isBlank()) {
+                return "当前正在执行「" + com.zeqi.application.scoring.dto.ScoringModels.platformLabel(activePlatform) + "」采集或同步任务";
+            }
+            if (monitorCoordinator.isMaintenanceFrozen() || monitorCoordinator.isBrowserMaintenanceLocked()) {
+                return "当前正在执行系统维护或浏览器重启";
+            }
+        }
+        if (playwrightQueueDepth.get() > 0) {
+            return "当前有浏览器操作任务正在排队或执行中";
+        }
+        if (!initializingPlatforms.isEmpty()) {
+            return "正在初始化招聘平台页面";
+        }
+        if (!loggingOutPlatforms.isEmpty()) {
+            return "正在退出招聘平台登录态";
+        }
+        if (isAnyPlatformLoggingIn()) {
+            return "正在等待扫码或完成登录验证";
+        }
+        return null;
+    }
+
+    public record RestartBrowserResult(boolean restarted, boolean wasRunning, String message) {
+    }
+
+    /**
+     * 安全重启采集浏览器：仅当无采集/投递/同步任务占用时优雅关闭旧上下文，下次操作按新内核与代理配置生效。
+     */
+    public RestartBrowserResult restartBrowserIfIdle() {
+        String busyReason = getBrowserBusyReason();
+        if (busyReason != null) {
+            throw new IllegalStateException(busyReason + "，请等待任务完成后再重启采集浏览器");
+        }
+        boolean locked = false;
+        if (monitorCoordinator != null) {
+            locked = monitorCoordinator.tryAcquireBrowserMaintenanceLock();
+            if (!locked) {
+                throw new IllegalStateException("当前有平台任务正在占用采集浏览器，请等待完成后再重启");
+            }
+        }
+        try {
+            if (!isInitialized()) {
+                return new RestartBrowserResult(false, false, "采集浏览器当前处于待命状态，新配置将在下次启动时自动生效");
+            }
+            if (playwrightQueueDepth.get() > 0 || !initializingPlatforms.isEmpty() || !loggingOutPlatforms.isEmpty()) {
+                throw new IllegalStateException("当前有浏览器操作任务正在执行，请稍后再试");
+            }
+            runOnPlaywright(() -> {
+                if (!isInitialized()) {
+                    return;
+                }
+                if (isAnyPlatformLoggingIn()) {
+                    throw new IllegalStateException("正在等待扫码或完成登录验证，请登录后再重启");
+                }
+                // 关闭前先尽力将已在线平台的最新轮换 Cookie 回写 SQLite，切核首次启动即可无缝补注
+                for (String platform : new ArrayList<>(initializedPlatforms)) {
+                    if (Boolean.TRUE.equals(loginStatus.get(platform))) {
+                        try {
+                            syncAuthCookiesIfRotated(platform, "pre-restart backup", false, true);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+                expectedCloseReason = "MANUAL_RESTART";
+                resetDeadBrowserStateOnPlaywrightThread();
+                expectedCloseReason = null;
+            });
+            recordDiagnostic("system", BrowserDiagnosticsService.CAT_BROWSER_CLOSED, "INFO",
+                    "MANUAL_RESTART", "用户主动重启采集浏览器以应用新内核或代理配置",
+                    Map.of("reason", "MANUAL_RESTART"));
+            return new RestartBrowserResult(true, true, "已安全关闭旧的采集浏览器，下次登录、扫描或打开原页时将自动按新配置启动");
+        } finally {
+            if (locked && monitorCoordinator != null) {
+                monitorCoordinator.releaseBrowserMaintenanceLock();
+            }
+        }
+    }
+
+    private <T> T withForegroundBrowserOperation(java.util.function.Supplier<T> operation) {
+        PlatformMonitorCoordinator coordinator = monitorCoordinator;
+        if (coordinator != null && !coordinator.tryBeginForegroundBrowserOperation()) {
+            throw new IllegalStateException("采集浏览器正在维护，请稍后重试");
+        }
+        try {
+            return operation.get();
+        } finally {
+            if (coordinator != null) {
+                coordinator.endForegroundBrowserOperation();
+            }
+        }
     }
 
     public Set<String> getActivePlatforms() {
@@ -535,83 +724,27 @@ public class PlaywrightManager {
         }
         resetDeadBrowserStateOnPlaywrightThread();
 
-        Path userDataDir = getUserDataDir();
+        BrowserSettingsSnapshot settings = getConfiguredBrowserSettings();
+        BrowserEngineMode engineMode = settings.engineMode();
+        BrowserProxyMode proxyMode = settings.proxyMode();
+        List<BrowserLauncherResolver.ResolvedBrowser> candidates = BrowserLauncherResolver.resolveBrowserCandidates(
+                getRuntimeProperties(), engineMode, settings.customPath()
+        );
+
         log.info("========================================");
-        log.info("  按需初始化抓岗浏览器引擎");
+        log.info("  按需初始化抓岗浏览器引擎 (mode={}, proxy={})", engineMode, proxyMode);
         log.info("========================================");
+
+        if (candidates.isEmpty()) {
+            String message = buildMissingBrowserMessage(engineMode);
+            recordDiagnostic("system", BrowserDiagnosticsService.CAT_BROWSER_FALLBACK, "ERROR",
+                    "NO_BROWSER_CANDIDATE", message,
+                    Map.of("engineMode", engineMode.name(), "proxyMode", proxyMode.name()));
+            throw new IllegalStateException(message);
+        }
 
         try {
-            Files.createDirectories(userDataDir);
-
-            BrowserLauncherResolver.ResolvedBrowser resolvedBrowser = BrowserLauncherResolver
-                    .resolveBrowser(getRuntimeProperties())
-                    .orElseThrow(() -> new IllegalStateException(
-                            "未找到可用的浏览器（已依次检测自定义路径、内置 runtime/chrome、本机 Google Chrome、系统 Edge）。"
-                                    + "请安装 Chrome/Edge，或在 runtime/chrome/ 放入便携版 Chrome，或通过 ZEQI_BROWSER_EXECUTABLE 指定路径。"));
-
-            // 启动 Playwright，driver 指向 patchright（优先便携 runtime/patchright-driver）
-            playwright = createPlaywright();
-            log.info("✓ Playwright引擎已启动 (driver: {})", describeDriver());
-
-            // 清掉上次的"崩溃退出"和"默认最大化"标记，并检测是否已有用户摆放的窗口尺寸
-            boolean hasSavedWindowPlacement = sanitizeProfileState(userDataDir);
-
-            List<String> launchArgs = new ArrayList<>(List.of(
-                    // Patchright 会加 --disable-blink-features=AutomationControlled，
-                    // Chrome 因此弹"不受支持的命令行标记"黄条，用 --test-type 抑制
-                    "--test-type",
-                    // 抑制上次非正常退出后的"要恢复页面吗？"模态框，避免挂起所有 CDP 操作
-                    "--disable-session-crashed-bubble",
-                    "--hide-crash-restore-bubble",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    // 强制直连，不走系统代理（代理出口 IP 更容易被风控标记）
-                    "--no-proxy-server",
-                    "--proxy-bypass-list=*",
-                    "--disable-blink-features=AutomationControlled"
-            ));
-            if (!hasSavedWindowPlacement) {
-                launchArgs.add("--window-size=1280,820");
-            }
-
-            // 用持久化上下文启动：Patchright 官方明确要求用 launchPersistentContext，
-            // 通过浏览器优先级链直接指定真实二进制路径（便携 Chrome > 宿主机 Chrome > 系统 Edge）。
-            context = playwright.chromium().launchPersistentContext(userDataDir,
-                    new BrowserType.LaunchPersistentContextOptions()
-                            .setExecutablePath(resolvedBrowser.executablePath())
-                            .setHeadless(false)     // 无头必被检测
-                            .setSlowMo(50)          // 放慢操作速度，便于调试
-                            .setViewportSize(null)  // 不锁视口，用窗口实际大小
-                            .setChromiumSandbox(true) // 不加 --no-sandbox：它本身就是自动化特征
-                            .setArgs(launchArgs));
-            activeBrowser = resolvedBrowser;
-            browserClosed = false;
-
-            context.onClose(closed -> {
-                browserClosed = true;
-                activeBrowser = null;
-                initializedPlatforms.clear();
-                initializingPlatforms.clear();
-                startupBlankPages.clear();
-                loginWindowUntilMs.clear();
-                lastZhilianDiagKey = "";
-                log.warn("检测到抓岗浏览器已关闭，下次操作会自动按需重新初始化");
-                for (Map.Entry<String, Boolean> entry : new ArrayList<>(loginStatus.entrySet())) {
-                    if (Boolean.TRUE.equals(entry.getValue())) {
-                        setLoginStatus(entry.getKey(), false);
-                    }
-                }
-            });
-
-            // 持久化上下文自带的初始空白页不能复用（复用易导致标签页永久转圈挂起 CDP），
-            // 记录下来并在创建首个真实平台页后立刻关闭。
-            startupBlankPages.clear();
-            startupBlankPages.addAll(context.pages());
-
-            // 若上次在浏览器未启动时执行过退出登录，启动后立刻清理磁盘 Profile 中残留的对应平台 Cookie，防止重启后自动复活。
-            flushPendingCookieClearsOnPlaywrightThread();
-
-            log.info("✓ 抓岗浏览器已启动: {}（持久化上下文: {}）", resolvedBrowser.describe(), userDataDir);
+            launchBrowserWithCandidatesOnPlaywrightThread(candidates, settings);
             log.info("========================================");
         } catch (Exception e) {
             resetDeadBrowserStateOnPlaywrightThread();
@@ -623,8 +756,199 @@ public class PlaywrightManager {
         }
     }
 
+    /**
+     * 按当前模式顺序依次尝试拉起候选浏览器；在非锁定模式（BUNDLED_FIRST / SYSTEM_FIRST）下，
+     * 首选内核拉起失败会自动清理残余状态、记录 {@code BROWSER_FALLBACK} 并无缝回退到下一候选。
+     */
+    void launchBrowserWithCandidatesOnPlaywrightThread(
+            List<ResolvedBrowser> candidates, BrowserSettingsSnapshot settings
+    ) {
+        BrowserEngineMode effectiveMode = settings.engineMode();
+        BrowserProxyMode effectiveProxy = settings.proxyMode();
+
+        Exception lastError = null;
+        int maxAttempts = effectiveMode.isLockedMode() ? Math.min(1, candidates.size()) : candidates.size();
+        for (int i = 0; i < maxAttempts; i++) {
+            BrowserLauncherResolver.ResolvedBrowser candidate = candidates.get(i);
+            long startMs = System.currentTimeMillis();
+            try {
+                verifyCustomBrowserTarget(candidate);
+                Path candidateProfileDir = BrowserProfileState.profileDirectory(getRuntimeProperties(), candidate, true);
+                Files.createDirectories(candidateProfileDir);
+                boolean hasSavedWindowPlacement = sanitizeProfileState(candidateProfileDir);
+                List<String> launchArgs = buildBrowserLaunchArgs(effectiveProxy, hasSavedWindowPlacement);
+
+                BrowserContext launched = openPersistentContextCandidate(candidate, candidateProfileDir, launchArgs);
+                context = launched;
+                String version = readBrowserVersionSafely(launched);
+                browserClosed = false;
+                expectedCloseReason = null;
+
+                attachContextCloseHandler(launched);
+
+                startupBlankPages.clear();
+                startupBlankPages.addAll(launched.pages());
+
+                // 若上次在浏览器未启动或使用其他内核时执行过退出登录，启动后立刻清理当前 Profile 残留 Cookie
+                flushPendingCookieClearsOnPlaywrightThread(candidateProfileDir);
+                activeBrowserSession = new ActiveBrowserSession(
+                        candidate, candidateProfileDir, effectiveProxy, version, settings, i > 0);
+
+                long launchMs = System.currentTimeMillis() - startMs;
+                log.info("✓ 抓岗浏览器已启动: {} (version={}, proxy={}, profile={}, {}ms)",
+                        candidate.describe(),
+                        version != null ? version : "unknown",
+                        effectiveProxy,
+                        candidateProfileDir,
+                        launchMs);
+                recordDiagnostic("system", BrowserDiagnosticsService.CAT_BROWSER_LAUNCH, "INFO",
+                        "LAUNCH_OK",
+                        "抓岗浏览器已启动：" + candidate.source().getLabel()
+                                + (version != null ? " " + version : ""),
+                        Map.of(
+                                "engineMode", effectiveMode.name(),
+                                "source", candidate.source().name(),
+                                "version", version != null ? version : "unknown",
+                                "proxyMode", effectiveProxy.name(),
+                                "profileDir", candidateProfileDir.getFileName().toString(),
+                                "driver", describeDriver(),
+                                "launchMs", launchMs
+                        ));
+                return;
+            } catch (Exception e) {
+                lastError = e;
+                resetDeadBrowserStateOnPlaywrightThread();
+                BrowserLauncherResolver.ResolvedBrowser nextCandidate =
+                        (i + 1 < maxAttempts) ? candidates.get(i + 1) : null;
+                String fallbackSummary = nextCandidate != null
+                        ? candidate.source().getLabel() + " 启动失败，自动回退至 " + nextCandidate.source().getLabel()
+                        : candidate.source().getLabel() + " 启动失败，无更多可用回退内核";
+                log.warn("抓岗浏览器候选 {} 启动失败: {}（{}）",
+                        candidate.source().getLabel(), e.getMessage(),
+                        nextCandidate != null ? "即将回退到 " + nextCandidate.source().getLabel() : "停止重试");
+                Map<String, Object> meta = new java.util.LinkedHashMap<>();
+                meta.put("engineMode", effectiveMode.name());
+                meta.put("failedSource", candidate.source().name());
+                meta.put("error", e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+                if (nextCandidate != null) {
+                    meta.put("fallbackTarget", nextCandidate.source().name());
+                }
+                recordDiagnostic("system", BrowserDiagnosticsService.CAT_BROWSER_FALLBACK,
+                        nextCandidate != null ? "WARN" : "ERROR",
+                        nextCandidate != null ? "FALLBACK_NEXT" : "ALL_CANDIDATES_FAILED",
+                        fallbackSummary, meta);
+            }
+        }
+
+        String detail = lastError != null && lastError.getMessage() != null ? lastError.getMessage() : "未知原因";
+        if (effectiveMode.isLockedMode()) {
+            throw new IllegalStateException("所选固定浏览器内核（" + effectiveMode.getLabel()
+                    + "）启动失败：" + detail + "。建议在「设置 → 外观与系统」中切回「内置浏览器优先」或「本机 Chrome / Edge 优先」");
+        }
+        throw new RuntimeException("抓岗浏览器启动失败（已尝试全部可用内核）：" + detail, lastError);
+    }
+
+    /**
+     * 构造 Chromium 启动参数（包内可见，方便单测直接验证 DIRECT vs SYSTEM 代理行为）。
+     */
+    static List<String> buildBrowserLaunchArgs(
+            BrowserLauncherResolver.BrowserProxyMode proxyMode,
+            boolean hasSavedWindowPlacement
+    ) {
+        BrowserLauncherResolver.BrowserProxyMode effectiveProxy =
+                proxyMode != null ? proxyMode : BrowserLauncherResolver.BrowserProxyMode.DIRECT;
+        List<String> launchArgs = new ArrayList<>(List.of(
+                // Patchright 会加 --disable-blink-features=AutomationControlled，
+                // Chrome 因此弹"不受支持的命令行标记"黄条，用 --test-type 抑制
+                "--test-type",
+                // 抑制上次非正常退出后的"要恢复页面吗？"模态框，避免挂起所有 CDP 操作
+                "--disable-session-crashed-bubble",
+                "--hide-crash-restore-bubble",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-blink-features=AutomationControlled"
+        ));
+        if (effectiveProxy == BrowserLauncherResolver.BrowserProxyMode.DIRECT) {
+            // 直连模式不走系统代理；SYSTEM 模式下不传禁代理参数且不覆写系统自带代理绕过表
+            launchArgs.add("--no-proxy-server");
+            launchArgs.add("--proxy-bypass-list=*");
+        }
+        if (!hasSavedWindowPlacement) {
+            launchArgs.add("--window-size=1280,820");
+        }
+        return launchArgs;
+    }
+
+    BrowserContext openPersistentContextCandidate(
+            BrowserLauncherResolver.ResolvedBrowser candidate,
+            Path userDataDir,
+            List<String> launchArgs
+    ) {
+        playwright = createPlaywright();
+        log.info("✓ Playwright引擎已启动 (driver: {})", describeDriver());
+        return playwright.chromium().launchPersistentContext(userDataDir,
+                new BrowserType.LaunchPersistentContextOptions()
+                        .setExecutablePath(candidate.executablePath())
+                        .setHeadless(false)     // 无头必被检测
+                        .setSlowMo(50)          // 放慢操作速度，便于调试
+                        .setViewportSize(null)  // 不锁视口，用窗口实际大小
+                        .setChromiumSandbox(true) // 不加 --no-sandbox：它本身就是自动化特征
+                        .setArgs(launchArgs));
+    }
+
+    private void attachContextCloseHandler(BrowserContext launched) {
+        launched.onClose(closed -> {
+            String closeReason = expectedCloseReason != null ? expectedCloseReason : "UNEXPECTED_CLOSE";
+            expectedCloseReason = null;
+            String closedSource = getActiveBrowserSource();
+            browserClosed = true;
+            activeBrowserSession = null;
+            activeProfilePendingClears = Set.of();
+            initializedPlatforms.clear();
+            initializingPlatforms.clear();
+            startupBlankPages.clear();
+            loginWindowUntilMs.clear();
+            lastZhilianDiagKey = "";
+            if ("UNEXPECTED_CLOSE".equals(closeReason)) {
+                log.warn("检测到抓岗浏览器已关闭（可能是手动关闭窗口或进程异常退出），下次操作会自动按需重新初始化");
+                recordDiagnostic("system", BrowserDiagnosticsService.CAT_BROWSER_CLOSED, "WARN",
+                        "UNEXPECTED_CLOSE", "抓岗浏览器窗口已关闭或进程意外退出",
+                        Map.of("reason", closeReason, "source", closedSource != null ? closedSource : "UNKNOWN"));
+            }
+            for (Map.Entry<String, Boolean> entry : new ArrayList<>(loginStatus.entrySet())) {
+                if (Boolean.TRUE.equals(entry.getValue())) {
+                    setLoginStatus(entry.getKey(), false, closeReason, null);
+                }
+            }
+        });
+    }
+
+    private static String readBrowserVersionSafely(BrowserContext launched) {
+        if (launched == null) {
+            return null;
+        }
+        try {
+            Browser browser = launched.browser();
+            if (browser != null && browser.version() != null && !browser.version().isBlank()) {
+                return browser.version().trim();
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private static String buildMissingBrowserMessage(BrowserLauncherResolver.BrowserEngineMode mode) {
+        if (mode != null && mode.isLockedMode()) {
+            return "未找到您指定的固定浏览器（" + mode.getLabel()
+                    + "）。请确认该浏览器已安装或路径有效，或在「设置 → 外观与系统」中切回「内置浏览器优先」或「本机 Chrome / Edge 优先」。";
+        }
+        return "未找到可用的浏览器（已依次检测环境变量指定路径、内置 runtime/chrome、本机 Google Chrome、系统 Edge / Chromium）。"
+                + "请安装 Chrome/Edge，或在「设置 → 外观与系统」中指定自定义浏览器路径。";
+    }
+
     private void ensurePlatformReadyInternal(String key, boolean directToLogin) {
         ensureBrowserContextReadyInternal();
+        ensureProfileCookieClearCompleted(key);
         if (isPlatformReady(key)) {
             return;
         }
@@ -632,6 +956,7 @@ public class PlaywrightManager {
         try {
             Page page = context.newPage();
             page.setDefaultTimeout(DEFAULT_TIMEOUT);
+            attachDiagnosticResponseListener(key, page);
             assignPlatformPage(key, page);
             closeStartupBlankPagesIfAny();
 
@@ -695,7 +1020,8 @@ public class PlaywrightManager {
         loginWindowUntilMs.clear();
         initializedPlatforms.clear();
         initializingPlatforms.clear();
-        activeBrowser = null;
+        activeBrowserSession = null;
+        activeProfilePendingClears = Set.of();
         browserClosed = false;
         lastZhilianDiagKey = "";
         lastSavedAuthCookieHash.clear();
@@ -1557,8 +1883,10 @@ public class PlaywrightManager {
      * 不再自动点击微信扫码按钮，避免强跳第三方 open.weixin.qq.com 造成连续跳页。
      */
     public boolean trigger51jobLogin() {
-        ensurePlatformReadyForLogin("51job");
-        return callOnPlaywright(() -> trigger51jobLoginOnPage(job51Page));
+        return withForegroundBrowserOperation(() -> {
+            ensurePlatformReadyForLogin("51job");
+            return callOnPlaywright(() -> trigger51jobLoginOnPage(job51Page));
+        });
     }
 
     boolean trigger51jobLoginOnPage(Page targetPage) {
@@ -2083,8 +2411,10 @@ public class PlaywrightManager {
      * 后续由后台登录监控（onFrameNavigated + scheduledLoginCheck）异步检测扫码结果，避免长时间占用共享 Playwright 线程。
      */
     public void triggerZhilianLogin() {
-        ensurePlatformReady("zhilian");
-        runOnPlaywright(() -> triggerZhilianLoginOnPage(zhilianPage));
+        withForegroundBrowserOperation(() -> {
+            ensurePlatformReady("zhilian");
+            return callOnPlaywright(() -> triggerZhilianLoginOnPage(zhilianPage));
+        });
     }
 
     boolean triggerZhilianLoginOnPage(Page targetPage) {
@@ -2177,8 +2507,10 @@ public class PlaywrightManager {
      * 主动触发猎聘登录：无已存凭证时冷启动直达官方登录页；已在登录/passport/扫码页时仅置前不重跳、不重复切换模式。
      */
     public boolean triggerLiepinLogin() {
-        boolean freshColdLogin = ensurePlatformReadyForLogin("liepin");
-        return callOnPlaywright(() -> triggerLiepinLoginOnPage(liepinPage, freshColdLogin));
+        return withForegroundBrowserOperation(() -> {
+            boolean freshColdLogin = ensurePlatformReadyForLogin("liepin");
+            return callOnPlaywright(() -> triggerLiepinLoginOnPage(liepinPage, freshColdLogin));
+        });
     }
 
     boolean triggerLiepinLoginOnPage(Page targetPage) {
@@ -2385,11 +2717,18 @@ public class PlaywrightManager {
      * 2. 若受控浏览器未启动，按需拉起持久化上下文并注入该平台已存 Cookie 后直接打开原岗页。
      */
     public OpenUrlResult openUrlInControlledBrowser(String rawUrl, String platformHint) {
+        return withForegroundBrowserOperation(() -> openControlledUrl(rawUrl));
+    }
+
+    private OpenUrlResult openControlledUrl(String rawUrl) {
         ValidatedPlatformUrl validated = validatePlatformJobUrl(rawUrl);
         String targetPlatform = validated.platform();
         String url = validated.normalizedUrl();
 
         if (isInitialized()) {
+            if (hasPendingCookieClear(targetPlatform) || loggingOutPlatforms.contains(targetPlatform)) {
+                throw new IllegalStateException("上次退出的凭证尚未清理，请稍后重试");
+            }
             if (!isPlaywrightBusy() && !isPlatformReady(targetPlatform)) {
                 try {
                     runOnPlaywright(() -> injectSavedCookiesIfPresent(targetPlatform));
@@ -2409,6 +2748,10 @@ public class PlaywrightManager {
 
         ensureBrowserContextReady();
         runOnPlaywright(() -> {
+            ensureProfileCookieClearCompleted(targetPlatform);
+            if (hasPendingCookieClear(targetPlatform) || loggingOutPlatforms.contains(targetPlatform)) {
+                throw new IllegalStateException("上次退出的凭证尚未清理，请稍后重试");
+            }
             injectSavedCookiesIfPresent(targetPlatform);
             openNewTabOnPlaywrightThread(url);
         });
@@ -2416,15 +2759,16 @@ public class PlaywrightManager {
     }
 
     private boolean openViaRunningBrowserProcess(String url) {
-        BrowserLauncherResolver.ResolvedBrowser resolved = activeBrowser;
-        if (resolved == null || resolved.executablePath() == null || !Files.isRegularFile(resolved.executablePath())) {
+        ActiveBrowserSession session = activeBrowserSession;
+        if (session == null || !session.browser().executablePath().toFile().isFile()) {
             return false;
         }
-        Path userDataDir = getUserDataDir().toAbsolutePath().normalize();
+        ResolvedBrowser resolved = session.browser();
         try {
+            verifyCustomBrowserTarget(resolved);
             ProcessBuilder pb = new ProcessBuilder(
                     resolved.executablePath().toString(),
-                    "--user-data-dir=" + userDataDir,
+                    "--user-data-dir=" + session.profileDir(),
                     url
             );
             pb.redirectErrorStream(true);
@@ -2440,6 +2784,14 @@ public class PlaywrightManager {
         } catch (Exception e) {
             log.debug("受控浏览器单实例 IPC 唤起失败: {}", e.getMessage());
             return false;
+        }
+    }
+
+    private static void verifyCustomBrowserTarget(ResolvedBrowser browser) {
+        if (browser.source() == BrowserSource.CUSTOM
+                && !browser.executablePath().equals(
+                        BrowserLauncherResolver.validateCustomBrowserPath(browser.executablePath().toString()))) {
+            throw new IllegalStateException("自定义浏览器指向的文件已变更，请在设置中重新选择");
         }
     }
 
@@ -2466,12 +2818,7 @@ public class PlaywrightManager {
         injectSavedCookiesIfMissingAuth(key);
     }
 
-    /**
-     * 全平台统一的「仅缺省补注」Cookie 逻辑：
-     * 浏览器持久化 Profile（data/browser-data）中若已存在有效（未过期）的平台鉴权 Cookie，
-     * 绝不从 SQLite 回灌旧快照覆盖（避免把服务端续期/轮换后的新会话回滚失效）；
-     * 仅在 Profile 缺失有效鉴权 Cookie（如迁移数据目录或首次恢复）时才从数据库补注。
-     */
+    /** 沿用当前资料目录的会话，只有缺少凭证或其他目录已存入更新的有效快照时才补注。 */
     boolean injectSavedCookiesIfMissingAuth(String platform) {
         if (cookieService == null || context == null || browserClosed || platform == null || platform.isBlank()) {
             return false;
@@ -2487,17 +2834,52 @@ public class PlaywrightManager {
         }
         String domain = platformDomain(key);
         try {
-            // 只有读取确认缺少有效凭证时，才从数据库补注。
-            if (hasUsableAuthCookie(key, readPlatformCookies(key))) {
+            List<Cookie> existingCookies = readPlatformCookies(key);
+            boolean hasProfileAuth = hasUsableAuthCookie(key, existingCookies);
+            ActiveBrowserSession session = activeBrowserSession;
+            Path profileDir = session != null ? session.profileDir() : null;
+            CookieEntity cookieEntity = hasProfileAuth && profileDir == null
+                    ? null : cookieService.getCookieByPlatform(key);
+            String raw = cookieEntity != null ? cookieEntity.getCookieValue() : null;
+            List<Cookie> savedCookies = raw != null && !raw.isBlank()
+                    ? filterCookiesByDomain(parseCookiesFromString(raw), domain) : List.of();
+            long savedTimestamp = cookieTimestamp(cookieEntity);
+            Long profileTimestamp = hasProfileAuth && profileDir != null ? readProfileCookieTimestamp(profileDir, key) : null;
+            boolean useNewerSnapshot = profileTimestamp != null && savedTimestamp > profileTimestamp
+                    && hasUsableAuthCookie(key, savedCookies);
+            if (hasProfileAuth && !useNewerSnapshot) {
+                if (profileTimestamp == null && profileDir != null) {
+                    // 首次遇到旧资料目录，沿用本地会话，并记录当前备份的时间作为比较基线。
+                    recordProfileCookieTimestamp(profileDir, key, savedTimestamp);
+                }
                 log.info("浏览器持久化上下文已存在有效 {} 登录态 Cookie，跳过数据库旧快照覆盖", key);
+                recordDiagnostic(key, BrowserDiagnosticsService.CAT_COOKIE_SYNC, "INFO",
+                        "SKIP_INJECT_PROFILE_FRESH",
+                        "当前浏览器 Profile 已含有效鉴权凭证，跳过数据库旧快照回灌",
+                        buildCookieMetadataMap(key, existingCookies, false));
                 return false;
             }
-            CookieEntity cookieEntity = cookieService.getCookieByPlatform(key);
-            if (cookieEntity != null && cookieEntity.getCookieValue() != null && !cookieEntity.getCookieValue().isBlank()) {
-                List<Cookie> cookies = filterCookiesByDomain(parseCookiesFromString(cookieEntity.getCookieValue()), domain);
-                if (!cookies.isEmpty() && !needsFreshPlatformAuth(key)) {
-                    context.addCookies(cookies);
-                    log.info("浏览器上下文缺少有效 {} 登录态 Cookie，已从数据库补注共 {} 条", key, cookies.size());
+            if (raw != null && !raw.isBlank()) {
+                if (!savedCookies.isEmpty() && !needsFreshPlatformAuth(key)) {
+                    if (useNewerSnapshot) {
+                        clearPlatformCookiesOnPlaywrightThread(key, domain);
+                    }
+                    try {
+                        context.addCookies(savedCookies);
+                    } catch (Exception e) {
+                        if (useNewerSnapshot) {
+                            context.addCookies(existingCookies);
+                        }
+                        throw e;
+                    }
+                    if (profileDir != null && hasUsableAuthCookie(key, savedCookies)) {
+                        recordProfileCookieTimestamp(profileDir, key, savedTimestamp);
+                    }
+                    log.info("已从本地数据库同步 {} 的 Cookie，共 {} 条", key, savedCookies.size());
+                    recordDiagnostic(key, BrowserDiagnosticsService.CAT_COOKIE_SYNC, "INFO",
+                            "INJECT_FROM_DB",
+                            "已从本地数据库同步 " + savedCookies.size() + " 条 Cookie",
+                            buildCookieMetadataMap(key, savedCookies, false));
                     return true;
                 }
                 log.warn("解析 {} Cookie 失败，未能补注任何 Cookie", key);
@@ -2539,6 +2921,10 @@ public class PlaywrightManager {
      * 防止数据库备份停留在陈旧快照导致后续恢复失效。
      */
     boolean syncAuthCookiesIfRotated(String platform, String remark, boolean force) {
+        return syncAuthCookiesIfRotated(platform, remark, force, force);
+    }
+
+    private boolean syncAuthCookiesIfRotated(String platform, String remark, boolean force, boolean skipInterval) {
         if (context == null || browserClosed || cookieService == null || platform == null || platform.isBlank()) {
             return false;
         }
@@ -2564,7 +2950,8 @@ public class PlaywrightManager {
                     return false;
                 }
                 Long lastMs = lastCookieRotationSyncMs.get(key);
-                if (previousHash != null && lastMs != null && (now - lastMs) < COOKIE_ROTATION_SYNC_MIN_INTERVAL_MS) {
+                if (!skipInterval && previousHash != null && lastMs != null
+                        && (now - lastMs) < COOKIE_ROTATION_SYNC_MIN_INTERVAL_MS) {
                     return false;
                 }
             }
@@ -2581,6 +2968,8 @@ public class PlaywrightManager {
         if (needsFreshPlatformAuth(key)) {
             return false;
         }
+        String previousHash = lastSavedAuthCookieHash.get(key);
+        boolean hashChanged = !authHash.isEmpty() && !authHash.equals(previousHash);
         String cookieJson = new ObjectMapper().writeValueAsString(cookies);
         if (!cookieService.saveOrUpdateCookie(key, cookieJson, remark)) {
             return false;
@@ -2588,11 +2977,53 @@ public class PlaywrightManager {
         if (!authHash.isEmpty()) {
             lastSavedAuthCookieHash.put(key, authHash);
             lastCookieRotationSyncMs.put(key, System.currentTimeMillis());
+            ActiveBrowserSession session = activeBrowserSession;
+            if (session != null) {
+                try {
+                    CookieEntity saved = cookieService.getCookieByPlatform(key);
+                    if (saved != null && cookieJson.equals(saved.getCookieValue())) {
+                        recordProfileCookieTimestamp(session.profileDir(), key, cookieTimestamp(saved));
+                    }
+                } catch (RuntimeException e) {
+                    log.debug("读取 {} 凭证同步时间失败", key);
+                }
+            }
         } else {
             clearSavedAuthCookieHash(key);
         }
+        String code = (remark != null && remark.toLowerCase(Locale.ROOT).contains("login"))
+                ? "SAVE_ON_LOGIN"
+                : "SAVE_ON_ROTATION";
+        recordDiagnostic(key, BrowserDiagnosticsService.CAT_COOKIE_SYNC, "INFO", code,
+                "SAVE_ON_LOGIN".equals(code)
+                        ? "登录成功，已同步保存最新凭证快照（共 " + cookies.size() + " 条）"
+                        : "检测到鉴权凭证更新，已增量同步至本地库（共 " + cookies.size() + " 条）",
+                buildCookieMetadataMap(key, cookies, hashChanged));
         log.info("保存 {} Cookie 成功，共 {} 条", key, cookies.size());
         return true;
+    }
+
+    private static long cookieTimestamp(CookieEntity cookie) {
+        return cookie != null && cookie.getUpdatedAt() != null
+                ? cookie.getUpdatedAt().atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+                : 0L;
+    }
+
+    private Long readProfileCookieTimestamp(Path profileDir, String key) {
+        try {
+            return BrowserProfileState.syncTimestamp(profileDir, key);
+        } catch (IOException | RuntimeException e) {
+            log.debug("读取 {} 浏览器凭证同步时间失败", key);
+            return null;
+        }
+    }
+
+    private void recordProfileCookieTimestamp(Path profileDir, String key, long timestamp) {
+        try {
+            BrowserProfileState.recordSyncTimestamp(profileDir, key, timestamp);
+        } catch (IOException | RuntimeException e) {
+            log.debug("保存 {} 浏览器凭证同步时间失败", key);
+        }
     }
 
     private List<Cookie> readPlatformCookies(String key) {
@@ -2923,6 +3354,13 @@ public class PlaywrightManager {
     }
 
     public void triggerWpinLogin() {
+        withForegroundBrowserOperation(() -> {
+            triggerWpinLoginInternal();
+            return null;
+        });
+    }
+
+    private void triggerWpinLoginInternal() {
         markLoginInteractionActive("wpin");
         boolean directToLogin = ensurePlatformReadyForLogin("wpin");
         if (checkIfWpinLoggedIn()) {
@@ -2939,6 +3377,7 @@ public class PlaywrightManager {
             if (wpinPage == null || wpinPage.isClosed()) {
                 wpinPage = context.newPage();
                 wpinPage.setDefaultTimeout(DEFAULT_TIMEOUT);
+                attachDiagnosticResponseListener("wpin", wpinPage);
             }
             wpinPage.bringToFront();
             String currentUrl = "";
@@ -3031,6 +3470,10 @@ public class PlaywrightManager {
      * 主动触发 Boss 直聘登录流程：按需拉起受控浏览器并仅打开 Boss 标签页，置前并跳转到登录页等待用户扫码。
      */
     public boolean triggerBossLogin() {
+        return withForegroundBrowserOperation(this::triggerBossLoginInternal);
+    }
+
+    private boolean triggerBossLoginInternal() {
         ensurePlatformReady("boss");
         return callOnPlaywright(() -> {
             bringPageToFront(bossPage);
@@ -3162,6 +3605,13 @@ public class PlaywrightManager {
      * 两处 Cookie 清理前先记录退出意图，进程中断时可在下次浏览器启动后继续。
      */
     public void logout(String platform) {
+        withForegroundBrowserOperation(() -> {
+            logoutInternal(platform);
+            return null;
+        });
+    }
+
+    private void logoutInternal(String platform) {
         String key = normalizePlatform(platform);
         synchronized (loginStatusLock) {
             if (!loggingOutPlatforms.add(key)) {
@@ -3175,6 +3625,7 @@ public class PlaywrightManager {
                     explicitlyLoggedOutPlatforms.add(key);
                     clearLoginInteraction(key);
                     try {
+                        markOtherProfilesPendingCookieClear(key);
                         if (context != null && !browserClosed) {
                             completePendingCookieClear(key);
                         } else {
@@ -3184,7 +3635,7 @@ public class PlaywrightManager {
                             resetWpinLoginPage();
                         }
                     } finally {
-                        setLoginStatus(key, false);
+                        setLoginStatus(key, false, "MANUAL_LOGOUT", null);
                     }
                 } finally {
                     loggingOutPlatforms.remove(key);
@@ -3202,7 +3653,7 @@ public class PlaywrightManager {
         runOnPlaywright(() -> {
             rememberRejectedAuth(key);
             clearSavedAuthCookieHash(key);
-            setLoginStatus(key, false);
+            setLoginStatus(key, false, "API_AUTH_EXPIRED", readSafeCurrentUrl(key));
         });
     }
 
@@ -3276,7 +3727,7 @@ public class PlaywrightManager {
 
     private boolean hasPendingCookieClear(String key) {
         try {
-            return getPendingCookieClearPlatforms().contains(key);
+            return activeProfilePendingClears.contains(key) || getPendingCookieClearPlatforms().contains(key);
         } catch (IllegalStateException e) {
             log.debug("{} 的待清理登录状态暂不可用", key);
             return true;
@@ -3368,6 +3819,11 @@ public class PlaywrightManager {
      * 浏览器持久化上下文拉起后立即执行：补清在「未启动浏览器状态下退出登录」遗留在磁盘 Profile 中的平台 Cookie。
      */
     void flushPendingCookieClearsOnPlaywrightThread() {
+        ActiveBrowserSession session = activeBrowserSession;
+        flushPendingCookieClearsOnPlaywrightThread(session != null ? session.profileDir() : null);
+    }
+
+    private void flushPendingCookieClearsOnPlaywrightThread(Path profileDir) {
         if (context == null || browserClosed) {
             return;
         }
@@ -3378,6 +3834,133 @@ public class PlaywrightManager {
             } catch (RuntimeException e) {
                 log.warn("浏览器启动后补清 {} 的登录凭证失败: {}", key, e.getMessage());
             }
+        }
+        if (profileDir != null) {
+            flushCurrentProfilePendingCookieClearsOnPlaywrightThread(profileDir);
+        }
+    }
+
+    /**
+     * 跨内核退出登录同步清理：当在内核 A 退出登录某平台时，记录本机其余已存在内核 Profile 目录的待清理标记，
+     * 防止后续切换回旧内核时磁盘残留 Cookie 意外复活已退出的账号。
+     */
+    private void markOtherProfilesPendingCookieClear(String key) {
+        if (configService == null) {
+            return;
+        }
+        try {
+            String currentProfileName = getActiveProfileDirName();
+            List<String> targetProfiles = BrowserProfileState.existingProfileNames(getRuntimeProperties().resolveDataRoot())
+                    .stream().filter(name -> !name.equals(currentProfileName)).toList();
+            if (targetProfiles.isEmpty()) {
+                return;
+            }
+            synchronized (pendingCookieClearLock) {
+                Map<String, Set<String>> map = loadOtherProfilePendingCookieClears();
+                boolean changed = false;
+                for (String profileDir : targetProfiles) {
+                    changed |= map.computeIfAbsent(profileDir, k -> new LinkedHashSet<>()).add(key);
+                }
+                if (changed) {
+                    saveOtherProfilePendingCookieClears(map);
+                }
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("未能检查其他浏览器资料目录，请重试退出登录", e);
+        }
+    }
+
+    private void ensureProfileCookieClearCompleted(String key) {
+        if (!activeProfilePendingClears.contains(key)) {
+            return;
+        }
+        ActiveBrowserSession session = activeBrowserSession;
+        if (session != null) {
+            flushCurrentProfilePendingCookieClearsOnPlaywrightThread(session.profileDir());
+        }
+        if (activeProfilePendingClears.contains(key)) {
+            throw new IllegalStateException("上次退出的凭证尚未清理，请稍后重试");
+        }
+    }
+
+    private void flushCurrentProfilePendingCookieClearsOnPlaywrightThread(Path profileDir) {
+        String profileName = profileDir.getFileName().toString();
+        synchronized (pendingCookieClearLock) {
+            var map = loadOtherProfilePendingCookieClears();
+            Set<String> pending = map.getOrDefault(profileName, Set.of());
+            activeProfilePendingClears = Set.copyOf(pending);
+            Set<String> remaining = new LinkedHashSet<>(pending);
+            for (String key : pending) {
+                try {
+                    clearPlatformCookiesOnPlaywrightThread(key, platformDomain(key));
+                    remaining.remove(key);
+                    log.info("跨内核切换后已补清 {} 的历史退出凭证", key);
+                } catch (RuntimeException e) {
+                    explicitlyLoggedOutPlatforms.add(key);
+                    rememberRejectedAuth(key);
+                    log.warn("跨内核退出清理失败，已阻止使用 {} 的旧会话", key);
+                }
+            }
+            if (remaining.size() == pending.size()) {
+                return;
+            }
+            if (remaining.isEmpty()) {
+                map.remove(profileName);
+            } else {
+                map.put(profileName, remaining);
+            }
+            saveOtherProfilePendingCookieClears(map);
+            activeProfilePendingClears = Set.copyOf(remaining);
+        }
+    }
+
+    private Map<String, Set<String>> loadOtherProfilePendingCookieClears() {
+        Map<String, Set<String>> out = new java.util.LinkedHashMap<>();
+        if (configService == null) {
+            return out;
+        }
+        try {
+            String raw = configService.getConfigValue(CONFIG_KEY_PENDING_PROFILE_COOKIE_CLEARS);
+            if (raw == null || raw.isBlank()) {
+                return out;
+            }
+            JsonNode root = new ObjectMapper().readTree(raw);
+            if (root == null || !root.isObject()) {
+                throw new IllegalArgumentException("跨内核待清理登录状态格式无效");
+            }
+            for (Map.Entry<String, JsonNode> entry : root.properties()) {
+                if (!entry.getValue().isArray()) {
+                    throw new IllegalArgumentException("跨内核待清理登录状态格式无效");
+                }
+                Set<String> set = new LinkedHashSet<>();
+                for (JsonNode item : entry.getValue()) {
+                    if (item.isTextual()) {
+                        set.add(normalizePlatform(item.asText()));
+                    } else {
+                        throw new IllegalArgumentException("跨内核待清理登录状态格式无效");
+                    }
+                }
+                if (!set.isEmpty()) {
+                    out.put(entry.getKey(), set);
+                }
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException("未能读取跨内核待清理登录状态，请重试", e);
+        }
+        return out;
+    }
+
+    private void saveOtherProfilePendingCookieClears(Map<String, Set<String>> map) {
+        if (configService == null) {
+            return;
+        }
+        try {
+            String json = new ObjectMapper().writeValueAsString(map);
+            if (!configService.updateConfig(CONFIG_KEY_PENDING_PROFILE_COOKIE_CLEARS, json)) {
+                throw new IllegalStateException("数据库未确认写入");
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException("未能记录其他浏览器的退出状态，请重试", e);
         }
     }
 
@@ -3456,6 +4039,7 @@ public class PlaywrightManager {
             return;
         }
         log.info("开始优雅关闭Playwright管理器...");
+        expectedCloseReason = "GRACEFUL_SHUTDOWN";
         try {
             Future<?> closeFuture = submitPlaywrightTask(() -> {
                 closeQuietly(bossPage, "Boss直聘页面");
@@ -3490,10 +4074,14 @@ public class PlaywrightManager {
                 job51Page = null;
                 zhilianPage = null;
                 wpinPage = null;
-                activeBrowser = null;
+                activeBrowserSession = null;
+                activeProfilePendingClears = Set.of();
                 initializedPlatforms.clear();
                 initializingPlatforms.clear();
                 browserClosed = true;
+                recordDiagnostic("system", BrowserDiagnosticsService.CAT_BROWSER_CLOSED, "INFO",
+                        "GRACEFUL_SHUTDOWN", "应用优雅停机，已释放受控浏览器与驱动",
+                        Map.of("reason", "GRACEFUL_SHUTDOWN"));
                 return null;
             }, false);
             closeFuture.get(5, TimeUnit.SECONDS);
@@ -3669,6 +4257,10 @@ public class PlaywrightManager {
      * @param isLoggedIn 是否已登录
      */
     public void setLoginStatus(String platform, boolean isLoggedIn) {
+        setLoginStatus(platform, isLoggedIn, isLoggedIn ? "SIGNED_IN_DETECTED" : "SESSION_LOST", readSafeCurrentUrl(platform));
+    }
+
+    void setLoginStatus(String platform, boolean isLoggedIn, String reasonCode, String currentUrl) {
         String key = normalizePlatform(platform);
         if (isLoggedIn && needsFreshPlatformAuth(key) && !hasActivePlatformAuthCookie(key)) {
             return;
@@ -3688,6 +4280,30 @@ public class PlaywrightManager {
 
         if ((previousStatus == null || previousStatus != isLoggedIn)
                 && (!isLoggedIn || !loggingOutPlatforms.contains(key))) {
+            String fromState = previousStatus == null ? "UNKNOWN" : (previousStatus ? "SIGNED_IN" : "SIGNED_OUT");
+            String toState = isLoggedIn ? "SIGNED_IN" : "SIGNED_OUT";
+            String effectiveCode = (reasonCode != null && !reasonCode.isBlank())
+                    ? reasonCode
+                    : (isLoggedIn ? "SIGNED_IN_DETECTED" : "SESSION_LOST");
+            Map<String, Object> meta = new java.util.LinkedHashMap<>();
+            meta.put("from", fromState);
+            meta.put("to", toState);
+            meta.put("reason", effectiveCode);
+            if (currentUrl != null && !currentUrl.isBlank()) {
+                meta.put("url", DiagnosticLogSanitizer.stripUrlQuery(currentUrl));
+            }
+            boolean unexpectedDrop = Boolean.TRUE.equals(previousStatus) && !isLoggedIn
+                    && !"MANUAL_LOGOUT".equals(effectiveCode)
+                    && !"MANUAL_RESTART".equals(effectiveCode)
+                    && !"GRACEFUL_SHUTDOWN".equals(effectiveCode);
+            if (previousStatus != null || isLoggedIn || "MANUAL_LOGOUT".equals(effectiveCode)) {
+                recordDiagnostic(key, BrowserDiagnosticsService.CAT_AUTH_TRANSITION,
+                        unexpectedDrop ? "WARN" : "INFO",
+                        effectiveCode,
+                        key + " 登录态变更：" + fromState + " -> " + toState + "（" + effectiveCode + "）",
+                        meta);
+            }
+
             // 通知所有监听器（触发SSE推送）
             LoginStatusChange change = new LoginStatusChange(key, isLoggedIn, System.currentTimeMillis());
             loginStatusListeners.forEach(listener -> {
@@ -3697,6 +4313,225 @@ public class PlaywrightManager {
                     log.error("通知登录状态监听器失败: platform={}, isLoggedIn={}", platform, isLoggedIn, e);
                 }
             });
+        }
+    }
+
+    /**
+     * 向黑匣子记录一次安全验证 / 滑块命中事件（供 5 个平台采集器调用）。
+     */
+    public void recordRiskVerifyHit(String platform, String code, String summary, String url) {
+        String key;
+        try {
+            key = normalizePlatform(platform);
+        } catch (Exception e) {
+            key = "system";
+        }
+        Map<String, Object> meta = new java.util.LinkedHashMap<>();
+        if (url != null && !url.isBlank()) {
+            meta.put("url", DiagnosticLogSanitizer.stripUrlQuery(url));
+        }
+        recordDiagnostic(key, BrowserDiagnosticsService.CAT_RISK_VERIFY_HIT, "WARN",
+                (code == null || code.isBlank()) ? "RISK_VERIFY_HIT" : code,
+                (summary == null || summary.isBlank()) ? "命中平台安全验证/滑块，已触发风控保护" : summary,
+                meta);
+    }
+
+    /**
+     * 向黑匣子记录一次平台接口异常摘要（严禁传入业务列表、聊天正文或 Cookie 明文）。
+     */
+    public void recordPlatformApiAnomaly(String platform, String path, int httpStatus, Integer apiCode, String apiMsg) {
+        String key;
+        try {
+            key = normalizePlatform(platform);
+        } catch (Exception e) {
+            key = "system";
+        }
+        String cleanPath = DiagnosticLogSanitizer.stripUrlQuery(path);
+        String throttleKey = key + "|" + cleanPath + "|" + httpStatus + "|" + (apiCode == null ? "" : apiCode);
+        long now = System.currentTimeMillis();
+        Long last = lastApiAnomalyThrottleMs.get(throttleKey);
+        if (last != null && (now - last) < 30_000L) {
+            return;
+        }
+        lastApiAnomalyThrottleMs.put(throttleKey, now);
+        Map<String, Object> meta = new java.util.LinkedHashMap<>();
+        meta.put("path", cleanPath);
+        meta.put("httpStatus", httpStatus);
+        if (apiCode != null) {
+            meta.put("apiCode", apiCode);
+        }
+        if (apiMsg != null && !apiMsg.isBlank()) {
+            meta.put("apiMsg", apiMsg.length() > 80 ? apiMsg.substring(0, 80) : apiMsg);
+        }
+        String code = apiCode != null ? ("API_CODE_" + apiCode) : ("HTTP_" + httpStatus);
+        String summary = key + " 接口返回异常（HTTP " + httpStatus
+                + (apiCode != null ? ", code=" + apiCode : "") + "）";
+        recordDiagnostic(key, BrowserDiagnosticsService.CAT_PLATFORM_API_ANOMALY, "WARN", code, summary, meta);
+    }
+
+    /** 只检查业务代码已经读取的短响应，诊断监听器本身不会读取正文。 */
+    public void recordConsumedPlatformApiResponse(String platform, String url, String body) {
+        if (diagnosticsService == null || body == null || body.length() > 4096 || !isMonitoredApiPath(platform, url)) {
+            return;
+        }
+        try {
+            JsonNode root = new ObjectMapper().readTree(body);
+            JsonNode code = root != null ? root.path("code") : null;
+            if (code != null && code.isInt()) {
+                int apiCode = code.intValue();
+                if (apiCode != 0 && ("boss".equals(platform) || apiCode == 401 || apiCode == 403 || apiCode == 429)) {
+                    recordPlatformApiAnomaly(platform, url, 200, apiCode, null);
+                }
+            }
+        } catch (Exception ignored) {
+            // 诊断只采样，不影响业务解析。
+        }
+    }
+
+    /**
+     * 为诊断体检返回指定平台的脱敏凭证元数据（仅含存在性、关键 Cookie 名称与剩余 TTL 秒数，绝不含明文）。
+     */
+    public Map<String, Object> getPlatformCookieDiagnosticsSnapshot(String platform) {
+        String key = normalizePlatform(platform);
+        Map<String, Object> out = new java.util.LinkedHashMap<>();
+        out.put("platform", key);
+        out.put("online", isLoggedIn(key));
+        out.put("pageReady", isPlatformReady(key));
+
+        List<Cookie> dbCookies = List.of();
+        if (cookieService != null) {
+            try {
+                CookieEntity entity = cookieService.getCookieByPlatform(key);
+                if (entity != null && entity.getCookieValue() != null && !entity.getCookieValue().isBlank()) {
+                    dbCookies = filterCookiesByDomain(parseCookiesFromString(entity.getCookieValue()), platformDomain(key));
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        out.put("hasSavedDbSession", !hasPendingCookieClear(key) && hasUsableAuthCookie(key, dbCookies));
+        out.put("dbAuthCookies", summarizeAuthCookieMetadata(key, dbCookies));
+        out.put("dbCookieTotal", dbCookies.size());
+
+        // 若浏览器当前存活且空闲，可在 Playwright 线程读取实时 Profile Cookie 元数据；否则仅返回 DB 元数据避免干扰采集
+        if (isInitialized() && getBrowserBusyReason() == null) {
+            try {
+                List<Cookie> liveCookies = callOnPlaywright(() -> readPlatformCookies(key));
+                out.put("liveCookieTotal", liveCookies.size());
+                out.put("liveAuthCookies", summarizeAuthCookieMetadata(key, liveCookies));
+            } catch (Exception e) {
+                out.put("liveAuthCookies", List.of());
+            }
+        }
+        return out;
+    }
+
+    private void attachDiagnosticResponseListener(String key, Page page) {
+        if (page == null) {
+            return;
+        }
+        try {
+            page.onResponse(response -> {
+                if (diagnosticsService == null || response == null) {
+                    return;
+                }
+                try {
+                    String url = response.url();
+                    if (!isMonitoredApiPath(key, url)) {
+                        return;
+                    }
+                    int status = response.status();
+                    if (status == 302 || status == 401 || status == 403 || status == 429 || status >= 500) {
+                        recordPlatformApiAnomaly(key, url, status, null, null);
+                    }
+                } catch (Exception ignored) {
+                    // 诊断采样绝不干扰正常页面生命周期
+                }
+            });
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static boolean isMonitoredApiPath(String key, String url) {
+        if (url == null || url.isBlank()) {
+            return false;
+        }
+        String lower = url.toLowerCase(Locale.ROOT);
+        return switch (key) {
+            case "boss" -> lower.contains("zhipin.com/wapi/");
+            case "zhilian" -> lower.contains("zhaopin.com/c/i/") || lower.contains("zhaopin.com/fe-api/");
+            case "liepin" -> lower.contains("liepin.com/api/com.liepin.");
+            case "51job" -> lower.contains("51job.com/open/noauth/") || lower.contains("51job.com/api/");
+            case "wpin" -> lower.contains("wpinjobs.com/members/") || lower.contains("wpinjobs.com/home/jobs/");
+            default -> false;
+        };
+    }
+
+    private Map<String, Object> buildCookieMetadataMap(String key, List<Cookie> cookies, boolean hashChanged) {
+        Map<String, Object> meta = new java.util.LinkedHashMap<>();
+        meta.put("cookieTotal", cookies == null ? 0 : cookies.size());
+        meta.put("authCookies", summarizeAuthCookieMetadata(key, cookies));
+        meta.put("hashChanged", hashChanged);
+        String authHash = computeActiveAuthCookieHash(key, cookies);
+        if (!authHash.isEmpty()) {
+            meta.put("authShortHash", authHash.substring(0, Math.min(8, authHash.length())));
+        }
+        return meta;
+    }
+
+    private List<Map<String, Object>> summarizeAuthCookieMetadata(String key, List<Cookie> cookies) {
+        if (cookies == null || cookies.isEmpty()) {
+            return List.of();
+        }
+        long nowSec = System.currentTimeMillis() / 1000L;
+        List<Map<String, Object>> list = new ArrayList<>();
+        for (Cookie c : cookies) {
+            if (!isAuthCookie(key, c)) {
+                continue;
+            }
+            Map<String, Object> item = new java.util.LinkedHashMap<>();
+            item.put("name", c.name);
+            boolean sessionOnly = c.expires == null || c.expires <= 0;
+            item.put("sessionOnly", sessionOnly);
+            if (!sessionOnly) {
+                long ttlSec = Math.round(c.expires) - nowSec;
+                item.put("remainingTtlSeconds", ttlSec);
+                item.put("expired", ttlSec <= 0);
+            } else {
+                item.put("expired", false);
+            }
+            list.add(item);
+        }
+        return list;
+    }
+
+    private String readSafeCurrentUrl(String platform) {
+        try {
+            if (!onPlaywrightThread()) {
+                return null;
+            }
+            Page page = getPlatformPage(normalizePlatform(platform));
+            if (page != null && !page.isClosed()) {
+                return page.url();
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private void recordDiagnostic(
+            String platform,
+            String category,
+            String level,
+            String code,
+            String summary,
+            Map<String, Object> meta
+    ) {
+        BrowserDiagnosticsService svc = diagnosticsService;
+        if (svc != null) {
+            try {
+                svc.record(platform, category, level, code, summary, meta);
+            } catch (Exception ignored) {
+            }
         }
     }
 
