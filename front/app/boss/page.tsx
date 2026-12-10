@@ -20,7 +20,7 @@ import { InfoTip, Tooltip } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import BossBrandLogo from '@/app/boss/components/BossBrandLogo'
 import BossMissionControlBar, { MonitorStatus } from '@/app/boss/components/BossMissionControlBar'
-import AnalysisContent, { BossFilterState, DEFAULT_BOSS_FILTER, readJobFilterParams } from '@/app/boss/analysis/AnalysisContent'
+import AnalysisContent, { type BossFilterState, DEFAULT_BOSS_FILTER, type JobListSort, readJobFilterParams } from '@/app/boss/analysis/AnalysisContent'
 import AiAdvisorPanel from '@/app/boss/analysis/AiAdvisorPanel'
 import TrackFilterBar, { type SyncedDirectionMeta } from '@/app/components/TrackFilterBar'
 import PlatformExpectationsCard, { type ExpectationBindingItem } from '@/app/components/PlatformExpectationsCard'
@@ -225,6 +225,7 @@ export default function BossPage() {
   const [openingLogin, setOpeningLogin] = useState(false)
   // 融合顶栏中间 4 态紧凑分段：数据洞察 / 岗位列表 / AI 参谋（独立深度研判与备战工作台）/ 平台配置
   const [activeView, setActiveView] = useState<'charts' | 'jobs' | 'advisor' | 'config'>('charts')
+  const [jobSort, setJobSort] = useState<JobListSort>('score')
   const [advisorFocusJobId, setAdvisorFocusJobId] = useState<number | null>(null)
   const [jobsFocusJobId, setJobsFocusJobId] = useState<number | null>(null)
   const [advisorPoolMeta, setAdvisorPoolMeta] = useState<{ total: number; active: number }>({ total: 0, active: 0 })
@@ -1906,6 +1907,9 @@ export default function BossPage() {
             {activeView === 'jobs' && (
               <AnalysisContent
                 viewMode="jobs"
+                jobSort={jobSort}
+                onJobSortChange={setJobSort}
+                onOpenCommuteMap={() => setActiveView('charts')}
                 selectedTrackId={selectedTrackId}
                 directionBarSlot={embeddedDirectionBar}
                 filters={sharedFilters}

@@ -27,6 +27,7 @@ import { createSSEWithBackoff } from '@/lib/sse'
 import AnalysisContent, {
   type BossFilterState,
   DEFAULT_BOSS_FILTER,
+  type JobListSort,
   readJobFilterParams,
 } from '@/app/boss/analysis/AnalysisContent'
 import AiAdvisorPanel from '@/app/boss/analysis/AiAdvisorPanel'
@@ -140,6 +141,7 @@ export default function PlatformWorkbenchShell({
   const desc = getPlatformDescriptor(platform)
 
   const [activeView, setActiveView] = useState<WorkbenchView>(desc.requiresLogin ? 'charts' : 'jobs')
+  const [jobSort, setJobSort] = useState<JobListSort>('score')
   const [isLoggedIn, setIsLoggedIn] = useState(!desc.requiresLogin)
   const [hasSavedSession, setHasSavedSession] = useState(false)
   const [checkingLogin, setCheckingLogin] = useState(desc.requiresLogin)
@@ -1509,6 +1511,9 @@ export default function PlatformWorkbenchShell({
               <AnalysisContent
                 platform={platform}
                 viewMode="jobs"
+                jobSort={jobSort}
+                onJobSortChange={setJobSort}
+                onOpenCommuteMap={() => setActiveView('charts')}
                 selectedTrackId={selectedTrackId}
                 directionBarSlot={embeddedDirectionBar}
                 filters={sharedFilters}
