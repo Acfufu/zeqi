@@ -161,7 +161,8 @@ class BrowserLauncherResolverTest {
             when(cookies.getCookieByPlatform("boss")).thenReturn(bossSession);
             assertTrue(pm.hasSavedSession("boss"));
 
-            assertDoesNotThrow(pm::clearBossCookies);
+            when(cookies.clearCookieByPlatform("boss", "manual logout")).thenReturn(true);
+            assertDoesNotThrow(() -> pm.logout("boss"));
             assertFalse(pm.hasSavedSession("boss"), "主动退出登录后不再视为已存凭证");
             assertDoesNotThrow(() -> pm.saveCookiesToDb("boss", "noop"));
         } finally {

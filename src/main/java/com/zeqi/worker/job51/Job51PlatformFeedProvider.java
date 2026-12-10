@@ -134,6 +134,7 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
                     "探测 51job 自选意向时触发安全验证，已暂停保护账号");
         }
         if (isJob51Login(page)) {
+            if (playwrightManager != null) playwrightManager.markLoginExpired("51job");
             return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_JOB51, STATUS_NOT_LOGGED_IN,
                     "51job 登录态已失效，请重新登录");
         }
@@ -157,6 +158,7 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
                         "探测 51job 自选意向时触发安全验证，已暂停保护账号");
             }
             if (isJob51Login(page)) {
+                if (playwrightManager != null) playwrightManager.markLoginExpired("51job");
                 return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_JOB51, STATUS_NOT_LOGGED_IN,
                         "51job 登录态已失效，请重新登录");
             }
@@ -207,6 +209,7 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
                             "探测 51job 自选意向时触发安全验证，已暂停保护账号");
                 }
                 if (isJob51Login(page)) {
+                    if (playwrightManager != null) playwrightManager.markLoginExpired("51job");
                     return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_JOB51, STATUS_NOT_LOGGED_IN,
                             "51job 登录态已失效，请重新登录");
                 }
@@ -264,6 +267,7 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
                     "读取 51job 收藏列表时触发安全验证，已暂停保护账号");
         }
         if (isJob51Login(page)) {
+            if (playwrightManager != null) playwrightManager.markLoginExpired("51job");
             return FavoriteListFetchResult.ofError(ScoringModels.PLATFORM_JOB51, STATUS_NOT_LOGGED_IN,
                     "51job 登录态已失效，请重新登录");
         }
@@ -284,6 +288,7 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
                             "读取 51job 收藏列表时触发安全验证，已暂停保护账号");
                 }
                 if (isJob51Login(page)) {
+                    if (playwrightManager != null) playwrightManager.markLoginExpired("51job");
                     return FavoriteListFetchResult.ofError(ScoringModels.PLATFORM_JOB51, STATUS_NOT_LOGGED_IN,
                             "51job 登录态已失效，请重新登录");
                 }

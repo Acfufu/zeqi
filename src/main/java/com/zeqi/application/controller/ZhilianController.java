@@ -319,14 +319,7 @@ public class ZhilianController {
     public ResponseEntity<Map<String, Object>> logoutZhilian() {
         Map<String, Object> response = new HashMap<>();
         try {
-            cookieService.clearCookieByPlatform("zhilian", "manual logout");
-            try {
-                playwrightManager.clearZhilianCookies();
-            } catch (Exception e) {
-                log.warn("清理智联招聘上下文Cookie时发生异常，但不影响退出流程: {}", e.getMessage());
-            }
-            playwrightManager.setLoginStatus("zhilian", false);
-
+            playwrightManager.logout("zhilian");
             response.put("success", true);
             response.put("message", "智联招聘已退出登录，数据库Cookie和上下文Cookie均已清理");
             return ResponseEntity.ok(response);

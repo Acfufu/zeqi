@@ -1,5 +1,6 @@
 package com.zeqi.worker.manager;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -10,6 +11,7 @@ import com.microsoft.playwright.*;
 import com.microsoft.playwright.options.Cookie;
 import com.microsoft.playwright.options.WaitUntilState;
 import com.microsoft.playwright.options.LoadState;
+import com.microsoft.playwright.options.WaitForSelectorState;
 import jakarta.annotation.PreDestroy;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
@@ -19,14 +21,20 @@ import org.springframework.stereotype.Component;
 import org.springframework.scheduling.annotation.Scheduled;
 
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
@@ -40,6 +48,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
 /**
@@ -83,6 +92,7 @@ public class PlaywrightManager {
 
     // 登录状态追踪（平台 -> 是否已登录）
     private final Map<String, Boolean> loginStatus = new ConcurrentHashMap<>();
+    private final Object loginStatusLock = new Object();
 
     // 已初始化的平台标签页集合（按需单平台创建，不再一次性弹 4 个标签页）
     private final Set<String> initializedPlatforms = ConcurrentHashMap.newKeySet();
@@ -90,10 +100,11 @@ public class PlaywrightManager {
     // 当前正在初始化中的平台集合（仅在初始化进行中时 isLoginChecked 返回 false）
     private final Set<String> initializingPlatforms = ConcurrentHashMap.newKeySet();
 
-    // 用户本次主动点击退出登录的平台（避免懒启动待命期间再把旧本地文件误判为“已存凭证”）
+    // 主动退出或开始重新登录后，需要在浏览器里看到新凭证才恢复在线。
     private final Set<String> explicitlyLoggedOutPlatforms = ConcurrentHashMap.newKeySet();
-    private volatile boolean zhilianLogoutInProgress;
-    private volatile Set<Integer> zhilianAuthAtLogout = Set.of();
+    private final Set<String> loggingOutPlatforms = ConcurrentHashMap.newKeySet();
+    // 空集合表示未读到被拒绝的凭证，需通过主动登录恢复。
+    private final Map<String, Set<String>> rejectedAuthCookieIds = new ConcurrentHashMap<>();
 
     // 正在扫码/验证登录中的平台交互窗口截止时间戳（用于后台自动同步顺延避让，避免 newPage() 抢走登录页焦点）
     private static final long LOGIN_INTERACTION_WINDOW_MS = 90_000L;
@@ -133,6 +144,7 @@ public class PlaywrightManager {
 
     // 登录状态探针的超时（毫秒）。探针失败只代表"没看到"，绝不能拖住主流程
     private static final double LOCATOR_PROBE_TIMEOUT = 5000;
+    private static final double BOSS_LOGIN_PROBE_TIMEOUT = 300;
 
     // waitForLoadState 的超时（毫秒）。
     // Boss / 智联都是 SPA + WebSocket 长连接（cookie 里就有 ws.zhipin.com），
@@ -182,9 +194,11 @@ public class PlaywrightManager {
     private static final String ZHILIAN_DOMAIN = "zhaopin.com";
     private static final String WPIN_DOMAIN = "wpinjobs.com";
     // 降噪：51job Cookie保存日志节流状态
-    private volatile long last51CookieLogMs = 0L;
-    private volatile int last51CookieLogCount = -1;
-    private volatile String last51CookieRemark = "";
+
+    // 全平台关键鉴权 Cookie 轮换同步状态（仅存 SHA-256 摘要，绝不记录明文 Cookie）
+    private static final long COOKIE_ROTATION_SYNC_MIN_INTERVAL_MS = 60_000L;
+    private final Map<String, String> lastSavedAuthCookieHash = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastCookieRotationSyncMs = new ConcurrentHashMap<>();
 
     @Autowired
     private CookieService cookieService;
@@ -283,6 +297,19 @@ public class PlaywrightManager {
             Thread.currentThread().interrupt();
             throw new RuntimeException("等待Playwright任务被中断", e);
         }
+    }
+
+    /**
+     * 在任务交还浏览器前处理结果中的明确登录失效信号。
+     */
+    public <T> T callTrackingLoginExpiry(String platform, Callable<T> task, Predicate<T> loginExpired) {
+        return callOnPlaywright(() -> {
+            T result = task.call();
+            if (result != null && loginExpired.test(result)) {
+                markLoginExpired(platform);
+            }
+            return result;
+        });
     }
 
     /**
@@ -658,6 +685,8 @@ public class PlaywrightManager {
         activeBrowser = null;
         browserClosed = false;
         lastZhilianDiagKey = "";
+        lastSavedAuthCookieHash.clear();
+        lastCookieRotationSyncMs.clear();
         loginStatus.clear();
     }
 
@@ -741,29 +770,11 @@ public class PlaywrightManager {
     }
 
     /**
-     * 设置Boss直聘平台（加载Cookie、导航、监控）
+     * 设置Boss直聘平台（仅缺省补注 Cookie、导航、三态探测与监控）
      */
     private void setupBossPlatform() {
         log.info("开始初始化Boss直聘平台...");
-        // 尝试从数据库加载Boss平台Cookie到上下文
-        try {
-            CookieEntity cookieEntity = cookieService.getCookieByPlatform("boss");
-            if (cookieEntity != null && cookieEntity.getCookieValue() != null && !cookieEntity.getCookieValue().isBlank()) {
-                String cookieStr = cookieEntity.getCookieValue();
-                List<Cookie> cookies = filterCookiesByDomain(parseCookiesFromString(cookieStr), BOSS_DOMAIN);
-
-                if (!cookies.isEmpty()) {
-                    context.addCookies(cookies);
-                    log.info("已从数据库加载Boss Cookie并注入浏览器上下文，共 {} 条", cookies.size());
-                } else {
-                    log.warn("解析Cookie失败，未能加载任何Cookie");
-                }
-            } else {
-                log.info("数据库未找到Boss Cookie或值为空，跳过Cookie注入");
-            }
-        } catch (Exception e) {
-            log.warn("从数据库加载Boss Cookie失败: {}", e.getMessage());
-        }
+        injectSavedCookiesIfMissingAuth("boss");
 
         // 导航到Boss直聘首页（带重试机制）
         int maxRetries = 3;
@@ -811,66 +822,124 @@ public class PlaywrightManager {
                 log.debug("等待Boss页面网络空闲失败: {}", e.getMessage());
             }
 
-            // 初始化阶段不主动跳转登录页，仅在导航后设置状态
-            // 参考猎聘实现：加载Cookie并导航后，由业务侧决定是否触发后续登录流程
+            // 初始化阶段不主动跳转登录页，仅在导航后探测真实登录态
         } catch (Exception e) {
             log.warn("Boss直聘页面导航失败: {}", e.getMessage());
         }
-        // 初始化登录状态并通知（如果有SSE连接会立即推送）
-        setLoginStatus("boss", checkIfLoggedIn());
+
+        BossLoginState initialState = observeBossLogin(bossPage);
+        long settleDeadline = System.currentTimeMillis() + 3000L;
+        while (initialState == BossLoginState.UNKNOWN && System.currentTimeMillis() < settleDeadline) {
+            try {
+                bossPage.waitForTimeout(300);
+            } catch (Exception ignored) {
+                break;
+            }
+            initialState = observeBossLogin(bossPage);
+        }
+
+        if (initialState == BossLoginState.SIGNED_IN) {
+            setLoginStatus("boss", true);
+            syncAuthCookiesIfRotated("boss", "boss init sync", false);
+        } else {
+            setLoginStatus("boss", false);
+        }
         // 设置登录状态监控
         setupLoginMonitoring(bossPage);
     }
 
+    enum BossLoginState {
+        SIGNED_IN,
+        SIGNED_OUT,
+        UNKNOWN
+    }
+
+    static boolean isBossSecurityVerifyUrl(String url) {
+        if (url == null || url.isBlank()) {
+            return false;
+        }
+        String lower = stripUrlQuery(url).toLowerCase(Locale.ROOT);
+        return lower.contains("/web/user/safe/verify-slider")
+                || lower.contains("/web/passport/zp/verify")
+                || lower.contains("/web/passport/zp/security")
+                || lower.contains("security-check");
+    }
+
+    static boolean isBossLoginUrl(String url) {
+        if (url == null || url.isBlank() || isBossSecurityVerifyUrl(url)) {
+            return false;
+        }
+        if (!isHostMatchingDomain(url, BOSS_DOMAIN)) {
+            return false;
+        }
+        String lower = stripUrlQuery(url).toLowerCase(Locale.ROOT);
+        return lower.contains("/web/user/")
+                || lower.contains("/web/passport/zp/login")
+                || lower.endsWith("/login")
+                || lower.contains("/login/");
+    }
+
+    void setBossPageForTest(Page page) {
+        this.bossPage = page;
+    }
+
     /**
-     * 检查Boss是否已登录
+     * 只读取导航事件与限时 DOM 信号，避免在页面切换时卡住共享浏览器线程。
      */
-    private boolean checkIfLoggedIn() {
-        // 最可靠的信号是登录态 Cookie：不受页面渲染、跳转、加载速度影响。
-        // 必须扫描整个 context 中 zhipin.com 域的 Cookie（不能只传 BOSS_URL 根路径，避免漏掉 /web/ 路径或子域登录 Cookie）。
+    BossLoginState observeBossLogin(Page page) {
+        if (page == null) {
+            return BossLoginState.UNKNOWN;
+        }
         try {
-            long nowEpochSec = System.currentTimeMillis() / 1000L;
-            List<Cookie> bossCookies = filterCookiesByDomain(context.cookies(), BOSS_DOMAIN);
-            for (Cookie cookie : bossCookies) {
-                if (BOSS_LOGIN_COOKIES.contains(cookie.name)
-                        && cookie.value != null && !cookie.value.isBlank()) {
-                    // expires <= 0 为会话 Cookie（有效）；expires > 0 时过滤掉已明确过期的 Cookie
-                    if (cookie.expires == null || cookie.expires <= 0 || cookie.expires > nowEpochSec) {
-                        return true;
-                    }
-                }
+            if (page.isClosed()) {
+                return BossLoginState.UNKNOWN;
             }
-        } catch (Exception ignored) {}
+            // 等待片刻让 Java 派发待处理的导航事件。page.url() 只读取本地缓存。
+            page.waitForTimeout(10);
+            String currentUrl = safePageUrl(page);
+            if (isBossSecurityVerifyUrl(currentUrl) || !isHostMatchingDomain(currentUrl, BOSS_DOMAIN)) {
+                return BossLoginState.UNKNOWN;
+            }
+            if (isBossLoginUrl(currentUrl)) {
+                return BossLoginState.SIGNED_OUT;
+            }
 
-        // 更稳健的登录判断：优先检测用户头像/昵称/消息入口是否可见；备用检测登录入口是否可见且包含“登录”文本
+            boolean visibleLogin = hasVisibleBossLoginSignal(page,
+                    ":is(li.nav-sign a, a[ka='header-login'], .header-login-btn):has-text(\"登录\"):visible");
+            if (visibleLogin) {
+                return currentUrl.equals(safePageUrl(page)) ? BossLoginState.SIGNED_OUT : BossLoginState.UNKNOWN;
+            }
+
+            boolean hasAuthCookie = hasActivePlatformAuthCookie("boss");
+            if (!hasAuthCookie && needsFreshPlatformAuth("boss")) {
+                return BossLoginState.SIGNED_OUT;
+            }
+            boolean signedIn = hasAuthCookie || hasVisibleBossLoginSignal(page,
+                    ":is(li.nav-figure span.label-text, a[ka='header-username'], .user-nav .nav-figure, li.nav-figure):visible");
+            return signedIn && currentUrl.equals(safePageUrl(page))
+                    ? BossLoginState.SIGNED_IN : BossLoginState.UNKNOWN;
+        } catch (Exception e) {
+            log.debug("Boss 登录态探测异常: {}", e.getMessage());
+            return BossLoginState.UNKNOWN;
+        }
+    }
+
+    private static boolean hasVisibleBossLoginSignal(Page page, String selector) {
         try {
-            Locator userLabel = bossPage.locator("li.nav-figure span.label-text, a[ka='header-username'], .user-nav .nav-figure").first();
-            if (isVisibleQuick(userLabel)) {
-                return true;
-            }
-        } catch (Exception ignored) {}
+            page.locator(selector).first().waitFor(new Locator.WaitForOptions()
+                    .setState(WaitForSelectorState.VISIBLE)
+                    .setTimeout(BOSS_LOGIN_PROBE_TIMEOUT));
+            return true;
+        } catch (TimeoutError e) {
+            return false;
+        }
+    }
 
-        try {
-            // 有些版本仅展示头像入口，无 label-text
-            Locator navFigure = bossPage.locator("li.nav-figure").first();
-            if (isVisibleQuick(navFigure)) {
-                return true;
-            }
-        } catch (Exception ignored) {}
-
-        try {
-            // 未登录时通常有“登录/注册”入口或按钮容器
-            Locator loginAnchor = bossPage.locator("li.nav-sign a, a[ka='header-login'], .btns").first();
-            if (isVisibleQuick(loginAnchor)) {
-                String text = loginAnchor.textContent(new Locator.TextContentOptions().setTimeout(LOCATOR_PROBE_TIMEOUT));
-                if (text != null && text.contains("登录")) {
-                    return false;
-                }
-            }
-        } catch (Exception ignored) {}
-
-        // 无法明确检测到登录特征时，保守返回未登录
-        return false;
+    /**
+     * 检查Boss是否已登录（保守策略：仅 SIGNED_IN 返回 true）
+     */
+    boolean checkIfLoggedIn() {
+        return observeBossLogin(bossPage) == BossLoginState.SIGNED_IN;
     }
 
     /**
@@ -909,30 +978,11 @@ public class PlaywrightManager {
     }
 
     /**
-     * 设置猎聘平台（加载Cookie、导航、监控）
+     * 设置猎聘平台（仅缺省补注 Cookie、导航、监控）
      */
     private void setupLiepinPlatform(boolean directToLogin) {
         log.info("开始初始化猎聘平台{}...", directToLogin ? "（直达登录页）" : "");
-
-        // 尝试从数据库加载猎聘平台Cookie到上下文
-        try {
-            CookieEntity cookieEntity = cookieService.getCookieByPlatform("liepin");
-            if (cookieEntity != null && cookieEntity.getCookieValue() != null && !cookieEntity.getCookieValue().isBlank()) {
-                String cookieStr = cookieEntity.getCookieValue();
-                List<Cookie> cookies = filterCookiesByDomain(parseCookiesFromString(cookieStr), LIEPIN_DOMAIN);
-
-                if (!cookies.isEmpty()) {
-                    context.addCookies(cookies);
-                    log.info("已从数据库加载猎聘 Cookie并注入浏览器上下文，共 {} 条", cookies.size());
-                } else {
-                    log.warn("解析猎聘Cookie失败，未能加载任何Cookie");
-                }
-            } else {
-                log.info("数据库未找到猎聘Cookie或值为空，跳过Cookie注入");
-            }
-        } catch (Exception e) {
-            log.warn("从数据库加载猎聘Cookie失败: {}", e.getMessage());
-        }
+        injectSavedCookiesIfMissingAuth("liepin");
 
         String entryUrl = directToLogin ? LIEPIN_LOGIN_URL : LIEPIN_URL;
         // 导航到猎聘落地页（带重试机制）
@@ -1004,7 +1054,12 @@ public class PlaywrightManager {
         }
 
         // 初始化登录状态并通知（如果有SSE连接会立即推送）
-        setLoginStatus("liepin", initialState == LiepinLoginState.SIGNED_IN);
+        if (initialState == LiepinLoginState.SIGNED_IN) {
+            setLoginStatus("liepin", true);
+            syncAuthCookiesIfRotated("liepin", "liepin init sync", false);
+        } else {
+            setLoginStatus("liepin", false);
+        }
         // 设置登录状态监控
         setupLiepinLoginMonitoring(liepinPage);
     }
@@ -1046,26 +1101,16 @@ public class PlaywrightManager {
         }
     }
 
-    private boolean hasActivePlatformAuthCookie(String key, String domainSuffix) {
-        if (context == null || browserClosed) {
+    private boolean hasActivePlatformAuthCookie(String key) {
+        if (context == null || browserClosed || loggingOutPlatforms.contains(key)) {
             return false;
         }
         try {
-            long nowEpochSec = System.currentTimeMillis() / 1000L;
-            List<Cookie> cookies = filterCookiesByDomain(context.cookies(), domainSuffix);
-            for (Cookie cookie : cookies) {
-                if (cookie == null || cookie.name == null || cookie.value == null || cookie.value.isBlank()) {
-                    continue;
-                }
-                boolean notExpired = cookie.expires == null || cookie.expires <= 0 || cookie.expires > nowEpochSec;
-                if (notExpired && isPlatformAuthCookie(key, cookie.name, cookie.value)) {
-                    return true;
-                }
-            }
+            return hasUsableAuthCookie(key, readPlatformCookies(key));
         } catch (Exception e) {
             log.debug("读取 {} 登录态 Cookie 失败: {}", key, e.getMessage());
+            return false;
         }
-        return false;
     }
 
     void setLiepinPageForTest(Page page) {
@@ -1108,8 +1153,8 @@ public class PlaywrightManager {
                 }
             } catch (Exception ignored) {}
 
-            boolean hasAuthCookie = hasActivePlatformAuthCookie("liepin", LIEPIN_DOMAIN);
-            if (explicitlyLoggedOutPlatforms.contains("liepin") && context != null && !hasAuthCookie) {
+            boolean hasAuthCookie = hasActivePlatformAuthCookie("liepin");
+            if (needsFreshPlatformAuth("liepin") && !hasAuthCookie) {
                 return LiepinLoginState.SIGNED_OUT;
             }
 
@@ -1173,30 +1218,11 @@ public class PlaywrightManager {
     }
 
     /**
-     * 设置51job平台（加载Cookie、导航、监控）
+     * 设置51job平台（仅缺省补注 Cookie、导航、监控）
      */
     private void setup51jobPlatform(boolean directToLogin) {
         log.info("开始初始化51job平台{}...", directToLogin ? "（直达登录页）" : "");
-
-        // 尝试从数据库加载51job平台Cookie到上下文
-        try {
-            CookieEntity cookieEntity = cookieService.getCookieByPlatform("51job");
-            if (cookieEntity != null && cookieEntity.getCookieValue() != null && !cookieEntity.getCookieValue().isBlank()) {
-                String cookieStr = cookieEntity.getCookieValue();
-                List<Cookie> cookies = filterCookiesByDomain(parseCookiesFromString(cookieStr), JOB51_DOMAIN);
-
-                if (!cookies.isEmpty()) {
-                    context.addCookies(cookies);
-                    log.info("已从数据库加载51job Cookie并注入浏览器上下文，共 {} 条", cookies.size());
-                } else {
-                    log.warn("解析51job Cookie失败，未能加载任何Cookie");
-                }
-            } else {
-                log.info("数据库未找到51job Cookie或值为空，跳过Cookie注入");
-            }
-        } catch (Exception e) {
-            log.warn("从数据库加载51job Cookie失败: {}", e.getMessage());
-        }
+        injectSavedCookiesIfMissingAuth("51job");
 
         String entryUrl = directToLogin ? JOB51_LOGIN_URL : JOB51_URL;
         // 导航到51job落地页（带重试机制）
@@ -1238,7 +1264,12 @@ public class PlaywrightManager {
         }
 
         // 初始化登录状态并通知（纯只读探测，绝不在懒启动初始化阶段自动跳转/点击登录）
-        setLoginStatus("51job", checkIf51jobLoggedIn());
+        if (checkIf51jobLoggedIn()) {
+            setLoginStatus("51job", true);
+            syncAuthCookiesIfRotated("51job", "51job init sync", false);
+        } else {
+            setLoginStatus("51job", false);
+        }
         // 设置登录状态监控
         setup51jobLoginMonitoring(job51Page);
     }
@@ -1320,8 +1351,8 @@ public class PlaywrightManager {
                 }
             } catch (Exception ignored) {}
 
-            boolean hasAuthCookie = hasActivePlatformAuthCookie("51job", JOB51_DOMAIN);
-            if (explicitlyLoggedOutPlatforms.contains("51job") && context != null && !hasAuthCookie) {
+            boolean hasAuthCookie = hasActivePlatformAuthCookie("51job");
+            if (needsFreshPlatformAuth("51job") && !hasAuthCookie) {
                 return Job51LoginState.SIGNED_OUT;
             }
 
@@ -1402,8 +1433,12 @@ public class PlaywrightManager {
         Job51LoginState observed = observe51jobLogin(page);
         if (observed == Job51LoginState.SIGNED_OUT) {
             setLoginStatus("51job", false);
-        } else if (observed == Job51LoginState.SIGNED_IN && !isLoggedIn("51job")) {
-            on51jobLoginSuccess();
+        } else if (observed == Job51LoginState.SIGNED_IN) {
+            if (!isLoggedIn("51job")) {
+                on51jobLoginSuccess();
+            } else {
+                syncAuthCookiesIfRotated("51job", "51job session cookie rotated", false);
+            }
         }
     }
 
@@ -1417,7 +1452,7 @@ public class PlaywrightManager {
         setLoginStatus("51job", true);
 
         // 登录成功时保存 Cookie 到数据库
-        save51jobCookiesToDatabase("login success");
+        syncAuthCookiesIfRotated("51job", "login success", true);
     }
 
     /**
@@ -1472,50 +1507,10 @@ public class PlaywrightManager {
     }
 
     /**
-     * 保存51job Cookie到数据库
-     *
-     * @param remark 备注信息
-     */
-  private void save51jobCookiesToDatabase(String remark) {
-      try {
-          List<com.microsoft.playwright.options.Cookie> cookies = filterCookiesByDomain(context.cookies(), JOB51_DOMAIN);
-          // 使用ObjectMapper序列化为JSON字符串
-          String cookieJson = new ObjectMapper().writeValueAsString(cookies);
-          boolean result = cookieService.saveOrUpdateCookie("51job", cookieJson, remark);
-          if (result) {
-                long now = System.currentTimeMillis();
-                boolean shouldInfoLog = (now - last51CookieLogMs) > 15000 // 至少间隔15秒
-                        || cookies.size() != last51CookieLogCount
-                        || (remark != null && !remark.equals(last51CookieRemark));
-                if (shouldInfoLog) {
-                    log.info("保存51job Cookie成功，共 {} 条，remark={}", cookies.size(), remark);
-                    last51CookieLogMs = now;
-                    last51CookieLogCount = cookies.size();
-                    last51CookieRemark = remark == null ? "" : remark;
-                } else {
-                    // 近似重复的频繁调用，改为debug降低噪音
-                    log.debug("保存51job Cookie成功(节流)，条数={}，remark={}", cookies.size(), remark);
-                }
-          }
-      } catch (Exception e) {
-          log.warn("保存51job Cookie失败: {}", e.getMessage());
-      }
-  }
-
-    /**
      * 主动保存51job Cookie到数据库（用于调试/验证）
      */
     public void save51jobCookiesToDb(String remark) {
         saveCookiesToDb("51job", remark);
-    }
-
-    /**
-     * 清理51job上下文中的Cookie（按域精准清理，不影响其他已登录平台）
-     */
-    public void clear51jobCookies() {
-        explicitlyLoggedOutPlatforms.add("51job");
-        clearLoginInteraction("51job");
-        clearPlatformCookiesSafely("51job", JOB51_DOMAIN);
     }
 
     /**
@@ -1555,6 +1550,7 @@ public class PlaywrightManager {
             return true;
         }
 
+        boolean freshLogin = prepareExpiredSessionLogin("51job");
         String currentUrl = readLivePageUrl(targetPage);
         if (currentUrl == null || currentUrl.isBlank()) {
             currentUrl = safePageUrl(targetPage);
@@ -1562,7 +1558,7 @@ public class PlaywrightManager {
         boolean alreadyOnLogin = is51jobLoginPageUrl(currentUrl)
                 || isOAuthOrThirdPartyLoginUrl(currentUrl)
                 || isOn51jobLoginUi(targetPage);
-        if (alreadyOnLogin) {
+        if (alreadyOnLogin && !freshLogin) {
             markLoginInteractionActive("51job");
             log.info("51job 已处于登录或扫码界面，仅置前当前标签页（不重复导航）");
             return false;
@@ -1668,30 +1664,11 @@ public class PlaywrightManager {
     }
 
     /**
-     * 设置智联招聘平台（加载Cookie、导航、监控）
+     * 设置智联招聘平台（仅缺省补注 Cookie、导航、监控）
      */
     private void setupZhilianPlatform() {
         log.info("开始初始化智联招聘平台...");
-
-        // 尝试从数据库加载智联招聘平台Cookie到上下文
-        try {
-            CookieEntity cookieEntity = cookieService.getCookieByPlatform("zhilian");
-            if (cookieEntity != null && cookieEntity.getCookieValue() != null && !cookieEntity.getCookieValue().isBlank()) {
-                String cookieStr = cookieEntity.getCookieValue();
-                List<Cookie> cookies = filterCookiesByDomain(parseCookiesFromString(cookieStr), ZHILIAN_DOMAIN);
-
-                if (!cookies.isEmpty()) {
-                    context.addCookies(cookies);
-                    log.info("已从数据库加载智联招聘 Cookie并注入浏览器上下文，共 {} 条", cookies.size());
-                } else {
-                    log.warn("解析智联招聘Cookie失败，未能加载任何Cookie");
-                }
-            } else {
-                log.info("数据库未找到智联招聘Cookie或值为空，跳过Cookie注入");
-            }
-        } catch (Exception e) {
-            log.warn("从数据库加载智联招聘Cookie失败: {}", e.getMessage());
-        }
+        injectSavedCookiesIfMissingAuth("zhilian");
 
         // 导航到智联招聘首页（带重试机制）
         int maxRetries = 3;
@@ -1812,36 +1789,6 @@ public class PlaywrightManager {
     }
 
     /**
-     * 检查浏览器上下文中是否存在未过期的智联登录态 Cookie（at / rt）。
-     */
-    private boolean hasActiveZhilianAuthCookie() {
-        if (zhilianLogoutInProgress) return false;
-        Set<Integer> oldAuth = explicitlyLoggedOutPlatforms.contains("zhilian") ? zhilianAuthAtLogout : Set.of();
-        return activeZhilianAuthCookies().stream().anyMatch(cookie -> !oldAuth.contains(zhilianAuthFingerprint(cookie)));
-    }
-
-    private static int zhilianAuthFingerprint(Cookie cookie) {
-        return java.util.Objects.hash(cookie.name, cookie.domain, cookie.path, cookie.value);
-    }
-
-    private List<Cookie> activeZhilianAuthCookies() {
-        if (context == null || browserClosed) {
-            return List.of();
-        }
-        try {
-            long nowEpochSec = System.currentTimeMillis() / 1000L;
-            List<Cookie> zhilianCookies = filterCookiesByDomain(context.cookies(), ZHILIAN_DOMAIN);
-            return zhilianCookies.stream().filter(cookie -> cookie != null
-                    && cookie.name != null && ZHILIAN_LOGIN_COOKIES.contains(cookie.name)
-                    && cookie.value != null && !cookie.value.isBlank()
-                    && (cookie.expires == null || cookie.expires <= 0 || cookie.expires > nowEpochSec)).toList();
-        } catch (Exception e) {
-            log.debug("智联招聘：读取登录态 Cookie 失败: {}", e.getMessage());
-            return List.of();
-        }
-    }
-
-    /**
      * 纯只读三态探测单个智联标签页的登录态（绝不触发跳转或点击副作用）。
      */
     ZhilianLoginState observeZhilianLogin(Page page) {
@@ -1883,8 +1830,8 @@ public class PlaywrightManager {
             } catch (Exception ignore) {
             }
 
-            boolean hasAuthCookie = hasActiveZhilianAuthCookie();
-            if (explicitlyLoggedOutPlatforms.contains("zhilian") && !hasAuthCookie) {
+            boolean hasAuthCookie = hasActivePlatformAuthCookie("zhilian");
+            if (needsFreshPlatformAuth("zhilian") && !hasAuthCookie) {
                 return ZhilianLoginState.SIGNED_OUT;
             }
 
@@ -2016,6 +1963,8 @@ public class PlaywrightManager {
                 lastZhilianDiagKey = "";
                 if (!isLoggedIn("zhilian")) {
                     onZhilianLoginSuccess();
+                } else {
+                    syncAuthCookiesIfRotated("zhilian", "zhilian session cookie rotated", false);
                 }
             } else {
                 logZhilianProbeDiagnosticIfNeeded(page, observed);
@@ -2034,7 +1983,7 @@ public class PlaywrightManager {
         if (!isZhilianBusinessUrl(url)) {
             return;
         }
-        boolean hasAuthCookie = hasActiveZhilianAuthCookie();
+        boolean hasAuthCookie = hasActivePlatformAuthCookie("zhilian");
         int openZhilianTabs = countOpenZhilianTabs();
         String hostPath = stripUrlQuery(url);
         String diagKey = observed + "|" + hostPath + "|" + hasAuthCookie + "|" + openZhilianTabs;
@@ -2131,7 +2080,7 @@ public class PlaywrightManager {
 
             // 未登录时直接导航至官方 Passport 登录页（不再滞留在首页盲找二维码按钮）
             String currentUrl = safePageUrl(targetPage);
-            if (!isZhilianLoginUrl(currentUrl)) {
+            if (prepareExpiredSessionLogin("zhilian") || !isZhilianLoginUrl(currentUrl)) {
                 try {
                     targetPage.navigate(ZHILIAN_LOGIN_URL, new Page.NavigateOptions()
                             .setTimeout(60_000)
@@ -2236,7 +2185,7 @@ public class PlaywrightManager {
                 || isOnLiepinLoginUi(targetPage));
 
         boolean navigatedNow = false;
-        if (!alreadyOnLogin) {
+        if (prepareExpiredSessionLogin("liepin") || !alreadyOnLogin) {
             try {
                 targetPage.navigate(LIEPIN_LOGIN_URL, new Page.NavigateOptions()
                         .setTimeout(60_000)
@@ -2338,32 +2287,9 @@ public class PlaywrightManager {
 
         // 更新登录状态并通知
         setLoginStatus("zhilian", true);
-        zhilianAuthAtLogout = Set.of();
 
         // 登录成功时保存 Cookie 到数据库
-        saveZhilianCookiesToDatabase("login success");
-    }
-
-    /**
-     * 保存智联招聘Cookie到数据库
-     *
-     * @param remark 备注信息
-     */
-    private void saveZhilianCookiesToDatabase(String remark) {
-        if (context == null || cookieService == null) {
-            return;
-        }
-        try {
-            List<com.microsoft.playwright.options.Cookie> cookies = filterCookiesByDomain(context.cookies(), ZHILIAN_DOMAIN);
-            // 使用ObjectMapper序列化为JSON字符串
-            String cookieJson = new ObjectMapper().writeValueAsString(cookies);
-            boolean result = cookieService.saveOrUpdateCookie("zhilian", cookieJson, remark);
-            if (result) {
-                log.info("保存智联招聘Cookie成功，共 {} 条，remark={}", cookies.size(), remark);
-            }
-        } catch (Exception e) {
-            log.warn("保存智联招聘Cookie失败: {}", e.getMessage());
-        }
+        syncAuthCookiesIfRotated("zhilian", "login success", true);
     }
 
     /**
@@ -2517,10 +2443,218 @@ public class PlaywrightManager {
     }
 
     private void injectSavedCookiesIfPresent(String key) {
-        if (cookieService == null || context == null || browserClosed) {
+        injectSavedCookiesIfMissingAuth(key);
+    }
+
+    /**
+     * 全平台统一的「仅缺省补注」Cookie 逻辑：
+     * 浏览器持久化 Profile（data/browser-data）中若已存在有效（未过期）的平台鉴权 Cookie，
+     * 绝不从 SQLite 回灌旧快照覆盖（避免把服务端续期/轮换后的新会话回滚失效）；
+     * 仅在 Profile 缺失有效鉴权 Cookie（如迁移数据目录或首次恢复）时才从数据库补注。
+     */
+    boolean injectSavedCookiesIfMissingAuth(String platform) {
+        if (cookieService == null || context == null || browserClosed || platform == null || platform.isBlank()) {
+            return false;
+        }
+        String key;
+        try {
+            key = normalizePlatform(platform);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        if (needsFreshPlatformAuth(key)) {
+            return false;
+        }
+        String domain = platformDomain(key);
+        try {
+            // 只有读取确认缺少有效凭证时，才从数据库补注。
+            if (hasUsableAuthCookie(key, readPlatformCookies(key))) {
+                log.info("浏览器持久化上下文已存在有效 {} 登录态 Cookie，跳过数据库旧快照覆盖", key);
+                return false;
+            }
+            CookieEntity cookieEntity = cookieService.getCookieByPlatform(key);
+            if (cookieEntity != null && cookieEntity.getCookieValue() != null && !cookieEntity.getCookieValue().isBlank()) {
+                List<Cookie> cookies = filterCookiesByDomain(parseCookiesFromString(cookieEntity.getCookieValue()), domain);
+                if (!cookies.isEmpty() && !needsFreshPlatformAuth(key)) {
+                    context.addCookies(cookies);
+                    log.info("浏览器上下文缺少有效 {} 登录态 Cookie，已从数据库补注共 {} 条", key, cookies.size());
+                    return true;
+                }
+                log.warn("解析 {} Cookie 失败，未能补注任何 Cookie", key);
+            } else {
+                log.info("数据库未找到 {} Cookie 或值为空，跳过 Cookie 补注", key);
+            }
+        } catch (Exception e) {
+            log.warn("从数据库补注 {} Cookie 失败: {}", key, e.getMessage());
+        }
+        return false;
+    }
+
+    /**
+     * 非阻塞触发全平台 Cookie 轮换同步（扫描完成后调用）：
+     * 若当前已在 Playwright 线程则就地执行；否则仅在空闲时提交，绝不阻塞主流程。
+     */
+    public void trySyncRotatedCookies(String platform, String remark) {
+        if (platform == null || platform.isBlank()) {
             return;
         }
-        String domain = switch (key) {
+        String key;
+        try {
+            key = normalizePlatform(platform);
+        } catch (IllegalArgumentException e) {
+            return;
+        }
+        if (!isInitialized() || !isLoggedIn(key)) {
+            return;
+        }
+        if (onPlaywrightThread()) {
+            syncAuthCookiesIfRotated(key, remark, false);
+        } else {
+            tryRunOnPlaywright(() -> syncAuthCookiesIfRotated(key, remark, false));
+        }
+    }
+
+    /**
+     * 当平台关键鉴权 Cookie 发生轮换/续期（SHA-256 摘要变化）时，节流回写 SQLite，
+     * 防止数据库备份停留在陈旧快照导致后续恢复失效。
+     */
+    boolean syncAuthCookiesIfRotated(String platform, String remark, boolean force) {
+        if (context == null || browserClosed || cookieService == null || platform == null || platform.isBlank()) {
+            return false;
+        }
+        String key;
+        try {
+            key = normalizePlatform(platform);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        if (needsFreshPlatformAuth(key)) {
+            return false;
+        }
+        try {
+            List<Cookie> cookies = readPlatformCookies(key);
+            String currentHash = computeActiveAuthCookieHash(key, cookies);
+            if (currentHash.isEmpty()) {
+                return false;
+            }
+            String previousHash = lastSavedAuthCookieHash.get(key);
+            long now = System.currentTimeMillis();
+            if (!force) {
+                if (currentHash.equals(previousHash)) {
+                    return false;
+                }
+                Long lastMs = lastCookieRotationSyncMs.get(key);
+                if (previousHash != null && lastMs != null && (now - lastMs) < COOKIE_ROTATION_SYNC_MIN_INTERVAL_MS) {
+                    return false;
+                }
+            }
+            String effectiveRemark = (remark != null && !remark.isBlank()) ? remark : (key + " cookie rotated");
+            return saveCookieSnapshot(key, cookies, currentHash, effectiveRemark);
+        } catch (Exception e) {
+            log.debug("检查并同步 {} 轮换 Cookie 失败（忽略）: {}", key, e.getMessage());
+            return false;
+        }
+    }
+
+    private boolean saveCookieSnapshot(String key, List<Cookie> cookies, String authHash, String remark)
+            throws JsonProcessingException {
+        if (needsFreshPlatformAuth(key)) {
+            return false;
+        }
+        String cookieJson = new ObjectMapper().writeValueAsString(cookies);
+        if (!cookieService.saveOrUpdateCookie(key, cookieJson, remark)) {
+            return false;
+        }
+        if (!authHash.isEmpty()) {
+            lastSavedAuthCookieHash.put(key, authHash);
+            lastCookieRotationSyncMs.put(key, System.currentTimeMillis());
+        } else {
+            clearSavedAuthCookieHash(key);
+        }
+        log.info("保存 {} Cookie 成功，共 {} 条", key, cookies.size());
+        return true;
+    }
+
+    private List<Cookie> readPlatformCookies(String key) {
+        return filterCookiesByDomain(Objects.requireNonNull(context.cookies()), platformDomain(key));
+    }
+
+    private boolean needsFreshPlatformAuth(String key) {
+        return loggingOutPlatforms.contains(key) || explicitlyLoggedOutPlatforms.contains(key)
+                || rejectedAuthCookieIds.containsKey(key);
+    }
+
+    private boolean hasUsableAuthCookie(String key, List<Cookie> cookies) {
+        Set<String> rejected = rejectedAuthCookieIds.get(key);
+        if (rejected != null && rejected.isEmpty()) {
+            return false;
+        }
+        long nowEpochSec = System.currentTimeMillis() / 1000L;
+        return cookies.stream().anyMatch(cookie -> isActiveAuthCookie(key, cookie, nowEpochSec)
+                && (rejected == null || !rejected.contains(authCookieId(cookie))));
+    }
+
+    private static boolean isAuthCookie(String key, Cookie cookie) {
+        return cookie != null && cookie.name != null && cookie.value != null && !cookie.value.isBlank()
+                && isPlatformAuthCookie(key, cookie.name, cookie.value);
+    }
+
+    private static boolean isActiveAuthCookie(String key, Cookie cookie, long nowEpochSec) {
+        return isAuthCookie(key, cookie)
+                && (cookie.expires == null || cookie.expires <= 0 || cookie.expires > nowEpochSec);
+    }
+
+    private static String authCookieId(Cookie cookie) {
+        return HexFormat.of().formatHex(sha256().digest(
+                (cookie.name + "\0" + cookie.value).getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private static MessageDigest sha256() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private void clearSavedAuthCookieHash(String key) {
+        lastSavedAuthCookieHash.remove(key);
+        lastCookieRotationSyncMs.remove(key);
+    }
+
+    private String computeActiveAuthCookieHash(String key, List<Cookie> cookies) {
+        if (cookies == null || cookies.isEmpty()) {
+            return "";
+        }
+        long nowEpochSec = System.currentTimeMillis() / 1000L;
+        List<Cookie> authCookies = new ArrayList<>();
+        for (Cookie cookie : cookies) {
+            if (isActiveAuthCookie(key, cookie, nowEpochSec)) {
+                authCookies.add(cookie);
+            }
+        }
+        if (authCookies.isEmpty()) {
+            return "";
+        }
+        authCookies.sort(Comparator
+                .comparing((Cookie c) -> c.name == null ? "" : c.name)
+                .thenComparing(c -> c.domain == null ? "" : c.domain)
+                .thenComparing(c -> c.path == null ? "" : c.path)
+                .thenComparing(c -> c.value == null ? "" : c.value));
+        MessageDigest md = sha256();
+        for (Cookie c : authCookies) {
+            String expiresKey = (c.expires == null || c.expires <= 0)
+                    ? "session"
+                    : String.valueOf(Math.round(c.expires));
+            String line = c.name + "|" + (c.domain == null ? "" : c.domain) + "|"
+                    + (c.path == null ? "" : c.path) + "|" + c.value + "|" + expiresKey + "\n";
+            md.update(line.getBytes(StandardCharsets.UTF_8));
+        }
+        return HexFormat.of().formatHex(md.digest());
+    }
+
+    private static String platformDomain(String key) {
+        return switch (key) {
             case "boss" -> BOSS_DOMAIN;
             case "liepin" -> LIEPIN_DOMAIN;
             case "51job" -> JOB51_DOMAIN;
@@ -2528,20 +2662,6 @@ public class PlaywrightManager {
             case "wpin" -> WPIN_DOMAIN;
             default -> "";
         };
-        if (domain.isEmpty()) {
-            return;
-        }
-        try {
-            CookieEntity cookieEntity = cookieService.getCookieByPlatform(key);
-            if (cookieEntity != null && cookieEntity.getCookieValue() != null && !cookieEntity.getCookieValue().isBlank()) {
-                List<Cookie> cookies = filterCookiesByDomain(parseCookiesFromString(cookieEntity.getCookieValue()), domain);
-                if (!cookies.isEmpty()) {
-                    context.addCookies(cookies);
-                }
-            }
-        } catch (Exception e) {
-            log.debug("按需补注 {} Cookie 失败（忽略）: {}", key, e.getMessage());
-        }
     }
 
     /**
@@ -2550,8 +2670,8 @@ public class PlaywrightManager {
      */
     public boolean trySaveCookiesToDb(String platform, String remark) {
         String key = normalizePlatform(platform);
-        if (!isInitialized()) {
-            log.debug("抓岗浏览器未启动，跳过保存 {} Cookie", key);
+        if (!isInitialized() || needsFreshPlatformAuth(key)) {
+            log.debug("暂时无法保存 {} Cookie", key);
             return false;
         }
         boolean accepted = tryRunOnPlaywright(() -> saveCookiesToDb(key, remark));
@@ -2574,35 +2694,18 @@ public class PlaywrightManager {
             return;
         }
         runOnPlaywright(() -> {
-            switch (key) {
-                case "boss" -> saveBossCookiesToDatabase(remark);
-                case "liepin" -> saveLiepinCookiesToDatabase(remark);
-                case "51job" -> save51jobCookiesToDatabase(remark);
-                case "zhilian" -> saveZhilianCookiesToDatabase(remark);
-                case "wpin" -> saveWpinCookiesToDatabase(remark);
-                default -> throw new IllegalArgumentException("Unsupported platform: " + platform);
+            if (cookieService == null || context == null || browserClosed || needsFreshPlatformAuth(key)) {
+                return;
+            }
+            try {
+                List<Cookie> cookies = readPlatformCookies(key);
+                if (!"wpin".equals(key) || !cookies.isEmpty()) {
+                    saveCookieSnapshot(key, cookies, computeActiveAuthCookieHash(key, cookies), remark);
+                }
+            } catch (Exception e) {
+                log.warn("保存 {} Cookie 失败: {}", key, e.getMessage());
             }
         });
-    }
-
-    /**
-     * 清理智联招聘上下文中的Cookie（按域精准清理，不影响其他已登录平台）
-     */
-    public void clearZhilianCookies() {
-        zhilianLogoutInProgress = true;
-        explicitlyLoggedOutPlatforms.add("zhilian");
-        clearLoginInteraction("zhilian");
-        try {
-            if (!isInitialized()) return;
-            runOnPlaywright(() -> {
-                zhilianAuthAtLogout = activeZhilianAuthCookies().stream()
-                        .map(PlaywrightManager::zhilianAuthFingerprint)
-                        .collect(java.util.stream.Collectors.toUnmodifiableSet());
-                clearPlatformCookiesOnPlaywrightThread("zhilian", ZHILIAN_DOMAIN);
-            });
-        } finally {
-            zhilianLogoutInProgress = false;
-        }
     }
 
     /**
@@ -2630,8 +2733,12 @@ public class PlaywrightManager {
         LiepinLoginState observed = observeLiepinLogin(page);
         if (observed == LiepinLoginState.SIGNED_OUT) {
             setLoginStatus("liepin", false);
-        } else if (observed == LiepinLoginState.SIGNED_IN && !isLoggedIn("liepin")) {
-            onLiepinLoginSuccess();
+        } else if (observed == LiepinLoginState.SIGNED_IN) {
+            if (!isLoggedIn("liepin")) {
+                onLiepinLoginSuccess();
+            } else {
+                syncAuthCookiesIfRotated("liepin", "liepin session cookie rotated", false);
+            }
         }
     }
 
@@ -2645,26 +2752,7 @@ public class PlaywrightManager {
         setLoginStatus("liepin", true);
 
         // 登录成功时保存 Cookie 到数据库
-        saveLiepinCookiesToDatabase("login success");
-    }
-
-    /**
-     * 保存猎聘Cookie到数据库
-     *
-     * @param remark 备注信息
-     */
-    private void saveLiepinCookiesToDatabase(String remark) {
-        try {
-            List<com.microsoft.playwright.options.Cookie> cookies = filterCookiesByDomain(context.cookies(), LIEPIN_DOMAIN);
-            // 使用ObjectMapper序列化为JSON字符串
-            String cookieJson = new ObjectMapper().writeValueAsString(cookies);
-            boolean result = cookieService.saveOrUpdateCookie("liepin", cookieJson, remark);
-            if (result) {
-                log.info("保存猎聘Cookie成功，共 {} 条，remark={}", cookies.size(), remark);
-            }
-        } catch (Exception e) {
-            log.warn("保存猎聘Cookie失败: {}", e.getMessage());
-        }
+        syncAuthCookiesIfRotated("liepin", "login success", true);
     }
 
     /**
@@ -2672,15 +2760,6 @@ public class PlaywrightManager {
      */
     public void saveLiepinCookiesToDb(String remark) {
         saveCookiesToDb("liepin", remark);
-    }
-
-    /**
-     * 清理猎聘上下文中的Cookie（按域精准清理，不影响其他已登录平台）
-     */
-    public void clearLiepinCookies() {
-        explicitlyLoggedOutPlatforms.add("liepin");
-        clearLoginInteraction("liepin");
-        clearPlatformCookiesSafely("liepin", LIEPIN_DOMAIN);
     }
 
     /**
@@ -2701,9 +2780,19 @@ public class PlaywrightManager {
 
     // ==================== 外聘网（wpin）登录态管理 ====================
 
+    enum WpinLoginState {
+        SIGNED_IN,
+        SIGNED_OUT,
+        UNKNOWN
+    }
+
+    void setWpinPageForTest(Page page) {
+        this.wpinPage = page;
+    }
+
     private void setupWpinPlatform(boolean directToLogin) {
         log.info("开始初始化外聘网平台{}...", directToLogin ? "（直达登录页）" : "");
-        injectSavedCookiesIfPresent("wpin");
+        injectSavedCookiesIfMissingAuth("wpin");
         String entryUrl = directToLogin ? WPIN_LOGIN_URL : WPIN_URL;
         try {
             wpinPage.navigate(entryUrl, new Page.NavigateOptions()
@@ -2715,11 +2804,25 @@ public class PlaywrightManager {
         try {
             wpinPage.waitForTimeout(1000);
         } catch (Exception ignored) {}
-        boolean loggedIn = checkIfWpinLoggedIn(wpinPage);
-        setLoginStatus("wpin", loggedIn);
-        if (loggedIn) {
-            saveWpinCookiesToDatabase("外聘网初始化已登录自动保存");
+        WpinLoginState initialState = observeWpinLogin(wpinPage);
+        if (initialState == WpinLoginState.SIGNED_IN) {
+            setLoginStatus("wpin", true);
+            syncAuthCookiesIfRotated("wpin", "外聘网初始化已登录自动保存", false);
+        } else {
+            setLoginStatus("wpin", false);
         }
+        setupWpinLoginMonitoring(wpinPage);
+    }
+
+    private void setupWpinLoginMonitoring(Page page) {
+        page.onFrameNavigated(frame -> {
+            if (frame == page.mainFrame()) {
+                if (!wpinMonitoringPaused && !isPlaywrightBusy()) {
+                    checkWpinLoginStatus(page);
+                }
+            }
+        });
+        log.info("外聘网平台登录状态监控已启用");
     }
 
     public boolean checkIfWpinLoggedIn() {
@@ -2729,37 +2832,78 @@ public class PlaywrightManager {
         return callOnPlaywright(() -> checkIfWpinLoggedIn(wpinPage));
     }
 
-    private boolean checkIfWpinLoggedIn(Page page) {
-        if (page == null || page.isClosed()) return false;
+    /**
+     * 纯只读三态探测外聘网登录状态：
+     * 导航切换/求值瞬时异常或非业务过渡页返回 UNKNOWN（保留原态不误判掉线）。
+     */
+    WpinLoginState observeWpinLogin(Page page) {
+        if (page == null) {
+            return WpinLoginState.UNKNOWN;
+        }
         try {
+            if (page.isClosed()) {
+                return WpinLoginState.UNKNOWN;
+            }
+        } catch (Exception ignored) {
+            return WpinLoginState.UNKNOWN;
+        }
+        try {
+            String currentUrl = readLivePageUrl(page);
+            if (currentUrl == null || currentUrl.isBlank() || currentUrl.toLowerCase(Locale.ROOT).startsWith("about:")) {
+                return WpinLoginState.UNKNOWN;
+            }
+            if (!isHostMatchingDomain(currentUrl, WPIN_DOMAIN)) {
+                return WpinLoginState.UNKNOWN;
+            }
+            String lowerPath = stripUrlQuery(currentUrl).toLowerCase(Locale.ROOT);
+            if (lowerPath.contains("/members/login")
+                    || lowerPath.contains("/members/register")
+                    || lowerPath.contains("/members/user_getpass")) {
+                return WpinLoginState.SIGNED_OUT;
+            }
             Object res = page.evaluate("""
                     () => {
                       const href = (location.href || '').toLowerCase();
-                      if (!href.includes('wpinjobs.com')) return false;
-                      if (href.includes('/members/login') || href.includes('/members/register') || href.includes('/members/user_getpass')) return false;
-                      if (href.includes('/personal/')) return true;
-                      if (document.querySelector('a[href*="logout"], a[href*="login_out"], a[href*="out.htm"]')) return true;
-                      if (document.querySelector('a[href*="/personal/index"], .J_user_info, .logined, .login_in')) return true;
+                      if (!href.includes('wpinjobs.com')) return 'UNKNOWN';
+                      if (href.includes('/members/login') || href.includes('/members/register') || href.includes('/members/user_getpass')) return 'SIGNED_OUT';
+                      if (href.includes('/personal/')) return 'SIGNED_IN';
+                      if (document.querySelector('a[href*="logout"], a[href*="login_out"], a[href*="out.htm"]')) return 'SIGNED_IN';
+                      if (document.querySelector('a[href*="/personal/index"], .J_user_info, .logined, .login_in')) return 'SIGNED_IN';
                       const txt = (document.body && document.body.innerText) ? document.body.innerText.slice(0, 3000) : '';
-                      if (txt.includes('退出登录') || txt.includes('[退出]') || txt.includes('安全退出')) return true;
-                      return false;
+                      if (txt.includes('退出登录') || txt.includes('[退出]') || txt.includes('安全退出')) return 'SIGNED_IN';
+                      if (document.querySelector('form[action*="/members/login"], a[href*="/members/login"]')) return 'SIGNED_OUT';
+                      return 'UNKNOWN';
                     }
                     """);
-            return Boolean.TRUE.equals(res);
+            if ("SIGNED_IN".equals(res) || Boolean.TRUE.equals(res)) {
+                return needsFreshPlatformAuth("wpin") && !hasActivePlatformAuthCookie("wpin")
+                        ? WpinLoginState.SIGNED_OUT : WpinLoginState.SIGNED_IN;
+            }
+            if ("SIGNED_OUT".equals(res) || Boolean.FALSE.equals(res)) {
+                return WpinLoginState.SIGNED_OUT;
+            }
+            return WpinLoginState.UNKNOWN;
         } catch (Exception e) {
-            log.debug("检测外聘网登录态异常: {}", e.getMessage());
-            return false;
+            log.debug("检测外聘网登录态异常（保持 UNKNOWN 不误判掉线）: {}", e.getMessage());
+            return WpinLoginState.UNKNOWN;
         }
     }
 
-    private void checkWpinLoginStatus(Page page) {
-        boolean loggedIn = checkIfWpinLoggedIn(page);
-        boolean wasLoggedIn = Boolean.TRUE.equals(loginStatus.get("wpin"));
-        if (loggedIn != wasLoggedIn) {
-            setLoginStatus("wpin", loggedIn);
-            if (loggedIn) {
+    boolean checkIfWpinLoggedIn(Page page) {
+        return observeWpinLogin(page) == WpinLoginState.SIGNED_IN;
+    }
+
+    void checkWpinLoginStatus(Page page) {
+        WpinLoginState observed = observeWpinLogin(page);
+        if (observed == WpinLoginState.SIGNED_OUT) {
+            setLoginStatus("wpin", false);
+        } else if (observed == WpinLoginState.SIGNED_IN) {
+            if (!isLoggedIn("wpin")) {
+                setLoginStatus("wpin", true);
                 clearLoginInteraction("wpin");
-                saveWpinCookiesToDatabase("外聘网登录成功自动保存");
+                syncAuthCookiesIfRotated("wpin", "外聘网登录成功自动保存", true);
+            } else {
+                syncAuthCookiesIfRotated("wpin", "wpin session cookie rotated", false);
             }
         }
     }
@@ -2777,6 +2921,7 @@ public class PlaywrightManager {
             return;
         }
         runOnPlaywright(() -> {
+            boolean freshLogin = prepareExpiredSessionLogin("wpin");
             if (wpinPage == null || wpinPage.isClosed()) {
                 wpinPage = context.newPage();
                 wpinPage.setDefaultTimeout(DEFAULT_TIMEOUT);
@@ -2784,7 +2929,7 @@ public class PlaywrightManager {
             wpinPage.bringToFront();
             String currentUrl = "";
             try { currentUrl = wpinPage.url(); } catch (Exception ignored) {}
-            if (!directToLogin || currentUrl == null || !currentUrl.toLowerCase(Locale.ROOT).contains("/members/login")) {
+            if (freshLogin || !directToLogin || currentUrl == null || !currentUrl.toLowerCase(Locale.ROOT).contains("/members/login")) {
                 wpinPage.navigate(WPIN_LOGIN_URL, new Page.NavigateOptions()
                         .setTimeout(35_000)
                         .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
@@ -2793,39 +2938,11 @@ public class PlaywrightManager {
         });
     }
 
-    private void saveWpinCookiesToDatabase(String remark) {
-        if (cookieService == null || context == null || browserClosed) return;
-        try {
-            List<Cookie> cookies = filterCookiesByDomain(context.cookies(), WPIN_DOMAIN);
-            if (!cookies.isEmpty()) {
-                String cookieJson = new ObjectMapper().writeValueAsString(cookies);
-                cookieService.saveOrUpdateCookie("wpin", cookieJson, remark);
-                log.info("✓ 已保存外聘网 Cookie 到数据库（共 {} 条）", cookies.size());
-            }
-        } catch (Exception e) {
-            log.warn("保存外聘网 Cookie 失败: {}", e.getMessage());
-        }
-    }
-
-    public void clearWpinCookies() {
-        explicitlyLoggedOutPlatforms.add("wpin");
-        clearLoginInteraction("wpin");
-        if (!isInitialized()) {
-            setLoginStatus("wpin", false);
-            return;
-        }
+    public void invalidateWpinLogin() {
         runOnPlaywright(() -> {
-            clearPlatformCookiesOnPlaywrightThread("wpin", WPIN_DOMAIN);
+            markLoginExpired("wpin");
             resetWpinLoginPage();
         });
-    }
-
-    public void invalidateWpinLogin() {
-        if (!isInitialized()) {
-            setLoginStatus("wpin", false);
-            return;
-        }
-        runOnPlaywright(this::resetWpinLoginPage);
     }
 
     private void resetWpinLoginPage() {
@@ -2851,22 +2968,27 @@ public class PlaywrightManager {
     }
 
     /**
-     * 检查登录状态
+     * 检查登录状态（Boss 支持三态只读观测、掉线回写与轮换 Cookie 节流同步）
      *
      * @param page     页面实例
      * @param platform 平台名称
      */
-    private void checkLoginStatus(Page page, String platform) {
+    void checkLoginStatus(Page page, String platform) {
         try {
-            boolean isLoggedIn = false;
-            if (platform.equals("boss")) {
-                // 统一复用更稳健的Boss登录判断逻辑
-                isLoggedIn = checkIfLoggedIn();
-            }
-            // 如果登录状态发生变化（从未登录变为已登录）
-            Boolean previousStatus = loginStatus.get(platform);
-            if (isLoggedIn && (previousStatus == null || !previousStatus)) {
-                onLoginSuccess(platform);
+            if ("boss".equals(platform)) {
+                BossLoginState observed = observeBossLogin(page);
+                if (observed == BossLoginState.SIGNED_OUT) {
+                    if (isLoggedIn("boss")) {
+                        log.warn("检测到 Boss 直聘登录态已失效（当前页={}），已同步更新为未登录", stripUrlQuery(safePageUrl(page)));
+                    }
+                    setLoginStatus("boss", false);
+                } else if (observed == BossLoginState.SIGNED_IN) {
+                    if (!isLoggedIn("boss")) {
+                        onLoginSuccess("boss");
+                    } else {
+                        syncAuthCookiesIfRotated("boss", "boss session cookie rotated", false);
+                    }
+                }
             }
         } catch (Exception e) {
             // 忽略检查过程中的异常，避免影响正常流程
@@ -2887,26 +3009,7 @@ public class PlaywrightManager {
 
         // 登录成功时保存 Cookie 到数据库（仅 boss 平台）
         if ("boss".equals(platform)) {
-            saveBossCookiesToDatabase("login success");
-        }
-    }
-
-    /**
-     * 统一的Boss Cookie保存方法（使用JSON序列化）
-     *
-     * @param remark 备注信息
-     */
-    private void saveBossCookiesToDatabase(String remark) {
-        try {
-            List<com.microsoft.playwright.options.Cookie> cookies = filterCookiesByDomain(context.cookies(), BOSS_DOMAIN);
-            // 使用ObjectMapper序列化为JSON字符串
-            String cookieJson = new ObjectMapper().writeValueAsString(cookies);
-            boolean result = cookieService.saveOrUpdateCookie("boss", cookieJson, remark);
-            if (result) {
-                log.info("保存Boss Cookie成功，共 {} 条，remark={}", cookies.size(), remark);
-            }
-        } catch (Exception e) {
-            log.warn("保存Boss Cookie失败: {}", e.getMessage());
+            syncAuthCookiesIfRotated("boss", "login success", true);
         }
     }
 
@@ -2921,11 +3024,12 @@ public class PlaywrightManager {
                 onLoginSuccess("boss");
                 return true;
             }
-            String currentUrl = readLivePageUrl(bossPage);
-            if (currentUrl == null || currentUrl.isBlank()) {
-                currentUrl = safePageUrl(bossPage);
+            String currentUrl = safePageUrl(bossPage);
+            if (isBossSecurityVerifyUrl(currentUrl)) {
+                markLoginInteractionActive("boss");
+                return false;
             }
-            if (currentUrl == null || !currentUrl.contains("/web/user/")) {
+            if (prepareExpiredSessionLogin("boss") || !isBossLoginUrl(currentUrl)) {
                 bossPage.navigate("https://www.zhipin.com/web/user/?ka=header-login",
                         new Page.NavigateOptions()
                                 .setTimeout(60_000)
@@ -2934,10 +3038,9 @@ public class PlaywrightManager {
             bringPageToFront(bossPage);
             // 如果登录框默认在手机号页，尝试切换为 App 扫码登录
             try {
-                Locator qrSwitch = bossPage.locator(".btn-sign-switch.ewm-switch, .btn-sign-switch, .qr-code-switch, .switch-tip").first();
-                if (isVisibleQuick(qrSwitch)) {
-                    qrSwitch.click(new Locator.ClickOptions().setTimeout(3_000));
-                }
+                Locator qrSwitch = bossPage.locator(":is(.btn-sign-switch, .qr-code-switch, .switch-tip):visible").first();
+                qrSwitch.waitFor(new Locator.WaitForOptions().setTimeout(BOSS_LOGIN_PROBE_TIMEOUT));
+                qrSwitch.click(new Locator.ClickOptions().setTimeout(3_000));
             } catch (Exception ignore) {}
             markLoginInteractionActive("boss");
             log.info("已在受控浏览器中打开 Boss 登录页，等待用户扫码登录...");
@@ -2950,15 +3053,6 @@ public class PlaywrightManager {
      */
     public void saveBossCookiesToDb(String remark) {
         saveCookiesToDb("boss", remark);
-    }
-
-    /**
-     * 清理Boss上下文中的Cookie（按域精准清理，不影响其他已登录平台）
-     */
-    public void clearBossCookies() {
-        explicitlyLoggedOutPlatforms.add("boss");
-        clearLoginInteraction("boss");
-        clearPlatformCookiesSafely("boss", BOSS_DOMAIN);
     }
 
     /**
@@ -2975,11 +3069,11 @@ public class PlaywrightManager {
         } catch (IllegalArgumentException e) {
             return false;
         }
+        if (needsFreshPlatformAuth(key)) {
+            return false;
+        }
         if (isPlatformReady(key) || initializingPlatforms.contains(key)) {
             return isLoggedIn(key);
-        }
-        if (explicitlyLoggedOutPlatforms.contains(key)) {
-            return false;
         }
 
         if (cookieService != null) {
@@ -3012,29 +3106,9 @@ public class PlaywrightManager {
     }
 
     boolean hasValidPersistedCookies(String key, String rawCookieJson) {
+        List<Cookie> cookies = filterCookiesByDomain(parseCookiesFromString(rawCookieJson), platformDomain(key));
         long nowEpochSec = System.currentTimeMillis() / 1000L;
-        String domain = switch (key) {
-            case "boss" -> BOSS_DOMAIN;
-            case "liepin" -> LIEPIN_DOMAIN;
-            case "51job" -> JOB51_DOMAIN;
-            case "zhilian" -> ZHILIAN_DOMAIN;
-            case "wpin" -> WPIN_DOMAIN;
-            default -> "";
-        };
-        List<Cookie> cookies = filterCookiesByDomain(parseCookiesFromString(rawCookieJson), domain);
-        for (Cookie cookie : cookies) {
-            if (cookie == null || cookie.name == null || cookie.value == null || cookie.value.isBlank()) {
-                continue;
-            }
-            boolean notExpired = cookie.expires == null || cookie.expires <= 0 || cookie.expires > nowEpochSec;
-            if (!notExpired) {
-                continue;
-            }
-            if (isPlatformAuthCookie(key, cookie.name, cookie.value)) {
-                return true;
-            }
-        }
-        return false;
+        return cookies.stream().anyMatch(cookie -> isActiveAuthCookie(key, cookie, nowEpochSec));
     }
 
     private static boolean isPlatformAuthCookie(String key, String name, String value) {
@@ -3070,12 +3144,90 @@ public class PlaywrightManager {
         };
     }
 
-    private void clearPlatformCookiesSafely(String platform, String domainSuffix) {
-        if (!isInitialized()) {
-            log.debug("抓岗浏览器未启动，无需清理 {} Cookie", platform);
+    /**
+     * 退出与 Cookie 持久化在同一线程串行执行，数据库在浏览器清理后处理。
+     */
+    public void logout(String platform) {
+        String key = normalizePlatform(platform);
+        synchronized (loginStatusLock) {
+            if (!loggingOutPlatforms.add(key)) {
+                throw new IllegalStateException("正在退出登录，请稍后再试");
+            }
+        }
+        try {
+            runOnPlaywright(() -> {
+                try {
+                    explicitlyLoggedOutPlatforms.add(key);
+                    clearLoginInteraction(key);
+                    rememberRejectedAuth(key);
+                    try {
+                        clearPlatformCookiesOnPlaywrightThread(key, platformDomain(key));
+                        if ("wpin".equals(key)) {
+                            resetWpinLoginPage();
+                        }
+                    } finally {
+                        clearSavedAuthCookieHash(key);
+                        if (cookieService != null && !cookieService.clearCookieByPlatform(key, "manual logout")
+                                && cookieService.getCookieByPlatform(key) != null) {
+                            throw new IllegalStateException("未能清除本地登录凭证，请重试");
+                        }
+                    }
+                } finally {
+                    setLoginStatus(key, false);
+                    loggingOutPlatforms.remove(key);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            loggingOutPlatforms.remove(key);
+            throw e;
+        }
+    }
+
+    /** 服务端明确要求重新登录时，在本次任务释放浏览器前记录被拒绝的凭证。 */
+    public void markLoginExpired(String platform) {
+        String key = normalizePlatform(platform);
+        runOnPlaywright(() -> {
+            rememberRejectedAuth(key);
+            clearSavedAuthCookieHash(key);
+            setLoginStatus(key, false);
+        });
+    }
+
+    private void rememberRejectedAuth(String key) {
+        if (context == null || browserClosed) {
+            rejectedAuthCookieIds.put(key, Set.of());
             return;
         }
-        runOnPlaywright(() -> clearPlatformCookiesOnPlaywrightThread(platform, domainSuffix));
+        try {
+            Set<String> ids = new HashSet<>();
+            for (Cookie cookie : readPlatformCookies(key)) {
+                if (isAuthCookie(key, cookie)) {
+                    ids.add(authCookieId(cookie));
+                }
+            }
+            Set<String> previous = rejectedAuthCookieIds.get(key);
+            if (previous != null) {
+                ids.addAll(previous);
+            }
+            rejectedAuthCookieIds.put(key, Set.copyOf(ids));
+        } catch (Exception e) {
+            log.debug("读取 {} 已失效的 Cookie 失败: {}", key, e.getMessage());
+            rejectedAuthCookieIds.put(key, Set.of());
+        }
+    }
+
+    private boolean prepareExpiredSessionLogin(String key) {
+        if (loggingOutPlatforms.contains(key)) {
+            throw new IllegalStateException("正在退出登录，请稍后再试");
+        }
+        if (!rejectedAuthCookieIds.containsKey(key)) {
+            return false;
+        }
+        // 只在主动登录时清理失效会话，让平台重新授权。
+        clearPlatformCookiesOnPlaywrightThread(key, platformDomain(key));
+        explicitlyLoggedOutPlatforms.add(key);
+        rejectedAuthCookieIds.remove(key);
+        return true;
     }
 
     private void clearPlatformCookiesOnPlaywrightThread(String platform, String domainSuffix) {
@@ -3348,7 +3500,12 @@ public class PlaywrightManager {
      * @return 是否已登录
      */
     public boolean isLoggedIn(String platform) {
-        return loginStatus.getOrDefault(platform, false);
+        try {
+            String key = normalizePlatform(platform);
+            return !needsFreshPlatformAuth(key) && loginStatus.getOrDefault(key, false);
+        } catch (IllegalArgumentException ignored) {
+            return false;
+        }
     }
 
     /**
@@ -3374,65 +3531,27 @@ public class PlaywrightManager {
      * @param isLoggedIn 是否已登录
      */
     public void setLoginStatus(String platform, boolean isLoggedIn) {
-        if (isLoggedIn && platform != null && !platform.isBlank()) {
-            try {
-                String norm = normalizePlatform(platform);
-                explicitlyLoggedOutPlatforms.remove(norm);
-                loginWindowUntilMs.remove(norm);
-            } catch (IllegalArgumentException ignored) {
-            }
+        String key = normalizePlatform(platform);
+        if (isLoggedIn && needsFreshPlatformAuth(key) && !hasActivePlatformAuthCookie(key)) {
+            return;
         }
-        Boolean previousStatus = loginStatus.get(platform);
-
-        // 只有状态真正发生变化时才更新和通知
-        if (previousStatus == null || previousStatus != isLoggedIn) {
-            loginStatus.put(platform, isLoggedIn);
-
-            // Boss平台：仅在 Playwright 线程且浏览器存活时执行登录页引导（避免从 HTTP 线程或关闭回调跨线程操作 Page）
-            if ("boss".equals(platform) && !isLoggedIn && !browserClosed
-                    && bossPage != null && !bossPage.isClosed() && onPlaywrightThread()) {
-                try {
-                    String currentUrl = null;
-                    try { currentUrl = bossPage.url(); } catch (Exception ignored) {}
-
-                    // 避免重复导航：若当前已在登录页则不再二次跳转
-                    if (currentUrl == null || !currentUrl.contains("/web/user/")) {
-                        bossPage.navigate(BOSS_URL + "/web/user/?ka=header-login");
-                        try { Thread.sleep(800); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
-                    }
-
-                    // 尝试切换到二维码登录（点击“APP扫码登录”按钮），优先使用新版选择器
-                    try {
-                        Locator qrSwitch = bossPage.locator(".btn-sign-switch.ewm-switch").first();
-                        if (isVisibleQuick(qrSwitch)) {
-                            qrSwitch.click();
-                        } else {
-                            // 兜底：按文本匹配内部提示
-                            Locator tip = bossPage.getByText("APP扫码登录").first();
-                            if (isVisibleQuick(tip)) {
-                                tip.click();
-                                log.info("已点击包含文本的二维码登录切换提示（APP扫码登录）");
-                            } else {
-                                // 兼容旧版选择器
-                                Locator legacy = bossPage.locator("li.sign-switch-tip").first();
-                                if (isVisibleQuick(legacy)) {
-                                    legacy.click();
-                                    log.info("已通过旧版选择器切换二维码登录（li.sign-switch-tip）");
-                                } else {
-                                    log.info("未找到二维码登录切换按钮，保持当前登录页");
-                                }
-                            }
-                        }
-                    } catch (Exception e) {
-                        log.debug("切换二维码登录失败: {}", e.getMessage());
-                    }
-                } catch (Exception e) {
-                    log.debug("设置Boss未登录状态时执行登录引导失败: {}", e.getMessage());
+        Boolean previousStatus;
+        synchronized (loginStatusLock) {
+            if (isLoggedIn) {
+                if (loggingOutPlatforms.contains(key)) {
+                    return;
                 }
+                rejectedAuthCookieIds.remove(key);
+                explicitlyLoggedOutPlatforms.remove(key);
+                loginWindowUntilMs.remove(key);
             }
+            previousStatus = loginStatus.put(key, isLoggedIn);
+        }
 
+        if ((previousStatus == null || previousStatus != isLoggedIn)
+                && (!isLoggedIn || !loggingOutPlatforms.contains(key))) {
             // 通知所有监听器（触发SSE推送）
-            LoginStatusChange change = new LoginStatusChange(platform, isLoggedIn, System.currentTimeMillis());
+            LoginStatusChange change = new LoginStatusChange(key, isLoggedIn, System.currentTimeMillis());
             loginStatusListeners.forEach(listener -> {
                 try {
                     listener.accept(change);

@@ -251,8 +251,8 @@ class PlaywrightManagerZhilianLoginTest {
         pm.setContextForTest(ctx);
         pm.setZhilianPageForTest(primary);
 
-        if (clearFails) assertThrows(RuntimeException.class, pm::clearZhilianCookies);
-        else pm.clearZhilianCookies();
+        if (clearFails) assertThrows(RuntimeException.class, () -> pm.logout("zhilian"));
+        else pm.logout("zhilian");
         // 模拟清理失败或旧标签页重新带回原值。
         pm.checkZhilianLoginStatus(primary);
         assertFalse(pm.isLoggedIn("zhilian"));

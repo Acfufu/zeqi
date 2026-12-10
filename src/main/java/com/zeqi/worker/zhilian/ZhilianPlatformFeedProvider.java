@@ -134,6 +134,7 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
                     "探测智联自选期望时遇到安全验证，已暂停保护账号");
         }
         if (isZhilianLogin(page)) {
+            if (playwrightManager != null) playwrightManager.markLoginExpired("zhilian");
             return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_ZHILIAN, STATUS_NOT_LOGGED_IN,
                     "智联招聘登录态已失效，请重新登录");
         }
@@ -157,6 +158,7 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
                             "探测智联自选期望时遇到安全验证，已暂停保护账号");
                 }
                 if (isZhilianLogin(page)) {
+                    if (playwrightManager != null) playwrightManager.markLoginExpired("zhilian");
                     return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_ZHILIAN, STATUS_NOT_LOGGED_IN,
                             "智联招聘登录态已失效，请重新登录");
                 }
@@ -215,6 +217,7 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
                     "读取智联收藏列表时遇到安全验证，已暂停保护账号");
         }
         if (isZhilianLogin(page)) {
+            if (playwrightManager != null) playwrightManager.markLoginExpired("zhilian");
             return FavoriteListFetchResult.ofError(ScoringModels.PLATFORM_ZHILIAN, STATUS_NOT_LOGGED_IN,
                     "智联招聘登录态已失效，请重新登录");
         }
@@ -230,6 +233,7 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
                         "读取智联收藏列表时遇到安全验证，已暂停保护账号");
             }
             if (isZhilianLogin(page)) {
+                if (playwrightManager != null) playwrightManager.markLoginExpired("zhilian");
                 return FavoriteListFetchResult.ofError(ScoringModels.PLATFORM_ZHILIAN, STATUS_NOT_LOGGED_IN,
                         "智联招聘登录态已失效，请重新登录");
             }

@@ -165,6 +165,7 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
                             "探测猎聘自选期望时遇到安全验证，已暂停保护账号");
                 }
                 if (waitForStableLiepinLoginRedirect(page)) {
+                    if (playwrightManager != null) playwrightManager.markLoginExpired("liepin");
                     return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_LIEPIN, STATUS_NOT_LOGGED_IN,
                             "猎聘登录态已失效，请重新登录");
                 }
@@ -194,6 +195,7 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
                         "探测猎聘自选期望时遇到安全验证，已暂停保护账号");
             }
             if (isLiepinLogin(page)) {
+                if (playwrightManager != null) playwrightManager.markLoginExpired("liepin");
                 return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_LIEPIN, STATUS_NOT_LOGGED_IN,
                         "猎聘登录态已失效，请重新登录");
             }
@@ -265,6 +267,7 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
                     "读取猎聘收藏职位时遇到安全验证，已暂停保护账号");
         }
         if (isLiepinLogin(page)) {
+            if (playwrightManager != null) playwrightManager.markLoginExpired("liepin");
             return FavoriteListFetchResult.ofError(ScoringModels.PLATFORM_LIEPIN, STATUS_NOT_LOGGED_IN,
                     "猎聘登录态已失效，请重新登录");
         }

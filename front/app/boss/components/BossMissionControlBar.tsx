@@ -144,6 +144,8 @@ function statusBadge(status: string) {
       return { text: "已完成", cls: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" }
     case "STOPPED":
       return { text: "已手动停止", cls: "bg-slate-500/15 text-slate-700 dark:text-slate-300" }
+    case "LOGIN_EXPIRED":
+      return { text: "登录已失效", cls: "bg-amber-500/15 text-amber-700 dark:text-amber-300" }
     case "RISK_PAUSED":
       return { text: "安全验证暂停", cls: "bg-amber-500/15 text-amber-700 dark:text-amber-300" }
     default:
@@ -361,6 +363,7 @@ const BossMissionControlBar = memo(function BossMissionControlBar({
               const isTerminal =
                 pm.type === "success" ||
                 pm.type === "error" ||
+                pm.type === "login_expired" ||
                 msg.includes("任务已手动停止") ||
                 msg.includes("遇安全验证暂停") ||
                 msg.includes("遇访问验证暂停")
@@ -683,7 +686,7 @@ const BossMissionControlBar = memo(function BossMissionControlBar({
                     className={
                       log.type === "error"
                         ? "text-red-400"
-                        : log.type === "warning"
+                        : log.type === "warning" || log.type === "login_expired"
                         ? "text-amber-300"
                         : log.type === "success"
                         ? "text-emerald-400 font-semibold"

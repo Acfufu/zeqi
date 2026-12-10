@@ -201,7 +201,7 @@ class PlaywrightManagerLiepinLoginTest {
 
         BrowserContext ctx = mock(BrowserContext.class);
         pm.setContextForTest(ctx);
-        pm.clearLiepinCookies();
+        pm.logout("liepin");
 
         ArgumentCaptor<BrowserContext.ClearCookiesOptions> captor =
                 ArgumentCaptor.forClass(BrowserContext.ClearCookiesOptions.class);

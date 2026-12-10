@@ -258,7 +258,7 @@ class PlaywrightManagerJob51LoginTest {
 
         BrowserContext ctx = mock(BrowserContext.class);
         pm.setContextForTest(ctx);
-        pm.clear51jobCookies();
+        pm.logout("51job");
 
         ArgumentCaptor<BrowserContext.ClearCookiesOptions> captor =
                 ArgumentCaptor.forClass(BrowserContext.ClearCookiesOptions.class);

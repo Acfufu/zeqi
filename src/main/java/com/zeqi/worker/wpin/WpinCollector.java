@@ -856,6 +856,9 @@ public class WpinCollector {
                 summary = String.format("外聘网采集完成：扫描 %d 岗（新增 %d 岗，补全详情 %d 岗）",
                         scanned, newlyInserted, detailFetched);
             }
+            if (!loginExpired && !riskPaused) {
+                playwrightManager.trySyncRotatedCookies(ScoringModels.PLATFORM_WPIN, "scan completed");
+            }
             return CollectionResult.builder()
                     .scannedCount(scanned)
                     .newJobCount(newlyInserted)
