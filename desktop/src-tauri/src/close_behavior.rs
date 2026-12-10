@@ -216,6 +216,56 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// 把本测试可执行文件真正放进 `<Name>.app/Contents/MacOS` 下再跑一次子进程，
+    /// 校验由 `current_exe()` 驱动的落点，而不只是校验纯函数的入参。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn desktop_pref_file_escapes_a_bundle_at_runtime() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::env::var_os("ZEQI_PREF_PROBE").is_some() {
+            print!("{}", desktop_pref_file("window-theme.txt").display());
+            return;
+        }
+
+        let base = fs::canonicalize(std::env::temp_dir())
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join(format!("zeqi-pref-probe-{}", std::process::id()));
+        let exe_dir = base.join("ZeQi.app").join("Contents").join("MacOS");
+        let home = base.join("fakehome");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&exe_dir).expect("create bundle dirs");
+        fs::create_dir_all(&home).expect("create fake home");
+
+        let probe = exe_dir.join("pref_probe");
+        fs::copy(std::env::current_exe().expect("current exe"), &probe).expect("copy probe");
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).expect("chmod probe");
+
+        let out = std::process::Command::new(&probe)
+            .arg("--exact")
+            .arg("close_behavior::tests::desktop_pref_file_escapes_a_bundle_at_runtime")
+            .arg("--nocapture")
+            .env("ZEQI_PREF_PROBE", "1")
+            .env("HOME", &home)
+            .output()
+            .expect("spawn probe");
+        let printed = String::from_utf8_lossy(&out.stdout).to_string();
+        let _ = fs::remove_dir_all(&base);
+
+        let expected = home
+            .join("Library")
+            .join("Application Support")
+            .join("ZeQi")
+            .join("data")
+            .join("window-theme.txt");
+        assert!(out.status.success(), "探针子进程失败: {printed}");
+        assert!(printed.contains(&expected.display().to_string()), "实际落点 {printed}");
+        assert!(
+            !printed.contains(&base.join("ZeQi.app").display().to_string()),
+            "偏好文件仍在 bundle 内部: {printed}"
+        );
+    }
+
     #[test]
     fn recognizes_only_loopback_http_workbench_urls() {
         assert!(is_loopback_workbench_url(&tauri::Url::parse("http://127.0.0.1:9527/").unwrap()));
