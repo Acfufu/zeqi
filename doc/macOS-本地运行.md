@@ -76,7 +76,7 @@ cargo build --release
 | 布局 | 判定依据 | 数据 / 偏好目录 |
 | --- | --- | --- |
 | 便携分发 | `<exe 目录>/app/zeqi.jar` 存在 | 便携根下的 `data/` |
-| macOS `.app` | `<名称>.app/Contents/MacOS` | `~/Library/Application Support/ZeQi/data` |
+| macOS `.app`（且 `HOME` 可读） | `<名称>.app/Contents/MacOS` | `~/Library/Application Support/ZeQi/data` |
 | 开发态（仓库内产物） | 以上都不满足 | 可执行文件同级的 `data/`（行为沿用旧版） |
 
 `.app` 之所以必须改走用户目录：往已签名的 bundle 内部写入任何一个文件，都会作废签名密封，`codesign --verify --deep --strict` 报 `a sealed resource is missing or invalid`；而在 `.dmg` 里直接运行时 App Translocation 会让写入静默丢失。偏好文件（主题、关闭行为）与后端数据目录保持同源，换机迁移和「打开数据目录」才指向同一个地方。
