@@ -248,7 +248,7 @@ export default function PlatformExpectationsCard({
         if (priA !== priB) return priA - priB
         return a.id - b.id
       })
-  }, [tracks, boundIdSet, platformCode])
+  }, [tracks, boundIdSet, quotaEnabledPlatform])
 
   const quotaShares = useMemo(
     () => allocateQuotaShares(quotaTracks.map(quotaWeightOf), QUOTA_SCAN_BUDGET),
