@@ -164,6 +164,7 @@ interface BossMissionControlBarProps {
   onStatusSync?: (status: MonitorStatus, requestStartedAt: number, snapshotChanged: boolean) => void
   onTaskCompleted?: (lastRun: RunHistoryItem | null) => void
   onResumeScan: () => void
+  onOpenLogin?: () => void
   onOpenScheduleConfig: () => void
   /** 方案 A 极简模式：空闲态不渲染常驻待命条（0 占位），仅运行中/风控暂停或外部触发查看记录时展开 */
   hideIdleBar?: boolean
@@ -182,6 +183,7 @@ const BossMissionControlBar = memo(function BossMissionControlBar({
   onStatusSync,
   onTaskCompleted,
   onResumeScan,
+  onOpenLogin,
   onOpenScheduleConfig,
   hideIdleBar = false,
   historyToggleSignal = 0,
@@ -408,8 +410,19 @@ const BossMissionControlBar = memo(function BossMissionControlBar({
       ? Math.min(100, Math.round((liveCurrent / liveTotal) * 100))
       : null
 
+  const showLoginExpiredBanner =
+    !isRunning &&
+    !status?.pausedByRisk &&
+    status?.isLoggedIn === false &&
+    lastRun?.status === "LOGIN_EXPIRED"
+
   const hasVisibleContent =
-    isRunning || Boolean(status?.pausedByRisk) || !hideIdleBar || showLogs || showHistory
+    isRunning ||
+    Boolean(status?.pausedByRisk) ||
+    showLoginExpiredBanner ||
+    !hideIdleBar ||
+    showLogs ||
+    showHistory
 
   if (!hasVisibleContent) {
     return null
@@ -435,6 +448,32 @@ const BossMissionControlBar = memo(function BossMissionControlBar({
           >
             完成验证 · 立即恢复快扫
           </Button>
+        </div>
+      )}
+
+      {/* 登录态失效提示（最近一轮任务因掉线中止且当前仍未重新登录时常驻提醒，重新登录后自动消失） */}
+      {showLoginExpiredBanner && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-300"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span className="truncate">
+              {lastRun?.summaryMessage || `${platformDesc.displayName} 登录态已失效，请重新登录后再启动采集。`}
+            </span>
+          </div>
+          {onOpenLogin && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={onOpenLogin}
+              className="h-7 px-2.5 text-xs border-amber-500/50 text-amber-800 dark:text-amber-200 hover:bg-amber-500/20 shrink-0"
+            >
+              去登录 {platformDesc.shortLabel}
+            </Button>
+          )}
         </div>
       )}
 

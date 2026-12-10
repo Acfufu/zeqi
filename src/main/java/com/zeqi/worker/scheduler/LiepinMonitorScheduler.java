@@ -454,7 +454,7 @@ public class LiepinMonitorScheduler {
                 lastDeliveredCount = summary.deliveredCount();
                 if (summary.hitLoginExpired() && !summary.hitSecurityVerify()) {
                     lastMessage = "猎聘登录态已失效，请重新登录";
-                    if (notificationRhythmService != null) {
+                    if ("SCHEDULED".equalsIgnoreCase(triggerSource) && notificationRhythmService != null) {
                         notificationRhythmService.onPlatformAlertAsync(
                                 PLATFORM,
                                 com.zeqi.application.notification.dto.NotificationModels.EVENT_LOGIN_EXPIRED,

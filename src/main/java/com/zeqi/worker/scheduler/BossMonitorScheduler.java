@@ -478,7 +478,9 @@ public class BossMonitorScheduler {
                 }
                 if (summary.hitLoginExpired()) {
                     lastMessage = "Boss直聘登录态已失效，请重新扫码登录";
-                    maybeSendOfflineAlert();
+                    if ("SCHEDULED".equalsIgnoreCase(triggerSource)) {
+                        maybeSendOfflineAlert();
+                    }
                     if (Boolean.TRUE.equals(config.getMonitorEnabled())) {
                         scheduleNext(config.getMonitorIntervalMinutes());
                     } else {

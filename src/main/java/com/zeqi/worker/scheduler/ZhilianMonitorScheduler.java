@@ -207,7 +207,7 @@ public class ZhilianMonitorScheduler {
         if (!playwrightManager.ensureLoggedInOrWake(PLATFORM)) {
             resp.put("success", false);
             resp.put("message", playwrightManager.isPlatformReady(PLATFORM)
-                    ? "本地智联登录态已失效，已在受控浏览器打开登录页，请扫码后重试"
+                    ? "智联招聘未登录或会话已失效，请点击登录并扫码后重试"
                     : "请先在浏览器中登录智联招聘");
             return resp;
         }
@@ -454,7 +454,7 @@ public class ZhilianMonitorScheduler {
                 lastDeliveredCount = summary.deliveredCount();
                 if (summary.hitLoginExpired() && !summary.hitSecurityVerify()) {
                     lastMessage = "智联招聘登录态已失效，请重新登录";
-                    if (notificationRhythmService != null) {
+                    if ("SCHEDULED".equalsIgnoreCase(triggerSource) && notificationRhythmService != null) {
                         notificationRhythmService.onPlatformAlertAsync(
                                 PLATFORM,
                                 com.zeqi.application.notification.dto.NotificationModels.EVENT_LOGIN_EXPIRED,

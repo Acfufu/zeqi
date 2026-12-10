@@ -191,7 +191,7 @@ public class WpinController {
         try {
             playwrightManager.logout("wpin");
             response.put("success", true);
-            response.put("message", "外聘网已退出登录并清理本地 Cookie");
+            response.put("message", "外聘网已退出登录并清除本机登录状态");
             return ResponseEntity.ok(response);
         } catch (Exception e) {
             log.error("外聘网退出登录失败", e);

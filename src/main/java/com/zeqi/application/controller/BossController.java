@@ -203,7 +203,7 @@ public class BossController {
         try {
             playwrightManager.logout("boss");
             response.put("success", true);
-            response.put("message", "Boss已退出登录，数据库Cookie和上下文Cookie均已清理");
+            response.put("message", "Boss 直聘已退出登录并清除本机登录状态");
             return ResponseEntity.ok(response);
         } catch (Exception e) {
             log.error("退出登录失败", e);

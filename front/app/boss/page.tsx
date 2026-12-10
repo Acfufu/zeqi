@@ -1219,16 +1219,19 @@ export default function BossPage() {
     setLoggingOut(true)
     try {
       const response = await fetch(`${API_BASE}/api/boss/logout`, { method: 'POST' })
-      const data = await response.json()
-      if (data.success) {
+      const data = await response.json().catch(() => ({}))
+      if (response.ok && data.success) {
         applyLoginStatus(false, performance.now(), false)
         setIsDelivering(false)
         setStoppingTask(false)
-        console.info('已退出登录，数据库Cookie已置空')
-        setLogoutResult({ success: true, message: '已退出登录，Cookie已清空。' })
+        setLogoutResult({
+          success: true,
+          message: data.message || '已退出登录并清除本机登录状态。',
+        })
         setShowLogoutResultDialog(true)
       } else {
         console.warn('退出登录失败：', data.message)
+        triggerMonitorRefresh()
         setLogoutResult({ success: false, message: `退出登录失败：${data.message || '服务返回异常。'}` })
         setShowLogoutResultDialog(true)
       }
@@ -1847,6 +1850,7 @@ export default function BossPage() {
         onStatusSync={syncMonitorStatus}
         onTaskCompleted={triggerDataRefresh}
         onResumeScan={() => void handleScanNow()}
+        onOpenLogin={() => void handleOpenBossLogin()}
         onOpenScheduleConfig={handleOpenScheduleConfig}
       />
 

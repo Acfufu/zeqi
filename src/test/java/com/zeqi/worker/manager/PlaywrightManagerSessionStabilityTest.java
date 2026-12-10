@@ -10,6 +10,7 @@ import com.microsoft.playwright.Route;
 import com.microsoft.playwright.TimeoutError;
 import com.microsoft.playwright.options.Cookie;
 import com.zeqi.application.entity.CookieEntity;
+import com.zeqi.application.service.ConfigService;
 import com.zeqi.application.service.CookieService;
 import com.zeqi.worker.boss.Boss;
 import com.zeqi.worker.job51.Job51;
@@ -30,6 +31,8 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -339,6 +342,30 @@ class PlaywrightManagerSessionStabilityTest {
         }
     }
 
+    @Test
+    void expiryWithClearedBrowserCookiesRecoversAutomaticallyOnDirectScan() {
+        PlaywrightManager pm = new PlaywrightManager();
+        BrowserContext ctx = mock(BrowserContext.class);
+        pm.setContextForTest(ctx);
+        Page page = mockBossPage("https://www.zhipin.com/web/user/?ka=header-login");
+        pm.setBossPageForTest(page);
+        when(ctx.cookies()).thenReturn(List.of());
+        try {
+            // 站点跳登录页时已自行清空 wt2，markLoginExpired 读取到 0 条旧凭证
+            pm.markLoginExpired("boss");
+            assertFalse(pm.isLoggedIn("boss"));
+            assertFalse(pm.hasSavedSession("boss"));
+
+            // 用户直接在受控浏览器窗口扫码登录并回到业务页，无需再点择栖「去登录」按钮即可自动恢复在线
+            when(page.url()).thenReturn("https://www.zhipin.com/web/geek/jobs");
+            when(ctx.cookies()).thenReturn(List.of(cookie("wt2", "direct-scan-fresh", ".zhipin.com", -1)));
+            pm.checkLoginStatus(page, "boss");
+            assertTrue(pm.isLoggedIn("boss"), "失效时若已确认浏览器无旧鉴权 Cookie，直接扫码获得新凭证应自动恢复在线");
+        } finally {
+            pm.destroy();
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void explicitBossLoginCanReauthorizeTheSameIdAfterExpiry(boolean couldReadRejectedCookie) {
@@ -383,12 +410,16 @@ class PlaywrightManagerSessionStabilityTest {
         pm.setWpinPageForTest(page);
         pm.setLoginStatus("wpin", true);
 
-        // 页面导航瞬间 evaluate 抛异常 -> UNKNOWN，保留已登录状态不抖动掉线
-        when(page.evaluate(argThat((String s) -> s != null && s.contains("wpinjobs.com"))))
-                .thenThrow(new RuntimeException("Execution context was destroyed"));
+        // 页面导航瞬间 waitForTimeout 抛异常 -> UNKNOWN，保留已登录状态且绝不调用无超时 page.evaluate
+        doThrow(new RuntimeException("Execution context was destroyed")).when(page).waitForTimeout(10);
         assertEquals(PlaywrightManager.WpinLoginState.UNKNOWN, pm.observeWpinLogin(page));
         pm.checkWpinLoginStatus(page);
-        assertTrue(pm.isLoggedIn("wpin"), "外聘网求值瞬时异常时应判 UNKNOWN 而非误报掉线");
+        assertTrue(pm.isLoggedIn("wpin"), "外聘网探测瞬时异常时应判 UNKNOWN 而非误报掉线");
+        verify(page, never()).evaluate(anyString());
+
+        // 恢复正常探测：/personal/ 页识别为 SIGNED_IN
+        doNothing().when(page).waitForTimeout(10);
+        assertEquals(PlaywrightManager.WpinLoginState.SIGNED_IN, pm.observeWpinLogin(page));
 
         // 空白页 -> UNKNOWN，保留原态
         when(page.url()).thenReturn("about:blank");
@@ -401,6 +432,114 @@ class PlaywrightManagerSessionStabilityTest {
         assertEquals(PlaywrightManager.WpinLoginState.SIGNED_OUT, pm.observeWpinLogin(page));
         pm.checkWpinLoginStatus(page);
         assertFalse(pm.isLoggedIn("wpin"), "外聘网跳转登录页后必须将登录态回写为 false");
+    }
+
+    @Test
+    void lazyStandbyLogoutPersistsPendingCookieClearAndFlushesOnNextBrowserLaunch() {
+        AtomicReference<String> pendingJson = new AtomicReference<>();
+        ConfigService configService = mock(ConfigService.class);
+        when(configService.getConfigValue(PlaywrightManager.CONFIG_KEY_PENDING_COOKIE_CLEAR))
+                .thenAnswer(inv -> pendingJson.get());
+        when(configService.updateConfig(eq(PlaywrightManager.CONFIG_KEY_PENDING_COOKIE_CLEAR), anyString()))
+                .thenAnswer(inv -> {
+                    pendingJson.set(inv.getArgument(1));
+                    return true;
+                });
+        CookieService cookieService = mock(CookieService.class);
+        when(cookieService.clearCookieByPlatform(eq("boss"), anyString())).thenReturn(true);
+
+        PlaywrightManager pmBeforeRestart = new PlaywrightManager();
+        ReflectionTestUtils.setField(pmBeforeRestart, "configService", configService);
+        ReflectionTestUtils.setField(pmBeforeRestart, "cookieService", cookieService);
+        try {
+            // 浏览器尚未拉起（context == null）时点击退出登录
+            pmBeforeRestart.logout("boss");
+            assertNotNull(pendingJson.get());
+            assertTrue(pendingJson.get().contains("boss"), "懒启动待命态退出必须持久化待清理浏览器 Cookie 标记");
+            verify(cookieService).clearCookieByPlatform(eq("boss"), anyString());
+        } finally {
+            pmBeforeRestart.destroy();
+        }
+
+        // 模拟应用重启：新 PlaywrightManager 实例启动浏览器上下文后立刻补清磁盘 Profile 残留 Cookie
+        PlaywrightManager pmAfterRestart = new PlaywrightManager();
+        ReflectionTestUtils.setField(pmAfterRestart, "configService", configService);
+        ReflectionTestUtils.setField(pmAfterRestart, "cookieService", cookieService);
+        BrowserContext ctx = mock(BrowserContext.class);
+        pmAfterRestart.setContextForTest(ctx);
+        try {
+            pmAfterRestart.flushPendingCookieClearsOnPlaywrightThread();
+            var captor = org.mockito.ArgumentCaptor.forClass(BrowserContext.ClearCookiesOptions.class);
+            verify(ctx).clearCookies(captor.capture());
+            Pattern domainPattern = (Pattern) captor.getValue().domain;
+            assertNotNull(domainPattern);
+            assertTrue(domainPattern.matcher("www.zhipin.com").find());
+            assertFalse(domainPattern.matcher("www.zhaopin.com").find());
+            assertEquals("[]", pendingJson.get(), "补清完成后应清空待清理列表");
+        } finally {
+            pmAfterRestart.destroy();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void pendingLogoutRejectsOldSessionUntilProfileAndBackupAreBothCleared(boolean failProfileClear) {
+        var pending = new AtomicReference<>("[\"boss\"]");
+        var allowCleanup = new AtomicBoolean(false);
+        ConfigService config = mock(ConfigService.class);
+        when(config.getConfigValue(PlaywrightManager.CONFIG_KEY_PENDING_COOKIE_CLEAR)).thenAnswer(inv -> pending.get());
+        when(config.updateConfig(eq(PlaywrightManager.CONFIG_KEY_PENDING_COOKIE_CLEAR), anyString())).thenAnswer(inv -> {
+            pending.set(inv.getArgument(1));
+            return true;
+        });
+
+        var saved = new CookieEntity();
+        saved.setCookieValue("""
+                [{"name":"wt2","value":"old-fixture","domain":".zhipin.com","path":"/"}]
+                """);
+        var backup = new AtomicReference<>(saved);
+        CookieService cookies = mock(CookieService.class);
+        when(cookies.getCookieByPlatform("boss")).thenAnswer(inv -> backup.get());
+        when(cookies.clearCookieByPlatform(eq("boss"), anyString())).thenAnswer(inv -> {
+            if (!failProfileClear && !allowCleanup.get()) return false;
+            backup.set(null);
+            return true;
+        });
+        var profileCookies = new AtomicReference<>(List.of(cookie("wt2", "old-fixture", ".zhipin.com", -1)));
+        BrowserContext context = mock(BrowserContext.class);
+        when(context.cookies()).thenAnswer(inv -> profileCookies.get());
+        doAnswer(inv -> {
+            if (failProfileClear && !allowCleanup.get()) throw new PlaywrightException("测试浏览器清理失败");
+            profileCookies.set(List.of());
+            return null;
+        }).when(context).clearCookies(any(BrowserContext.ClearCookiesOptions.class));
+
+        PlaywrightManager pm = new PlaywrightManager();
+        ReflectionTestUtils.setField(pm, "configService", config);
+        ReflectionTestUtils.setField(pm, "cookieService", cookies);
+        pm.setContextForTest(context);
+        try {
+            assertFalse(pm.hasSavedSession("boss"));
+            pm.flushPendingCookieClearsOnPlaywrightThread();
+            pm.setLoginStatus("boss", true);
+            assertFalse(pm.isLoggedIn("boss"));
+            assertFalse(pm.injectSavedCookiesIfMissingAuth("boss"));
+            assertEquals("[\"boss\"]", pending.get());
+            verify(context, never()).addCookies(any());
+
+            allowCleanup.set(true);
+            pm.flushPendingCookieClearsOnPlaywrightThread();
+            assertTrue(profileCookies.get().isEmpty());
+            assertNull(backup.get());
+            assertEquals("[]", pending.get());
+            assertFalse(pm.injectSavedCookiesIfMissingAuth("boss"));
+
+            profileCookies.set(List.of(cookie("wt2", "new-fixture", ".zhipin.com", -1)));
+            pm.setLoginStatus("boss", true);
+            assertTrue(pm.isLoggedIn("boss"));
+        } finally {
+            pm.destroy();
+        }
     }
 
     @Test

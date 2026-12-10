@@ -573,7 +573,7 @@ public class LiepinController {
         try {
             playwrightManager.logout("liepin");
             response.put("success", true);
-            response.put("message", "猎聘已退出登录，数据库Cookie和上下文Cookie均已清理");
+            response.put("message", "猎聘已退出登录并清除本机登录状态");
             return ResponseEntity.ok(response);
         } catch (Exception e) {
             log.error("猎聘退出登录失败", e);
