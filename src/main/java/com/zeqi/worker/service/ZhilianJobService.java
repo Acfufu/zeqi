@@ -564,14 +564,20 @@ public class ZhilianJobService implements JobPlatformService {
                     () -> zhilian.deliverSingleJob(entity), delivery -> delivery.block().loginExpired());
 
             boolean ok = deliverRes != null && deliverRes.success();
+            boolean alreadyApplied = ok && deliverRes.alreadyApplied();
             if (ok && applicationTrackerServiceProvider != null) {
                 try {
                     ApplicationTrackerService trackerSvc = applicationTrackerServiceProvider.getIfAvailable();
                     if (trackerSvc != null) {
                         ZhilianJobDataEntity refreshed = zhilianService.getZhilianJobById(jobId);
-                        var canonical = ZhilianPlatformJobAdapter.toCanonical(refreshed != null ? refreshed : entity);
+                        ZhilianJobDataEntity current = refreshed != null ? refreshed : entity;
+                        var canonical = ZhilianPlatformJobAdapter.toCanonical(current);
                         if (canonical != null) {
-                            trackerSvc.ensureAppliedForJob(PLATFORM, canonical.toScoringView());
+                            if (alreadyApplied) {
+                                trackerSvc.ensureAppliedForJob(PLATFORM, canonical.toScoringView(), current.getDeliveredAt());
+                            } else {
+                                trackerSvc.ensureAppliedForJob(PLATFORM, canonical.toScoringView());
+                            }
                         }
                     }
                 } catch (Exception ex) {
@@ -580,6 +586,7 @@ public class ZhilianJobService implements JobPlatformService {
             }
 
             result.put("success", ok);
+            result.put("alreadyApplied", alreadyApplied);
             boolean loginExpired = deliverRes != null && deliverRes.block().loginExpired();
             result.put("loginExpired", loginExpired);
             result.put("riskPaused", deliverRes != null && deliverRes.block().riskPaused());

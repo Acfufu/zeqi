@@ -125,16 +125,22 @@ public class ZhiLian {
             boolean success,
             String deliveryStatus,
             String message,
-            DeliveryBlock block
+            DeliveryBlock block,
+            boolean alreadyApplied
     ) {
         public SingleDeliverResult(boolean success, String deliveryStatus, String message) {
             this(success, deliveryStatus, message, DeliveryBlock.NONE);
+        }
+
+        public SingleDeliverResult(boolean success, String deliveryStatus, String message, DeliveryBlock block) {
+            this(success, deliveryStatus, message, block, false);
         }
     }
 
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
     private static final String HOME_URL = "https://www.zhaopin.com/sou/";
     private static final String JOBS_SPLIT_URL = "https://www.zhaopin.com/jobs/";
+    private static final String RESUME_SENT_RECEIPT = "已向对方发送简历和打招呼语";
     private static final String MODERN_CARD_SELECTOR = ".job-list-panel > .job-card";
     private static final String MODERN_CARD_TITLE = ".job-card__title-clamp, .job-card__title-main";
     private static final String MODERN_CARD_COMPANY = "a.job-card__company-name, .job-card__company-name";
@@ -426,12 +432,12 @@ public class ZhiLian {
         if (shouldStop()) {
             return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已取消本次投递");
         }
+        if ("已投递".equals(entity.getDeliveryStatus())) {
+            return new SingleDeliverResult(true, "已投递", "该岗位已标记为已投递", DeliveryBlock.NONE, true);
+        }
         String url = entity.getJobLink();
         if (url == null || url.isBlank()) {
             return new SingleDeliverResult(false, safeDeliveryStatus(entity), "该岗位缺少智联详情链接，请先刷新采集或前往官网投递");
-        }
-        if ("已投递".equals(entity.getDeliveryStatus())) {
-            return new SingleDeliverResult(true, "已投递", "该岗位已标记为已投递");
         }
 
         try {
@@ -462,7 +468,8 @@ public class ZhiLian {
             // 1. 点击前仅检查目标申请按钮自身状态（绝不扫整页无关「收藏成功」等 toast），且仅同步已有状态不写入今天 delivered_at
             if (isAlreadyAppliedButtonVisible(page::locator)) {
                 zhilianService.syncAlreadyDeliveredById(entity.getId());
-                return new SingleDeliverResult(true, "已投递", "智联页面申请按钮显示「已申请/已投递」，已同步为已投递");
+                return new SingleDeliverResult(true, "已投递",
+                        "智联页面申请按钮显示「已申请/已投递」，已同步为已投递", DeliveryBlock.NONE, true);
             }
 
             // 2. 查找申请按钮
@@ -482,6 +489,7 @@ public class ZhiLian {
             AtomicReference<ApplyOutcome> popupFailure = new AtomicReference<>();
             Consumer<Page> popupHandler = createApplyPopupHandler(popupSawSuccess, popupFailure);
             page.context().onPage(popupHandler);
+            boolean receiptAbsentBeforeClick;
             try {
                 applyBtn.scrollIntoViewIfNeeded();
                 // 滚动定位后、点击前再次检查停止标志，彻底堵住滚动期间停止仍触发点击的竞态窗口
@@ -492,6 +500,7 @@ public class ZhiLian {
                 if (block != DeliveryBlock.NONE) {
                     return new SingleDeliverResult(false, "未投递", "智联要求登录或安全验证，本次未投递", block);
                 }
+                receiptAbsentBeforeClick = resumeSentReceiptMatches(page, false);
                 zhilianService.recordDeliverAttempt();
                 if (shouldStop()) {
                     return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消投递");
@@ -503,7 +512,8 @@ public class ZhiLian {
             }
 
             // 3. 单岗与批量共用精确三态回执核验
-            ApplyOutcome outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle, popupSawSuccess.get(), popupFailure.get());
+            ApplyOutcome outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle,
+                    popupSawSuccess.get(), popupFailure.get(), receiptAbsentBeforeClick);
             if (outcome.state() == ApplyState.CONFIRMED_SUCCESS) {
                 zhilianService.markDeliveredById(entity.getId());
                 return new SingleDeliverResult(true, "已投递",
@@ -517,6 +527,16 @@ public class ZhiLian {
             log.error("智联单岗投递失败 (id={}): {}", entity.getId(), e.getMessage());
             return new SingleDeliverResult(false, "投递失败",
                     com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "智联单岗申请失败"), findDeliveryBlock(page));
+        }
+    }
+
+    private static boolean resumeSentReceiptMatches(Page page, boolean expectedVisible) {
+        try {
+            boolean visible = page.getByText(RESUME_SENT_RECEIPT, new Page.GetByTextOptions().setExact(true))
+                    .filter(new Locator.FilterOptions().setVisible(true)).count() > 0;
+            return visible == expectedVisible;
+        } catch (RuntimeException ignored) {
+            return false;
         }
     }
 
@@ -562,18 +582,10 @@ public class ZhiLian {
     ApplyOutcome evaluateApplyOutcome(
             Page targetPage,
             Locator clickedBtn,
-            boolean popupSawSuccess,
-            ApplyOutcome popupFailure
-    ) {
-        return evaluateApplyOutcome(targetPage, clickedBtn, null, popupSawSuccess, popupFailure);
-    }
-
-    ApplyOutcome evaluateApplyOutcome(
-            Page targetPage,
-            Locator clickedBtn,
             ElementHandle clickedHandle,
             boolean popupSawSuccess,
-            ApplyOutcome popupFailure
+            ApplyOutcome popupFailure,
+            boolean receiptAbsentBeforeClick
     ) {
         if (popupFailure != null) {
             return popupFailure;
@@ -589,7 +601,8 @@ public class ZhiLian {
         }
 
         // 先判目标按钮自身状态变化（支持稳定 DOM 句柄跨文案变化捕获）+ 明确的投递成功回执
-        if (popupSawSuccess || hasScopedApplySuccessReceipt(targetPage, clickedBtn, clickedHandle)) {
+        if (popupSawSuccess || (receiptAbsentBeforeClick && resumeSentReceiptMatches(targetPage, true))
+                || hasScopedApplySuccessReceipt(targetPage, clickedBtn, clickedHandle)) {
             return new ApplyOutcome(ApplyState.CONFIRMED_SUCCESS, "已确认智联申请成功");
         }
 
@@ -615,7 +628,7 @@ public class ZhiLian {
                     "a.a-job-apply-button:has-text('已申请'), a.a-job-apply-button:has-text('已投递'), " +
                     "button.collect-and-apply__btn:has-text('已申请'), button.collect-and-apply__btn:has-text('已投递'), " +
                     ".summary-plane__action--applied, " +
-                    "button:has-text('已申请'), button:has-text('已投递')"
+                    "button:text-is('已申请'), button:text-is('已投递')"
             ).first();
             return appliedBtn.count() > 0 && isVisibleSafe(appliedBtn);
         } catch (Exception ignored) {
@@ -1120,10 +1133,12 @@ public class ZhiLian {
             AtomicReference<ApplyOutcome> popupFailure = new AtomicReference<>();
             Consumer<Page> closer = createApplyPopupHandler(popupSawSuccess, popupFailure);
             page.context().onPage(closer);
+            boolean receiptAbsentBeforeClick;
             try {
                 clickedHandle.scrollIntoViewIfNeeded(new ElementHandle.ScrollIntoViewIfNeededOptions().setTimeout(8_000));
                 if (shouldStop()) { stoppedByUser = true; return; }
                 if (!matchesModernDetail(panel, saved)) return;
+                receiptAbsentBeforeClick = resumeSentReceiptMatches(page, false);
                 if (!zhilianService.reserveDeliverAttempt(dailyCap)) {
                     isLimit = true;
                     log.info("智联自动投递尝试已达今日自定义上限 {}", dailyCap);
@@ -1136,7 +1151,8 @@ public class ZhiLian {
                 try { page.context().offPage(closer); } catch (Exception ignored) {}
             }
 
-            ApplyOutcome outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle, popupSawSuccess.get(), popupFailure.get());
+            ApplyOutcome outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle,
+                    popupSawSuccess.get(), popupFailure.get(), receiptAbsentBeforeClick);
             if (isBlocked() || isLimit || !matchesModernDetail(panel, saved)) return;
             if (outcome.state() == ApplyState.CONFIRMED_SUCCESS) {
                 if (saved.getId() != null) zhilianService.markDeliveredById(saved.getId());
@@ -1558,12 +1574,14 @@ public class ZhiLian {
                         AtomicReference<ApplyOutcome> popupFailure = new AtomicReference<>();
                         Consumer<Page> closer = createApplyPopupHandler(popupSawSuccess, popupFailure);
                         page.context().onPage(closer);
+                        boolean receiptAbsentBeforeClick;
                         try {
                             applyBtn.scrollIntoViewIfNeeded();
                             if (shouldStop()) {
                                 stoppedByUser = true;
                                 return -1;
                             }
+                            receiptAbsentBeforeClick = resumeSentReceiptMatches(page, false);
                             if (!zhilianService.reserveDeliverAttempt(dailyCap)) {
                                 isLimit = true;
                                 log.info("智联自动投递尝试已达今日自定义上限 {}", dailyCap);
@@ -1580,7 +1598,8 @@ public class ZhiLian {
                         }
 
                         // 与单岗共用同一三态回执判定：仅在明确确认成功时写入已投并进入漏斗
-                        ApplyOutcome outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle, popupSawSuccess.get(), popupFailure.get());
+                        ApplyOutcome outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle,
+                                popupSawSuccess.get(), popupFailure.get(), receiptAbsentBeforeClick);
                         if (isBlocked() || isLimit) {
                             return -1;
                         }
