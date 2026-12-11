@@ -108,6 +108,7 @@ public class OptionalPlatformVisibilityService {
         } else {
             inMemoryHidden = List.copyOf(list);
         }
+        ScoringWriteLock.markDataMutated();
         return list;
     }
 

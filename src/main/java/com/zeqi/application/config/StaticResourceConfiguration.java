@@ -1,10 +1,15 @@
 package com.zeqi.application.config;
 
+import com.zeqi.application.scoring.service.ScoringWriteLock;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.CacheControl;
+import org.springframework.web.servlet.HandlerInterceptor;
+import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.ResourceHandlerRegistry;
 import org.springframework.web.servlet.config.annotation.ViewControllerRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
@@ -146,6 +151,22 @@ public class StaticResourceConfiguration implements WebMvcConfigurer {
         }
 
         return false;
+    }
+
+    @Override
+    public void addInterceptors(InterceptorRegistry registry) {
+        registry.addInterceptor(new HandlerInterceptor() {
+            @Override
+            public void afterCompletion(HttpServletRequest request, HttpServletResponse response, Object handler, Exception ex) {
+                String method = request.getMethod();
+                if (method != null
+                        && !"GET".equalsIgnoreCase(method)
+                        && !"HEAD".equalsIgnoreCase(method)
+                        && !"OPTIONS".equalsIgnoreCase(method)) {
+                    ScoringWriteLock.markDataMutated();
+                }
+            }
+        }).addPathPatterns("/api/**");
     }
 
     @Override

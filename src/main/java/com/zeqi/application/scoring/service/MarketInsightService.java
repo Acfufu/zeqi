@@ -558,6 +558,121 @@ public class MarketInsightService {
         );
     }
 
+    /**
+     * 首页「市场风向速览」专用轻量纯内存聚合：
+     * 仅计算薪资分位、样本置信度、TOP 缺口技能与 TOP 商圈，跳过地图全量点位、职级/行业矩阵、活跃公司与 30 天异动表扫描，
+     * 避免首页冷启动触发整套完整大盘引擎。
+     */
+    public MarketInsightResponse analyzeOverviewMarketPulse(
+            Map<String, List<BossJobDataEntity>> jobsByPlatform,
+            PreferenceProfileDto profile,
+            LocalDateTime now
+    ) {
+        LocalDateTime refNow = now != null ? now : LocalDateTime.now();
+        int demoteDays = (profile != null && profile.getUnseenDemoteDays() != null) ? profile.getUnseenDemoteDays() : 14;
+        LocalDateTime activeRecencyCutoff = refNow.minusDays(Math.max(1, demoteDays));
+
+        Map<String, List<BossJobDataEntity>> filteredUniqueByPlatform = new LinkedHashMap<>();
+        if (jobsByPlatform != null) {
+            var orderedPlatforms = jobsByPlatform.entrySet().stream()
+                    .sorted(Comparator.comparingInt(entry ->
+                            ScoringModels.ALL_PLATFORMS.indexOf(ScoringModels.normalizePlatform(entry.getKey()))))
+                    .toList();
+            for (Map.Entry<String, List<BossJobDataEntity>> entry : orderedPlatforms) {
+                String pf = ScoringModels.normalizePlatform(entry.getKey());
+                List<BossJobDataEntity> rows = entry.getValue() != null ? entry.getValue() : List.of();
+                List<BossJobDataEntity> deduped = deduplicateByJobKey(rows).stream()
+                        .filter(job -> job != null
+                                && !BossService.isPlatformClosed(job)
+                                && !BossService.isUserIgnored(job)
+                                && !"已过滤".equals(safe(job.getDeliveryStatus())))
+                        .toList();
+                if (!deduped.isEmpty()) {
+                    filteredUniqueByPlatform.put(pf, deduped);
+                }
+            }
+        }
+
+        boolean crossPlatform = filteredUniqueByPlatform.size() > 1;
+        int crossPlatformMergedCount = 0;
+        List<BossJobDataEntity> uniqueJobs;
+        if (crossPlatform) {
+            int totalBeforeCrossDedup = filteredUniqueByPlatform.values().stream().mapToInt(List::size).sum();
+            List<AggregatedJobEntry> merged = deduplicateAcrossPlatforms(filteredUniqueByPlatform);
+            crossPlatformMergedCount = Math.max(0, totalBeforeCrossDedup - merged.size());
+            uniqueJobs = new ArrayList<>(merged.size());
+            for (AggregatedJobEntry e : merged) {
+                uniqueJobs.add(e.job());
+            }
+        } else if (filteredUniqueByPlatform.size() == 1) {
+            uniqueJobs = filteredUniqueByPlatform.values().iterator().next();
+        } else {
+            uniqueJobs = Collections.emptyList();
+        }
+
+        int activeCount = 0;
+        int jdValidCount = 0;
+        List<Double> allSalaries = new ArrayList<>();
+        for (BossJobDataEntity job : uniqueJobs) {
+            if (isCurrentlyActiveJob(job, activeRecencyCutoff, refNow)) {
+                activeCount++;
+            }
+            if (!"NOTICE".equalsIgnoreCase(job.getEntryType())) {
+                BossService.SalaryInfo sal = BossService.parseSalary(job.getSalary());
+                if (sal != null && sal.medianK != null) {
+                    allSalaries.add(sal.medianK);
+                }
+            }
+            if (hasJdContent(job)) {
+                jdValidCount++;
+            }
+        }
+
+        Collections.sort(allSalaries);
+        int salaryValidCount = allSalaries.size();
+        Double p25 = percentile(allSalaries, 0.25);
+        Double median = percentile(allSalaries, 0.50);
+        Double p75 = percentile(allSalaries, 0.75);
+
+        List<SkillFrequencyItem> topSkills = computeTopSkills(uniqueJobs, jdValidCount, profile);
+        List<String> topGapSkills = topSkills.stream()
+                .filter(s -> "GAP".equals(s.getUserSkillStatus()))
+                .limit(5)
+                .map(SkillFrequencyItem::getSkill)
+                .collect(Collectors.toList());
+        // 轻量速览里，同一个平台的样本也可能来自多个城市。
+        List<DistrictStatItem> districtStats = computeDistrictStats(uniqueJobs, profile, true);
+        SampleConfidence confidence = evaluateSampleConfidence(uniqueJobs.size(), salaryValidCount);
+
+        SampleMeta meta = SampleMeta.builder()
+                .uniqueJobCount(uniqueJobs.size())
+                .activeJobCount(activeCount)
+                .salaryValidCount(salaryValidCount)
+                .jdValidCount(jdValidCount)
+                .crossPlatform(crossPlatform)
+                .includedPlatforms(List.copyOf(filteredUniqueByPlatform.keySet()))
+                .crossPlatformMergedCount(crossPlatformMergedCount)
+                .confidence(confidence)
+                .build();
+        OverviewKpi kpi = OverviewKpi.builder()
+                .uniqueJobs(uniqueJobs.size())
+                .activeJobs(activeCount)
+                .salaryP25K(p25)
+                .salaryMedianK(median)
+                .salaryP75K(p75)
+                .salaryValidCount(salaryValidCount)
+                .expectedSalaryMinK(profile != null ? profile.getExpectedSalaryMinK() : null)
+                .expectedSalaryMaxK(profile != null ? profile.getExpectedSalaryMaxK() : null)
+                .build();
+
+        return MarketInsightResponse.builder()
+                .meta(meta)
+                .kpi(kpi)
+                .topGapSkills(topGapSkills)
+                .districtStats(districtStats)
+                .build();
+    }
+
     private static final List<String> DEFAULT_MARKET_PLATFORMS = ScoringModels.ALL_PLATFORMS.stream()
             .filter(platform -> !ScoringModels.PLATFORM_WPIN.equals(platform))
             .toList();
@@ -2551,7 +2666,7 @@ public class MarketInsightService {
                 MarketInsightService::latestTimestamp, BossJobDataEntity::getId);
     }
 
-    private static boolean isCurrentlyActiveJob(BossJobDataEntity job, LocalDateTime activeRecencyCutoff, LocalDateTime refNow) {
+    public static boolean isCurrentlyActiveJob(BossJobDataEntity job, LocalDateTime activeRecencyCutoff, LocalDateTime refNow) {
         if (BossService.isPlatformClosed(job) || BossService.isUserIgnored(job)
                 || (job.getDeadlineAt() != null && !job.getDeadlineAt().isAfter(refNow))) {
             return false;

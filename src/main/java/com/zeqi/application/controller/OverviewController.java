@@ -24,9 +24,10 @@ public class OverviewController {
 
     @GetMapping("/summary")
     public ResponseEntity<Map<String, Object>> getHomeOverview(
-            @RequestParam(value = "trackId", required = false) Long trackId
+            @RequestParam(value = "trackId", required = false) Long trackId,
+            @RequestParam(value = "refresh", defaultValue = "false") boolean refresh
     ) {
-        return ResponseEntity.ok(overviewService.getHomeOverview(trackId));
+        return ResponseEntity.ok(overviewService.getHomeOverview(trackId, refresh));
     }
 
     @GetMapping("/monitor-status")

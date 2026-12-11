@@ -19,6 +19,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
@@ -62,7 +64,6 @@ public class PreScreenScoringService {
         t.setDaemon(true);
         return t;
     });
-    private static final ConcurrentHashMap<String, Pattern> TERM_PATTERN_CACHE = new ConcurrentHashMap<>();
     private static final List<String> NEGATION_PREFIXES = List.of(
             "非", "不是", "并非", "绝非", "无", "无需", "不用", "不需要", "不要求", "无要求",
             "不接受", "不涉及", "拒绝", "谢绝", "严禁", "免", "不含", "非属", "不属",
@@ -532,14 +533,31 @@ public class PreScreenScoringService {
         try {
             for (int attempt = 1; ; attempt++) {
                 try {
-                    if (transactionManager == null) return action.getAsInt();
-                    TransactionTemplate transaction = new TransactionTemplate(transactionManager);
-                    return transaction.execute(status -> {
-                        // Acquire the write lock before any reads without touching a real row.
-                        evaluationMapper.update(null, new UpdateWrapper<JobEvaluationEntity>()
-                                .setSql("id = id").apply("1 = 0"));
-                        return action.getAsInt();
-                    });
+                    int updated;
+                    if (transactionManager == null) {
+                        updated = action.getAsInt();
+                    } else {
+                        TransactionTemplate transaction = new TransactionTemplate(transactionManager);
+                        updated = transaction.execute(status -> {
+                            // Acquire the write lock before any reads without touching a real row.
+                            evaluationMapper.update(null, new UpdateWrapper<JobEvaluationEntity>()
+                                    .setSql("id = id").apply("1 = 0"));
+                            return action.getAsInt();
+                        });
+                    }
+                    if (TransactionSynchronizationManager.isActualTransactionActive()
+                            && TransactionSynchronizationManager.isSynchronizationActive()) {
+                        // A caller's enclosing transaction may still roll back.
+                        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                            @Override
+                            public void afterCommit() {
+                                ScoringWriteLock.markDataMutated();
+                            }
+                        });
+                    } else {
+                        ScoringWriteLock.markDataMutated();
+                    }
+                    return updated;
                 } catch (RuntimeException e) {
                     if (!isSqliteBusyException(e) || attempt >= MAX_SQLITE_RETRY_ATTEMPTS) throw e;
                     try {
@@ -1001,23 +1019,34 @@ public class PreScreenScoringService {
     public static boolean matchesTerm(String haystackLower, String rawTerm) {
         if (haystackLower == null || haystackLower.isBlank() || rawTerm == null || rawTerm.isBlank()) return false;
         String term = rawTerm.trim().toLowerCase(Locale.ROOT);
+        int termLen = term.length();
         boolean startsAscii = isAsciiAlphaNum(term.charAt(0));
-        boolean endsAscii = isAsciiAlphaNum(term.charAt(term.length() - 1));
-        boolean endsPlusOrHash = term.endsWith("+") || term.endsWith("#");
+        char last = term.charAt(termLen - 1);
+        boolean endsAscii = isAsciiAlphaNum(last);
+        boolean endsPlusOrHash = last == '+' || last == '#';
         if (!startsAscii && !endsAscii && !endsPlusOrHash) {
             return haystackLower.contains(term);
         }
-        Pattern pat = TERM_PATTERN_CACHE.computeIfAbsent(term, t -> {
-            String left = isAsciiAlphaNum(t.charAt(0)) ? "(?<![a-z0-9])" : "";
-            char last = t.charAt(t.length() - 1);
-            String right = (isAsciiAlphaNum(last) || last == '+' || last == '#') ? "(?![a-z0-9+#])" : "";
-            return Pattern.compile(left + Pattern.quote(t) + right);
-        });
-        return pat.matcher(haystackLower).find();
+        int hayLen = haystackLower.length();
+        int idx = haystackLower.indexOf(term);
+        while (idx >= 0) {
+            boolean leftOk = !startsAscii || idx == 0 || !isAsciiAlphaNum(haystackLower.charAt(idx - 1));
+            int end = idx + termLen;
+            boolean rightOk = (!endsAscii && !endsPlusOrHash) || end >= hayLen || !isRightBoundaryBlocked(haystackLower.charAt(end));
+            if (leftOk && rightOk) {
+                return true;
+            }
+            idx = haystackLower.indexOf(term, idx + 1);
+        }
+        return false;
     }
 
     private static boolean isAsciiAlphaNum(char ch) {
         return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
+    }
+
+    private static boolean isRightBoundaryBlocked(char ch) {
+        return isAsciiAlphaNum(ch) || ch == '+' || ch == '#';
     }
 
     // ==================== 9 维本地规则打分 ====================

@@ -5,6 +5,7 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -16,8 +17,17 @@ public final class ScoringWriteLock {
 
     public static final ReentrantLock LOCK = new ReentrantLock();
     private static final int MAX_RETRY_ATTEMPTS = 5;
+    private static final AtomicLong DATA_MUTATION_VERSION = new AtomicLong(0L);
 
     private ScoringWriteLock() {}
+
+    public static long currentMutationVersion() {
+        return DATA_MUTATION_VERSION.get();
+    }
+
+    public static long markDataMutated() {
+        return DATA_MUTATION_VERSION.incrementAndGet();
+    }
 
     public static <T> T executeInWriteTransaction(
             PlatformTransactionManager transactionManager,
@@ -66,6 +76,7 @@ public final class ScoringWriteLock {
                     }
                 }
             }
+            DATA_MUTATION_VERSION.incrementAndGet();
             if (afterCommit != null) {
                 afterCommit.accept(result);
             }

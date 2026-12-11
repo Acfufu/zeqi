@@ -14,11 +14,13 @@ import com.zeqi.application.scoring.entity.JobEvaluationEntity;
 import com.zeqi.application.scoring.mapper.JobEvaluationMapper;
 import com.zeqi.application.scoring.mapper.UserPreferenceProfileMapper;
 import com.zeqi.application.scoring.service.BossRecommendationService;
+import com.zeqi.application.scoring.service.OverviewService;
 import com.zeqi.application.scoring.service.PreScreenScoringService;
 import com.zeqi.application.scoring.service.PreferenceProfileService;
 import com.zeqi.application.scoring.service.ResumeSanitizer;
 import com.zeqi.application.scoring.service.ScoringAggregator;
 import com.zeqi.application.scoring.service.ScoringSchemaInitializer;
+import com.zeqi.application.scoring.service.ScoringWriteLock;
 import com.zeqi.application.service.BossService;
 import com.zeqi.worker.boss.Boss;
 import org.apache.ibatis.mapping.Environment;
@@ -1049,6 +1051,10 @@ class ScoringPhase1ATest {
 
         List<Runnable> queuedTasks = new ArrayList<>();
         PreScreenScoringService scoringService = new PreScreenScoringService(mockBossService, inMemoryMapper);
+        SQLiteDataSource dataSource = new SQLiteDataSource();
+        dataSource.setUrl("jdbc:sqlite:" + tempDir.resolve("background-rescore-cache.db"));
+        ReflectionTestUtils.setField(scoringService, "transactionManager", new DataSourceTransactionManager(dataSource));
+        OverviewService overview = new OverviewService(null, null, null, null, null, null, null, dataSource, null);
         scoringService.setRescoreExecutorForTesting(new AbstractExecutorService() {
             @Override public void execute(Runnable command) { queuedTasks.add(command); }
             @Override public void shutdown() {}
@@ -1090,9 +1096,13 @@ class ScoringPhase1ATest {
         assertTrue(s1.asyncInProgress());
         assertTrue(s2.asyncInProgress());
         assertEquals(2, queuedTasks.size());
+        Map<String, Object> cachedBeforeRescore = overview.getHomeOverview();
+        assertSame(cachedBeforeRescore, overview.getHomeOverview());
 
         // 刻意让新任务（revision 2）先完成，旧任务（revision 1）最后执行 -> 验证旧任务直接丢弃，绝不覆盖新版本！
         queuedTasks.get(1).run();
+        assertNotSame(cachedBeforeRescore, overview.getHomeOverview(),
+                "后台重评分提交后应立即失效旧总览缓存");
         queuedTasks.get(0).run();
 
         assertFalse(scoringService.isRescoringInProgress());
@@ -1328,12 +1338,15 @@ class ScoringPhase1ATest {
             assertEquals(latest.getScoringRevision(), evaluations.selectList(null).getFirst().getScoringRevision());
 
             jdbc.update("UPDATE boss_data SET observation_status = 'ACTIVE' WHERE id = 1");
+            long versionBeforeRollback = ScoringWriteLock.currentMutationVersion();
             tx.executeWithoutResult(status -> {
                 assertEquals(1, scoring.rescoreAllBossJobs(latest));
                 assertEquals(BossService.OBS_UNSEEN_RECENTLY, jdbc.queryForObject(
                         "SELECT observation_status FROM boss_data WHERE id = 1", String.class));
+                assertEquals(versionBeforeRollback, ScoringWriteLock.currentMutationVersion());
                 status.setRollbackOnly();
             });
+            assertEquals(versionBeforeRollback, ScoringWriteLock.currentMutationVersion());
             assertEquals(BossService.OBS_ACTIVE, jdbc.queryForObject(
                     "SELECT observation_status FROM boss_data WHERE id = 1", String.class));
 

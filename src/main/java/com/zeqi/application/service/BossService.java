@@ -612,7 +612,7 @@ public class BossService {
         config.setPendingQueueResumeLimit(com.zeqi.worker.utils.CollectionLimitPolicy.clampPendingQueueResumeLimit(
                 entity.getPendingQueueResumeLimit(), safePendingLimit));
 
-        log.info("已从 boss_config 加载Boss配置，并完成括号列表解析");
+        log.debug("已从 boss_config 加载Boss配置，并完成括号列表解析");
         return config;
     }
 

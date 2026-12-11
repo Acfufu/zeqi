@@ -390,6 +390,71 @@ public class BossRecommendationService {
             boolean unexpiredOnly,
             GeoLocationService.GeoPoint distanceOrigin
     ) {
+        return listPlatformRecommendationsInternal(
+                platform, deliveryStatuses, location, experience, degree, minK, maxK, keyword,
+                filterHeadhunter, grades, observationFilter, hideVetoed, activeHrOnly, changedOnly, freshOnly,
+                sortBy, page, size, industry, sourceKeyword, trackerFilter, trackId, sourceFilter,
+                recruitmentType, entryType, majorFilter, unexpiredOnly, distanceOrigin,
+                null, null, null, null, true
+        );
+    }
+
+    /**
+     * 首页总览专用的低开销未投递推荐池查询：复用已加载的平台岗位、方向元信息与偏好画像，
+     * 并跳过全量跨平台关联（由总览在精选出 TOP N 优先岗后再按内存表轻量补全）。
+     */
+    public RecommendationPagedResult listPlatformUndeliveredForOverview(
+            String platform,
+            Long trackId,
+            List<BossJobDataEntity> preloadedCanonicalJobs,
+            List<com.zeqi.application.scoring.dto.JobTrackModels.JobTrackDto> preloadedTracks,
+            Map<Long, List<String>> preloadedTrackKeywords,
+            PreferenceProfileDto preloadedProfile
+    ) {
+        return listPlatformRecommendationsInternal(
+                platform, List.of("未投递"), null, null, null, null, null, null,
+                false, null, "DEFAULT", true, false, false, false,
+                "score", 1, Integer.MAX_VALUE, null, null, null, trackId, null,
+                null, null, null, false, null,
+                preloadedCanonicalJobs, preloadedTracks, preloadedTrackKeywords, preloadedProfile, false
+        );
+    }
+
+    private RecommendationPagedResult listPlatformRecommendationsInternal(
+            String platform,
+            List<String> deliveryStatuses,
+            String location,
+            String experience,
+            String degree,
+            Double minK,
+            Double maxK,
+            String keyword,
+            boolean filterHeadhunter,
+            List<String> grades,
+            String observationFilter,
+            boolean hideVetoed,
+            boolean activeHrOnly,
+            boolean changedOnly,
+            boolean freshOnly,
+            String sortBy,
+            int page,
+            int size,
+            String industry,
+            String sourceKeyword,
+            String trackerFilter,
+            Long trackId,
+            String sourceFilter,
+            String recruitmentType,
+            String entryType,
+            String majorFilter,
+            boolean unexpiredOnly,
+            GeoLocationService.GeoPoint distanceOrigin,
+            List<BossJobDataEntity> preloadedCanonicalJobs,
+            List<com.zeqi.application.scoring.dto.JobTrackModels.JobTrackDto> preloadedTracks,
+            Map<Long, List<String>> preloadedTrackKeywords,
+            PreferenceProfileDto preloadedProfile,
+            boolean attachCrossPlatform
+    ) {
         String normPlatform = ScoringModels.normalizePlatform(platform);
         if (page <= 0) page = 1;
         if (size <= 0) size = 20;
@@ -412,16 +477,19 @@ public class BossRecommendationService {
                 : com.zeqi.application.scoring.dto.JobTrackModels.DEFAULT_TRACK_ID;
         long effectiveScoreTrackId = requestedTrackId != null ? requestedTrackId : defaultTrackId;
 
-        List<com.zeqi.application.scoring.dto.JobTrackModels.JobTrackDto> allTrackDtos =
-                jobTrackService != null ? jobTrackService.listTracks(normPlatform) : Collections.emptyList();
+        List<com.zeqi.application.scoring.dto.JobTrackModels.JobTrackDto> allTrackDtos = preloadedTracks != null
+                ? preloadedTracks
+                : (jobTrackService != null ? jobTrackService.listTracks(normPlatform) : Collections.emptyList());
         Map<Long, com.zeqi.application.scoring.dto.JobTrackModels.JobTrackDto> trackDtoById = new LinkedHashMap<>();
         for (var td : allTrackDtos) {
             if (td.getId() != null) trackDtoById.put(td.getId(), td);
         }
 
-        PreferenceProfileDto profile = (requestedTrackId != null && jobTrackService != null)
-                ? jobTrackService.getProfileForTrack(requestedTrackId)
-                : preferenceProfileService.getOrCreateActiveProfile();
+        PreferenceProfileDto profile = preloadedProfile != null
+                ? preloadedProfile
+                : ((requestedTrackId != null && jobTrackService != null)
+                        ? jobTrackService.getProfileForTrack(requestedTrackId)
+                        : preferenceProfileService.getOrCreateActiveProfile());
 
         GeoLocationService.GeoPoint resolvedOriginPoint = null;
         CommuteOriginSummaryDto resolvedOriginSummary = null;
@@ -442,8 +510,12 @@ public class BossRecommendationService {
             effectiveSort = "score";
         }
         var geoCache = distanceSort ? geoLocationService.loadAllCache() : Map.<String, GeoLocationService.GeoCacheRecord>of();
-        List<BossJobDataEntity> allJobsRaw = MarketInsightService.deduplicateByJobKey(loadPlatformJobs(normPlatform));
-        Map<Long, List<String>> trackKeywords = jobTrackService != null ? jobTrackService.trackKeywordsById() : Map.of();
+        List<BossJobDataEntity> allJobsRaw = preloadedCanonicalJobs != null
+                ? preloadedCanonicalJobs
+                : MarketInsightService.deduplicateByJobKey(loadPlatformJobs(normPlatform));
+        Map<Long, List<String>> trackKeywords = preloadedTrackKeywords != null
+                ? preloadedTrackKeywords
+                : (jobTrackService != null ? jobTrackService.trackKeywordsById() : Map.of());
         List<BossJobDataEntity> scoreableJobs = allJobsRaw.stream()
                 .filter(job -> JobTrackService.matchingTrackIds(job, defaultTrackId, trackKeywords).contains(effectiveScoreTrackId))
                 .toList();
@@ -764,7 +836,9 @@ public class BossRecommendationService {
         List<RecommendationItemDto> pageItems = from >= to ? Collections.emptyList() : new ArrayList<>(matched.subList(from, to));
 
         // Phase 5-C：仅为最终返回的当前页条目附加跨平台同公司 / 同岗位关联提示，低开销防重复投递
-        attachCrossPlatformMatches(normPlatform, pageItems);
+        if (attachCrossPlatform) {
+            attachCrossPlatformMatches(normPlatform, pageItems, null);
+        }
 
         return RecommendationPagedResult.builder()
                 .items(pageItems)
@@ -1024,7 +1098,29 @@ public class BossRecommendationService {
      * 为当前页岗位附加跨平台同公司 / 同岗位关联提示（跳过当前平台自身，仅保留最相关的同岗/已投/同社线索）。
      */
     private void attachCrossPlatformMatches(String currentPlatform, List<RecommendationItemDto> items) {
-        if (adapterRegistry == null || items == null || items.isEmpty()) {
+        attachCrossPlatformMatches(currentPlatform, items, null);
+    }
+
+    /**
+     * 复用内存已加载的跨平台去重岗位为少量优先岗位补全跨平台关联提示，避免重复全表扫描。
+     */
+    public void attachCrossPlatformMatchesFromPreloaded(
+            String currentPlatform,
+            List<RecommendationItemDto> items,
+            Map<String, List<BossJobDataEntity>> preloadedCanonicalJobsByPlatform
+    ) {
+        attachCrossPlatformMatches(currentPlatform, items, preloadedCanonicalJobsByPlatform);
+    }
+
+    private void attachCrossPlatformMatches(
+            String currentPlatform,
+            List<RecommendationItemDto> items,
+            Map<String, List<BossJobDataEntity>> preloadedCanonicalJobsByPlatform
+    ) {
+        if (items == null || items.isEmpty()) {
+            return;
+        }
+        if (preloadedCanonicalJobsByPlatform == null && adapterRegistry == null) {
             return;
         }
         Set<String> targetCompanyKeys = new HashSet<>();
@@ -1041,14 +1137,20 @@ public class BossRecommendationService {
 
         Map<String, List<PeerJobRecord>> peersByCompany = new HashMap<>();
         for (String otherPlatform : ScoringModels.ALL_PLATFORMS) {
-            if (otherPlatform.equals(currentPlatform) || adapterRegistry.find(otherPlatform).isEmpty()) {
+            if (otherPlatform.equals(currentPlatform)) {
                 continue;
             }
             List<BossJobDataEntity> peerRows;
-            try {
-                peerRows = MarketInsightService.deduplicateByJobKey(adapterRegistry.listScoringViews(otherPlatform));
-            } catch (Exception e) {
-                log.debug("读取跨平台关联岗位失败 (platform={}): {}", otherPlatform, e.getMessage());
+            if (preloadedCanonicalJobsByPlatform != null && preloadedCanonicalJobsByPlatform.containsKey(otherPlatform)) {
+                peerRows = preloadedCanonicalJobsByPlatform.getOrDefault(otherPlatform, Collections.emptyList());
+            } else if (adapterRegistry != null && adapterRegistry.find(otherPlatform).isPresent()) {
+                try {
+                    peerRows = MarketInsightService.deduplicateByJobKey(adapterRegistry.listScoringViews(otherPlatform));
+                } catch (Exception e) {
+                    log.debug("读取跨平台关联岗位失败 (platform={}): {}", otherPlatform, e.getMessage());
+                    continue;
+                }
+            } else {
                 continue;
             }
             String shortLabel = ScoringModels.platformShortLabel(otherPlatform);
@@ -1130,6 +1232,12 @@ public class BossRecommendationService {
 
     private static final java.util.regex.Pattern ASCII_TECH_TOKEN =
             java.util.regex.Pattern.compile("[a-z][a-z0-9+#.-]{1,15}");
+    private static final java.util.regex.Pattern PARENS_BRACKET_PATTERN =
+            java.util.regex.Pattern.compile("[（(【\\[][^）)】\\]]*[）)】\\]]");
+    private static final java.util.regex.Pattern COMPANY_SEP_PATTERN =
+            java.util.regex.Pattern.compile("[\\s·•・\\-_.,，。/]+");
+    private static final java.util.regex.Pattern NON_ROLE_CHAR_PATTERN =
+            java.util.regex.Pattern.compile("[^\\p{IsHan}a-z0-9+#]+");
 
     private static final List<String> COMPANY_LEGAL_SUFFIXES = List.of(
             "有限责任公司", "股份有限公司", "集团有限公司", "有限公司", "集团公司", "股份有限公司分公司",
@@ -1142,9 +1250,9 @@ public class BossRecommendationService {
      */
     public static String normalizeCrossPlatformCompanyKey(String raw) {
         if (raw == null || raw.isBlank()) return "";
-        String s = raw.trim().toLowerCase(Locale.ROOT)
-                .replaceAll("[（(【\\[][^）)】\\]]*[）)】\\]]", "")
-                .replaceAll("[\\s·•・\\-_.,，。/]+", "");
+        String s = raw.trim().toLowerCase(Locale.ROOT);
+        s = PARENS_BRACKET_PATTERN.matcher(s).replaceAll("");
+        s = COMPANY_SEP_PATTERN.matcher(s).replaceAll("");
         boolean stripped;
         do {
             stripped = false;
@@ -1165,9 +1273,9 @@ public class BossRecommendationService {
 
     private static String normalizeJobTitleForCrossMatch(String raw) {
         if (raw == null || raw.isBlank()) return "";
-        String stripped = raw.trim().toLowerCase(Locale.ROOT)
-                .replaceAll("[（(【\\[][^）)】\\]]*[）)】\\]]", "")
-                .replaceAll("[^\\p{IsHan}a-z0-9+#]+", "");
+        String stripped = raw.trim().toLowerCase(Locale.ROOT);
+        stripped = PARENS_BRACKET_PATTERN.matcher(stripped).replaceAll("");
+        stripped = NON_ROLE_CHAR_PATTERN.matcher(stripped).replaceAll("");
         return stripped.trim();
     }
 
