@@ -7,6 +7,7 @@ import com.zeqi.application.entity.Job51OptionEntity;
 import com.zeqi.application.scoring.dto.PlatformExpectationModels.ExpectationSyncCompleted;
 import com.zeqi.application.scoring.dto.PlatformExpectationModels.ExpectationSyncStateChanged;
 import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.service.JobAnalysisQueueService;
 import com.zeqi.application.scoring.service.JobTrackService;
 import com.zeqi.application.scoring.service.JobTrackService.TrackIdScope;
 import com.zeqi.application.scoring.service.OnboardingTaskService;
@@ -80,6 +81,9 @@ public class JobController {
     @Autowired(required = false)
     private OnboardingTaskService onboardingTaskService;
 
+    @Autowired(required = false)
+    private JobAnalysisQueueService jobAnalysisQueueService;
+
     @PostConstruct
     void initJob51ProgressBroadcaster() {
         if (job51MonitorScheduler != null) {
@@ -130,7 +134,6 @@ public class JobController {
     @GetMapping(value = "/jobs/login-status/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter streamLoginStatus() {
         SseEmitter emitter = new SseEmitter(0L);
-        loginStatusEmitters.add(emitter);
 
         if (loginListenerRegistered.compareAndSet(false, true)) {
             playwrightManager.addLoginStatusListener(this::sendLoginStatusChange);
@@ -150,6 +153,8 @@ public class JobController {
             log.error("登录状态SSE连接错误", e);
             loginStatusEmitters.remove(emitter);
         });
+        // 先订阅增量以免漏掉初始化期间的事件，初始化失败时移除连接。
+        loginStatusEmitters.add(emitter);
 
         try {
             boolean bossLoggedIn = playwrightManager.isLoggedIn("boss");
@@ -179,13 +184,26 @@ public class JobController {
             connectedPayload.put("syncingPlatforms", platformExpectationService != null
                     ? platformExpectationService.getSyncingPlatforms() : List.of());
             if (onboardingTaskService != null) {
-                connectedPayload.put("onboardingTasks", onboardingTaskService.getSnapshot());
+                try {
+                    connectedPayload.put("onboardingTasks", onboardingTaskService.getSnapshot());
+                } catch (Exception e) {
+                    log.debug("加载上手任务初始快照失败: {}", e.getMessage());
+                }
+            }
+            if (jobAnalysisQueueService != null) {
+                try {
+                    connectedPayload.put("aiQueue", jobAnalysisQueueService.getActiveSummarySnapshot());
+                } catch (Exception e) {
+                    log.debug("加载 AI 队列初始快照失败: {}", e.getMessage());
+                }
             }
 
             emitter.send(SseEmitter.event()
                     .name("connected")
                     .data(connectedPayload));
-        } catch (IOException e) {
+        } catch (Exception e) {
+            loginStatusEmitters.remove(emitter);
+            emitter.completeWithError(e);
             log.error("发送SSE连接消息失败", e);
         }
 
@@ -239,6 +257,13 @@ public class JobController {
     public void onOnboardingTaskUpdated(OnboardingTaskService.OnboardingTaskUpdated event) {
         if (event != null && event.snapshot() != null) {
             sendWorkbenchEvent("onboarding-task-update", event.snapshot());
+        }
+    }
+
+    @EventListener
+    public void onAiQueueSummaryChanged(JobAnalysisQueueService.AiQueueSummaryChanged event) {
+        if (event != null && event.snapshot() != null) {
+            sendWorkbenchEvent("ai-queue-summary", event.snapshot());
         }
     }
 
