@@ -22,7 +22,6 @@ import {
   Loader2,
   MapPin,
   MessageSquarePlus,
-  Scale,
   ShieldAlert,
   Sparkles,
   Star,
@@ -361,7 +360,6 @@ export default function BossJobDetailDrawer({
   onFetchOriginalJd,
   fetchingOriginalJd = false,
   originalJdError,
-  onOpenOfferFollow,
   onToggleIgnore,
   onMarkClosed,
   onBlacklistCompany,
@@ -1288,24 +1286,6 @@ export default function BossJobDetailDrawer({
 
           {activeTab === "intel" && (
             <div className="space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/60 dark:bg-white/[0.02] px-3.5 py-2 text-xs">
-                <span className="text-muted-foreground">可在此记录一手沟通/面试情报、重评对比，或前往工作台横向对比多个 Offer</span>
-                <Link
-                  href={`/offers?platform=${encodeURIComponent(platform)}&jobId=${job.id}`}
-                  onClick={(e) => {
-                    if (onOpenOfferFollow) {
-                      e.preventDefault()
-                      onOpenOfferFollow()
-                    } else {
-                      onClose()
-                    }
-                  }}
-                  className="inline-flex items-center gap-1 font-medium text-primary hover:underline shrink-0"
-                >
-                  <Scale className="h-3.5 w-3.5" />
-                  {onOpenOfferFollow ? "查看跟进 →" : "去「面试与 Offer」对比 →"}
-                </Link>
-              </div>
               <JobIntelPanel
                 key={`intel:${platform}:${job.id}:${effectiveTrackId ?? "default"}`}
                 platform={platform}

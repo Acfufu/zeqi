@@ -2,7 +2,6 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
-import Link from 'next/link'
 import {
   AlertTriangle,
   Check,
@@ -1544,12 +1543,6 @@ export default function ResumesCenterPage() {
               <div className="rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.02] p-3">
                 <div className="flex items-center justify-between mb-2 text-xs text-muted-foreground">
                   <span>点击图片放大预览（隐私模式下自动模糊保护）</span>
-                  <Link
-                    href="/boss?view=config&subtab=monitor"
-                    className="text-teal-700 dark:text-teal-300 hover:underline font-medium"
-                  >
-                    去 Boss 配置查看选用 →
-                  </Link>
                 </div>
                 <button
                   type="button"

@@ -1,9 +1,8 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import Link from 'next/link'
 import { useRouter } from 'next/navigation'
-import { FloatingTopBar, FLOATING_SECONDARY_BTN_CLASS } from '@/app/components/FloatingTopBar'
+import { FloatingTopBar } from '@/app/components/FloatingTopBar'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import TrackFilterBar from '@/app/components/TrackFilterBar'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
@@ -36,7 +35,7 @@ import {
   BiSearch,
   BiX,
 } from 'react-icons/bi'
-import { Check, Layers, Loader2, SlidersHorizontal, TrendingUp, Wand2 } from 'lucide-react'
+import { Check, Layers, Loader2, TrendingUp, Wand2 } from 'lucide-react'
 
 const ALL_PLATFORMS: PlatformId[] = ['boss', 'liepin', 'job51', 'zhilian']
 
@@ -486,12 +485,6 @@ export default function CrossPlatformMarketPage() {
                   : 'AI 解读行情'}
               </Button>
             </Tooltip>
-            <Link href={selectedTrackId != null ? `/preferences?trackId=${selectedTrackId}` : '/preferences'}>
-              <Button type="button" size="sm" variant="outline" className={`h-9 px-3.5 text-xs ${FLOATING_SECONDARY_BTN_CLASS}`}>
-                <SlidersHorizontal className="mr-1.5 h-3.5 w-3.5" />
-                求职意向
-              </Button>
-            </Link>
           </>
         }
       />
