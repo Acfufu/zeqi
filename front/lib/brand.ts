@@ -11,7 +11,7 @@ export const BRAND = {
   englishName: process.env.APP_ENGLISH_NAME || 'ZeQi',
   slogan: process.env.APP_SLOGAN || '良禽择善木而栖',
   subtitle: 'AI 求职决策工作台',
-  version: process.env.APP_VERSION || '1.1.8',
+  version: process.env.APP_VERSION || '1.1.9',
   author: 'banbanzhige',
   contactEmail: 'banbanzhige@gmail.com',
   repoUrl: 'https://github.com/banbanzhige/zeqi',
@@ -64,6 +64,39 @@ export const CHANGELOG_CATEGORY_META: Record<
 }
 
 export const CHANGELOG: ChangelogRelease[] = [
+  {
+    version: '1.1.9',
+    date: '2026-12-12',
+    title: '多方向采集比重、首页提速与 AI 操作确认',
+    summary: '按求职方向分配每轮采集名额，更快打开首页。增加常用 AI 操作的确认提示，并改善投递回执和跟进同步。',
+    highlight: true,
+    items: [
+      {
+        category: 'feat',
+        text: 'Boss 直聘、智联招聘、猎聘和 51job 同时启用多个采集方向时，可在「采集方向」调节分配比重，让主投方向分到更多每轮采集名额',
+      },
+      {
+        category: 'improve',
+        text: '首页加载更轻，行情速览按实际样本统计平台，同名区域按城市分别显示',
+      },
+      {
+        category: 'improve',
+        text: '行情解读、简历体检等操作会在调用 AI 前提示用途和外发内容，降低误触',
+      },
+      {
+        category: 'fix',
+        text: '切换页签后仍能看到已保存的采集比重，平台删除自选期望后也能继续调整本地关键词补搜方向',
+      },
+      {
+        category: 'fix',
+        text: 'AI 研判完成后首页及时刷新，后台规则评分重算后也能看到最新排序。选择 0-Key 简历体检或生成个人优势时，内容留在本机处理',
+      },
+      {
+        category: 'fix',
+        text: '改善智联和 51job 的投递回执识别与沟通进展同步，修复手动标记已投递后的跟进状态，并让猎聘在需要时补齐岗位正文',
+      },
+    ],
+  },
   {
     version: '1.1.8',
     date: '2026-12-11',
