@@ -1066,8 +1066,8 @@ class PlatformCommSyncTest {
             return null;
         });
         doAnswer(inv -> {
-            assertTrue(url.get().endsWith("/interview"));
-            listener.get().accept(response("https://i.zhaopin.com/interview/list", """
+            assertEquals("https://i.zhaopin.com/schedule?component=interview", url.get());
+            listener.get().accept(response("https://cgate.zhaopin.com/feedback/interview/listInterview", """
                     {"code":200,"data":[{"jobNumber":"CC123","interviewTime":"2026-12-03 14:30"}]}
                     """));
             return null;
@@ -1078,6 +1078,250 @@ class PlatformCommSyncTest {
         assertEquals(1, result.items().size());
         assertEquals(PlatformCommSyncService.COMM_INTERVIEW_INVITED, result.items().get(0).commStatus());
         verify(page).waitForTimeout(250);
+    }
+
+    @Test
+    void zhilianInterviewUrlLiveTalkListSchemaAndConservativeDeliveryBackfill(@TempDir Path tempDir) {
+        // 1. 无 jobNumber 的智联面邀回退链接必须指向 /schedule?component=interview（不再是 404 的 /interview）
+        String noJobInterview = """
+                {"statusCode":200,"data":{"list":[{"interviewId":"iv-1","companyName":"测试数科","jobName":"Java工程师","interviewTime":"2026-12-12 10:00"}]}}
+                """;
+        var ivItems = PlaywrightPlatformCommFetcher.parseZhilianInterviewJson(noJobInterview);
+        assertEquals(1, ivItems.size());
+        assertEquals("https://i.zhaopin.com/schedule?component=interview", ivItems.get(0).externalUrl());
+
+        // 2. 现网 cgate /imapi/imV2/getTalkList 字段映射 + jobResumeId 保守分层
+        String liveTalkJson = """
+                {
+                  "code": 200,
+                  "data": [
+                    {
+                      "sessionid": "s-delivered",
+                      "jobNumber": "CC_DELIVERED",
+                      "jobResumeId": 987654321,
+                      "companyName": "已投科技",
+                      "jobName": "后端工程师",
+                      "hrName": "王女士",
+                      "staffJob": "招聘经理",
+                      "senderType": 1,
+                      "unreadCount": 1,
+                      "text": "你好，看到你的简历了",
+                      "sendTime": 1765000000000
+                    },
+                    {
+                      "sessionid": "s-prechat",
+                      "jobNumber": "CC_PRECHAT",
+                      "jobResumeId": 0,
+                      "companyName": "先聊聊科技",
+                      "jobName": "系统架构师",
+                      "hrName": "李先生",
+                      "staffJob": "HRBP",
+                      "senderType": 1,
+                      "unreadCount": 0,
+                      "text": "您好，看您背景不错，方便聊下吗",
+                      "sendTime": 1765000100000
+                    },
+                    {
+                      "sessionid": "s-rejected",
+                      "jobNumber": "CC_REJECTED",
+                      "jobResumeId": 12345,
+                      "companyName": "筛掉科技",
+                      "jobName": "运维开发",
+                      "senderType": 1,
+                      "inappropriateC": true,
+                      "text": "感谢关注"
+                    }
+                  ]
+                }
+                """;
+        var talkItems = PlaywrightPlatformCommFetcher.parseZhilianTalkListJson(liveTalkJson);
+        assertEquals(3, talkItems.size());
+        assertEquals("ZHILIAN_IM_DELIVERED", talkItems.get(0).rawSource());
+        assertEquals("招聘经理", talkItems.get(0).hrTitle());
+        assertTrue(talkItems.get(0).lastMessageFromHr());
+        assertEquals(PlatformCommSyncService.COMM_REPLIED, talkItems.get(0).commStatus());
+        assertEquals("ZHILIAN_IM", talkItems.get(1).rawSource());
+        assertEquals(PlatformCommSyncService.COMM_REJECTED, talkItems.get(2).commStatus());
+
+        // 3. 保守回写本地已投递：仅 ZHILIAN_FEEDBACK / ZHILIAN_INTERVIEW / ZHILIAN_IM_DELIVERED 触发，普通 ZHILIAN_IM 绝不误标
+        TestHarness h = createHarness(tempDir);
+        BossJobDataEntity localDelivered = sampleJob(301L, "zhilian", "CC_DELIVERED", "已投科技", "后端工程师", "15-20K");
+        localDelivered.setDeliveryStatus("未投递");
+        BossJobDataEntity localPrechat = sampleJob(302L, "zhilian", "CC_PRECHAT", "先聊聊科技", "系统架构师", "20-30K");
+        localPrechat.setDeliveryStatus("未投递");
+        h.registerPlatformJobs("zhilian", localDelivered, localPrechat);
+
+        ZhilianService zlSvc = mock(ZhilianService.class);
+        ReflectionTestUtils.setField(h.syncService, "zhilianService", zlSvc);
+        h.setBatch("zhilian", new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "同步成功", 1,
+                List.of(talkItems.get(0), talkItems.get(1))));
+        h.syncService.syncPlatforms(List.of("zhilian"));
+
+        verify(zlSvc, times(1)).syncAlreadyDeliveredById(301L);
+        verify(zlSvc, never()).syncAlreadyDeliveredById(302L);
+
+        // 4. 腾讯云 EdgeOne 安全验证特征识别
+        assertTrue(PlaywrightPlatformCommFetcher.isZhilianEdgeOneChallenge("Security Verification", ""));
+        assertTrue(PlaywrightPlatformCommFetcher.isZhilianEdgeOneChallenge("", "Protected by Tencent Cloud EdgeOne"));
+        assertFalse(PlaywrightPlatformCommFetcher.isZhilianEdgeOneChallenge("智联招聘", "职位详情"));
+    }
+
+    @Test
+    void fetchLocalJobOriginalJdUpdatesActiveJobAndMarksClosedJob(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        BossJobDataEntity localLiepin = sampleJob(77001L, "liepin", "77001", "示例数科", "AI方案经理", "15-22K");
+        localLiepin.setJobDescription("");
+        localLiepin.setJobUrl("https://www.liepin.com/job/77001.shtml");
+        h.registerPlatformJobs("liepin", localLiepin);
+
+        com.zeqi.application.service.LiepinService lpSvc = mock(com.zeqi.application.service.LiepinService.class);
+        PreScreenScoringService preScreen = mock(PreScreenScoringService.class);
+        PreferenceProfileService prefSvc = mock(PreferenceProfileService.class);
+        ScoringModels.PreferenceProfileDto profile = ScoringModels.PreferenceProfileDto.builder().build();
+        when(prefSvc.getOrCreateActiveProfile()).thenReturn(profile);
+        when(preScreen.rescoreJob("liepin", 77001L, profile)).thenReturn(1);
+        ReflectionTestUtils.setField(h.syncService, "liepinService", lpSvc);
+        ReflectionTestUtils.setField(h.syncService, "preScreenScoringService", preScreen);
+        ReflectionTestUtils.setField(h.syncService, "preferenceProfileService", prefSvc);
+
+        // 1. 原岗正常拉回完整 JD -> 回填并重算初筛
+        h.detailFetcher = () -> new FetchedJobDetail(
+                PlatformCommFetcher.STATUS_SUCCESS, "已拉取", "77001", null,
+                "AI方案经理", "示例数科", "15-22K", "成都", "3-5年", "本科",
+                "人工智能", "100-499人", "B轮", "高新区", null, null, null,
+                "负责行业大模型方案规划与客户交付，熟练掌握政企项目推进与跨团队协作。", "[\"五险一金\"]",
+                "https://www.liepin.com/job/77001.shtml");
+        var fetched = h.syncService.fetchLocalJobOriginalJd("liepin", 77001L, null);
+        assertTrue(fetched.fetched());
+        assertFalse(fetched.closed());
+        assertEquals(1, fetched.rescoredCount());
+        verify(lpSvc).updateDetailFields(eq(77001L), contains("行业大模型方案规划"), eq("高新区"), isNull(),
+                eq("[\"五险一金\"]"), eq("人工智能"), eq("100-499人"), eq("B轮"));
+        verify(preScreen).rescoreJob("liepin", 77001L, profile);
+
+        // 2. 原岗已暂停招聘 -> 调用平台专用停招方法（不走 user_archived 手动归档），且必须校验落库成功
+        when(lpSvc.markLiepinJobClosedWithoutTouchingUpdatedAt(77001L)).thenReturn(true);
+        h.detailFetcher = () -> FetchedJobDetail.closed("该职位已暂停招聘");
+        var closed = h.syncService.fetchLocalJobOriginalJd("liepin", 77001L, null);
+        assertTrue(closed.closed());
+        assertFalse(closed.fetched());
+        verify(lpSvc).markLiepinJobClosedWithoutTouchingUpdatedAt(77001L);
+        verify(h.adapters.get("liepin"), never()).updateObservationStatus(anyLong(), anyString());
+
+        // 3. 若停招状态落库返回 false，必须抛错而非假报成功
+        when(lpSvc.markLiepinJobClosedWithoutTouchingUpdatedAt(77001L)).thenReturn(false);
+        assertThrows(IllegalStateException.class, () -> h.syncService.fetchLocalJobOriginalJd("liepin", 77001L, null));
+    }
+
+    @Test
+    void zhilianTabVerificationStopsNavigationUnparsedNonEmptyFailsAndDeliveredEvidencePersistsAcrossSyncs(@TempDir Path tempDir) {
+        // 1. 智联分栏切换遇到安全验证 -> 立即返回 RISK_PAUSED，绝不继续导航到 /im
+        Page verifyPage = mock(Page.class);
+        AtomicReference<Consumer<Response>> listener1 = new AtomicReference<>();
+        AtomicReference<String> url1 = new AtomicReference<>();
+        when(verifyPage.url()).thenAnswer(inv -> url1.get());
+        doAnswer(inv -> { listener1.set(inv.getArgument(0)); return null; }).when(verifyPage).onResponse(any());
+        when(verifyPage.navigate(anyString(), any(Page.NavigateOptions.class))).thenAnswer(inv -> {
+            String target = inv.getArgument(0);
+            url1.set(target);
+            if (target.endsWith("/schedule")) {
+                listener1.get().accept(response("https://fe-api.zhaopin.com/c/i/schedule/feedback", "{\"code\":200,\"data\":[]}"));
+            }
+            return null;
+        });
+        com.microsoft.playwright.Locator viewedTab = mock(com.microsoft.playwright.Locator.class);
+        when(viewedTab.first()).thenReturn(viewedTab);
+        when(viewedTab.count()).thenReturn(1);
+        when(viewedTab.isVisible()).thenReturn(true);
+        doAnswer(inv -> {
+            url1.set("https://www.zhaopin.com/security-check");
+            return null;
+        }).when(viewedTab).click(any(com.microsoft.playwright.Locator.ClickOptions.class));
+        com.microsoft.playwright.Locator emptyLoc = mock(com.microsoft.playwright.Locator.class);
+        when(emptyLoc.first()).thenReturn(emptyLoc);
+        when(emptyLoc.count()).thenReturn(0);
+        when(verifyPage.locator(anyString())).thenReturn(emptyLoc);
+        when(verifyPage.locator(contains("被查看"))).thenReturn(viewedTab);
+
+        var verifyResult = fetcherOnPage("zhilian", verifyPage).fetchPlatformComm("zhilian");
+        assertEquals(PlatformCommFetcher.STATUS_RISK_PAUSED, verifyResult.status());
+        verify(verifyPage, never()).navigate(eq("https://i.zhaopin.com/im"), any(Page.NavigateOptions.class));
+
+        // 2. 投递反馈返回非空数组但无法解析出记录时，绝不被空的聊天/面邀列表掩盖成成功
+        Page parseFailPage = mock(Page.class);
+        AtomicReference<Consumer<Response>> listener2 = new AtomicReference<>();
+        AtomicReference<String> url2 = new AtomicReference<>();
+        when(parseFailPage.url()).thenAnswer(inv -> url2.get());
+        when(parseFailPage.locator(anyString())).thenReturn(emptyLoc);
+        doAnswer(inv -> { listener2.set(inv.getArgument(0)); return null; }).when(parseFailPage).onResponse(any());
+        when(parseFailPage.navigate(anyString(), any(Page.NavigateOptions.class))).thenAnswer(inv -> {
+            String target = inv.getArgument(0);
+            url2.set(target);
+            if (target.endsWith("/schedule")) {
+                listener2.get().accept(response("https://fe-api.zhaopin.com/c/i/schedule/feedback",
+                        "{\"code\":200,\"data\":{\"list\":[{\"unrecognizedField\":\"broken\"}]}}"));
+            } else if (target.endsWith("/im")) {
+                listener2.get().accept(response("https://cgate.zhaopin.com/imapi/imV2/getTalkList",
+                        "{\"code\":200,\"data\":[]}"));
+            } else if (target.contains("component=interview")) {
+                listener2.get().accept(response("https://cgate.zhaopin.com/feedback/interview/listInterview",
+                        "{\"statusCode\":200,\"statusDescription\":\"成功\"}"));
+            }
+            return null;
+        });
+        var parseFailResult = fetcherOnPage("zhilian", parseFailPage).fetchPlatformComm("zhilian");
+        assertEquals(PlatformCommFetcher.STATUS_ERROR, parseFailResult.status());
+
+        // 3. 跨次同步时普通 ZHILIAN_IM 不得覆盖快照里已核实的 ZHILIAN_IM_DELIVERED 投递凭证
+        TestHarness h = createHarness(tempDir);
+        h.registerPlatformJobs("zhilian");
+        LocalDateTime t1 = LocalDateTime.now().minusMinutes(5);
+        ingest(h, new FetchedCommItem("zhilian", "CC_KEEP_DELIV", "CC_KEEP_DELIV", "保留凭证科技", "后端开发", "15-20K",
+                "王女士", "HR", PlatformCommSyncService.COMM_REPLIED, "HR 已回复", 1,
+                "看到你的简历了", true, t1, "刚刚", "https://www.zhaopin.com/jobdetail/CC_KEEP_DELIV.htm",
+                "ZHILIAN_IM_DELIVERED"), t1);
+        ingest(h, new FetchedCommItem("zhilian", "CC_KEEP_DELIV", "CC_KEEP_DELIV", "保留凭证科技", "后端开发", "15-20K",
+                "王女士", "HR", PlatformCommSyncService.COMM_REPLIED, "HR 已回复", 0,
+                "你好方便聊聊吗", true, t1.plusMinutes(2), "刚刚", "https://www.zhaopin.com/jobdetail/CC_KEEP_DELIV.htm",
+                "ZHILIAN_IM"), t1.plusMinutes(2));
+
+        var snap = h.syncService.loadSnapshotFeed("zhilian", "ALL").items().stream()
+                .filter(s -> "CC_KEEP_DELIV".equals(s.getExternalThreadKey())).findFirst().orElseThrow();
+        assertEquals("ZHILIAN_IM_DELIVERED", snap.getRawSource(), "普通聊天不得覆盖已确认的智联投递凭证");
+
+        // 4. 该岗位后来采入本地库（仍未投递）后，下一次仅同步到普通 ZHILIAN_IM 时，应复用快照里已核实的投递凭证回写已投递
+        BossJobDataEntity laterScraped = sampleJob(801L, "zhilian", "CC_KEEP_DELIV", "保留凭证科技", "后端开发", "15-20K");
+        laterScraped.setDeliveryStatus("未投递");
+        h.registerPlatformJobs("zhilian", laterScraped);
+        ZhilianService zlSvc2 = mock(ZhilianService.class);
+        ReflectionTestUtils.setField(h.syncService, "zhilianService", zlSvc2);
+        ingest(h, new FetchedCommItem("zhilian", "CC_KEEP_DELIV", "CC_KEEP_DELIV", "保留凭证科技", "后端开发", "15-20K",
+                "王女士", "HR", PlatformCommSyncService.COMM_REPLIED, "HR 已回复", 0,
+                "再聊一下", true, t1.plusMinutes(4), "刚刚", "https://www.zhaopin.com/jobdetail/CC_KEEP_DELIV.htm",
+                "ZHILIAN_IM"), t1.plusMinutes(4));
+        verify(zlSvc2, times(1)).syncAlreadyDeliveredById(801L);
+
+        // 5. 51job 翻页点击跳到登录页后超时抛错，必须立即返回 NOT_LOGGED_IN，绝不继续导航面试页
+        Page j51Page = mock(Page.class);
+        AtomicReference<String> j51Url = new AtomicReference<>("https://i.51job.com/userset/my_apply.php?type=sh&lang=c");
+        when(j51Page.url()).thenAnswer(inv -> j51Url.get());
+        when(j51Page.locator(anyString())).thenReturn(emptyLoc);
+        when(j51Page.evaluate(anyString())).thenReturn(List.of(
+                Map.of("href", "https://jobs.51job.com/all/174130299.html", "jobName", "后端", "companyName", "测试", "statusText", "已投递")
+        ));
+        com.microsoft.playwright.Locator nextBtn = mock(com.microsoft.playwright.Locator.class);
+        when(nextBtn.first()).thenReturn(nextBtn);
+        when(nextBtn.count()).thenReturn(1);
+        when(nextBtn.isVisible()).thenReturn(true);
+        doAnswer(inv -> {
+            j51Url.set("https://login.51job.com/login.php");
+            throw new com.microsoft.playwright.TimeoutError("pagination click timeout after redirect");
+        }).when(nextBtn).click(any(com.microsoft.playwright.Locator.ClickOptions.class));
+        when(j51Page.locator(contains("下一页"))).thenReturn(nextBtn);
+
+        var j51Res = fetcherOnPage("51job", j51Page).fetchPlatformComm("job51");
+        assertEquals(PlatformCommFetcher.STATUS_NOT_LOGGED_IN, j51Res.status());
+        verify(j51Page, never()).navigate(contains("tagType=ms"), any(Page.NavigateOptions.class));
     }
 
     @Test

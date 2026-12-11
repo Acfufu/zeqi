@@ -440,12 +440,20 @@ public class ZhiLian {
             return new SingleDeliverResult(false, safeDeliveryStatus(entity), "该岗位缺少智联详情链接，请先刷新采集或前往官网投递");
         }
 
+        ElementHandle clickedHandle = null;
         try {
             page.bringToFront();
             page.navigate(url, new Page.NavigateOptions()
                     .setTimeout(30_000)
                     .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-            PlaywrightUtil.sleep(2);
+            try {
+                page.waitForSelector(
+                        ".summary-planes__action button, .summary-plane__action button, button.summary-plane__action, " +
+                        "button.job-detail-summary__apply, a.a-job-apply-button",
+                        new Page.WaitForSelectorOptions().setTimeout(5_000)
+                );
+            } catch (Exception ignored) {}
+            PlaywrightUtil.sleep(1);
 
             if (shouldStop()) {
                 return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消投递");
@@ -465,31 +473,32 @@ public class ZhiLian {
                 return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消投递");
             }
 
-            // 1. 点击前仅检查目标申请按钮自身状态（绝不扫整页无关「收藏成功」等 toast），且仅同步已有状态不写入今天 delivered_at
+            // 1. 点击前仅检查主申请按钮区状态（严格排除左侧「先聊聊/继续沟通」.summary-planes__prechat 避免未投先聊误判）
             if (isAlreadyAppliedButtonVisible(page::locator)) {
                 zhilianService.syncAlreadyDeliveredById(entity.getId());
                 return new SingleDeliverResult(true, "已投递",
-                        "智联页面申请按钮显示「已申请/已投递」，已同步为已投递", DeliveryBlock.NONE, true);
+                        "智联详情页主按钮显示已投递/继续沟通，已同步为已投递", DeliveryBlock.NONE, true);
             }
 
-            // 2. 查找申请按钮
+            // 2. 查找主申请按钮（兼容 2026 新版 .summary-planes__action 立即投递/同意并投递 与旧版）
             Locator applyBtn = findDetailApplyButton(page::locator);
             if (applyBtn == null) {
-                return new SingleDeliverResult(false, "未投递", "未在智联详情页找到可点击的「申请职位」按钮（岗位可能已下线或页面结构变化），建议点原页手动投递");
+                return new SingleDeliverResult(false, "未投递", "未在智联详情页找到可点击的「立即投递 / 申请职位」按钮（岗位可能已下线或页面结构变化），建议点原页手动投递");
             }
 
             if (shouldStop()) {
                 return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消投递");
             }
 
-            // 点击前绑定稳定 DOM 句柄，防止按钮文案从「申请职位」变为「已申请」后原文本定位器失效
-            ElementHandle clickedHandle = safeElementHandle(applyBtn);
+            // 点击前绑定稳定 DOM 句柄，防止按钮文案从「立即投递」变为「继续沟通/已投递/已申请」后原文本定位器失效
+            clickedHandle = safeElementHandle(applyBtn);
 
             AtomicBoolean popupSawSuccess = new AtomicBoolean(false);
             AtomicReference<ApplyOutcome> popupFailure = new AtomicReference<>();
             Consumer<Page> popupHandler = createApplyPopupHandler(popupSawSuccess, popupFailure);
             page.context().onPage(popupHandler);
             boolean receiptAbsentBeforeClick;
+            ApplyOutcome outcome = null;
             try {
                 applyBtn.scrollIntoViewIfNeeded();
                 // 滚动定位后、点击前再次检查停止标志，彻底堵住滚动期间停止仍触发点击的竞态窗口
@@ -501,19 +510,54 @@ public class ZhiLian {
                     return new SingleDeliverResult(false, "未投递", "智联要求登录或安全验证，本次未投递", block);
                 }
                 receiptAbsentBeforeClick = resumeSentReceiptMatches(page, false);
+                // 点击前最后一次复查主按钮文案：若官网 SPA 晚水合出「继续沟通 / 已投递 / 已申请」，直接同步历史态，绝不点击或记为新投递
+                String liveBtnText = readLiveApplyButtonText(applyBtn, clickedHandle);
+                if (isAlreadyAppliedText(liveBtnText)) {
+                    zhilianService.syncAlreadyDeliveredById(entity.getId());
+                    return new SingleDeliverResult(true, "已投递",
+                            "智联详情页主按钮已切换为已投递/继续沟通，已同步为已投递", DeliveryBlock.NONE, true);
+                }
+                if (!isExplicitApplyButtonText(liveBtnText)) {
+                    return new SingleDeliverResult(false, "未投递",
+                            "智联详情页主按钮状态已变化（" + safeStr(liveBtnText) + "），已取消点击");
+                }
+                if (shouldStop()) {
+                    return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消投递");
+                }
                 zhilianService.recordDeliverAttempt();
                 if (shouldStop()) {
                     return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消投递");
                 }
                 applyBtn.click(new Locator.ClickOptions().setTimeout(10_000));
-                PlaywrightUtil.sleep(2);
+                // 短间隔轮询回执（每次 250ms，最长约 4s；驱动 Playwright 事件循环及时派发弹出页与 DOM 状态）：
+                // 先评估拦截与终态回执，再在仍为 UNCONFIRMED 时最多尝试一次多简历确认；无论确认点击返回或超时抛错均延长只读核对窗口
+                AtomicBoolean resumeConfirmAttempted = new AtomicBoolean(false);
+                int maxPolls = 16;
+                for (int attempt = 0; attempt < maxPolls; attempt++) {
+                    pumpPlaywrightBriefly(page, 250);
+                    outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle,
+                            popupSawSuccess.get(), popupFailure.get(), receiptAbsentBeforeClick);
+                    if (outcome.state() != ApplyState.UNCONFIRMED) {
+                        break;
+                    }
+                    if (!resumeConfirmAttempted.get()) {
+                        confirmZhilianResumeSelectionIfNeeded(page, resumeConfirmAttempted,
+                                () -> popupSawSuccess.get() || popupFailure.get() != null);
+                        if (resumeConfirmAttempted.get()) {
+                            // 只要二次确认点击已发出（含超时异常），延长只读核对窗口（最多 ~3s）且绝不再次点击
+                            maxPolls = Math.max(maxPolls, attempt + 1 + 12);
+                        }
+                    }
+                }
             } finally {
                 try { page.context().offPage(popupHandler); } catch (Exception ignored) {}
             }
 
-            // 3. 单岗与批量共用精确三态回执核验
-            ApplyOutcome outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle,
-                    popupSawSuccess.get(), popupFailure.get(), receiptAbsentBeforeClick);
+            if (outcome == null) {
+                outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle,
+                        popupSawSuccess.get(), popupFailure.get(), receiptAbsentBeforeClick);
+            }
+            dismissGreetingModalIfVisible(page);
             if (outcome.state() == ApplyState.CONFIRMED_SUCCESS) {
                 zhilianService.markDeliveredById(entity.getId());
                 return new SingleDeliverResult(true, "已投递",
@@ -527,17 +571,93 @@ public class ZhiLian {
             log.error("智联单岗投递失败 (id={}): {}", entity.getId(), e.getMessage());
             return new SingleDeliverResult(false, "投递失败",
                     com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "智联单岗申请失败"), findDeliveryBlock(page));
+        } finally {
+            if (clickedHandle != null) {
+                try { clickedHandle.dispose(); } catch (Exception ignored) {}
+            }
         }
     }
 
     private static boolean resumeSentReceiptMatches(Page page, boolean expectedVisible) {
         try {
-            boolean visible = page.getByText(RESUME_SENT_RECEIPT, new Page.GetByTextOptions().setExact(true))
+            boolean exactVisible = page.getByText(RESUME_SENT_RECEIPT, new Page.GetByTextOptions().setExact(true))
                     .filter(new Locator.FilterOptions().setVisible(true)).count() > 0;
-            return visible == expectedVisible;
+            boolean modalVisible = false;
+            try {
+                Locator modalTitle = page.locator(".deliver-greeting-modal__title:has-text('已向对方发送')").first();
+                modalVisible = modalTitle.count() > 0 && isVisibleSafeStatic(modalTitle);
+            } catch (Exception ignored) {}
+            return (exactVisible || modalVisible) == expectedVisible;
         } catch (RuntimeException ignored) {
             return false;
         }
+    }
+
+    private static boolean isVisibleSafeStatic(Locator loc) {
+        if (loc == null) return false;
+        try {
+            return loc.isVisible();
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static void pumpPlaywrightBriefly(Page targetPage, double ms) {
+        if (targetPage != null) {
+            try {
+                targetPage.waitForTimeout(ms);
+                return;
+            } catch (Exception ignored) {}
+        }
+        PlaywrightUtil.sleepMs((long) ms);
+    }
+
+    private boolean confirmZhilianResumeSelectionIfNeeded(
+            Page targetPage,
+            AtomicBoolean attempted,
+            java.util.function.BooleanSupplier hasTerminalReceipt
+    ) {
+        if (targetPage == null || attempted == null || attempted.get() || shouldStop()) return false;
+        if (hasTerminalReceipt != null && hasTerminalReceipt.getAsBoolean()) return false;
+        try {
+            Locator panel = targetPage.locator(".a-job-apply-resume-selection-panel").first();
+            if (panel.count() == 0 || !isVisibleSafe(panel)) return false;
+            Locator incomplete = panel.locator(".a-job-apply-resume-selection-panel__incomplete-tip").first();
+            if (incomplete.count() > 0 && isVisibleSafe(incomplete)) return false;
+            Locator submitBtn = panel.locator(
+                    ".a-job-apply-resume-selection-panel__actions button:has-text('投递'), " +
+                    ".a-job-apply-resume-selection-panel__actions button:has-text('申请'), " +
+                    ".a-job-apply-resume-selection-panel__actions button:has-text('确定'), " +
+                    ".a-job-apply-resume-selection-panel__actions .a-button--filled"
+            ).first();
+            if (submitBtn.count() > 0 && isVisibleSafe(submitBtn)) {
+                // 先完成浏览器侧登录/风控查询，再读取实时弹窗回执与停止指令，防止查询期间已到达拦截回执或停止信号仍触发点击
+                if (findDeliveryBlock(targetPage) != DeliveryBlock.NONE
+                        || (hasTerminalReceipt != null && hasTerminalReceipt.getAsBoolean())
+                        || shouldStop()) {
+                    return false;
+                }
+                // 发出点击前即标记已尝试：即使点击超时或弹窗瞬时关闭抛异常，后续轮询只读核对回执，绝不重复点击
+                attempted.set(true);
+                submitBtn.click(new Locator.ClickOptions().setTimeout(3_000));
+                return true;
+            }
+        } catch (Exception e) {
+            log.debug("智联多简历选择弹窗二次确认异常（已标记本次尝试，转为只读核对回执）: {}", e.getMessage());
+        }
+        return false;
+    }
+
+    private void dismissGreetingModalIfVisible(Page targetPage) {
+        if (targetPage == null) return;
+        try {
+            Locator stayBtn = targetPage.locator(
+                    ".deliver-greeting-modal__btn--secondary, .deliver-greeting-modal__close"
+            ).first();
+            if (stayBtn.count() > 0 && isVisibleSafe(stayBtn)) {
+                stayBtn.click(new Locator.ClickOptions().setTimeout(2_000));
+            }
+        } catch (Exception ignored) {}
     }
 
     private Consumer<Page> createApplyPopupHandler(AtomicBoolean popupSawSuccess, AtomicReference<ApplyOutcome> popupFailure) {
@@ -621,10 +741,16 @@ public class ZhiLian {
 
     private boolean isAlreadyAppliedButtonVisible(Function<String, Locator> locator) {
         try {
+            // 现网智联已投递后，主操作区 .summary-planes__action 内按钮会变为「继续沟通」或「已投递」（必须限定在主操作区，绝不匹配左侧 .summary-planes__prechat）
             Locator appliedBtn = locator.apply(
+                    ".summary-planes__action button:has-text('继续沟通'), " +
+                    ".summary-planes__action button:has-text('已投递'), " +
+                    ".summary-planes__action button:has-text('已申请'), " +
                     "button.job-detail-summary__apply:has-text('已申请'), button.job-detail-summary__apply:has-text('已投递'), " +
+                    "button.job-detail-summary__apply:has-text('继续沟通'), " +
                     ".job-detail-summary__apply--applied, " +
                     "button.summary-plane__action:has-text('已申请'), button.summary-plane__action:has-text('已投递'), " +
+                    ".summary-plane__action button:has-text('已申请'), .summary-plane__action button:has-text('已投递'), " +
                     "a.a-job-apply-button:has-text('已申请'), a.a-job-apply-button:has-text('已投递'), " +
                     "button.collect-and-apply__btn:has-text('已申请'), button.collect-and-apply__btn:has-text('已投递'), " +
                     ".summary-plane__action--applied, " +
@@ -638,11 +764,11 @@ public class ZhiLian {
 
     private boolean hasScopedApplySuccessReceipt(Page targetPage, Locator clickedBtn, ElementHandle clickedHandle) {
         try {
-            // 1. 最可靠信号：通过稳定 DOM 句柄读取本次被点击按钮（即使文案从「申请职位」变为「已申请」句柄仍有效）
+            // 1. 最可靠信号：通过稳定 DOM 句柄读取本次被点击的主申请按钮（已投后在现网常从「立即投递」变为「继续沟通 / 已投递 / 已申请」）
             if (clickedHandle != null) {
                 try {
                     String txt = clickedHandle.textContent();
-                    if (txt != null && (txt.contains("已申请") || txt.contains("已投递"))) {
+                    if (txt != null && (txt.contains("已申请") || txt.contains("已投递") || txt.contains("继续沟通"))) {
                         return true;
                     }
                     String cls = clickedHandle.getAttribute("class");
@@ -654,7 +780,7 @@ public class ZhiLian {
             // 2. 兼容原 Locator 检查
             if (clickedBtn != null && clickedBtn.count() > 0) {
                 String txt = clickedBtn.textContent();
-                if (txt != null && (txt.contains("已申请") || txt.contains("已投递"))) {
+                if (txt != null && (txt.contains("已申请") || txt.contains("已投递") || txt.contains("继续沟通"))) {
                     return true;
                 }
                 String cls = clickedBtn.getAttribute("class");
@@ -662,8 +788,12 @@ public class ZhiLian {
                     return true;
                 }
             }
-            // 3. 详情页申请按钮状态类或明确「申请成功 / 投递成功」回执弹窗（绝不匹配泛「成功」避免「收藏成功」误判）
+            // 3. 详情页主申请按钮状态变化或明确「申请成功 / 投递成功 / 在线简历已投递」回执弹窗（绝不匹配泛「成功」避免「收藏成功」误判）
             Locator receipt = targetPage.locator(
+                    ".summary-planes__action button:has-text('继续沟通'), " +
+                    ".summary-planes__action button:has-text('已投递'), " +
+                    ".summary-planes__action button:has-text('已申请'), " +
+                    ".a-attachment-resume-tip:has-text('在线简历已投递'), " +
                     ".summary-plane__action--applied, " +
                     "button.summary-plane__action:has-text('已申请'), button.summary-plane__action:has-text('已投递'), " +
                     "a.a-job-apply-button:has-text('已申请'), a.a-job-apply-button:has-text('已投递'), " +
@@ -2154,24 +2284,81 @@ public class ZhiLian {
 
     private Locator findDetailApplyButton(Function<String, Locator> locator) {
         String[] selectors = new String[] {
+                // 优先绑定带明确投递/申请文案的主操作按钮，确保 Playwright 点击重定位时天然不命中「继续沟通」；仍保留无文案类选择器兜底防 A/B 文案变化
+                ".summary-planes__action button:has-text('立即投递')",
+                ".summary-planes__action button:has-text('同意并投递')",
+                ".summary-planes__action button:has-text('申请职位')",
+                ".summary-planes__action button:has-text('立即申请')",
+                ".summary-planes__action button",
                 "button.job-detail-summary__apply",
                 "button.summary-plane__action",
+                ".summary-plane__action button",
                 "a.a-job-apply-button",
                 "button.collect-and-apply__btn",
                 "button:has-text('立即投递')",
+                "button:has-text('同意并投递')",
                 "button:has-text('申请职位')",
+                "button:has-text('立即申请')",
                 "a:has-text('立即投递')",
                 "a:has-text('申请职位')"
         };
         for (String sel : selectors) {
             try {
                 Locator loc = locator.apply(sel).first();
-                if (loc.count() > 0 && isVisibleSafe(loc)) {
+                if (loc.count() > 0 && isVisibleSafe(loc) && isActionableApplyButton(loc)) {
                     return loc;
                 }
             } catch (Exception ignored) {}
         }
         return null;
+    }
+
+    private static String readLiveApplyButtonText(Locator btn, ElementHandle handle) {
+        if (btn != null) {
+            try {
+                if (btn.count() > 0) {
+                    String txt = btn.textContent();
+                    if (txt != null && !txt.isBlank()) return txt.trim();
+                }
+            } catch (Exception ignored) {}
+        }
+        if (handle != null) {
+            try {
+                String txt = handle.textContent();
+                if (txt != null && !txt.isBlank()) return txt.trim();
+            } catch (Exception ignored) {}
+        }
+        return "";
+    }
+
+    private static boolean isAlreadyAppliedText(String txt) {
+        if (txt == null || txt.isBlank()) return false;
+        return txt.contains("已申请") || txt.contains("已投递") || txt.contains("继续沟通");
+    }
+
+    private static boolean isExplicitApplyButtonText(String txt) {
+        if (txt == null || txt.isBlank()) return false;
+        if (isAlreadyAppliedText(txt) || txt.contains("先聊聊") || txt.contains("已失效") || txt.contains("已下线")) {
+            return false;
+        }
+        return txt.contains("投递") || txt.contains("申请");
+    }
+
+    private boolean isActionableApplyButton(Locator loc) {
+        try {
+            String txt = loc.textContent();
+            if (txt != null && (txt.contains("已申请") || txt.contains("已投递")
+                    || txt.contains("继续沟通") || txt.contains("先聊聊")
+                    || txt.contains("已失效") || txt.contains("已下线"))) {
+                return false;
+            }
+            if (loc.getAttribute("disabled") != null) {
+                return false;
+            }
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     private boolean isSecurityOrLoginPage(Page targetPage) {
@@ -2211,6 +2398,21 @@ public class ZhiLian {
         try {
             Locator captcha = targetPage.locator("div[class*='captcha'], div[class*='nc_wrapper'], iframe[src*='captcha']").first();
             if (captcha.count() > 0 && isVisibleSafe(captcha)) return DeliveryBlock.VERIFICATION_REQUIRED;
+            // 现网智联已接入腾讯云 EdgeOne 人机验证页（URL 仍在 www.zhaopin.com，标题为 Security Verification）
+            String title = null;
+            try { title = targetPage.title(); } catch (Exception ignored) {}
+            if (title != null && title.contains("Security Verification")) {
+                return DeliveryBlock.VERIFICATION_REQUIRED;
+            }
+            Object bodyHead = null;
+            try { bodyHead = targetPage.evaluate("() => (document.body?.innerText || '').slice(0, 400)"); } catch (Exception ignored) {}
+            if (bodyHead != null) {
+                String head = String.valueOf(bodyHead);
+                if (head.contains("Protected by Tencent Cloud EdgeOne")
+                        || (head.contains("正在验证连接安全性") && head.contains("复选框"))) {
+                    return DeliveryBlock.VERIFICATION_REQUIRED;
+                }
+            }
         } catch (Exception ignored) {}
         if (hostAndPath.contains("passport.zhaopin.com") || hostAndPath.contains("login.zhaopin.com")
                 || hostAndPath.contains("/login")) {

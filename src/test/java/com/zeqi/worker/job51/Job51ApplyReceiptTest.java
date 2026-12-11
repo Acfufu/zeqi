@@ -2,6 +2,7 @@ package com.zeqi.worker.job51;
 
 import com.zeqi.application.entity.Job51Entity;
 import com.zeqi.application.service.Job51Service;
+import com.zeqi.worker.utils.DeliveryBlock;
 import com.zeqi.worker.utils.PlaywrightUtil;
 import com.microsoft.playwright.ElementHandle;
 import com.microsoft.playwright.Locator;
@@ -442,5 +443,213 @@ class Job51ApplyReceiptTest {
         verify(svc).reserveDeliverAttempt(30);
         verify(batchBtn, never()).click(any());
         verify(svc, never()).markDelivered(anyLong());
+    }
+
+    @Test
+    void liveDivApplyButtonImmediateDeliverAndAlreadyAppliedSkip() {
+        Job51Service svc = mock(Job51Service.class);
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.url()).thenReturn("https://jobs.51job.com/chengdu-slq/174130299.html");
+
+        // 1. 现网 2026 <div class="apply-btn-new big">立即投递</div> 点击后变为「已投递」-> 确认成功
+        Locator scope = mock(Locator.class);
+        when(scope.first()).thenReturn(scope);
+        when(scope.count()).thenReturn(1);
+        when(scope.locator(anyString())).thenReturn(empty);
+        when(page.locator(".tHeader .op")).thenReturn(scope);
+
+        Locator divApplyBtn = visibleLocator("立即投递", "apply-btn-new big");
+        ElementHandle handle = mock(ElementHandle.class);
+        AtomicBoolean clicked = new AtomicBoolean(false);
+        when(divApplyBtn.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(handle);
+        when(handle.textContent()).thenAnswer(inv -> clicked.get() ? "已投递" : "立即投递");
+        when(handle.getAttribute("class")).thenAnswer(inv -> clicked.get() ? "apply-btn-new big disabled" : "apply-btn-new big");
+        doAnswer(inv -> {
+            clicked.set(true);
+            return null;
+        }).when(handle).click(any(ElementHandle.ClickOptions.class));
+        when(scope.locator(".jobapply-wrapper .apply-btn-new")).thenReturn(divApplyBtn);
+
+        Job51 worker = new Job51(svc);
+        worker.setPage(page);
+        worker.setConfig(new Job51Config());
+
+        Job51Entity job = new Job51Entity();
+        job.setJobId(174130299L);
+        job.setJobTitle("解决方案工程师");
+        job.setCompName("测试科技");
+        job.setJobLink("https://jobs.51job.com/chengdu-slq/174130299.html");
+        job.setDelivered(0);
+        job.setDeliveryStatus("未投递");
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            Job51.SingleDeliverResult res = worker.deliverSingleJob(job);
+            assertTrue(res.success());
+            assertFalse(res.alreadyApplied());
+            assertEquals("已投递", res.deliveryStatus());
+        }
+        verify(handle).click(any(ElementHandle.ClickOptions.class));
+        verify(svc).recordDeliverAttempt();
+        verify(svc).markDelivered(174130299L);
+
+        // 2. 现网主操作区已显示 <div class="apply-btn-new big disabled">已投递</div> -> 跳过点击并带 alreadyApplied=true 同步已投
+        Job51Service svc2 = mock(Job51Service.class);
+        Page page2 = mock(Page.class);
+        when(page2.locator(anyString())).thenReturn(empty);
+        when(page2.url()).thenReturn("https://jobs.51job.com/chengdu-slq/174130300.html");
+        Locator scope2 = mock(Locator.class);
+        when(scope2.first()).thenReturn(scope2);
+        when(scope2.count()).thenReturn(1);
+        when(scope2.locator(anyString())).thenReturn(empty);
+        Locator alreadyDiv = visibleLocator("已投递", "apply-btn-new big disabled");
+        when(scope2.locator(contains("div.apply-btn-new:has-text('已投递')"))).thenReturn(alreadyDiv);
+        when(page2.locator(".tHeader .op")).thenReturn(scope2);
+
+        Job51 worker2 = new Job51(svc2);
+        worker2.setPage(page2);
+        worker2.setConfig(new Job51Config());
+        Job51Entity job2 = new Job51Entity();
+        job2.setJobId(174130300L);
+        job2.setJobTitle("系统运维");
+        job2.setCompName("测试科技");
+        job2.setJobLink("https://jobs.51job.com/chengdu-slq/174130300.html");
+        job2.setDelivered(0);
+        job2.setDeliveryStatus("未投递");
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            Job51.SingleDeliverResult res2 = worker2.deliverSingleJob(job2);
+            assertTrue(res2.success());
+            assertTrue(res2.alreadyApplied());
+            assertEquals("已投递", res2.deliveryStatus());
+        }
+        verify(svc2).syncAlreadyDelivered(174130300L);
+        verify(svc2, never()).recordDeliverAttempt();
+        verify(svc2, never()).markDelivered(anyLong());
+    }
+
+    @Test
+    void lightApplyApiParserClassifiesSuccessJumpResumePickerAndErrors() {
+        String okJson = """
+                {"status":"1","message":"成功","resultbody":{"applyJobResult":{"applySuccessJobList":[{"jobId":"174130299","isJump":"0","jumpUrl":""}]}}}
+                """;
+        var ok = Job51.parseLightApplyApiResponse(okJson, 174130299L);
+        assertNotNull(ok);
+        assertEquals(Job51.ApplyState.CONFIRMED_SUCCESS, ok.state());
+
+        String jumpJson = """
+                {"status":"1","message":"成功","resultbody":{"applyJobResult":{"applySuccessJobList":[{"jobId":"174130299","isJump":"1","jumpUrl":"https://corp.example.com/apply"}]}}}
+                """;
+        var jump = Job51.parseLightApplyApiResponse(jumpJson, 174130299L);
+        assertNotNull(jump);
+        assertEquals(Job51.ApplyState.EXPLICIT_FAILURE, jump.state());
+        assertTrue(jump.message().contains("单独申请"));
+
+        assertNull(Job51.parseLightApplyApiResponse("{\"status\":\"510003\",\"message\":\"请选择简历\"}", 174130299L));
+
+        var incomplete = Job51.parseLightApplyApiResponse("{\"status\":\"510004\",\"message\":\"简历不完整\"}", 174130299L);
+        assertNotNull(incomplete);
+        assertEquals(Job51.ApplyState.EXPLICIT_FAILURE, incomplete.state());
+
+        var limit = Job51.parseLightApplyApiResponse("{\"status\":\"0\",\"message\":\"您今日投递太多，休息一下明天再来\"}", 174130299L);
+        assertNotNull(limit);
+        assertEquals(Job51.ApplyState.EXPLICIT_FAILURE, limit.state());
+        assertEquals(DeliveryBlock.LIMIT_REACHED, limit.block());
+
+        // 未绑定当前岗位 ID 的业务失败/限流回执必须忽略；端点校验限定 HTTPS POST 且仅从明确岗位字段匹配 ID（防 resumeId 撞号串单）
+        assertNull(Job51.parseLightApplyApiResponse("{\"status\":\"0\",\"message\":\"您今日投递太多，休息一下明天再来\"}", 174130299L, false));
+        assertNull(Job51.parseLightApplyApiResponse("{\"status\":\"510004\",\"message\":\"简历不完整\"}", 174130299L, false));
+        assertTrue(Job51.isValidLightApplyEndpoint("https://we.51job.com/open/user-apply/open/user-apply/light-apply-job", "POST"));
+        assertFalse(Job51.isValidLightApplyEndpoint("http://we.51job.com/open/user-apply/open/user-apply/light-apply-job", "POST"));
+        assertFalse(Job51.isValidLightApplyEndpoint("https://we.51job.com/open/user-apply/open/user-apply/light-apply-job", "GET"));
+        assertFalse(Job51.isValidLightApplyEndpoint("https://we.51job.com/open/user-apply/open/user-apply/light-apply-job", null));
+        assertFalse(Job51.isValidLightApplyEndpoint("https://evil.example.com/open/user-apply/light-apply-job", "POST"));
+        assertTrue(Job51.isRequestBoundToJobId("https://we.51job.com/open/user-apply/light-apply-job", "jobid=174130299&resumeid=1", 174130299L));
+        assertFalse(Job51.isRequestBoundToJobId("https://we.51job.com/open/user-apply/light-apply-job", "jobid=174130299&resumeid=1", 17413029L));
+        assertFalse(Job51.isRequestBoundToJobId("https://we.51job.com/open/user-apply/light-apply-job", "{\"resumeId\":\"174130299\",\"jobId\":\"999999999\"}", 174130299L));
+        assertFalse(Job51.isRequestBoundToJobId("https://we.51job.com/open/user-apply/light-apply-job", "resumeid=174130299&jobid=999999999", 174130299L));
+        assertTrue(Job51.isRequestBoundToJobId("https://we.51job.com/open/user-apply/light-apply-job", "{\"jobIdList\":[\"174130299\"],\"resumeId\":\"88\"}", 174130299L));
+    }
+
+    @Test
+    void asyncLightApplyResponseAfterResumeConfirmDialogIsCapturedWhileListenerActive() {
+        Job51Service svc = mock(Job51Service.class);
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.url()).thenReturn("https://jobs.51job.com/chengdu-slq/174130299.html");
+
+        java.util.concurrent.atomic.AtomicReference<java.util.function.Consumer<Response>> listenerRef = new java.util.concurrent.atomic.AtomicReference<>();
+        AtomicBoolean listenerActive = new AtomicBoolean(false);
+        doAnswer(inv -> {
+            listenerRef.set(inv.getArgument(0));
+            listenerActive.set(true);
+            return null;
+        }).when(page).onResponse(any());
+        doAnswer(inv -> {
+            listenerActive.set(false);
+            return null;
+        }).when(page).offResponse(any());
+
+        Locator scope = mock(Locator.class);
+        when(scope.first()).thenReturn(scope);
+        when(scope.count()).thenReturn(1);
+        when(scope.locator(anyString())).thenReturn(empty);
+        when(page.locator(".tHeader .op")).thenReturn(scope);
+
+        Locator divApplyBtn = visibleLocator("立即投递", "apply-btn-new big");
+        when(scope.locator(".jobapply-wrapper .apply-btn-new")).thenReturn(divApplyBtn);
+
+        AtomicBoolean confirmed = new AtomicBoolean(false);
+        Locator resumeDialog = visibleLocator("请选择投递简历", "apply-component-resume-dialog");
+        when(resumeDialog.isVisible()).thenAnswer(inv -> !confirmed.get());
+        when(resumeDialog.locator(anyString())).thenReturn(empty);
+        Locator confirmBtn = visibleLocator("立即申请", "btn");
+        doAnswer(inv -> {
+            confirmed.set(true);
+            // 即使点击发出后因页面跳转超时抛错，仍应按 confirmAttempted 变化延长只读回执等待窗口并捕获异步成功
+            throw new TimeoutError("timeout after resume confirm click");
+        }).when(confirmBtn).click(any(Locator.ClickOptions.class));
+        when(resumeDialog.locator(contains("sensor_my_applyButton"))).thenReturn(confirmBtn);
+        when(page.locator(".apply-component-resume-dialog")).thenReturn(resumeDialog);
+
+        // 模拟二次确认后在 waitForTimeout 驱动事件循环期间才异步收到 light-apply-job 成功回执（无页面 toast/按钮文案变化）
+        java.util.concurrent.atomic.AtomicInteger pollsAfterConfirm = new java.util.concurrent.atomic.AtomicInteger(0);
+        doAnswer(inv -> {
+            if (confirmed.get() && listenerActive.get() && pollsAfterConfirm.incrementAndGet() == 2) {
+                Response asyncResp = mock(Response.class);
+                com.microsoft.playwright.Request asyncReq = mock(com.microsoft.playwright.Request.class);
+                when(asyncReq.method()).thenReturn("POST");
+                when(asyncReq.postData()).thenReturn("{\"jobId\":\"174130299\"}");
+                when(asyncResp.status()).thenReturn(200);
+                when(asyncResp.url()).thenReturn("https://we.51job.com/open/user-apply/open/user-apply/light-apply-job");
+                when(asyncResp.request()).thenReturn(asyncReq);
+                when(asyncResp.text()).thenReturn("{\"status\":\"1\",\"message\":\"成功\",\"resultbody\":{\"applyJobResult\":{\"applySuccessJobList\":[{\"jobId\":\"174130299\",\"isJump\":\"0\"}]}}}");
+                listenerRef.get().accept(asyncResp);
+            }
+            return null;
+        }).when(page).waitForTimeout(250);
+
+        Job51 worker = new Job51(svc);
+        worker.setPage(page);
+        worker.setConfig(new Job51Config());
+
+        Job51Entity job = new Job51Entity();
+        job.setJobId(174130299L);
+        job.setJobTitle("云方案架构师");
+        job.setCompName("测试科技");
+        job.setJobLink("https://jobs.51job.com/chengdu-slq/174130299.html");
+        job.setDelivered(0);
+        job.setDeliveryStatus("未投递");
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            Job51.SingleDeliverResult res = worker.deliverSingleJob(job);
+            assertTrue(res.success(), "二次确认后的异步 light-apply-job 回执应在监听有效期内被捕获");
+            assertFalse(res.alreadyApplied());
+            assertEquals("已投递", res.deliveryStatus());
+        }
+        verify(confirmBtn, times(1)).click(any(Locator.ClickOptions.class));
+        verify(svc).markDelivered(174130299L);
     }
 }

@@ -31,6 +31,8 @@ import java.time.LocalDateTime;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
@@ -149,10 +151,15 @@ public class Job51 {
             boolean success,
             String deliveryStatus,
             String message,
-            DeliveryBlock block
+            DeliveryBlock block,
+            boolean alreadyApplied
     ) {
         public SingleDeliverResult(boolean success, String deliveryStatus, String message) {
-            this(success, deliveryStatus, message, DeliveryBlock.NONE);
+            this(success, deliveryStatus, message, DeliveryBlock.NONE, false);
+        }
+
+        public SingleDeliverResult(boolean success, String deliveryStatus, String message, DeliveryBlock block) {
+            this(success, deliveryStatus, message, block, false);
         }
     }
 
@@ -483,16 +490,24 @@ public class Job51 {
             return new SingleDeliverResult(false, safeDeliveryStatus(entity), "该岗位缺少 51job 详情链接，请先刷新采集或前往官网投递");
         }
         if ("已投递".equals(entity.getDeliveryStatus()) || Integer.valueOf(1).equals(entity.getDelivered())) {
-            return new SingleDeliverResult(true, "已投递", "该岗位已标记为已投递");
+            return new SingleDeliverResult(true, "已投递", "该岗位已标记为已投递", DeliveryBlock.NONE, true);
         }
 
         ElementHandle clickedHandle = null;
+        AtomicReference<ApplyOutcome> apiOutcome = new AtomicReference<>();
+        Consumer<Response> applyApiListener = createLightApplyApiListener(entity.getJobId(), apiOutcome);
         try {
             page.bringToFront();
             page.navigate(url, new Page.NavigateOptions()
                     .setTimeout(30_000)
                     .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-            PlaywrightUtil.sleep(2);
+            try {
+                page.waitForSelector(
+                        ".tHeader .op .apply-btn-new, .tHeader .op .apply-btn, .apply-btn-new, a#app_ck, .tHeader .op a.but_sq",
+                        new Page.WaitForSelectorOptions().setTimeout(5_000)
+                );
+            } catch (Exception ignored) {}
+            PlaywrightUtil.sleep(1);
 
             if (shouldStop()) {
                 return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消投递");
@@ -525,14 +540,15 @@ public class Job51 {
                 if (job51Service != null) {
                     job51Service.syncAlreadyDelivered(entity.getJobId());
                 }
-                return new SingleDeliverResult(true, "已投递", "51job 详情页申请按钮显示「已申请/已投递」，已同步为已投递");
+                return new SingleDeliverResult(true, "已投递",
+                        "51job 详情页申请按钮显示「已申请/已投递」，已同步为已投递", DeliveryBlock.NONE, true);
             }
 
-            // 2. 查找可点击的「申请职位 / 立即投递」按钮
+            // 2. 查找可点击的「立即投递 / 申请职位」按钮（兼容 2026 新版 div.apply-btn-new 与旧版 a/button）
             Locator applyBtn = findDetailApplyButton(page, primaryActionScope);
             if (applyBtn == null) {
                 return new SingleDeliverResult(false, "未投递",
-                        "未在 51job 详情页找到可点击的「申请职位」按钮（岗位可能已下线或需跳转企业官网申请），建议打开原页手动投递");
+                        "未在 51job 详情页找到可点击的「立即投递 / 申请职位」按钮（岗位可能已下线或需跳转企业官网申请），建议打开原页手动投递");
             }
 
             if (shouldStop()) {
@@ -560,17 +576,20 @@ public class Job51 {
             if (shouldStop()) {
                 return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消投递");
             }
-            if (clickedHandle != null) {
-                clickedHandle.click(new ElementHandle.ClickOptions().setTimeout(10_000));
-            } else {
-                applyBtn.click(new Locator.ClickOptions().setTimeout(10_000));
+            ApplyOutcome outcome;
+            page.onResponse(applyApiListener);
+            try {
+                if (clickedHandle != null) {
+                    clickedHandle.click(new ElementHandle.ClickOptions().setTimeout(10_000));
+                } else {
+                    applyBtn.click(new Locator.ClickOptions().setTimeout(10_000));
+                }
+                // 在监听仍有效时通过 waitForTimeout 驱动 Playwright 事件循环，完成二次确认并等待异步回执
+                outcome = waitForApplyOutcomeWithConfirm(page, applyBtn, clickedHandle, primaryActionScope, apiOutcome);
+            } finally {
+                try { page.offResponse(applyApiListener); } catch (Exception ignored) {}
             }
-            PlaywrightUtil.sleep(2);
 
-            // 若点击申请后弹出二次确认框，将其纳入正式申请与回执判定流程，严禁留到事后清理误点
-            confirmPendingApplyDialogIfNeeded(page);
-
-            ApplyOutcome outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle, primaryActionScope);
             closeAnyModalOverlays();
             if (outcome.state() == ApplyState.CONFIRMED_SUCCESS) {
                 if (job51Service != null) {
@@ -596,22 +615,33 @@ public class Job51 {
     }
 
     ApplyOutcome evaluateApplyOutcome(Page targetPage, Locator clickedBtn) {
-        return evaluateApplyOutcome(targetPage, clickedBtn, null, null);
+        return evaluateApplyOutcome(targetPage, clickedBtn, null, null, null);
+    }
+
+    ApplyOutcome evaluateApplyOutcome(
+            Page targetPage,
+            Locator clickedBtn,
+            ElementHandle clickedHandle,
+            Locator actionScope
+    ) {
+        return evaluateApplyOutcome(targetPage, clickedBtn, clickedHandle, actionScope, null);
     }
 
     /**
      * 单岗与批量共用的精确三态回执判定：
      * 1. 登录跳转 / 访问验证 -> EXPLICIT_FAILURE；
      * 2. 目标按钮自身状态切换为「已申请 / 已投递」（优先读取点击前绑定的稳定 ElementHandle）-> CONFIRMED_SUCCESS；
-     * 3. 弹窗 / toast / alert 容器内明确失败提示（今日上限、简历不完整、需企业官网单独申请、职位下线）-> EXPLICIT_FAILURE；
-     * 4. 明确投递成功弹窗（如「投递成功 N 个」且 N>0）或明确「申请成功/投递成功」toast（不匹配「收藏成功」）-> CONFIRMED_SUCCESS；
-     * 5. 其余归为 UNCONFIRMED，绝不盲判已投。
+     * 3. 51job light-apply-job 接口返回明确成功/外链跳转/业务错误 -> CONFIRMED_SUCCESS 或 EXPLICIT_FAILURE；
+     * 4. 弹窗 / toast / alert 容器内明确失败提示（今日上限、简历不完整、需企业官网单独申请、职位下线）-> EXPLICIT_FAILURE；
+     * 5. 明确投递成功弹窗（如「投递成功 N 个」且 N>0、.success-popup/.attachment_resume_dialog）或明确 toast（不匹配「收藏成功」）-> CONFIRMED_SUCCESS；
+     * 6. 其余归为 UNCONFIRMED，绝不盲判已投。
      */
     ApplyOutcome evaluateApplyOutcome(
             Page targetPage,
             Locator clickedBtn,
             ElementHandle clickedHandle,
-            Locator actionScope
+            Locator actionScope,
+            ApplyOutcome apiOutcome
     ) {
         DeliveryBlock block = findDeliveryBlock(targetPage);
         if (block != DeliveryBlock.NONE) {
@@ -622,6 +652,13 @@ public class Job51 {
 
         if (hasButtonTransitionedToApplied(clickedBtn, clickedHandle, actionScope)) {
             return new ApplyOutcome(ApplyState.CONFIRMED_SUCCESS, "51job 申请按钮已切换为「已申请/已投递」");
+        }
+
+        if (apiOutcome != null && apiOutcome.state() != ApplyState.UNCONFIRMED) {
+            if (apiOutcome.block() == DeliveryBlock.LIMIT_REACHED) {
+                isLimit = true;
+            }
+            return apiOutcome;
         }
 
         String explicitFailure = detectScopedApplyFailure(targetPage);
@@ -638,6 +675,243 @@ public class Job51 {
                 ApplyState.UNCONFIRMED,
                 "已点击 51job 申请按钮但未检测到「已申请 / 投递成功」回执，为防误判暂未标记已投；请前往 51job 原页核对"
         );
+    }
+
+    private ApplyOutcome waitForApplyOutcomeWithConfirm(
+            Page targetPage,
+            Locator clickedBtn,
+            ElementHandle clickedHandle,
+            Locator actionScope,
+            AtomicReference<ApplyOutcome> apiOutcome
+    ) {
+        AtomicBoolean confirmAttempted = new AtomicBoolean(false);
+        ApplyOutcome outcome = null;
+        int maxPolls = 16; // 约 4s 初始轮询，保持 onResponse 监听有效并持续驱动 Playwright 事件处理
+        for (int poll = 0; poll < maxPolls; poll++) {
+            pumpPlaywrightBriefly(targetPage, 250);
+            outcome = evaluateApplyOutcome(targetPage, clickedBtn, clickedHandle, actionScope, apiOutcome.get());
+            if (outcome.state() != ApplyState.UNCONFIRMED) {
+                return outcome;
+            }
+            if (!confirmAttempted.get()) {
+                confirmPendingApplyDialogIfNeeded(targetPage, confirmAttempted, apiOutcome);
+                if (confirmAttempted.get()) {
+                    // 只要二次确认点击已发出（含点击后导航超时抛错），均延长只读回执等待窗口（最多 ~3s）且绝不重复点击
+                    maxPolls = Math.max(maxPolls, poll + 1 + 12);
+                }
+            }
+        }
+        return outcome != null
+                ? outcome
+                : evaluateApplyOutcome(targetPage, clickedBtn, clickedHandle, actionScope, apiOutcome.get());
+    }
+
+    private static void pumpPlaywrightBriefly(Page targetPage, double ms) {
+        if (targetPage != null) {
+            try {
+                targetPage.waitForTimeout(ms);
+                return;
+            } catch (Exception ignored) {}
+        }
+        PlaywrightUtil.sleepMs((long) ms);
+    }
+
+    private Consumer<Response> createLightApplyApiListener(Long expectedJobId, AtomicReference<ApplyOutcome> sink) {
+        return (Response resp) -> {
+            try {
+                if (resp == null || resp.status() != 200) return;
+                String url = resp.url();
+                com.microsoft.playwright.Request req = null;
+                try { req = resp.request(); } catch (Exception ignored) {}
+                String method = null;
+                String postData = null;
+                if (req != null) {
+                    try { method = req.method(); } catch (Exception ignored) {}
+                    try { postData = req.postData(); } catch (Exception ignored) {}
+                }
+                if (!isValidLightApplyEndpoint(url, method)) return;
+                boolean requestBoundToJob = expectedJobId == null
+                        || isRequestBoundToJobId(url, postData, expectedJobId);
+                // 仅信任明确从岗位字段绑定到目标 jobId 的业务失败/限流回执，防止 resumeId 撞号或其他请求串单
+                ApplyOutcome parsed = parseLightApplyApiResponse(resp.text(), expectedJobId, requestBoundToJob);
+                if (parsed != null) {
+                    sink.set(parsed);
+                }
+            } catch (Exception ignored) {}
+        };
+    }
+
+    static boolean isValidLightApplyEndpoint(String url, String method) {
+        if (url == null || url.isBlank()) return false;
+        if (method == null || !"POST".equalsIgnoreCase(method.trim())) {
+            return false;
+        }
+        try {
+            URI uri = URI.create(url.trim());
+            String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.ROOT) : "";
+            if (!"https".equals(scheme)) return false;
+            String host = uri.getHost() != null ? uri.getHost().toLowerCase(Locale.ROOT) : "";
+            if (!"51job.com".equals(host) && !host.endsWith(".51job.com")) return false;
+            String path = uri.getPath() != null ? uri.getPath().toLowerCase(Locale.ROOT) : "";
+            return path.contains("/light-apply-job");
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static final Set<String> LIGHT_APPLY_JOB_ID_FIELDS = Set.of(
+            "jobid", "jobids", "jobidlist", "job_id", "job_ids", "job_id_list"
+    );
+
+    static boolean isRequestBoundToJobId(String url, String postData, Long expectedJobId) {
+        if (expectedJobId == null) return false;
+        String target = String.valueOf(expectedJobId);
+        // 1. 检查 URL query 中的明确岗位字段
+        if (url != null && !url.isBlank()) {
+            try {
+                String query = new URI(url.trim()).getRawQuery();
+                if (matchFormJobIdField(query, target)) return true;
+            } catch (Exception ignored) {}
+        }
+        if (postData == null || postData.isBlank()) return false;
+        String trimmed = postData.trim();
+        // 2. JSON 请求体：仅检查明确的岗位 ID 字段（绝不扫 resumeId 等其他数字字段）
+        if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+            try {
+                JsonNode root = OBJECT_MAPPER.readTree(trimmed);
+                return matchJsonJobIdField(root, target);
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+        // 3. 表单编码请求体（application/x-www-form-urlencoded）
+        return matchFormJobIdField(trimmed, target);
+    }
+
+    private static boolean matchFormJobIdField(String encoded, String targetJobId) {
+        if (encoded == null || encoded.isBlank()) return false;
+        for (String pair : encoded.split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq <= 0) continue;
+            try {
+                String key = URLDecoder.decode(pair.substring(0, eq), StandardCharsets.UTF_8).trim().toLowerCase(Locale.ROOT);
+                if (!LIGHT_APPLY_JOB_ID_FIELDS.contains(key)) continue;
+                String val = URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8).trim();
+                if (matchesExactDigitToken(val, targetJobId)) return true;
+            } catch (Exception ignored) {}
+        }
+        return false;
+    }
+
+    private static boolean matchJsonJobIdField(JsonNode node, String targetJobId) {
+        if (node == null || node.isMissingNode() || node.isNull()) return false;
+        if (node.isArray()) {
+            for (JsonNode child : node) {
+                if (matchJsonJobIdField(child, targetJobId)) return true;
+            }
+            return false;
+        }
+        if (node.isObject()) {
+            for (Map.Entry<String, JsonNode> entry : node.properties()) {
+                String key = entry.getKey() != null ? entry.getKey().trim().toLowerCase(Locale.ROOT) : "";
+                JsonNode val = entry.getValue();
+                if (LIGHT_APPLY_JOB_ID_FIELDS.contains(key) && jsonValueContainsJobId(val, targetJobId)) {
+                    return true;
+                }
+                if ((val.isObject() || val.isArray()) && matchJsonJobIdField(val, targetJobId)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean jsonValueContainsJobId(JsonNode val, String targetJobId) {
+        if (val == null || val.isNull() || val.isMissingNode()) return false;
+        if (val.isValueNode()) {
+            return matchesExactDigitToken(val.asText(""), targetJobId);
+        }
+        if (val.isArray()) {
+            for (JsonNode item : val) {
+                if (item.isValueNode() && matchesExactDigitToken(item.asText(""), targetJobId)) return true;
+                if (item.isObject() && matchJsonJobIdField(item, targetJobId)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean matchesExactDigitToken(String text, String targetJobId) {
+        if (text == null || text.isBlank() || targetJobId == null) return false;
+        return Pattern.compile("(?<!\\d)" + Pattern.quote(targetJobId) + "(?!\\d)").matcher(text).find();
+    }
+
+    static ApplyOutcome parseLightApplyApiResponse(String json, Long expectedJobId) {
+        return parseLightApplyApiResponse(json, expectedJobId, true);
+    }
+
+    static ApplyOutcome parseLightApplyApiResponse(String json, Long expectedJobId, boolean requestBoundToJob) {
+        if (json == null || json.isBlank()) return null;
+        try {
+            JsonNode root = OBJECT_MAPPER.readTree(json);
+            String status = root.path("status").asText("").trim();
+            String message = root.path("message").asText("").trim();
+            if ("1".equals(status)) {
+                JsonNode successList = root.path("resultbody").path("applyJobResult").path("applySuccessJobList");
+                if (successList.isArray() && !successList.isEmpty()) {
+                    JsonNode matched = null;
+                    for (JsonNode item : successList) {
+                        if (expectedJobId == null) {
+                            matched = item;
+                            break;
+                        }
+                        String jid = item.path("jobId").asText("").trim();
+                        if (String.valueOf(expectedJobId).equals(jid)) {
+                            matched = item;
+                            break;
+                        }
+                    }
+                    if (matched == null && expectedJobId != null) {
+                        return null;
+                    }
+                    if (matched != null) {
+                        String isJump = matched.path("isJump").asText("").trim();
+                        String jumpUrl = matched.path("jumpUrl").asText("").trim();
+                        if (!jumpUrl.isEmpty() && ("1".equals(isJump) || "2".equals(isJump) || "6".equals(isJump))) {
+                            return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE,
+                                    "该岗位需要跳转企业招聘平台单独申请，请打开原页手动投递");
+                        }
+                    }
+                    return new ApplyOutcome(ApplyState.CONFIRMED_SUCCESS, "51job 投递接口已确认申请成功");
+                }
+                return null;
+            }
+            // 业务失败回执未带 jobId，必须要求请求本身已绑定当前岗位 ID，避免其他页面/标签请求误判失败或触发上限熔断
+            if (expectedJobId != null && !requestBoundToJob) {
+                return null;
+            }
+            // 510003 表示多简历选择弹窗，由 confirmPendingApplyDialogIfNeeded 选中后继续触发正式提交
+            if ("510003".equals(status)) return null;
+            if ("510000".equals(status)) {
+                return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, "51job 提示手机号码尚未绑定，请先到官网账号设置完成绑定");
+            }
+            if ("510001".equals(status)) {
+                return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, "51job 提示尚未创建在线简历，请先创建简历后再投递");
+            }
+            if ("510002".equals(status)) {
+                return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, "51job 提示所选简历的英文基本信息未完善，请完善后再投递");
+            }
+            if ("510004".equals(status)) {
+                return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, "51job 提示所选简历关键信息不完整，请完善后再投递");
+            }
+            if (!status.isEmpty() && !message.isEmpty()) {
+                if (message.contains("今日投递太多") || message.contains("达到上限") || message.contains("次数过多")
+                        || message.contains("休息一下明天再来")) {
+                    return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, "51job 今日投递次数已达上限", DeliveryBlock.LIMIT_REACHED);
+                }
+                return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, "51job 提示未能完成申请：" + message);
+            }
+        } catch (Exception ignored) {}
+        return null;
     }
 
     private Locator resolveDetailPrimaryActionScope(Page targetPage) {
@@ -663,9 +937,12 @@ public class Job51 {
 
     private boolean isAlreadyAppliedButtonVisible(Locator primaryActionScope) {
         if (primaryActionScope == null) return false;
-        String sel = "button:has-text('已申请'), a:has-text('已申请'), " +
+        String sel = "div.apply-btn-new:has-text('已投递'), div.apply-btn-new:has-text('已申请'), " +
+                ".apply-btn-new:has-text('已投递'), .apply-btn-new:has-text('已申请'), " +
+                "div.apply-btn:has-text('已投递'), div.apply-btn:has-text('已申请'), " +
+                "button:has-text('已申请'), a:has-text('已申请'), " +
                 "button:has-text('已投递'), a:has-text('已投递'), " +
-                "span.apply-btn:has-text('已申请')";
+                "span.apply-btn:has-text('已申请'), span.apply-btn:has-text('已投递')";
         try {
             Locator scoped = primaryActionScope.locator(sel).first();
             return scoped.count() > 0 && isVisibleSafe(scoped);
@@ -688,13 +965,17 @@ public class Job51 {
 
     private Locator findDetailApplyButton(Page targetPage, Locator primaryActionScope) {
         String[] selectors = {
+                ".jobapply-wrapper .apply-btn-new",
+                "div.apply-btn-new",
+                ".apply-btn-new",
+                "div.apply-btn",
                 "a#app_ck",
+                "button:has-text('立即投递')",
+                "a:has-text('立即投递')",
                 "button:has-text('申请职位')",
                 "a:has-text('申请职位')",
                 "button:has-text('立即申请')",
                 "a:has-text('立即申请')",
-                "button:has-text('立即投递')",
-                "a:has-text('立即投递')",
                 "button.apply-btn",
                 "a.apply-btn"
         };
@@ -702,11 +983,7 @@ public class Job51 {
             for (String sel : selectors) {
                 try {
                     Locator btn = primaryActionScope.locator(sel).first();
-                    if (btn.count() > 0 && isVisibleSafe(btn)) {
-                        String txt = btn.textContent();
-                        if (txt != null && (txt.contains("已申请") || txt.contains("已投递"))) {
-                            continue;
-                        }
+                    if (btn.count() > 0 && isVisibleSafe(btn) && isActionableApplyCandidate(btn)) {
                         return btn;
                     }
                 } catch (Exception ignored) {}
@@ -718,17 +995,30 @@ public class Job51 {
                 int n = Math.min(btns.count(), 10);
                 for (int i = 0; i < n; i++) {
                     Locator btn = btns.nth(i);
-                    if (isVisibleSafe(btn) && !isInsideRecommendationSection(btn)) {
-                        String txt = btn.textContent();
-                        if (txt != null && (txt.contains("已申请") || txt.contains("已投递"))) {
-                            continue;
-                        }
+                    if (isVisibleSafe(btn) && !isInsideRecommendationSection(btn) && isActionableApplyCandidate(btn)) {
                         return btn;
                     }
                 }
             } catch (Exception ignored) {}
         }
         return null;
+    }
+
+    private boolean isActionableApplyCandidate(Locator btn) {
+        try {
+            String txt = btn.textContent();
+            if (txt != null && (txt.contains("已申请") || txt.contains("已投递")
+                    || txt.contains("已下线") || txt.contains("已暂停"))) {
+                return false;
+            }
+            String cls = btn.getAttribute("class");
+            if (cls != null && cls.contains("disabled")) {
+                return false;
+            }
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     private boolean hasButtonTransitionedToApplied(Locator clickedBtn, ElementHandle clickedHandle, Locator actionScope) {
@@ -761,6 +1051,9 @@ public class Job51 {
         if (actionScope != null) {
             try {
                 Locator scopedApplied = actionScope.locator(
+                        "div.apply-btn-new:has-text('已投递'), div.apply-btn-new:has-text('已申请'), " +
+                        ".apply-btn-new:has-text('已投递'), .apply-btn-new:has-text('已申请'), " +
+                        "div.apply-btn:has-text('已投递'), div.apply-btn:has-text('已申请'), " +
                         "button:has-text('已申请'), a:has-text('已申请'), button:has-text('已投递'), a:has-text('已投递')"
                 ).first();
                 if (scopedApplied.count() > 0 && isVisibleSafe(scopedApplied)) {
@@ -796,13 +1089,15 @@ public class Job51 {
 
     private boolean hasScopedApplySuccessReceipt(Page targetPage) {
         try {
-            // 1. 51job 常见 ElementUI 结果弹窗：「投递成功 N 个」（须确认 N > 0）
+            // 1. 51job 常见 ElementUI 结果弹窗：「投递成功 N 个」（须确认 N > 0）、.success-popup / .success-popup-2、或已发送在线简历后的附件选择框
             Locator dialogBodies = targetPage.locator(".el-dialog__body, .el-message-box__message, [role='dialog']");
             int dn = Math.min(dialogBodies.count(), 10);
             for (int i = 0; i < dn; i++) {
                 Locator body = dialogBodies.nth(i);
                 if (!isVisibleSafe(body)) continue;
-                if (isPositiveApplySuccessText(body.textContent())) {
+                String text = body.textContent();
+                if (isPositiveApplySuccessText(text)
+                        || (text != null && text.contains("选择需要同步发送的附件简历"))) {
                     return true;
                 }
             }
@@ -844,6 +1139,7 @@ public class Job51 {
                     return "该岗位需要前往企业招聘平台单独申请";
                 }
                 if (compact.contains("简历不完整") || compact.contains("完善简历") || compact.contains("创建简历")
+                        || compact.contains("缺失简历信息") || compact.contains("手机号码还未绑定")
                         || compact.contains("无法申请") || compact.contains("暂无法申请")
                         || compact.contains("职位已下线") || compact.contains("停止招聘") || compact.contains("已暂停招聘")
                         || compact.contains("投递失败") || compact.contains("申请失败")) {
@@ -1327,12 +1623,17 @@ public class Job51 {
                             }
                             if (!pj.jobId().equals(extractJobIdFromCard(currentCard))) continue;
 
-                            clickedHandle.click(new ElementHandle.ClickOptions().setTimeout(8000));
-                            PlaywrightUtil.sleep(1);
-                            confirmPendingApplyDialogIfNeeded(page);
-
-                            Locator receiptScope = pj.jobId().equals(extractJobIdFromCard(currentCard)) ? currentCard : null;
-                            ApplyOutcome outcome = evaluateApplyOutcome(page, null, clickedHandle, receiptScope);
+                            AtomicReference<ApplyOutcome> cardApiOutcome = new AtomicReference<>();
+                            Consumer<Response> cardApiListener = createLightApplyApiListener(pj.jobId(), cardApiOutcome);
+                            ApplyOutcome outcome;
+                            page.onResponse(cardApiListener);
+                            try {
+                                clickedHandle.click(new ElementHandle.ClickOptions().setTimeout(8000));
+                                Locator receiptScope = pj.jobId().equals(extractJobIdFromCard(currentCard)) ? currentCard : null;
+                                outcome = waitForApplyOutcomeWithConfirm(page, null, clickedHandle, receiptScope, cardApiOutcome);
+                            } finally {
+                                try { page.offResponse(cardApiListener); } catch (Exception ignored) {}
+                            }
                             closeAnyModalOverlays();
                             if (isBlocked() || isLimit) return -1;
                             if (outcome.state() == ApplyState.CONFIRMED_SUCCESS) {
@@ -1416,11 +1717,16 @@ public class Job51 {
             stoppedByUser = true;
             return false;
         }
-        batchBtn.click(new Locator.ClickOptions().setTimeout(8000));
-        PlaywrightUtil.sleep(2);
-        confirmPendingApplyDialogIfNeeded(page);
-
-        ApplyOutcome outcome = evaluateApplyOutcome(page, null, null, currentCard);
+        AtomicReference<ApplyOutcome> batchApiOutcome = new AtomicReference<>();
+        Consumer<Response> batchApiListener = createLightApplyApiListener(pj.jobId(), batchApiOutcome);
+        ApplyOutcome outcome;
+        page.onResponse(batchApiListener);
+        try {
+            batchBtn.click(new Locator.ClickOptions().setTimeout(8000));
+            outcome = waitForApplyOutcomeWithConfirm(page, null, null, currentCard, batchApiOutcome);
+        } finally {
+            try { page.offResponse(batchApiListener); } catch (Exception ignored) {}
+        }
         closeAnyModalOverlays();
         if (outcome.state() == ApplyState.CONFIRMED_SUCCESS) {
             job51Service.markDelivered(pj.jobId());
@@ -1832,42 +2138,70 @@ public class Job51 {
     }
 
     /**
-     * 若点击申请后页面弹出了二次确认框（而非结果/失败弹窗），在回执判定前完成确认点击，
+     * 若点击申请后页面弹出了多简历选择框或二次确认框（而非结果/失败弹窗），在回执判定前完成确认点击，
      * 避免先被判为待核对再由事后清理意外点掉「确定」导致实际发出申请却漏记。
      */
-    private void confirmPendingApplyDialogIfNeeded(Page targetPage) {
-        if (targetPage == null || shouldStop()) return;
+    private boolean confirmPendingApplyDialogIfNeeded(
+            Page targetPage,
+            AtomicBoolean attempted,
+            AtomicReference<ApplyOutcome> apiOutcome
+    ) {
+        if (targetPage == null || attempted == null || attempted.get() || shouldStop()) return false;
+        if (apiOutcome != null && apiOutcome.get() != null) return false;
         try {
             // 若已经明确出现成功回执或失败提示，不再尝试点击任何确认按钮
             if (detectScopedApplyFailure(targetPage) != null || hasScopedApplySuccessReceipt(targetPage)) {
-                return;
+                return false;
             }
-            Locator dialogs = targetPage.locator(".el-dialog, .el-message-box, [role='dialog']");
-            int n = Math.min(dialogs.count(), 6);
-            for (int i = 0; i < n; i++) {
-                Locator dialog = dialogs.nth(i);
-                if (!isVisibleSafe(dialog)) continue;
-                String txt = safeStr(dialog.textContent()).trim();
-                if (txt.isEmpty()) continue;
-                // 数量为零的回执同样属于结果弹窗。
-                if (APPLY_SUCCESS_PATTERN.matcher(txt).find()) continue;
-                Locator confirmBtn = dialog.locator(
-                        "button:text-is('确认申请'), button:text-is('确认投递'), " +
-                        "button:text-is('继续投递'), button:text-is('立即投递')"
-                ).first();
-                if ((confirmBtn.count() == 0 || !isVisibleSafe(confirmBtn)) && APPLY_CONFIRMATION_TEXT.matcher(txt).find()) {
-                    confirmBtn = dialog.locator(
-                            ".el-dialog__footer button:text-is('确定'), .el-message-box__btns button:text-is('确定')"
-                    ).first();
-                }
-                if (confirmBtn.count() > 0 && isVisibleSafe(confirmBtn)) {
-                    if (shouldStop()) return;
-                    confirmBtn.click(new Locator.ClickOptions().setTimeout(3000));
-                    PlaywrightUtil.sleep(2);
-                    return;
-                }
+            // 1. 优先检查 2026 现网独立的多简历选择弹窗（.apply-component-resume-dialog 未必带 .el-dialog / [role='dialog']）
+            if (tryConfirmInDialogList(targetPage, targetPage.locator(".apply-component-resume-dialog"), attempted, apiOutcome)) {
+                return true;
             }
+            // 2. 兼容 ElementUI / 通用二次确认弹窗
+            return tryConfirmInDialogList(targetPage, targetPage.locator(".el-dialog, .el-message-box, [role='dialog']"), attempted, apiOutcome);
         } catch (Exception ignored) {}
+        return false;
+    }
+
+    private boolean tryConfirmInDialogList(
+            Page targetPage,
+            Locator dialogs,
+            AtomicBoolean attempted,
+            AtomicReference<ApplyOutcome> apiOutcome
+    ) {
+        if (dialogs == null) return false;
+        int n = Math.min(dialogs.count(), 6);
+        for (int i = 0; i < n; i++) {
+            Locator dialog = dialogs.nth(i);
+            if (!isVisibleSafe(dialog)) continue;
+            String txt = safeStr(dialog.textContent()).trim();
+            if (txt.isEmpty()) continue;
+            // 数量为零的回执同样属于结果弹窗。
+            if (APPLY_SUCCESS_PATTERN.matcher(txt).find()) continue;
+            Locator confirmBtn = dialog.locator(
+                    "a[sensor_elementid='sensor_my_applyButton']:not(.bgGray), " +
+                    ".apply-component-resume-dialog-footer a.btn:not(.bgGray), " +
+                    "button:text-is('确认申请'), button:text-is('确认投递'), " +
+                    "button:text-is('继续投递'), button:text-is('立即投递')"
+            ).first();
+            if ((confirmBtn.count() == 0 || !isVisibleSafe(confirmBtn)) && APPLY_CONFIRMATION_TEXT.matcher(txt).find()) {
+                confirmBtn = dialog.locator(
+                        ".el-dialog__footer button:text-is('确定'), .el-message-box__btns button:text-is('确定')"
+                ).first();
+            }
+            if (confirmBtn.count() > 0 && isVisibleSafe(confirmBtn)) {
+                // 先完成浏览器侧登录/风控查询，再读取实时接口回执与停止指令，避免查询期间已收到限流/成功回执仍触发点击
+                if (findDeliveryBlock(targetPage) != DeliveryBlock.NONE
+                        || (apiOutcome != null && apiOutcome.get() != null)
+                        || shouldStop()) {
+                    return false;
+                }
+                attempted.set(true);
+                confirmBtn.click(new Locator.ClickOptions().setTimeout(3000));
+                return true;
+            }
+        }
+        return false;
     }
 
     private void closeAnyModalOverlays() {
@@ -1876,6 +2210,7 @@ public class Job51 {
             for (int t = 0; t < 2; t++) {
                 boolean closed = false;
                 Locator closeBtn = page.locator(
+                        ".success-popup img.close-button, " +
                         "button.el-dialog__headerbtn, button.el-message-box__headerbtn, " +
                         "button[aria-label='Close'], .van-popup__close-icon, " +
                         ".el-dialog__footer button:has-text('取消'), .el-dialog__footer button:has-text('关闭'), " +

@@ -1478,6 +1478,54 @@ class ScoringPhase1ATest {
         assertEquals(List.of("SENIOR"), restored.profile().getTargetLevels());
     }
 
+    @Test
+    void blankJobDescriptionIsNotPenalizedAsBriefWhileShortNonEmptyJdIsPenalized() {
+        assertEquals("pre-v3.1", PreScreenScoringService.PRE_SCREEN_VERSION);
+        PreScreenScoringService svc = new PreScreenScoringService(null, null);
+        PreferenceProfileDto profile = PreferenceProfileDto.builder()
+                .targetRoles(List.of("解决方案工程师"))
+                .coreSkills(List.of("Linux", "云计算"))
+                .expectedSalaryMinK(15)
+                .expectedSalaryMaxK(25)
+                .hardFloorSalaryK(10)
+                .homeCity("成都")
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .hardVetoRules(new HardVetoRules())
+                .build();
+        LocalDateTime now = LocalDateTime.of(2026, 12, 11, 18, 0);
+
+        BossJobDataEntity emptyJdJob = new BossJobDataEntity();
+        emptyJdJob.setId(501L);
+        emptyJdJob.setEncryptId("lp-501");
+        emptyJdJob.setCompanyName("示例云科");
+        emptyJdJob.setJobName("解决方案工程师");
+        emptyJdJob.setSalary("18-24K");
+        emptyJdJob.setLocation("成都");
+        emptyJdJob.setJobDescription("");
+
+        JobEvaluationEntity evalEmpty = svc.evaluateSingleJob(
+                ScoringModels.PLATFORM_LIEPIN, emptyJdJob, profile, Set.of(), Set.of(), Set.of(), null, List.of(), now);
+        List<String> emptyReasons = PreScreenScoringService.parseStringList(evalEmpty.getRecommendReasonsJson());
+        assertEquals(0.0, evalEmpty.getRiskPenalty(), "尚未抓到 JD（为空）属于诚实未知，不应按简略 JD 扣 6 分");
+        assertTrue(emptyReasons.stream().noneMatch(r -> r.contains("岗位描述过于简略")),
+                "空 JD 不应打上「岗位描述过于简略」风险标签");
+
+        BossJobDataEntity briefJdJob = new BossJobDataEntity();
+        briefJdJob.setId(502L);
+        briefJdJob.setEncryptId("lp-502");
+        briefJdJob.setCompanyName("示例云科");
+        briefJdJob.setJobName("解决方案工程师");
+        briefJdJob.setSalary("18-24K");
+        briefJdJob.setLocation("成都");
+        briefJdJob.setJobDescription("招开发工程师");
+
+        JobEvaluationEntity evalBrief = svc.evaluateSingleJob(
+                ScoringModels.PLATFORM_LIEPIN, briefJdJob, profile, Set.of(), Set.of(), Set.of(), null, List.of(), now);
+        List<String> briefReasons = PreScreenScoringService.parseStringList(evalBrief.getRecommendReasonsJson());
+        assertEquals(6.0, evalBrief.getRiskPenalty(), "已抓到但字数过少（<30字）的 JD 仍应扣 6 分");
+        assertTrue(briefReasons.stream().anyMatch(r -> r.contains("岗位描述过于简略")));
+    }
+
     private JobEvaluationMapper createInMemoryEvaluationMapper(
             Map<String, JobEvaluationEntity> store,
             AtomicLong idGen

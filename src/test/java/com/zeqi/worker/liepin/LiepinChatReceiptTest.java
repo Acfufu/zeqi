@@ -335,4 +335,79 @@ class LiepinChatReceiptTest {
         verify(svc, never()).markDelivered(anyLong());
         verify(svc, never()).recordDeliverAttempt();
     }
+
+    @Test
+    void pausedJobTextAndSafeLiepinBlockAreDetected() {
+        assertTrue(Liepin.isClosedOrPausedJobText("该职位已暂停招聘，看看其他热门岗位"));
+        assertTrue(Liepin.isClosedOrPausedJobText("提示：职位已下线"));
+        assertTrue(Liepin.isClosedOrPausedJobText("抱歉，该职位不存在"));
+        assertFalse(Liepin.isClosedOrPausedJobText("职位介绍：负责后端系统架构设计与核心服务研发"));
+
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.url()).thenReturn("https://safe.liepin.com/v/intercept/verifysms");
+        Liepin worker = new Liepin();
+        worker.setPage(page);
+        assertTrue(worker.isSecurityOrLoginPage(page), "safe.liepin.com 应被识别为风控拦截");
+
+        when(page.url()).thenReturn("https://www.liepin.com/job/1968004.shtml");
+        when(page.evaluate(anyString())).thenReturn("访问频率过高，请稍后再试");
+        assertTrue(worker.isSecurityOrLoginPage(page), "软限流正文提示应被识别为风控拦截");
+    }
+
+    @Test
+    void detailIdentityCheckPreventsClosingWrongRedirectedJobAndReturnsClosedIdsForSamePageSkip() {
+        assertTrue(Liepin.isDetailPageMatchingJob("https://www.liepin.com/job/1975743831.shtml", 75743831L));
+        assertTrue(Liepin.isDetailPageMatchingJob("https://www.liepin.com/job/1975743831.shtml", 1975743831L));
+        assertFalse(Liepin.isDetailPageMatchingJob("https://www.liepin.com/job/1999999999.shtml", 75743831L));
+        assertFalse(Liepin.isDetailPageMatchingJob("https://evil.example.com/job/1975743831.shtml", 75743831L));
+
+        LiepinService svc = mock(LiepinService.class);
+        when(svc.reserveDetailAttempt(anyInt())).thenReturn(true);
+        // 即使停招写库遇 SQLite 锁抛异常，本轮已确认停招的岗位也必须留在 closedIds 中供列表循环跳过
+        when(svc.markLiepinJobClosedWithoutTouchingUpdatedAt(75743832L))
+                .thenThrow(new RuntimeException("SQLITE_BUSY"));
+
+        Page mainPage = mock(Page.class);
+        com.microsoft.playwright.BrowserContext ctx = mock(com.microsoft.playwright.BrowserContext.class);
+        when(mainPage.context()).thenReturn(ctx);
+
+        Page redirectedClosedPage = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(redirectedClosedPage.locator(anyString())).thenReturn(empty);
+        when(redirectedClosedPage.url()).thenReturn("https://www.liepin.com/job/1999999999.shtml");
+        when(redirectedClosedPage.evaluate(anyString())).thenReturn("该职位已暂停招聘");
+
+        Page matchingClosedPage = mock(Page.class);
+        when(matchingClosedPage.locator(anyString())).thenReturn(empty);
+        when(matchingClosedPage.url()).thenReturn("https://www.liepin.com/job/1975743832.shtml");
+        when(matchingClosedPage.evaluate(anyString())).thenReturn("该职位已暂停招聘");
+
+        when(ctx.newPage()).thenReturn(redirectedClosedPage, matchingClosedPage);
+
+        Liepin worker = new Liepin();
+        worker.setLiepinService(svc);
+        worker.setPage(mainPage);
+        worker.setConfig(new LiepinConfig());
+
+        LiepinEntity redirectedJob = new LiepinEntity();
+        redirectedJob.setJobId(75743831L);
+        redirectedJob.setJobLink("https://www.liepin.com/job/1975743831.shtml");
+
+        LiepinEntity closedJob = new LiepinEntity();
+        closedJob.setJobId(75743832L);
+        closedJob.setJobLink("https://www.liepin.com/job/1975743832.shtml");
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            @SuppressWarnings("unchecked")
+            java.util.Set<Long> closedIds = (java.util.Set<Long>) ReflectionTestUtils.invokeMethod(
+                    worker, "fetchDetailsWithinBudget", java.util.List.of(redirectedJob, closedJob));
+            assertNotNull(closedIds);
+            assertFalse(closedIds.contains(75743831L), "落地页跳到其他岗位时绝不能把原岗位标为停招");
+            assertTrue(closedIds.contains(75743832L), "本轮确认停招的岗位 ID 必须返回给当页自动沟通循环跳过");
+        }
+        verify(svc, never()).markLiepinJobClosedWithoutTouchingUpdatedAt(75743831L);
+        verify(svc, times(1)).markLiepinJobClosedWithoutTouchingUpdatedAt(75743832L);
+    }
 }

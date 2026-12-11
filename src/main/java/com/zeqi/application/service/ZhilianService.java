@@ -835,13 +835,13 @@ public class ZhilianService {
     }
 
     /** 标记智联收藏/同步岗位已在平台关闭停招（绝不修改 update_time 与投递状态）。 */
-    public void markZhilianJobClosedWithoutTouchingUpdatedAt(Long rowId) {
-        if (zhilianJobDataMapper == null || rowId == null) return;
-        zhilianJobDataMapper.update(null, new UpdateWrapper<ZhilianJobDataEntity>()
+    public boolean markZhilianJobClosedWithoutTouchingUpdatedAt(Long rowId) {
+        if (zhilianJobDataMapper == null || rowId == null) return false;
+        return zhilianJobDataMapper.update(null, new UpdateWrapper<ZhilianJobDataEntity>()
                 .eq("id", rowId)
                 .set("observation_status", BossService.OBS_CLOSED_CONFIRMED)
                 .set("recruitment_status", "已关闭")
-                .setSql("closed_at = COALESCE(closed_at, {0})", LocalDateTime.now().toString()));
+                .setSql("closed_at = COALESCE(closed_at, {0})", LocalDateTime.now().toString())) > 0;
     }
 
     public void reopenZhilianJobWithoutTouchingUpdatedAt(Long rowId) {
@@ -958,7 +958,6 @@ public class ZhilianService {
         zhilianJobDataMapper.update(null, new UpdateWrapper<ZhilianJobDataEntity>()
                 .eq("id", id)
                 .set("delivery_status", "已投递")
-                .set("update_time", LocalDateTime.now())
                 .setSql("delivered_at_unknown = CASE WHEN delivered_at IS NULL THEN 1 ELSE 0 END"));
     }
 

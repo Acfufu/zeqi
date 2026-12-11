@@ -356,6 +356,7 @@ export default function BossJobDetailDrawer({
   blacklistingCompany,
   ignoreDisabledReason,
   onDeliver,
+  onMarkDelivered,
   originalJobUrl,
   onFetchOriginalJd,
   fetchingOriginalJd = false,
@@ -388,6 +389,7 @@ export default function BossJobDetailDrawer({
   blacklistingCompany: string | null
   ignoreDisabledReason?: string
   onDeliver?: (job: BossJob, customGreeting?: string, explicitTrackId?: number | null) => void
+  onMarkDelivered?: (job: BossJob) => void
   originalJobUrl?: string
   onFetchOriginalJd?: () => void
   fetchingOriginalJd?: boolean
@@ -1364,25 +1366,40 @@ export default function BossJobDetailDrawer({
                 )}
               </>
             ) : onDeliver ? (
-              <Button
-                type="button"
-                size="sm"
-                disabled={loadingTrackView || deliveringId != null || isDelivered || isClosed}
-                onClick={() => onDeliver(activeJob, undefined, effectiveTrackId)}
-                className={`h-8 px-3.5 text-xs ${
-                  isDelivered
-                    ? "bg-slate-200 dark:bg-white/15 text-muted-foreground"
-                    : "bg-primary hover:bg-primary/90 text-primary-foreground"
-                }`}
-              >
-                {deliveringId === job.id
-                  ? `${platformDesc.deliverActionLabel}中...`
-                  : isDelivered
-                  ? `✓ ${platformDesc.deliveryMode === "CHAT_GREETING" ? "已打招呼" : platformDesc.deliverDoneLabel}`
-                  : platformDesc.supportsSingleDeliver
-                  ? `一键${platformDesc.deliverActionLabel}`
-                  : platformDesc.externalLinkFallbackLabel}
-              </Button>
+              <>
+                {platformDesc.supportsSingleDeliver && !isDelivered && !isClosed && onMarkDelivered && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={loadingTrackView || deliveringId != null}
+                    onClick={() => onMarkDelivered(activeJob)}
+                    title={`已在${platformDesc.shortLabel}原页手动投递？点此同步为已投递并加入投后追踪`}
+                    className="h-8 px-3 text-xs border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10"
+                  >
+                    {deliveringId === job.id ? "标记中..." : "标记已投递"}
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={loadingTrackView || deliveringId != null || isDelivered || isClosed}
+                  onClick={() => onDeliver(activeJob, undefined, effectiveTrackId)}
+                  className={`h-8 px-3.5 text-xs ${
+                    isDelivered
+                      ? "bg-slate-200 dark:bg-white/15 text-muted-foreground"
+                      : "bg-primary hover:bg-primary/90 text-primary-foreground"
+                  }`}
+                >
+                  {deliveringId === job.id
+                    ? `${platformDesc.deliverActionLabel}中...`
+                    : isDelivered
+                    ? `✓ ${platformDesc.deliveryMode === "CHAT_GREETING" ? "已打招呼" : platformDesc.deliverDoneLabel}`
+                    : platformDesc.supportsSingleDeliver
+                    ? `一键${platformDesc.deliverActionLabel}`
+                    : platformDesc.externalLinkFallbackLabel}
+                </Button>
+              </>
             ) : originalJobUrl ? (
               <Button asChild size="sm" className="h-8 px-3 text-xs">
                 <a

@@ -1463,15 +1463,15 @@ public class BossService {
     }
 
     /** 标记收藏/同步岗位已在平台关闭停招（绝不修改 updated_at 与投递状态）。 */
-    public void markBossJobClosedWithoutTouchingUpdatedAt(Long rowId) {
-        if (dataSource == null || rowId == null) return;
-        new JdbcTemplate(dataSource).update("""
+    public boolean markBossJobClosedWithoutTouchingUpdatedAt(Long rowId) {
+        if (dataSource == null || rowId == null) return false;
+        return new JdbcTemplate(dataSource).update("""
                 UPDATE boss_data SET
                     observation_status = ?,
                     recruitment_status = '已关闭',
                     closed_at = COALESCE(closed_at, ?)
                 WHERE id = ?
-                """, OBS_CLOSED_CONFIRMED, LocalDateTime.now(), rowId);
+                """, OBS_CLOSED_CONFIRMED, LocalDateTime.now(), rowId) > 0;
     }
 
     /** 将某条平台自选期望已采集的岗位归属轨道从旧默认轨迁移到新导入的专属方向轨（绝不修改 updated_at）。 */

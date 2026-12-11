@@ -538,13 +538,13 @@ public class LiepinService {
     }
 
     /** 标记猎聘收藏/同步岗位已在平台关闭停招（绝不修改 update_time 与投递状态）。 */
-    public void markLiepinJobClosedWithoutTouchingUpdatedAt(Long jobId) {
-        if (liepinMapper == null || jobId == null) return;
-        liepinMapper.update(null, new UpdateWrapper<LiepinEntity>()
+    public boolean markLiepinJobClosedWithoutTouchingUpdatedAt(Long jobId) {
+        if (liepinMapper == null || jobId == null) return false;
+        return liepinMapper.update(null, new UpdateWrapper<LiepinEntity>()
                 .eq("job_id", jobId)
                 .set("observation_status", BossService.OBS_CLOSED_CONFIRMED)
                 .set("recruitment_status", "已关闭")
-                .setSql("closed_at = COALESCE(closed_at, {0})", LocalDateTime.now().toString()));
+                .setSql("closed_at = COALESCE(closed_at, {0})", LocalDateTime.now().toString())) > 0;
     }
 
     public void reopenLiepinJobWithoutTouchingUpdatedAt(Long jobId) {

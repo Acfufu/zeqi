@@ -2,6 +2,7 @@ package com.zeqi.worker.zhilian;
 
 import com.zeqi.application.entity.ZhilianJobDataEntity;
 import com.zeqi.application.service.ZhilianService;
+import com.zeqi.worker.utils.DeliveryBlock;
 import com.zeqi.worker.utils.PlaywrightUtil;
 import com.microsoft.playwright.BrowserContext;
 import com.microsoft.playwright.ElementHandle;
@@ -329,5 +330,215 @@ class ZhilianApplyReceiptTest {
         verify(applyBtn, never()).click(any());
         verify(applyBtn, never()).click();
         verify(svc, never()).markDeliveredById(anyLong());
+    }
+
+    @Test
+    void liveSummaryPlanesActionButtonTransitionsToContinueChatAndPrechatDoesNotFalseMatch() {
+        // 1. 先聊聊按钮(.summary-planes__prechat)为「继续沟通」，但主操作区(.summary-planes__action button)仍为「立即投递」
+        //    必须真实点击主操作区「立即投递」，点击后主按钮变为「继续沟通」才判 CONFIRMED_SUCCESS
+        ZhilianService svc = mock(ZhilianService.class);
+        Page page = mock(Page.class);
+        BrowserContext ctx = mock(BrowserContext.class);
+        Locator empty = emptyLocator();
+        when(page.context()).thenReturn(ctx);
+        when(page.url()).thenReturn("https://www.zhaopin.com/jobdetail/CC650993730J40894185201.htm");
+        when(page.locator(anyString())).thenReturn(empty);
+
+        Locator prechatBtn = visibleLocator("继续沟通", "summary-planes__prechat");
+        when(page.locator(".summary-planes__prechat")).thenReturn(prechatBtn);
+
+        AtomicBoolean applied = new AtomicBoolean(false);
+        Locator actionBtn = visibleLocator("立即投递", "a-button a--filled");
+        when(actionBtn.textContent()).thenAnswer(inv -> applied.get() ? "继续沟通" : "立即投递");
+        ElementHandle actionHandle = mock(ElementHandle.class);
+        when(actionBtn.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(actionHandle);
+        when(actionHandle.textContent()).thenAnswer(inv -> applied.get() ? "继续沟通" : "立即投递");
+        doAnswer(inv -> {
+            applied.set(true);
+            return null;
+        }).when(actionBtn).click(any(Locator.ClickOptions.class));
+        when(page.locator(".summary-planes__action button")).thenReturn(actionBtn);
+
+        ZhiLian worker = new ZhiLian(svc);
+        worker.setPage(page);
+        worker.setConfig(new ZhilianConfig());
+        ZhilianJobDataEntity job = applicationJob();
+        job.setJobLink("https://www.zhaopin.com/jobdetail/CC650993730J40894185201.htm");
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            ZhiLian.SingleDeliverResult res = worker.deliverSingleJob(job);
+            assertTrue(res.success());
+            assertFalse(res.alreadyApplied());
+            assertEquals("已投递", res.deliveryStatus());
+        }
+        verify(actionBtn).click(any(Locator.ClickOptions.class));
+        verify(actionHandle).dispose();
+        verify(svc).recordDeliverAttempt();
+        verify(svc).markDeliveredById(job.getId());
+        verify(svc, never()).syncAlreadyDeliveredById(anyLong());
+
+        // 2. 主操作区 .summary-planes__action button 已是「继续沟通」-> 识别为历史已投并跳过点击
+        ZhilianService svc2 = mock(ZhilianService.class);
+        Page page2 = mock(Page.class);
+        when(page2.url()).thenReturn("https://www.zhaopin.com/jobdetail/CC650993730J40894185202.htm");
+        when(page2.locator(anyString())).thenReturn(empty);
+        Locator alreadyAction = visibleLocator("继续沟通", "a-button a--filled");
+        when(page2.locator(contains(".summary-planes__action button:has-text('继续沟通')"))).thenReturn(alreadyAction);
+
+        ZhiLian worker2 = new ZhiLian(svc2);
+        worker2.setPage(page2);
+        worker2.setConfig(new ZhilianConfig());
+        ZhilianJobDataEntity job2 = applicationJob();
+        job2.setId(100L);
+        job2.setJobLink("https://www.zhaopin.com/jobdetail/CC650993730J40894185202.htm");
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            ZhiLian.SingleDeliverResult res2 = worker2.deliverSingleJob(job2);
+            assertTrue(res2.success());
+            assertTrue(res2.alreadyApplied());
+            assertEquals("已投递", res2.deliveryStatus());
+        }
+        verify(svc2).syncAlreadyDeliveredById(100L);
+        verify(svc2, never()).recordDeliverAttempt();
+        verify(svc2, never()).markDeliveredById(anyLong());
+    }
+
+    @Test
+    void edgeOneSecurityVerificationBlocksZhilianDelivery() {
+        ZhilianService svc = mock(ZhilianService.class);
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.url()).thenReturn("https://www.zhaopin.com/jobdetail/CC999.htm");
+        when(page.title()).thenReturn("Security Verification");
+        when(page.evaluate(anyString())).thenReturn("正在验证连接安全性 Protected by Tencent Cloud EdgeOne");
+        when(page.locator(anyString())).thenReturn(empty);
+
+        ZhiLian worker = new ZhiLian(svc);
+        worker.setPage(page);
+        worker.setConfig(new ZhilianConfig());
+        ZhilianJobDataEntity job = applicationJob();
+        job.setJobLink("https://www.zhaopin.com/jobdetail/CC999.htm");
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            ZhiLian.SingleDeliverResult res = worker.deliverSingleJob(job);
+            assertFalse(res.success());
+            assertEquals(DeliveryBlock.VERIFICATION_REQUIRED, res.block());
+            assertEquals("未投递", res.deliveryStatus());
+        }
+        verifyNoInteractions(svc);
+    }
+
+    @Test
+    void resumeSelectionDialogChecksStopBeforeClickAndNeverRetriesAfterClickTimeout() {
+        // 1. 查找到二次确认按钮时收到停止信号 -> 绝不执行 submitBtn.click()
+        ZhilianService svc = mock(ZhilianService.class);
+        Page page = mock(Page.class);
+        BrowserContext ctx = mock(BrowserContext.class);
+        Locator empty = emptyLocator();
+        when(page.context()).thenReturn(ctx);
+        when(page.url()).thenReturn("https://www.zhaopin.com/jobdetail/CC888.htm");
+        when(page.locator(anyString())).thenReturn(empty);
+
+        AtomicBoolean stop = new AtomicBoolean(false);
+        Locator applyBtn = visibleLocator("立即投递", "a-button");
+        when(page.locator(".summary-planes__action button")).thenReturn(applyBtn);
+
+        Locator panel = visibleLocator("选择投递简历", "a-job-apply-resume-selection-panel");
+        when(panel.locator(anyString())).thenReturn(empty);
+        Locator submitBtn = visibleLocator("确定投递", "a-button--filled");
+        when(submitBtn.isVisible()).thenAnswer(inv -> {
+            stop.set(true); // 模拟 DOM 查询期间用户点击停止
+            return true;
+        });
+        when(panel.locator(contains(".a-job-apply-resume-selection-panel__actions"))).thenReturn(submitBtn);
+        when(page.locator(".a-job-apply-resume-selection-panel")).thenReturn(panel);
+
+        ZhiLian worker = new ZhiLian(svc);
+        worker.setPage(page);
+        worker.setConfig(new ZhilianConfig());
+        worker.setShouldStopCallback(stop::get);
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            ZhiLian.SingleDeliverResult res = worker.deliverSingleJob(applicationJob());
+            assertFalse(res.success());
+            assertEquals("待核对", res.deliveryStatus());
+        }
+        verify(submitBtn, never()).click(any(Locator.ClickOptions.class));
+        verify(svc, never()).markDeliveredById(anyLong());
+
+        // 2. 二次确认点击发出后抛出超时异常，但随后主按钮已变为「继续沟通」-> 绝不二次点击，只读确认成功
+        ZhilianService svc2 = mock(ZhilianService.class);
+        Page page2 = mock(Page.class);
+        when(page2.context()).thenReturn(ctx);
+        when(page2.url()).thenReturn("https://www.zhaopin.com/jobdetail/CC889.htm");
+        when(page2.locator(anyString())).thenReturn(empty);
+
+        AtomicBoolean confirmClicked = new AtomicBoolean(false);
+        Locator applyBtn2 = visibleLocator("立即投递", "a-button");
+        ElementHandle handle2 = mock(ElementHandle.class);
+        when(applyBtn2.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(handle2);
+        when(handle2.textContent()).thenAnswer(inv -> confirmClicked.get() ? "继续沟通" : "立即投递");
+        when(page2.locator(".summary-planes__action button")).thenReturn(applyBtn2);
+
+        Locator panel2 = visibleLocator("选择投递简历", "a-job-apply-resume-selection-panel");
+        when(panel2.locator(anyString())).thenReturn(empty);
+        Locator submitBtn2 = visibleLocator("确定投递", "a-button--filled");
+        doAnswer(inv -> {
+            confirmClicked.set(true);
+            throw new com.microsoft.playwright.TimeoutError("click wait timeout after send");
+        }).when(submitBtn2).click(any(Locator.ClickOptions.class));
+        when(panel2.locator(contains(".a-job-apply-resume-selection-panel__actions"))).thenReturn(submitBtn2);
+        when(page2.locator(".a-job-apply-resume-selection-panel")).thenReturn(panel2);
+
+        ZhiLian worker2 = new ZhiLian(svc2);
+        worker2.setPage(page2);
+        worker2.setConfig(new ZhilianConfig());
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            ZhiLian.SingleDeliverResult res2 = worker2.deliverSingleJob(applicationJob());
+            assertTrue(res2.success());
+            assertEquals("已投递", res2.deliveryStatus());
+        }
+        verify(submitBtn2, times(1)).click(any(Locator.ClickOptions.class));
+        verify(svc2).markDeliveredById(99L);
+    }
+
+    @Test
+    void lateHydratedContinueChatButtonBeforeClickSyncsHistoricalDeliveryWithoutClicking() {
+        ZhilianService svc = mock(ZhilianService.class);
+        Page page = mock(Page.class);
+        BrowserContext ctx = mock(BrowserContext.class);
+        Locator empty = emptyLocator();
+        when(page.context()).thenReturn(ctx);
+        when(page.url()).thenReturn("https://www.zhaopin.com/jobdetail/CC777.htm");
+        when(page.locator(anyString())).thenReturn(empty);
+
+        AtomicBoolean hydratedAlreadyApplied = new AtomicBoolean(false);
+        Locator actionBtn = visibleLocator("立即投递", "a-button");
+        when(actionBtn.textContent()).thenAnswer(inv -> hydratedAlreadyApplied.get() ? "继续沟通" : "立即投递");
+        doAnswer(inv -> {
+            // 模拟在滚动定位期间官网 SPA 晚水合出历史已投状态「继续沟通」
+            hydratedAlreadyApplied.set(true);
+            return null;
+        }).when(actionBtn).scrollIntoViewIfNeeded();
+        when(page.locator(".summary-planes__action button")).thenReturn(actionBtn);
+
+        ZhiLian worker = new ZhiLian(svc);
+        worker.setPage(page);
+        worker.setConfig(new ZhilianConfig());
+        ZhilianJobDataEntity job = applicationJob();
+        job.setId(777L);
+        job.setJobLink("https://www.zhaopin.com/jobdetail/CC777.htm");
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            ZhiLian.SingleDeliverResult res = worker.deliverSingleJob(job);
+            assertTrue(res.success());
+            assertTrue(res.alreadyApplied(), "晚水合出的「继续沟通」必须走历史已投同步分支");
+            assertEquals("已投递", res.deliveryStatus());
+        }
+        verify(actionBtn, never()).click(any(Locator.ClickOptions.class));
+        verify(svc, never()).recordDeliverAttempt();
+        verify(svc, never()).markDeliveredById(anyLong());
+        verify(svc).syncAlreadyDeliveredById(777L);
     }
 }

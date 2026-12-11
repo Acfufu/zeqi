@@ -584,14 +584,22 @@ public class Job51JobService implements JobPlatformService {
                     () -> job51.deliverSingleJob(entity), delivery -> delivery.block().loginExpired());
 
             boolean ok = deliverRes != null && deliverRes.success();
+            boolean alreadyApplied = ok && deliverRes.alreadyApplied();
             if (ok && applicationTrackerServiceProvider != null) {
                 try {
                     ApplicationTrackerService trackerSvc = applicationTrackerServiceProvider.getIfAvailable();
                     if (trackerSvc != null) {
                         Job51Entity refreshed = job51Service.getJob51ById(jobId);
-                        var canonical = Job51PlatformJobAdapter.toCanonical(refreshed != null ? refreshed : entity);
+                        Job51Entity current = refreshed != null ? refreshed : entity;
+                        var canonical = Job51PlatformJobAdapter.toCanonical(current);
                         if (canonical != null) {
-                            trackerSvc.ensureAppliedForJob(SCORING_PLATFORM, canonical.toScoringView());
+                            if (alreadyApplied) {
+                                LocalDateTime knownDeliveredAt = Integer.valueOf(1).equals(current.getDeliveredAtUnknown())
+                                        ? null : current.getDeliveredAt();
+                                trackerSvc.ensureAppliedForJob(SCORING_PLATFORM, canonical.toScoringView(), knownDeliveredAt);
+                            } else {
+                                trackerSvc.ensureAppliedForJob(SCORING_PLATFORM, canonical.toScoringView());
+                            }
                         }
                     }
                 } catch (Exception ex) {
@@ -600,6 +608,7 @@ public class Job51JobService implements JobPlatformService {
             }
 
             result.put("success", ok);
+            result.put("alreadyApplied", alreadyApplied);
             boolean loginExpired = deliverRes != null && deliverRes.block().loginExpired();
             result.put("loginExpired", loginExpired);
             result.put("riskPaused", deliverRes != null && deliverRes.block().riskPaused());

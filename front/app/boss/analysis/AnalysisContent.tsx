@@ -388,6 +388,9 @@ const AnalysisContent = memo(function AnalysisContent({
   const [reloading, setReloading] = useState(false)
   const [rescoring, setRescoring] = useState(false)
   const [exporting, setExporting] = useState(false)
+  const [syncingDeliveryStatus, setSyncingDeliveryStatus] = useState(false)
+  const [fetchingOriginalJdId, setFetchingOriginalJdId] = useState<number | null>(null)
+  const [originalJdError, setOriginalJdError] = useState<{ jobId: number; platform: string; text: string } | null>(null)
   const [deliveringId, setDeliveringId] = useState<number | null>(null)
   const [blacklistingCompany, setBlacklistingCompany] = useState<string | null>(null)
   const [updatingObsId, setUpdatingObsId] = useState<number | null>(null)
@@ -454,28 +457,53 @@ const AnalysisContent = memo(function AnalysisContent({
   const [externalDrawerJob, setExternalDrawerJob] = useState<BossJob | null>(null)
 
   const detailRequestRef = useRef(0)
+  const latestTargetRef = useRef({ platform, selectedTrackId })
+  latestTargetRef.current = { platform, selectedTrackId }
   useLayoutEffect(() => {
     detailRequestRef.current += 1
   }, [platform, selectedTrackId])
 
-  const handleOpenJobDetailById = useCallback(
-    async (jobId: number) => {
+  const fetchJobDetailById = useCallback(
+    async (
+      jobId: number,
+      options?: { forceFetch?: boolean; platformOverride?: PlatformId; trackIdOverride?: number | null }
+    ) => {
       const request = ++detailRequestRef.current
-      const existing = items.find((j) => j.id === jobId)
-      if (existing) {
-        setExternalDrawerJob(null)
-        setDrawerJobId(existing.id)
-        setDrawerTab("jd")
-        return
+      setOriginalJdError(null)
+      const targetPlatform = options?.platformOverride ?? latestTargetRef.current.platform
+      const targetTrackId =
+        options && "trackIdOverride" in options ? (options.trackIdOverride ?? null) : (latestTargetRef.current.selectedTrackId ?? null)
+      if (!options?.forceFetch) {
+        const existing = items.find((j) => j.id === jobId)
+        if (existing) {
+          setExternalDrawerJob(null)
+          setDrawerJobId(existing.id)
+          setDrawerTab("jd")
+          return
+        }
       }
       try {
-        const trackQs = selectedTrackId != null && selectedTrackId > 0 ? `?trackId=${selectedTrackId}` : ""
-        const res = await fetch(`${API_BASE}/api/scoring/${platform}/recommendations/${jobId}${trackQs}`)
+        const trackQs = targetTrackId != null && targetTrackId > 0 ? `?trackId=${targetTrackId}` : ""
+        const res = await fetch(`${API_BASE}/api/scoring/${targetPlatform}/recommendations/${jobId}${trackQs}`)
         if (!res.ok) throw new Error("详情请求失败")
         const payload = await res.json()
         if (request !== detailRequestRef.current) return
+        if (
+          latestTargetRef.current.platform !== targetPlatform ||
+          (latestTargetRef.current.selectedTrackId ?? null) !== targetTrackId
+        ) {
+          return
+        }
         if (payload?.success && payload?.item) {
-          setExternalDrawerJob(payload.item as BossJob)
+          const fetchedItem = payload.item as BossJob
+          setItems((prev) =>
+            prev.map((it) => (it.id === jobId ? { ...fetchedItem, distanceKm: fetchedItem.distanceKm ?? it.distanceKm } : it))
+          )
+          setExternalDrawerJob((prev) =>
+            prev && prev.id === jobId
+              ? { ...fetchedItem, distanceKm: fetchedItem.distanceKm ?? prev.distanceKm }
+              : fetchedItem
+          )
           setDrawerJobId(jobId)
           setDrawerTab("jd")
         } else {
@@ -487,7 +515,14 @@ const AnalysisContent = memo(function AnalysisContent({
         }
       }
     },
-    [items, platform, selectedTrackId]
+    [items]
+  )
+
+  const handleOpenJobDetailById = useCallback(
+    (jobId: number) => {
+      void fetchJobDetailById(jobId)
+    },
+    [fetchJobDetailById]
   )
 
   // 支持从跨平台关联链接（?tab=jobs&jobId=...）直达打开对应岗位的详情抽屉
@@ -624,6 +659,9 @@ const AnalysisContent = memo(function AnalysisContent({
 
   const listReqSeqRef = useRef(0)
   const latestViewRef = useRef({
+    platform,
+    drawerJobId,
+    externalDrawerJobId: externalDrawerJob?.id ?? null,
     selectedTrackId,
     filters: activeFilters,
     page,
@@ -642,6 +680,9 @@ const AnalysisContent = memo(function AnalysisContent({
     soeUnexpiredOnly,
   })
   latestViewRef.current = {
+    platform,
+    drawerJobId,
+    externalDrawerJobId: externalDrawerJob?.id ?? null,
     selectedTrackId,
     filters: activeFilters,
     page,
@@ -1389,6 +1430,163 @@ const AnalysisContent = memo(function AnalysisContent({
       setActionNotice({ success: false, text: "提交投递请求失败，请检查后端连接" })
     } finally {
       setDeliveringId(null)
+    }
+  }
+
+  // 用户在受控浏览器原页手动投递后，可在抽屉、确认弹窗或行菜单一键补标已投递并纳入投后追踪
+  const handleMarkDeliveredManual = async (job: { id: number }) => {
+    if (deliveringId != null) return
+    try {
+      setDeliveringId(job.id)
+      setActionNotice(null)
+      const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/${job.id}/mark-delivered`, { method: "POST" })
+      const data = await res.json().catch(() => ({}))
+      const ok = Boolean(res.ok && data.success)
+      setActionNotice({
+        success: ok,
+        text: data.message || (ok ? `已标记为「${platformDesc.deliverDoneLabel}」并加入投后追踪` : "标记已投递失败"),
+      })
+      if (ok) {
+        if (singleDeliverModalJob?.id === job.id) {
+          setSingleDeliverModalJob(null)
+          setSingleDeliverError(null)
+        }
+        if (showJobs) await loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
+        if (showCharts) triggerChartsRefresh(latestViewRef.current.filters)
+        if (externalDrawerJob && externalDrawerJob.id === job.id) {
+          void handleOpenJobDetailById(job.id)
+        }
+        onDataMutated?.()
+      }
+    } catch {
+      setActionNotice({ success: false, text: "标记已投递失败，请检查后端连接" })
+    } finally {
+      setDeliveringId(null)
+    }
+  }
+
+  // 按需只读拉取原岗完整 JD 并重算规则评分（解决猎聘等平台因配额或限流导致的空 JD）
+  const handleFetchOriginalJd = async (job: BossJob) => {
+    if (fetchingOriginalJdId != null || platform === "soe") return
+    const reqPlatform = platform
+    const reqJobId = job.id
+    const reqTrackId = latestViewRef.current.selectedTrackId ?? null
+    const isSameDrawerOpen = () => {
+      const cur = latestViewRef.current
+      return cur.platform === reqPlatform && (cur.drawerJobId === reqJobId || cur.externalDrawerJobId === reqJobId)
+    }
+    try {
+      setFetchingOriginalJdId(reqJobId)
+      setOriginalJdError(null)
+      setActionNotice(null)
+      const trackQs = reqTrackId != null && reqTrackId > 0 ? `?trackId=${reqTrackId}` : ""
+      const res = await fetch(`${API_BASE}/api/scoring/${reqPlatform}/jobs/${reqJobId}/fetch-jd${trackQs}`, { method: "POST" })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || !data.success) {
+        if (isSameDrawerOpen()) {
+          setOriginalJdError({
+            jobId: reqJobId,
+            platform: reqPlatform,
+            text: data.message || "拉取原岗 JD 失败，请确认平台登录状态后重试",
+          })
+        }
+        return
+      }
+      const curView = latestViewRef.current
+      const samePlatform = curView.platform === reqPlatform
+      const sameTrack = (curView.selectedTrackId ?? null) === reqTrackId
+      const updatedItem = data.item as BossJob | undefined
+      if (updatedItem && samePlatform && sameTrack) {
+        setItems((prev) =>
+          prev.map((it) => (it.id === reqJobId ? { ...updatedItem, distanceKm: updatedItem.distanceKm ?? it.distanceKm } : it))
+        )
+        setExternalDrawerJob((prev) =>
+          prev && prev.id === reqJobId
+            ? { ...updatedItem, distanceKm: updatedItem.distanceKm ?? prev.distanceKm }
+            : prev
+        )
+      }
+      if (samePlatform) {
+        setActionNotice({
+          success: true,
+          text: data.message || (data.closed ? "原平台显示该岗位已停招，已同步标为已下线" : "已补拉原岗完整 JD 并更新评分"),
+        })
+        if (showJobs) {
+          await loadList(curView.page, curView.size, curView.filters)
+        }
+        if (!sameTrack && isSameDrawerOpen()) {
+          const latestCur = latestViewRef.current
+          void fetchJobDetailById(reqJobId, {
+            forceFetch: true,
+            platformOverride: latestCur.platform,
+            trackIdOverride: latestCur.selectedTrackId ?? null,
+          })
+        }
+        if (showCharts) triggerChartsRefresh(curView.filters)
+      }
+      onDataMutated?.()
+    } catch {
+      if (isSameDrawerOpen()) {
+        setOriginalJdError({
+          jobId: reqJobId,
+          platform: reqPlatform,
+          text: "拉取原岗 JD 失败，请检查后端连接",
+        })
+      }
+    } finally {
+      setFetchingOriginalJdId((cur) => (cur === reqJobId ? null : cur))
+    }
+  }
+
+  // 在岗位筛选页直接触发当前平台只读进展同步，快速回写手动在原页投递的岗位状态
+  const handleSyncPlatformDeliveryStatus = async () => {
+    if (syncingDeliveryStatus || platform === "soe") return
+    const reqPlatform = platform
+    try {
+      setSyncingDeliveryStatus(true)
+      setActionNotice(null)
+      const res = await fetch(`${API_BASE}/api/scoring/offers/comm/sync`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ platforms: [reqPlatform] }),
+      })
+      const data = await res.json().catch(() => ({}))
+      const states: Array<{ platform?: string; lastStatus?: string; lastMessage?: string }> =
+        Array.isArray(data?.result?.platformStates) ? data.result.platformStates : []
+      const targetState = states.find(
+        (s) => (s?.platform || "").toLowerCase() === reqPlatform.toLowerCase()
+      )
+      const syncedCount = Number(data?.result?.syncedPlatformsCount ?? 0)
+      const targetSynced = targetState
+        ? targetState.lastStatus === "SUCCESS" && syncedCount > 0
+        : syncedCount > 0
+      const ok = Boolean(res.ok && data?.success && targetSynced)
+      if (latestViewRef.current.platform !== reqPlatform) {
+        if (ok) onDataMutated?.()
+        return
+      }
+      const noticeText = ok
+        ? data?.message || data?.result?.summaryMessage || `已完成 ${platformDesc.shortLabel} 投递与沟通状态同步`
+        : data?.message || data?.result?.summaryMessage || targetState?.lastMessage || "未完成平台已投状态同步"
+      setActionNotice({
+        success: ok,
+        text: noticeText,
+      })
+      if (ok) {
+        const curView = latestViewRef.current
+        if (showJobs) await loadList(curView.page, curView.size, curView.filters)
+        if (showCharts) triggerChartsRefresh(curView.filters)
+        if (curView.drawerJobId != null) {
+          void handleOpenJobDetailById(curView.drawerJobId)
+        }
+        onDataMutated?.()
+      }
+    } catch {
+      if (latestViewRef.current.platform === reqPlatform) {
+        setActionNotice({ success: false, text: "同步平台已投状态失败，请检查后端连接" })
+      }
+    } finally {
+      setSyncingDeliveryStatus(false)
     }
   }
 
@@ -2304,6 +2502,20 @@ const AnalysisContent = memo(function AnalysisContent({
                     <BiSlider className="mr-1" /> 偏好权重
                   </Button>
                 </Link>
+                {platform !== "soe" && (
+                  <Tooltip content={`只读同步 ${platformDesc.shortLabel} 近期投递记录与面试进展，将已在原页手动投递的岗位自动回写为「已投递」`}>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void handleSyncPlatformDeliveryStatus()}
+                      disabled={syncingDeliveryStatus || loadingList}
+                      className="h-8 text-xs px-2.5"
+                    >
+                      <BiRefresh className={`mr-1 ${syncingDeliveryStatus ? "animate-spin" : ""}`} />
+                      {syncingDeliveryStatus ? "同步中..." : "同步已投"}
+                    </Button>
+                  </Tooltip>
+                )}
                 <Button
                   size="sm"
                   variant="outline"
@@ -4216,6 +4428,24 @@ const AnalysisContent = memo(function AnalysisContent({
                 <ExternalLink className="h-3 w-3" />
               </a>
             )}
+            {platformDesc.supportsSingleDeliver &&
+              !(rowMenu.job.deliveryStatus || "").includes("已投递") &&
+              !(rowMenu.job.deliveryStatus || "").includes("已发送") &&
+              !(rowMenu.job.deliveryStatus || "").includes("已沟通") &&
+              !(rowMenu.job.platformClosed || rowMenu.job.observationStatus === "CLOSED_CONFIRMED") && (
+                <button
+                  type="button"
+                  disabled={deliveringId != null}
+                  onClick={() => {
+                    const target = rowMenu.job
+                    setRowMenu(null)
+                    void handleMarkDeliveredManual(target)
+                  }}
+                  className="w-full text-left rounded-lg px-2.5 py-1.5 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10"
+                >
+                  标记已投递（手动投完同步）
+                </button>
+              )}
             <div className="my-1 border-t border-slate-100 dark:border-white/10" />
             {!(rowMenu.job.platformClosed || rowMenu.job.observationStatus === "CLOSED_CONFIRMED") && (
               <>
@@ -4282,12 +4512,21 @@ const AnalysisContent = memo(function AnalysisContent({
           detailRequestRef.current++
           setDrawerJobId(null)
           setExternalDrawerJob(null)
+          setOriginalJdError(null)
         }}
         prefHint={prefHint}
         deliveringId={deliveringId}
         updatingObsId={updatingObsId}
         blacklistingCompany={blacklistingCompany}
         onDeliver={handleDeliverSingle}
+        onMarkDelivered={(target) => void handleMarkDeliveredManual(target)}
+        fetchingOriginalJd={drawerJob != null && fetchingOriginalJdId === drawerJob.id}
+        originalJdError={
+          originalJdError && drawerJob && originalJdError.jobId === drawerJob.id && originalJdError.platform === platform
+            ? originalJdError.text
+            : null
+        }
+        onFetchOriginalJd={drawerJob && platform !== "soe" ? () => void handleFetchOriginalJd(drawerJob) : undefined}
         onToggleIgnore={handleToggleIgnoreJob}
         onMarkClosed={handleMarkJobClosed}
         onBlacklistCompany={handleQuickBlacklistCompany}
@@ -4325,6 +4564,7 @@ const AnalysisContent = memo(function AnalysisContent({
           setSingleDeliverError(null)
         }}
         onConfirm={(target) => void executePlatformSingleDeliver(target)}
+        onMarkDelivered={(target) => void handleMarkDeliveredManual(target)}
       />
 
       {/* 商业 4 平台受控小批量确认投递弹窗（后端异步串行 · 每条 1-2s · 支持转入后台运行 · 自动熔断） */}

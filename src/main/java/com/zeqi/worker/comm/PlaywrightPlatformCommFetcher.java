@@ -354,7 +354,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
               };
               const bodyText = (document.body?.innerText || '').slice(0, 500);
               const closed = /职位已下线|岗位已失效|停止招聘|该职位不存在/.test(bodyText);
-              const labels = Array.from(document.querySelectorAll('.describtion__skills-item, .summary-plane__tag, .highlights__content-item'))
+              const labels = Array.from(document.querySelectorAll('.describtion__skills-item, .summary-plane__tag, .summary-planes__tag, .highlights__content-item'))
                 .map(el => (el.textContent || '').trim()).filter(Boolean);
               const dp = window.__INITIAL_STATE__?.jobDetail?.detailedPosition || {};
               const dc = window.__INITIAL_STATE__?.jobDetail?.detailedCompany || {};
@@ -371,11 +371,11 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                   labels.push(cat.trim());
                 }
               }
-              const infoItems = Array.from(document.querySelectorAll('.summary-plane__info li')).map(el => (el.innerText || '').trim());
+              const infoItems = Array.from(document.querySelectorAll('.summary-planes__info li, .summary-plane__info li')).map(el => (el.innerText || '').trim());
               return {
                 closed,
-                jobName: txt('.summary-plane__title, h1') || dp.positionName || '',
-                salary: txt('.summary-plane__salary') || dp.salary || '',
+                jobName: txt('.summary-planes__title, .summary-plane__title, h1') || dp.positionName || '',
+                salary: txt('.summary-planes__salary, .summary-plane__salary') || dp.salary || '',
                 location: infoItems[0] || dp.positionWorkCity || '',
                 experience: infoItems[1] || dp.positionWorkingExp || '',
                 degree: infoItems[2] || dp.education || '',
@@ -805,7 +805,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 if (url.contains("/schedule/feedback")) {
                     captureListPayload(feedbackPayloads, resp.text(), PlaywrightPlatformCommFetcher::zhilianListArray);
                 } else if (url.contains("listInterview") || url.contains("/interview/list") || url.contains("/schedule/interview")) {
-                    captureListPayload(interviewPayloads, resp.text(), PlaywrightPlatformCommFetcher::zhilianListArray);
+                    captureListPayload(interviewPayloads, resp.text(), PlaywrightPlatformCommFetcher::zhilianInterviewArray);
                 } else if (url.contains("/imV2/getTalkList")) {
                     captureListPayload(talkPayloads, resp.text(), PlaywrightPlatformCommFetcher::zhilianListArray);
                 } else if (url.contains("/feedback/notify/countUnread")) {
@@ -822,6 +822,20 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         FetchedCommBatch blocked = checkSyncPage(ScoringModels.PLATFORM_ZHILIAN, page);
         if (blocked != null) return blocked;
 
+        // 智联「求职进展」按状态分栏（默认仅拉取 status=send 投递成功），顺手只读切换「被查看 / 有意向 / 不合适」以补全已流转的投递反馈
+        for (String statusTab : List.of("被查看", "有意向", "不合适")) {
+            try {
+                int before = feedbackPayloads.size();
+                var tab = page.locator(".scheduletab li a:has-text('" + statusTab + "'), .st li a:has-text('" + statusTab + "')").first();
+                if (tab.count() > 0 && tab.isVisible()) {
+                    tab.click(new com.microsoft.playwright.Locator.ClickOptions().setTimeout(2_000));
+                    waitUntil(page, () -> feedbackPayloads.size() > before || isZhilianLoginOrVerify(page), 2_000);
+                }
+            } catch (Exception ignored) {}
+            blocked = checkSyncPage(ScoringModels.PLATFORM_ZHILIAN, page);
+            if (blocked != null) return blocked;
+        }
+
         // 只读访问消息页列表（绝不点击任何会话项）
         try {
             page.navigate("https://i.zhaopin.com/im", new Page.NavigateOptions()
@@ -833,38 +847,54 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         blocked = checkSyncPage(ScoringModels.PLATFORM_ZHILIAN, page);
         if (blocked != null) return blocked;
 
-        // 若尚未捕获面试邀请，轻量读取面试日程页
+        // 现网智联面试邀请入口已迁移至 /schedule?component=interview（原 /interview 已下线返回 404 Not Found）
         if (interviewPayloads.isEmpty()) {
             try {
-                page.navigate("https://i.zhaopin.com/interview", new Page.NavigateOptions()
+                page.navigate("https://i.zhaopin.com/schedule?component=interview", new Page.NavigateOptions()
                         .setTimeout(15_000)
                         .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-                waitUntil(page, () -> !interviewPayloads.isEmpty() || isZhilianLoginOrVerify(page), 3_000);
+                waitUntil(page, () -> !interviewPayloads.isEmpty() || isZhilianLoginOrVerify(page), 4_000);
             } catch (Exception ignored) {}
             blocked = checkSyncPage(ScoringModels.PLATFORM_ZHILIAN, page);
             if (blocked != null) return blocked;
         }
 
         Map<String, FetchedCommItem> merged = new LinkedHashMap<>();
+        boolean anyNonEmptyUnparsed = false;
         for (String payload : feedbackPayloads) {
-            for (FetchedCommItem item : parseZhilianFeedbackJson(payload)) {
+            List<FetchedCommItem> parsed = parseZhilianFeedbackJson(payload);
+            if (parsed.isEmpty() && hasNonEmptyListPayload(payload, PlaywrightPlatformCommFetcher::zhilianListArray)) {
+                anyNonEmptyUnparsed = true;
+            }
+            for (FetchedCommItem item : parsed) {
                 mergeItem(merged, item);
             }
         }
         for (String payload : talkPayloads) {
-            for (FetchedCommItem item : parseZhilianTalkListJson(payload)) {
+            List<FetchedCommItem> parsed = parseZhilianTalkListJson(payload);
+            if (parsed.isEmpty() && hasNonEmptyListPayload(payload, PlaywrightPlatformCommFetcher::zhilianListArray)) {
+                anyNonEmptyUnparsed = true;
+            }
+            for (FetchedCommItem item : parsed) {
                 mergeItem(merged, item);
             }
         }
         for (String payload : interviewPayloads) {
-            for (FetchedCommItem item : parseZhilianInterviewJson(payload)) {
+            List<FetchedCommItem> parsed = parseZhilianInterviewJson(payload);
+            if (parsed.isEmpty() && hasNonEmptyListPayload(payload, PlaywrightPlatformCommFetcher::zhilianInterviewArray)) {
+                anyNonEmptyUnparsed = true;
+            }
+            for (FetchedCommItem item : parsed) {
                 mergeItem(merged, item);
             }
         }
-        List<String> payloads = new ArrayList<>(feedbackPayloads);
-        payloads.addAll(talkPayloads);
-        payloads.addAll(interviewPayloads);
-        if (merged.isEmpty() && !confirmedEmpty(payloads, PlaywrightPlatformCommFetcher::zhilianListArray)) {
+        // 任一来源返回非空数组但解析不出记录时绝不让其他来源的空列表掩盖失败，保留上次同步结果并跳过成功冷却
+        if (anyNonEmptyUnparsed) {
+            return missingList(ScoringModels.PLATFORM_ZHILIAN);
+        }
+        boolean feedbackOrTalkEmpty = confirmedEmpty(feedbackPayloads, PlaywrightPlatformCommFetcher::zhilianListArray)
+                || confirmedEmpty(talkPayloads, PlaywrightPlatformCommFetcher::zhilianListArray);
+        if (merged.isEmpty() && !feedbackOrTalkEmpty) {
             return missingList(ScoringModels.PLATFORM_ZHILIAN);
         }
         int unreadSum = merged.values().stream().mapToInt(FetchedCommItem::unreadCount).sum();
@@ -926,7 +956,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         if (isBlank(json)) return out;
         try {
             JsonNode root = MAPPER.readTree(json);
-            JsonNode list = zhilianListArray(root);
+            JsonNode list = zhilianInterviewArray(root);
             if (list == null) return out;
             for (JsonNode item : list) {
                 if (item == null || !item.isObject()) continue;
@@ -962,7 +992,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                         parseFlexibleDateTime(updatedTime),
                         updatedTime,
                         jobNumber != null ? "https://www.zhaopin.com/jobdetail/" + jobNumber + ".htm"
-                                : "https://i.zhaopin.com/interview",
+                                : "https://i.zhaopin.com/schedule?component=interview",
                         "ZHILIAN_INTERVIEW",
                         rejected ? PlatformCommSyncService.CARD_NONE : PlatformCommSyncService.CARD_INTERVIEW_CARD
                 ));
@@ -983,24 +1013,53 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             for (JsonNode item : list) {
                 if (item == null || !item.isObject()) continue;
                 String jobNumber = readText(item, "jobNumber", "positionNumber", "number", "jobId");
-                String talkId = readText(item, "talkId", "sessionId", "chatId", "id");
+                String talkId = readText(item, "talkId", "sessionId", "sessionid", "chatId", "id");
                 String companyName = readText(item, "companyName", "orgName");
                 String jobName = readText(item, "jobName", "positionName", "jobTitle");
                 String threadKey = firstNonBlank(jobNumber, talkId, buildSyntheticKey("zl-im", companyName, jobName));
                 if (isBlank(threadKey)) continue;
 
                 int unread = Math.max(0, item.path("unreadCount").asInt(item.path("unReadCount").asInt(0)));
-                String preview = readText(item, "lastMsg", "lastMessage", "msgContent", "content");
+                String preview = readText(item, "lastMsg", "lastMessage", "msgContent", "content", "text");
+                String preTitle = readText(item, "lastSentencePreTitle");
                 String senderRole = readText(item, "lastSenderRole", "fromRole");
-                boolean confirmedFromHr = senderRole != null ? "HR".equalsIgnoreCase(senderRole)
-                        : item.path("isHrLast").asBoolean(false);
-                boolean fromHr = senderRole != null || item.path("isHrLast").isBoolean() ? confirmedFromHr : unread > 0;
-                String commStatus = progressFromMessage(preview, fromHr, confirmedFromHr);
+                boolean confirmedFromHr;
+                boolean fromHr;
+                if (senderRole != null) {
+                    confirmedFromHr = "HR".equalsIgnoreCase(senderRole);
+                    fromHr = confirmedFromHr;
+                } else if (item.path("isHrLast").isBoolean()) {
+                    confirmedFromHr = item.path("isHrLast").asBoolean(false);
+                    fromHr = confirmedFromHr;
+                } else if (item.path("senderType").isNumber()) {
+                    confirmedFromHr = item.path("senderType").asInt(0) == 1;
+                    fromHr = confirmedFromHr;
+                } else {
+                    confirmedFromHr = false;
+                    fromHr = unread > 0;
+                }
+                boolean hasInterviewSignal = item.path("showInterviewInviteStatus").asBoolean(false)
+                        || item.path("todayInterview").asBoolean(false)
+                        || (!isBlank(preTitle) && preTitle.contains("面试"));
+                boolean rejectedFlag = item.path("inappropriateC").asBoolean(false);
+                String commStatus;
+                if (rejectedFlag) {
+                    commStatus = PlatformCommSyncService.COMM_REJECTED;
+                } else if (hasInterviewSignal) {
+                    commStatus = PlatformCommSyncService.COMM_INTERVIEW_INVITED;
+                } else {
+                    commStatus = progressFromMessage(preview, fromHr, confirmedFromHr);
+                }
 
                 String timeText = readText(item, "lastMsgTime", "updateTime", "sendTime");
                 LocalDateTime activityAt = item.path("lastMsgTime").isNumber()
                         ? epochToDateTime(item.path("lastMsgTime").asLong(0L))
-                        : parseFlexibleDateTime(timeText);
+                        : (item.path("sendTime").isNumber()
+                        ? epochToDateTime(item.path("sendTime").asLong(0L))
+                        : parseFlexibleDateTime(timeText));
+
+                // 智联服务端 jobResumeId > 0 表示该会话已产生真实投递记录，0 仅为先聊聊/HR 主动打招呼（保守判定，防误标已投）
+                boolean hasDeliveredResumeRecord = item.path("jobResumeId").asLong(0L) > 0L;
 
                 out.add(new FetchedCommItem(
                         ScoringModels.PLATFORM_ZHILIAN,
@@ -1010,7 +1069,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                         jobName,
                         readText(item, "salary60", "salary"),
                         readText(item, "hrName", "staffName", "targetName"),
-                        readText(item, "hrJob", "hrTitle"),
+                        readText(item, "hrJob", "hrTitle", "staffJob"),
                         commStatus,
                         PlatformCommSyncService.commStatusLabel(commStatus),
                         unread,
@@ -1019,7 +1078,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                         activityAt,
                         firstNonBlank(timeText, activityAt != null ? activityAt.format(FLEX_DT_MIN) : null),
                         "https://i.zhaopin.com/im",
-                        "ZHILIAN_IM",
+                        hasDeliveredResumeRecord ? "ZHILIAN_IM_DELIVERED" : "ZHILIAN_IM",
                         detectReadOnlyCardType(preview, 0, PlatformCommSyncService.COMM_INTERVIEW_INVITED.equals(commStatus))
                 ));
             }
@@ -1072,8 +1131,29 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         FetchedCommBatch blocked = checkSyncPage(ScoringModels.PLATFORM_JOB51, page);
         if (blocked != null) return blocked;
 
-        List<Map<String, Object>> allRows = extractJob51ApplyRowsFromDom(page);
-        if (allRows == null) return missingList(ScoringModels.PLATFORM_JOB51);
+        List<Map<String, Object>> firstPageRows = extractJob51ApplyRowsFromDom(page);
+        if (firstPageRows == null) return missingList(ScoringModels.PLATFORM_JOB51);
+        List<Map<String, Object>> allRows = new ArrayList<>(firstPageRows);
+        // 有记录时轻量翻读最多前 3 页，覆盖用户连续手动投递多条岗位的场景
+        if (!firstPageRows.isEmpty()) {
+            for (int pageNo = 2; pageNo <= 3; pageNo++) {
+                try {
+                    var nextBtn = page.locator(".p_in a:has-text('下一页'), .dw_page a:has-text('下一页'), a[href*='curr_page=" + pageNo + "']").first();
+                    if (nextBtn.count() == 0 || !nextBtn.isVisible()) break;
+                    nextBtn.click(new com.microsoft.playwright.Locator.ClickOptions().setTimeout(3_000));
+                    page.waitForTimeout(1500);
+                    blocked = checkSyncPage(ScoringModels.PLATFORM_JOB51, page);
+                    if (blocked != null) return blocked;
+                    List<Map<String, Object>> nextRows = extractJob51ApplyRowsFromDom(page);
+                    if (nextRows == null || nextRows.isEmpty()) break;
+                    allRows.addAll(nextRows);
+                } catch (Exception ignored) {
+                    break;
+                }
+            }
+            blocked = checkSyncPage(ScoringModels.PLATFORM_JOB51, page);
+            if (blocked != null) return blocked;
+        }
         List<Map<String, Object>> interviewRows = List.of();
         try {
             page.navigate("https://i.51job.com/userset/my_apply.php?type=sh&tagType=ms&lang=c", new Page.NavigateOptions()
@@ -1082,7 +1162,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             page.waitForTimeout(1500);
             blocked = checkSyncPage(ScoringModels.PLATFORM_JOB51, page);
             if (blocked != null) return blocked;
-            interviewRows = extractJob51ApplyRowsFromDom(page);
+            List<Map<String, Object>> iv = extractJob51ApplyRowsFromDom(page);
+            if (iv != null) interviewRows = iv;
         } catch (Exception ignored) {}
 
         List<FetchedCommItem> items = parseJob51ApplyRows(allRows, interviewRows);
@@ -1099,16 +1180,18 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 () => {
                   const rows = [];
                   const seen = new Set();
-                  const containers = document.querySelectorAll('.apox .e, .myApply .e, .list .e, table tr, [class*="apply"] [class*="item"]');
+                  const containers = document.querySelectorAll('.apox .e, .myApply .e, .exrt .e, .myCont .e, .list .e, table tr, [class*="apply"] [class*="item"]');
                   const pushRow = (el) => {
                     const jobAnchor = el.querySelector('a[href*="jobs.51job.com/"], a[href*="/pc/jobdetail"], a[href*="jobId="]');
                     if (!jobAnchor) return;
-                    const href = jobAnchor.getAttribute('href') || '';
-                    if (!href || seen.has(href)) return;
+                    let href = (jobAnchor.getAttribute('href') || '').trim();
+                    if (!href) return;
+                    if (href.startsWith('//')) href = 'https:' + href;
+                    if (seen.has(href)) return;
                     seen.add(href);
-                    const compAnchor = el.querySelector('a[href*="jobs.51job.com/all/co"], .gs a, .cname, [class*="company"]');
+                    const compAnchor = el.querySelector('a[href*="jobs.51job.com/all/co"], a[href*="/co"], .gs a, .cname, [class*="company"]');
                     const salEl = el.querySelector('.xz, .sal, [class*="salary"]');
-                    const statusEl = el.querySelector('.st, .state, .status, .rq, [class*="status"]');
+                    const statusEl = el.querySelector('.st, .state, .status, .rq, .h_head span, [class*="status"]');
                     const timeEl = el.querySelector('.tm, .time, .date, [class*="time"]');
                     rows.push({
                       href,
@@ -1122,8 +1205,9 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                   };
                   containers.forEach(pushRow);
                   const text = document.body?.innerText || '';
-                  return rows.length || /暂无(?:投递|申请|面试)记录|还没有申请|没有(?:投递|申请|面试)记录/.test(text)
-                    ? rows : null;
+                  const hasEmptyMarker = Boolean(document.querySelector('.exrt .none, .myCont .none.n7'))
+                    || /暂无[^\\n]{0,6}(?:投递|申请|面试)记录|还没有申请|没有[^\\n]{0,6}(?:投递|申请|面试)记录/.test(text);
+                  return rows.length || hasEmptyMarker ? rows : null;
                 }
                 """);
             if (raw instanceof List<?> list) {
@@ -1446,14 +1530,31 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
     }
 
     private static boolean validZhilianResponse(JsonNode root) {
+        if (root == null || !root.isObject()) return false;
         int code = root.path("code").asInt(-1);
-        return root.path("success").asBoolean(true) && (!root.has("code") || code == 0 || code == 200);
+        int statusCode = root.path("statusCode").asInt(-1);
+        boolean codeOk = !root.has("code") || code == 0 || code == 200;
+        boolean statusOk = !root.has("statusCode") || statusCode == 0 || statusCode == 200;
+        return root.path("success").asBoolean(true) && codeOk && statusOk;
     }
 
     private static JsonNode zhilianListArray(JsonNode root) {
         if (!validZhilianResponse(root)) return null;
         JsonNode data = root.path("data");
         return firstArray(data.path("list"), data.path("data").path("list"), data.path("data"), data);
+    }
+
+    private static JsonNode zhilianInterviewArray(JsonNode root) {
+        if (!validZhilianResponse(root)) return null;
+        JsonNode data = root.path("data");
+        JsonNode arr = firstArray(data.path("list"), data.path("interviewList"),
+                data.path("data").path("list"), data.path("data"), data);
+        if (arr != null) return arr;
+        // 现网 cgate /feedback/interview/listInterview 无面邀时返回 {"statusCode":200,"statusDescription":"成功"} 且不含 data
+        if (root.has("statusCode") && (data.isMissingNode() || data.isNull())) {
+            return MAPPER.createArrayNode();
+        }
+        return null;
     }
 
     private static JsonNode liepinListArray(JsonNode root) {
@@ -1481,6 +1582,11 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             JsonNode array = readListArray(payload, readArray);
             return array != null && array.isEmpty();
         });
+    }
+
+    private static boolean hasNonEmptyListPayload(String payload, Function<JsonNode, JsonNode> readArray) {
+        JsonNode array = readListArray(payload, readArray);
+        return array != null && !array.isEmpty();
     }
 
     private static FetchedCommBatch missingList(String platform) {
@@ -1533,8 +1639,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         String url = firstNonBlank(resolveSingleJobDetailUrl(prev.platform(), incoming.externalUrl(), jobKey),
                 resolveSingleJobDetailUrl(prev.platform(), prev.externalUrl(), jobKey),
                 incoming.externalUrl(), prev.externalUrl());
-        String source = "ZHILIAN_FEEDBACK".equals(prev.rawSource()) || "ZHILIAN_FEEDBACK".equals(incoming.rawSource())
-                ? "ZHILIAN_FEEDBACK" : latest.rawSource();
+        String source = pickPreferredRawSource(prev.rawSource(), incoming.rawSource(), latest.rawSource());
         String mergedCardType = PlatformCommSyncService.pickHigherPriorityCardType(prev.cardType(), incoming.cardType());
         sink.put(key, new FetchedCommItem(
                 prev.platform(),
@@ -1596,7 +1701,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
     }
 
     private static boolean isZhilianLoginOrVerify(Page page) {
-        return isZhilianLoginOrVerifyUrl(safeUrl(page));
+        return isZhilianLoginOrVerifyUrl(safeUrl(page)) || hasVisibleZhilianVerification(page);
     }
 
     private static boolean isJob51LoginOrVerify(Page page) {
@@ -1664,13 +1769,47 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         }
     }
 
+    public static boolean isZhilianEdgeOneChallenge(String title, String bodyText) {
+        String t = title != null ? title : "";
+        String b = bodyText != null ? bodyText : "";
+        return t.contains("Security Verification")
+                || b.contains("Protected by Tencent Cloud EdgeOne")
+                || (b.contains("正在验证连接安全性") && b.contains("复选框"));
+    }
+
+    private static boolean hasVisibleZhilianVerification(Page page) {
+        if (page == null) return false;
+        try {
+            String title = safeTitle(page);
+            String bodyHead = "";
+            try {
+                Object txt = page.evaluate("() => (document.body?.innerText || '').slice(0, 400)");
+                if (txt != null) bodyHead = String.valueOf(txt);
+            } catch (Exception ignored) {}
+            if (isZhilianEdgeOneChallenge(title, bodyHead)) return true;
+            return page.locator("div[class*='captcha']:visible, div[class*='nc_wrapper']:visible, iframe[src*='captcha']:visible").count() > 0;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static String pickPreferredRawSource(String prevSource, String incomingSource, String latestSource) {
+        for (String preferred : List.of("ZHILIAN_INTERVIEW", "ZHILIAN_FEEDBACK", "ZHILIAN_IM_DELIVERED")) {
+            if (preferred.equals(prevSource) || preferred.equals(incomingSource)) {
+                return preferred;
+            }
+        }
+        return latestSource;
+    }
+
     private FetchedJobDetail checkDetailPage(String platform, Page page) {
         String url = safeUrl(page);
         if (!isAllowedDetailUrl(platform, url)) return null;
         boolean verification = isVerificationUrl(platform, url)
                 || (ScoringModels.PLATFORM_WPIN.equals(platform)
                 && WpinCollector.isAliyunWafOrSliderPage(url, safeTitle(page), safeContent(page)))
-                || (ScoringModels.PLATFORM_JOB51.equals(platform) && hasVisibleJob51Verification(page));
+                || (ScoringModels.PLATFORM_JOB51.equals(platform) && hasVisibleJob51Verification(page))
+                || (ScoringModels.PLATFORM_ZHILIAN.equals(platform) && hasVisibleZhilianVerification(page));
         if (!verification) {
             try {
                 verification = page.locator(".geetest_panel:visible, .nc-container:visible, "
@@ -1705,7 +1844,9 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         String url = safeUrl(page);
         String label = ScoringModels.platformLabel(platform);
         if (!isAllowedDetailUrl(platform, url)) return missingList(platform);
-        if (isVerificationUrl(platform, url) || (ScoringModels.PLATFORM_JOB51.equals(platform) && hasVisibleJob51Verification(page))) {
+        if (isVerificationUrl(platform, url)
+                || (ScoringModels.PLATFORM_JOB51.equals(platform) && hasVisibleJob51Verification(page))
+                || (ScoringModels.PLATFORM_ZHILIAN.equals(platform) && hasVisibleZhilianVerification(page))) {
             return FetchedCommBatch.riskPaused(platform, label + "需要安全验证，请完成验证后再同步");
         }
         boolean needsLogin = switch (platform) {

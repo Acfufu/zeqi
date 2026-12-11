@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zeqi.application.entity.LiepinEntity;
 import com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity;
 import com.zeqi.application.scoring.platform.CanonicalJob;
+import com.zeqi.application.scoring.platform.LiepinJobKey;
 import com.zeqi.application.service.LiepinService;
 import com.zeqi.worker.utils.DeliveryBlock;
 import com.zeqi.worker.utils.PlaywrightUtil;
@@ -21,6 +22,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Scope;
 import org.springframework.stereotype.Component;
 
+import java.net.URI;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -1164,8 +1166,8 @@ public class Liepin {
                 }
             }
 
-            // 低风控受控详情补抓（在独立临时标签页执行）
-            fetchDetailsWithinBudget(detailCandidates);
+            // 低风控受控详情补抓（在独立临时标签页执行），同步回收本轮确认已停招的岗位 ID 以防随后自动沟通误点
+            Set<Long> closedThisRound = fetchDetailsWithinBudget(detailCandidates);
 
             // 若详情补抓期间触发安全验证、登录失效或手动停止，绝不进入当页自动沟通
             if (isBlocked() || stoppedByUser) {
@@ -1186,7 +1188,9 @@ public class Liepin {
                     if (isBlocked() || checkAndRecordBlock(page)) {
                         return -1;
                     }
-                    if ("已投递".equals(pj.deliveryStatus()) || pj.skipAutoDeliver() || pj.verifiedCardJobId() == null) {
+                    if ("已投递".equals(pj.deliveryStatus()) || pj.skipAutoDeliver()
+                            || pj.verifiedCardJobId() == null
+                            || (pj.jobId() != null && closedThisRound.contains(pj.jobId()))) {
                         continue;
                     }
 
@@ -1283,8 +1287,9 @@ public class Liepin {
         }
     }
 
-    private void fetchDetailsWithinBudget(List<LiepinEntity> candidates) {
-        if (candidates == null || candidates.isEmpty() || page == null) return;
+    private Set<Long> fetchDetailsWithinBudget(List<LiepinEntity> candidates) {
+        Set<Long> closedJobIds = new LinkedHashSet<>();
+        if (candidates == null || candidates.isEmpty() || page == null) return closedJobIds;
         int dailyCap = com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDetailLimit(
                 config.getMonitorDailyDetailLimit(), true);
         int rawRoundCap = activeExecutionMode == ExecutionMode.MONITOR_SCAN
@@ -1294,7 +1299,7 @@ public class Liepin {
                 ? com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMaxMonitorDetailClickLimit()
                 : com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMaxFullDetailClickLimit();
         int roundCap = Math.max(0, Math.min(rawRoundCap, Math.min(maxAllowedRound, dailyCap)));
-        if (roundCap <= 0 || dailyCap <= 0) return;
+        if (roundCap <= 0 || dailyCap <= 0) return closedJobIds;
 
         for (LiepinEntity job : candidates) {
             if (shouldStop() || isBlocked()) break;
@@ -1310,6 +1315,7 @@ public class Liepin {
             if (!liepinService.reserveDetailAttempt(dailyCap)) break;
             detailClickedCount++;
             boolean updated = false;
+            boolean transientError = false;
             Page detailPage = null;
             try {
                 detailPage = page.context().newPage();
@@ -1329,14 +1335,27 @@ public class Liepin {
                     break;
                 }
 
-                updated = enrichDetailFromCurrentPage(detailPage, job.getJobId());
-                if (!updated) {
-                    log.warn("猎聘详情页已打开但未提取到有效 JD/简介 (jobId={}, url={})", job.getJobId(), safeUrl(detailPage));
+                String landedUrl = safeUrl(detailPage);
+                if (!isDetailPageMatchingJob(landedUrl, job.getJobId())) {
+                    log.warn("猎聘详情页落地 URL 与目标岗位不符，跳过写入与停招判定 (jobId={}, landedUrl={})",
+                            job.getJobId(), landedUrl);
+                } else if (isClosedOrPausedJobPage(detailPage)) {
+                    // 详情页已确认停招后立即加入本轮跳过集合，避免写库遇锁异常时后续列表循环仍触发自动「聊一聊」
+                    closedJobIds.add(job.getJobId());
+                    liepinService.markLiepinJobClosedWithoutTouchingUpdatedAt(job.getJobId());
+                    updated = true;
+                    log.info("猎聘详情页显示已暂停/下线，已同步观测态为 CLOSED (jobId={})", job.getJobId());
+                } else {
+                    updated = enrichDetailFromCurrentPage(detailPage, job.getJobId());
+                    if (!updated) {
+                        log.warn("猎聘详情页已打开但未提取到有效 JD/简介 (jobId={}, url={})", job.getJobId(), landedUrl);
+                    }
                 }
             } catch (Exception e) {
+                transientError = true;
                 log.warn("补抓猎聘岗位详情失败 (jobId={}): {}", job.getJobId(), e.getMessage());
             } finally {
-                if (!updated && !isBlocked()) {
+                if (!updated && !transientError && !isBlocked()) {
                     try { liepinService.touchDetailAttempted(job.getJobId()); } catch (Exception ex) {
                         log.warn("标记猎聘详情补抓尝试时间失败 (jobId={}): {}", job.getJobId(), ex.getMessage());
                     }
@@ -1346,6 +1365,7 @@ public class Liepin {
                 }
             }
         }
+        return closedJobIds;
     }
 
     public record ParsedLiepinDetail(
@@ -1802,6 +1822,7 @@ public class Liepin {
         String hostAndPath = stripQueryAndFragment(safeUrl(targetPage)).toLowerCase(Locale.ROOT);
         if (hostAndPath.contains("captcha")
                 || hostAndPath.contains("sec.liepin.com")
+                || hostAndPath.contains("safe.liepin.com")
                 || hostAndPath.contains("antispider")
                 || hostAndPath.contains("verify")) {
             return DeliveryBlock.VERIFICATION_REQUIRED;
@@ -1817,12 +1838,88 @@ public class Liepin {
             if (block.count() > 0 && isVisibleSafe(block)) {
                 return DeliveryBlock.VERIFICATION_REQUIRED;
             }
-            Locator login = targetPage.locator("[class*='login-modal']").first();
+            Locator login = targetPage.locator("[class*='login-modal'], [class*='login-dialog']").first();
             if (login.count() > 0 && isVisibleSafe(login)) {
                 return DeliveryBlock.LOGIN_REQUIRED;
             }
+            Object bodyHead = null;
+            try { bodyHead = targetPage.evaluate("() => (document.body?.innerText || '').slice(0, 400)"); } catch (Exception ignored) {}
+            if (bodyHead != null) {
+                String head = String.valueOf(bodyHead);
+                if (head.contains("请完成安全验证") || head.contains("访问频率过高")
+                        || head.contains("操作过于频繁") || head.contains("行为验证")) {
+                    return DeliveryBlock.VERIFICATION_REQUIRED;
+                }
+            }
         } catch (Exception ignored) {}
         return loginUrl ? DeliveryBlock.LOGIN_REQUIRED : DeliveryBlock.NONE;
+    }
+
+    private static final Pattern LIEPIN_DETAIL_PATH_ID = Pattern.compile("/(?:job|a)/(\\d+)\\.shtml", Pattern.CASE_INSENSITIVE);
+
+    static boolean isDetailPageMatchingJob(String landedUrl, Long expectedJobId) {
+        if (expectedJobId == null || isBlank(landedUrl)) return false;
+        try {
+            URI uri = URI.create(landedUrl.trim());
+            String host = uri.getHost() != null ? uri.getHost().toLowerCase(Locale.ROOT) : "";
+            if (!"liepin.com".equals(host) && !host.endsWith(".liepin.com")) return false;
+            String path = uri.getPath();
+            if (isBlank(path)) return false;
+            Matcher m = LIEPIN_DETAIL_PATH_ID.matcher(path);
+            if (!m.find()) return false;
+            return LiepinJobKey.matches(String.valueOf(expectedJobId), m.group(1));
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    static boolean isClosedOrPausedJobText(String bodyText) {
+        if (bodyText == null || bodyText.isBlank()) return false;
+        return bodyText.contains("该职位已暂停招聘")
+                || bodyText.contains("职位已下线")
+                || bodyText.contains("职位已关闭")
+                || bodyText.contains("抱歉，该职位不存在");
+    }
+
+    private boolean isClosedOrPausedJobPage(Page targetPage) {
+        if (targetPage == null) return false;
+        try {
+            // 仅从主详情状态区/错误区提取停招证据，且若存在有效 JD 正文绝不误判为停招
+            Object scoped = targetPage.evaluate("""
+                () => {
+                  const jdEl = document.querySelector("dd[data-selector='job-intro-content'], .job-intro-container dd");
+                  const jdText = jdEl ? (jdEl.innerText || jdEl.textContent || '').trim() : '';
+                  if (jdText.length >= 20 && !/^职位描述[：:\\s]*$/.test(jdText)) return '';
+                  const selectors = [
+                    'section.job-apply-container',
+                    '.job-apply-content',
+                    '.job-detail-header',
+                    '.name-box',
+                    '.job-title-box',
+                    '.job-status',
+                    '.error-content',
+                    '.error-box',
+                    '.not-found',
+                    '.empty-box'
+                  ];
+                  const parts = [];
+                  for (const sel of selectors) {
+                    const el = document.querySelector(sel);
+                    if (el) {
+                      const t = (el.innerText || el.textContent || '').trim();
+                      if (t) parts.push(t.slice(0, 300));
+                    }
+                  }
+                  if (parts.length > 0) return parts.join(' ');
+                  const mainEl = document.querySelector('main, #root, #app');
+                  const mainText = mainEl ? (mainEl.innerText || '').trim().slice(0, 400) : '';
+                  return mainText;
+                }
+                """);
+            return scoped != null && isClosedOrPausedJobText(String.valueOf(scoped));
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     static String stripQueryAndFragment(String url) {

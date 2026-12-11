@@ -50,7 +50,7 @@ import java.util.stream.Collectors;
 public class PreScreenScoringService {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
-    public static final String PRE_SCREEN_VERSION = "pre-v3.0";
+    public static final String PRE_SCREEN_VERSION = "pre-v3.1";
     /** 同步整库原子重算上限；超出时交由单一后台串行线程整库原子完成，杜绝半新半旧混排 */
     public static final int SYNC_RESCORE_LIMIT = 2000;
     private static final int MAX_SQLITE_RETRY_ATTEMPTS = 5;
@@ -1881,9 +1881,13 @@ public class PreScreenScoringService {
             }
         }
 
-        if (!"NOTICE".equalsIgnoreCase(job.getEntryType()) && safe(job.getJobDescription()).length() < 30) {
-            penalty += 6.0;
-            riskNotes.add("岗位描述过于简略");
+        if (!"NOTICE".equalsIgnoreCase(job.getEntryType())) {
+            // 诚实未知：未抓取到 JD 正文时仅表示待补抓，不与“查明正文简略”混淆扣分
+            String jdText = safe(job.getJobDescription());
+            if (!jdText.isEmpty() && jdText.length() < 30) {
+                penalty += 6.0;
+                riskNotes.add("岗位描述过于简略");
+            }
         }
         LocalDateTime refNow = now != null ? now : LocalDateTime.now();
         if (job.getDeadlineAt() != null && job.getDeadlineAt().isBefore(refNow)) {
