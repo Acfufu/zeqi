@@ -48,6 +48,7 @@ corepack pnpm install --frozen-lockfile          # 在 front/ 下
 - 端口被占：`lsof -nP -iTCP:9527 -sTCP:LISTEN` 先看是谁占的。开发态与桌面壳会抢同一个端口，二选一。
 - 前端热更新：`front/` 下 `corepack pnpm dev`；要重新生成后端内置的静态页，回到根目录跑 `./gradlew buildFrontend -PrebuildFrontend`。
 - 后端全量单测：`./gradlew test -x buildFrontend --no-daemon`。
+- Mac 上这条命令原本有 6 条红，全在 `UpdateSystemTest` 一类，与采集链路无关：`$TMPDIR` 落在 `/var -> /private/var` 之下，而 `UpdatePaths.checked()` 对任何符号链接祖先一律抛 `拒绝更新路径中的重解析点`。本 PR 用自定义 `TempDirFactory`（该测试类内的 `RealPathTempDir`）让夹具根先取真实路径，把夹具与产品守卫分开。
 
 ## 3. 采集链路为什么起不来
 
