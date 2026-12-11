@@ -78,6 +78,7 @@ export interface ExpectationOverviewResponse {
 const QUOTA_WEIGHT_PLATFORMS = new Set(['boss', 'liepin', 'job51', 'zhilian'])
 const QUOTA_WEIGHT_LEVELS = [1, 2, 3, 4, 5]
 const QUOTA_SCAN_BUDGET = COLLECTION_LIMIT_BOUNDS.monitorMaxScan.default
+let nextQuotaWeightMutationSeq = 0
 
 /** 复算后端 JobTrackService.allocateFairBudgets：轮转序每方向保底 1，余量按比重取整，缺口再顺序补 1。 */
 function allocateQuotaShares(weights: number[], budget: number): number[] {
@@ -122,6 +123,7 @@ interface PlatformExpectationsCardProps {
   onAutoEnabled?: () => void
   onTracksMutated?: () => void
   onBindingsUpdated?: (tracks: JobTrack[], boundTracks: JobTrack[]) => void
+  onTrackQuotaWeightUpdated?: (trackId: number, quotaWeight: number, mutationSeq?: number) => void
   onScanSingleTrack?: (trackId: number) => void
   /** 右侧附带的保存配置按钮（合并原顶栏「参与采集 + 保存配置」为一体） */
   saveButtonSlot?: ReactNode
@@ -149,6 +151,7 @@ export default function PlatformExpectationsCard({
   onAutoEnabled,
   onTracksMutated,
   onBindingsUpdated,
+  onTrackQuotaWeightUpdated,
   onScanSingleTrack,
   saveButtonSlot,
   refreshTrigger = 0,
@@ -165,13 +168,6 @@ export default function PlatformExpectationsCard({
   const [quotaOpen, setQuotaOpen] = useState(false)
   const [quotaWeightEdits, setQuotaWeightEdits] = useState<Record<number, number>>({})
   const latestOverviewRequest = useRef(0)
-  const latestTracksRef = useRef(tracks)
-  const latestBoundTracksRef = useRef(boundTracks)
-
-  useEffect(() => {
-    latestTracksRef.current = tracks
-    latestBoundTracksRef.current = boundTracks
-  }, [tracks, boundTracks])
 
   const loadOverview = useCallback(async () => {
     const requestId = ++latestOverviewRequest.current
@@ -399,7 +395,12 @@ export default function PlatformExpectationsCard({
     })
   }
 
-  const saveQuotaWeight = async (trackId: number, next: number, prevOverride: number | undefined) => {
+  const saveQuotaWeight = async (
+    trackId: number,
+    next: number,
+    prevOverride: number | undefined,
+    mutationSeq: number
+  ) => {
     setBusyKey(`weight-${trackId}`)
     setNotice(null)
     try {
@@ -416,13 +417,9 @@ export default function PlatformExpectationsCard({
       }
       // 以响应值为准：后端会把越界输入夹回 1..5
       const saved = typeof data.track?.quotaWeight === 'number' ? data.track.quotaWeight : next
-      if (onBindingsUpdated) {
-        // 原地回写父级 tracks / boundTracks，避免切走再切回配置 Tab 时卡片重挂载回弹旧比重，也不发额外重拉请求
-        const patchTrack = (t: JobTrack) => (t.id === trackId ? { ...t, quotaWeight: saved } : t)
-        onBindingsUpdated(
-          latestTracksRef.current.map(patchTrack),
-          latestBoundTracksRef.current.map(patchTrack)
-        )
+      if (onTrackQuotaWeightUpdated) {
+        // 由父组件按 trackId 细粒度合并比重，绝不覆写已变更的绑定列表，也避免切 Tab 重挂载回弹旧值
+        onTrackQuotaWeightUpdated(trackId, saved, mutationSeq)
         restoreQuotaWeightOverride(trackId, undefined)
       } else {
         setQuotaWeightEdits((prev) => ({ ...prev, [trackId]: saved }))
@@ -437,10 +434,11 @@ export default function PlatformExpectationsCard({
 
   const handleQuotaWeightChange = (trackId: number, next: number) => {
     if (isRunning || busyKey) return
+    const mutationSeq = ++nextQuotaWeightMutationSeq
     const prevOverride = quotaWeightEdits[trackId]
-    // 先做面板乐观更新，成功后经 onBindingsUpdated 同步回父级状态（不调 onTracksMutated 触发在途重取）
+    // 先做面板乐观更新，成功后经 onTrackQuotaWeightUpdated 合并回父级状态（不调 onTracksMutated 触发在途重取）
     setQuotaWeightEdits((prev) => ({ ...prev, [trackId]: next }))
-    void saveQuotaWeight(trackId, next, prevOverride)
+    void saveQuotaWeight(trackId, next, prevOverride, mutationSeq)
   }
 
   return (
@@ -841,12 +839,12 @@ export default function PlatformExpectationsCard({
             infoTip={
               <InfoTip
                 maxWidth={340}
-                content={`每轮采集名额按各方向的比重切分：主投方向调高比重可以多分到名额，额度紧张时会先保证每个方向都能轮到 1 个。列表里的「约 N 岗」按默认每词 ${QUOTA_SCAN_BUDGET} 岗与当前轮转顺序估算，只作参考，实际以每轮采集结果为准。`}
+                content={`每轮采集名额按各方向的比重切分：主投方向调高比重可以多分到名额，额度紧张时会优先让各方向至少分到 1 个，名额不足时按轮转顺序分配。列表里的「约 N 岗」按默认每词 ${QUOTA_SCAN_BUDGET} 岗与当前轮转顺序估算，只作参考，实际以每轮采集结果为准。`}
               />
             }
           >
             <p className="text-[11px] leading-5 text-muted-foreground">
-              主投方向调高比重，可以多分到每轮扫描和详情查看的名额；额度紧张时会先保证每个方向都能轮到。
+              主投方向调高比重，可以多分到每轮扫描和详情查看的名额；额度紧张时会优先让各方向至少分到 1 个，名额不足时按轮转顺序分配。
             </p>
             <div className="space-y-1.5">
               {quotaTracks.map((track, index) => {
