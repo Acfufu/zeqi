@@ -1,8 +1,7 @@
 'use client'
 
 import { type ReactNode, useState } from 'react'
-import Link from 'next/link'
-import { AlertTriangle, Briefcase, Check, Loader2, Play, Settings2 } from 'lucide-react'
+import { AlertTriangle, Briefcase, Check, Loader2 } from 'lucide-react'
 import { InfoTip, Tooltip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
@@ -24,7 +23,8 @@ type Props = {
   isRunning?: boolean
   sticky?: boolean
   rightSlot?: ReactNode
-  onBindingsUpdated?: (tracks: JobTrack[], boundTracks: JobTrack[]) => void
+  beginTrackRequest: () => number
+  onBindingsUpdated: (tracks: JobTrack[], boundTracks: JobTrack[], requestSeq: number) => void
   onScanSingleTrack?: (trackId: number) => void
 }
 
@@ -44,8 +44,8 @@ export default function PlatformBoundTracksCard({
   isRunning = false,
   sticky = false,
   rightSlot,
+  beginTrackRequest,
   onBindingsUpdated,
-  onScanSingleTrack,
 }: Props) {
   const { privacyMode } = usePrivacy()
   const [saving, setSaving] = useState(false)
@@ -60,6 +60,7 @@ export default function PlatformBoundTracksCard({
   const showAmberWarning = hasNoneActive && !(allowEmptySelection && selectedCount === 0)
 
   const persistBindings = async (nextIds: number[]) => {
+    const requestSeq = beginTrackRequest()
     setSaving(true)
     setErrorMsg(null)
     try {
@@ -70,9 +71,10 @@ export default function PlatformBoundTracksCard({
       })
       const data = await res.json().catch(() => ({}))
       if (res.ok && data.success) {
-        onBindingsUpdated?.(
+        onBindingsUpdated(
           Array.isArray(data.tracks) ? data.tracks : tracks,
-          Array.isArray(data.boundTracks) ? data.boundTracks : []
+          Array.isArray(data.boundTracks) ? data.boundTracks : [],
+          requestSeq,
         )
       } else {
         setErrorMsg(data.message || '更新岗位挂载失败，请稍后重试')
@@ -130,7 +132,7 @@ export default function PlatformBoundTracksCard({
             content={
               allowEmptySelection
                 ? `默认继承你在其他平台已启用的求职方向（保持一致操作惯性），拉取时会按方向逐轨打分并继承定位城市；点击胶囊可单独勾选或清空为全城浏览。`
-                : `点亮的岗位会在 ${platformLabel} 定时监控与一键快扫时串行轮转，各用各的关键词与绑定简历；点击胶囊可自由多选、单选或取消，点击胶囊右侧 ▷ 可立即单扫该岗位。`
+                : `点亮的岗位会在 ${platformLabel} 定时监控与一键快扫时串行轮转，各用各的关键词与绑定简历；点击胶囊可自由多选、单选或取消。`
             }
           />
           {inheritedDefault && (
@@ -173,7 +175,6 @@ export default function PlatformBoundTracksCard({
 
         {tracks.map((t) => {
           const selected = boundIdSet.has(t.id)
-          const canScan = Boolean(onScanSingleTrack && selected && t.enabled)
           const color = getTrackColorStyle(t.colorTag)
           const source = summarizeTrackSource(t)
           const kws = (t.searchKeywords || []).slice(0, 5)
@@ -212,9 +213,7 @@ export default function PlatformBoundTracksCard({
                   type="button"
                   disabled={saving || isRunning}
                   onClick={() => handleToggleTrack(t.id)}
-                  className={`inline-flex h-full items-center gap-1.5 pl-2.5 ${
-                    canScan ? 'pr-2 rounded-l-full' : 'pr-2.5 rounded-full'
-                  } focus:outline-none cursor-pointer disabled:cursor-not-allowed`}
+                  className="inline-flex h-full items-center gap-1.5 pl-2.5 pr-2.5 rounded-full focus:outline-none cursor-pointer disabled:cursor-not-allowed"
                 >
                   {selected ? (
                     <Check className="h-3 w-3 stroke-[2.8] shrink-0" />
@@ -235,23 +234,6 @@ export default function PlatformBoundTracksCard({
                   )}
                 </button>
               </Tooltip>
-
-              {onScanSingleTrack && canScan && (
-                <button
-                  type="button"
-                  disabled={saving || isRunning}
-                  onClick={() => onScanSingleTrack(t.id)}
-                  title={`立即仅扫「${t.name}」`}
-                  aria-label={`立即仅扫 ${t.name}`}
-                  className={`inline-flex h-full items-center justify-center border-l px-2 rounded-r-full transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-                    selected
-                      ? 'border-white/25 text-white/90 hover:bg-white/15'
-                      : 'border-slate-200/80 dark:border-white/10 text-muted-foreground hover:text-teal-700 dark:hover:text-teal-300 hover:bg-teal-500/10'
-                  }`}
-                >
-                  <Play className="h-2.5 w-2.5 fill-current" />
-                </button>
-              )}
             </div>
           )
         })}
@@ -268,15 +250,7 @@ export default function PlatformBoundTracksCard({
               清空
             </button>
           )}
-          {rightSlot ?? (
-            <Link
-              href="/preferences"
-              className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-500/10 transition-colors shrink-0"
-            >
-              <Settings2 className="h-3 w-3" />
-              <span>管理岗位</span>
-            </Link>
-          )}
+          {rightSlot}
         </div>
       </div>
 

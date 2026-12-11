@@ -24,12 +24,12 @@ import AnalysisContent, { type BossFilterState, DEFAULT_BOSS_FILTER, type JobLis
 import AiAdvisorPanel from '@/app/boss/analysis/AiAdvisorPanel'
 import TrackFilterBar, { type SyncedDirectionMeta } from '@/app/components/TrackFilterBar'
 import PlatformExpectationsCard, { type ExpectationBindingItem } from '@/app/components/PlatformExpectationsCard'
+import { usePlatformTracks } from '@/app/components/usePlatformTracks'
 import CommercialPlatformTour from '@/app/components/workbench/CommercialPlatformTour'
 import CollectionBudgetPresetsBar from '@/app/components/CollectionBudgetPresetsBar'
 import PendingQueueWaterlineControl from '@/app/components/PendingQueueWaterlineControl'
 import ManualBatchDeliverLimitCard from '@/app/components/ManualBatchDeliverLimitCard'
 import UnrestrictedPlatformLimitsCard, { usePlatformLimitsMode } from '@/app/components/UnrestrictedPlatformLimitsCard'
-import type { JobTrack } from '@/app/preferences/components/job-track-types'
 import { API_BASE } from '@/lib/api'
 import { getPlatformDescriptor, mergeAutoEnabledExpectFeed, normalizePlatformId, type PlatformId } from '@/lib/platforms'
 import { resolveWorkbenchLocation } from '@/lib/track-location'
@@ -240,8 +240,8 @@ export default function BossPage() {
   const accountDropdownRef = useRef<HTMLDivElement>(null)
   const [jobsGradesIntent, setJobsGradesIntent] = useState<{ grades: string[]; seq: number; observationFilter?: "DEFAULT" | "ALL" } | null>(null)
   const [sharedFilters, setSharedFilters] = useState<BossFilterState>(DEFAULT_BOSS_FILTER)
-  const [platformTracks, setPlatformTracks] = useState<JobTrack[]>([])
-  const [boundTracks, setBoundTracks] = useState<JobTrack[]>([])
+  const { platformTracks, boundTracks, beginTrackRequest, onBindingsUpdated, onTrackQuotaWeightUpdated } =
+    usePlatformTracks('boss', dataRefreshSeq)
   const [requestedTrackId, setSelectedTrackId] = useState<number | null>(null)
   const selectedTrackId = boundTracks.find((track) => track.id === requestedTrackId)?.id ?? null
   const [syncedMetaByTrackId, setSyncedMetaByTrackId] = useState<Record<number, SyncedDirectionMeta>>({})
@@ -383,19 +383,9 @@ export default function BossPage() {
   const [showResumePreview, setShowResumePreview] = useState(false)
   const [nowClockMs, setNowClockMs] = useState<number>(() => Date.now())
 
-  // 加载挂载到 Boss 平台的求职方向列表与平台自选期望元信息（供顶部方向主控条与一体化配置主卡共用）
+  // 加载 Boss 平台自选期望元信息与收藏数量。
   useEffect(() => {
     let cancelled = false
-    fetch(`${API_BASE}/api/tracks/platform/boss`, { cache: 'no-store' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (!cancelled && data?.success) {
-          setPlatformTracks(Array.isArray(data.tracks) ? data.tracks : [])
-          setBoundTracks(Array.isArray(data.boundTracks) ? data.boundTracks : [])
-        }
-      })
-      .catch(() => {})
-
     fetch(`${API_BASE}/api/platforms/boss/expectations`, { cache: 'no-store' })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
@@ -1967,11 +1957,12 @@ export default function BossPage() {
               triggerMonitorRefresh()
               setDataRefreshSeq((n) => n + 1)
             }}
-            onBindingsUpdated={(nextAll, nextBound) => {
-              setPlatformTracks(nextAll)
-              setBoundTracks(nextBound)
+            beginTrackRequest={beginTrackRequest}
+            onBindingsUpdated={(nextAll, nextBound, requestSeq) => {
+              onBindingsUpdated(nextAll, nextBound, requestSeq)
               setDataRefreshSeq((n) => n + 1)
             }}
+            onTrackQuotaWeightUpdated={onTrackQuotaWeightUpdated}
             onScanSingleTrack={(tid) => void handleScanNow(tid)}
             saveButtonSlot={
               <Button
@@ -2633,34 +2624,31 @@ export default function BossPage() {
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-violet-300/80 dark:border-violet-500/35 bg-violet-50/90 dark:bg-violet-950/25 px-3.5 py-2 text-xs text-violet-950 dark:text-violet-200">
                       <div className="flex items-center gap-1.5 font-semibold">
                         <span className="h-2 w-2 rounded-full bg-violet-500" />
-                        <span>全局 AI 自动改写已开启（下方文本作参考/兜底底稿）</span>
+                        <Link
+                          href="/env-config?tab=ai-policy"
+                          title="点击前往「设置 → AI 策略与提示词」查看或测试 AI 招呼语模板"
+                          className="hover:underline underline-offset-2"
+                        >
+                          全局 AI 自动改写已开启（下方文本作参考/兜底底稿）
+                        </Link>
                         <InfoTip
                           maxWidth={340}
-                          content="自动投递时，下方文本作为参考底稿交由全局 AI 按岗位 JD 定制改写（AI 异常时兜底）；手动点「打招呼」时会先弹确认框，支持一键 AI 现场生成或手动微调。"
+                          content="自动投递时，下方文本作为参考底稿交由全局 AI 按岗位 JD 定制改写（AI 异常时兜底）；手动点「打招呼」时会先弹确认框，支持一键 AI 现场生成或手动微调。点击左侧文案可前往设置页调整模板。"
                         />
                       </div>
-                      <Link href="/env-config?tab=ai-policy" className="shrink-0">
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          className="h-7 rounded-lg border-violet-400/60 bg-white dark:bg-[#171d29] text-violet-700 dark:text-violet-300 hover:bg-violet-100/70 dark:hover:bg-violet-900/40 text-xs font-medium"
-                        >
-                          查看 / 测试 AI 模板 →
-                        </Button>
-                      </Link>
                     </div>
                   ) : (
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#d7e0ec] dark:border-white/15 bg-[#f8fafc] dark:bg-white/[0.03] px-3.5 py-2 text-xs text-slate-700 dark:text-slate-300">
                       <div className="flex items-center gap-1.5 font-medium text-foreground">
-                        <span>当前使用固定底稿发送（全局 AI 自动改写未开启）</span>
-                        <InfoTip content="自动投递将直接原样发送下方底稿；手动点「打招呼」确认框内仍可随时按需点击「AI 现场生成一句」。" />
+                        <Link
+                          href="/env-config?tab=ai-policy"
+                          title="点击前往「设置 → AI 策略与提示词」开启或配置全局 AI 自动改写"
+                          className="hover:text-primary hover:underline underline-offset-2 transition-colors"
+                        >
+                          当前使用固定底稿发送（全局 AI 自动改写未开启）
+                        </Link>
+                        <InfoTip content="自动投递将直接原样发送下方底稿；手动点「打招呼」确认框内仍可随时按需点击「AI 现场生成一句」。点击左侧文案可前往设置页开启全局 AI。" />
                       </div>
-                      <Link href="/env-config?tab=ai-policy" className="shrink-0">
-                        <Button type="button" size="sm" variant="outline" className="h-7 rounded-lg text-xs">
-                          去开启全局 AI →
-                        </Button>
-                      </Link>
                     </div>
                   )}
 
@@ -2694,11 +2682,6 @@ export default function BossPage() {
                             content="统一从「简历中心」选择该平台默认使用的简历版本（自动投递与 AI 打招呼共用其画像、打招呼简介与配套图片简历；手动单岗投递时仍可在确认框内临时切换版本）。"
                           />
                         </div>
-                        <Link href="/resumes" className="shrink-0">
-                          <Button type="button" size="sm" variant="outline" className="h-7 rounded-lg text-xs">
-                            管理简历中心 →
-                          </Button>
-                        </Link>
                       </div>
 
                       <div className="space-y-1.5">

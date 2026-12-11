@@ -1646,7 +1646,6 @@ public class PlatformExpectationService {
                 new QueryWrapper<PlatformExpectationBindingEntity>()
                         .eq("platform", platform)
                         .orderByAsc("removed_on_platform")
-                        .orderByDesc("enabled")
                         .orderByAsc("id")
         );
         List<JobTrackEntity> tracks = loadTracks();
