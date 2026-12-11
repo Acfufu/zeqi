@@ -19,6 +19,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { API_BASE } from '@/lib/api'
+import { useAiActionConfirm } from '@/app/components/useAiActionConfirm'
 import { isImeSafeEnter } from '@/lib/utils'
 import {
   ResumeSummary,
@@ -78,6 +79,7 @@ export default function TailorAdviceModal({
   const [userFocusNote, setUserFocusNote] = useState('')
   const [generating, setGenerating] = useState(false)
   const candidatesRequest = useRef(0)
+  const { confirmAiAction, aiConfirmDialog } = useAiActionConfirm()
 
   const activeMaster = useMemo(() => {
     if (selectedMasterId) {
@@ -433,7 +435,18 @@ export default function TailorAdviceModal({
           <Button
             type="button"
             disabled={generating || (!pendingSuggestion && (!aiConfigured || !activeMaster))}
-            onClick={() => void handleGenerate()}
+            onClick={() => {
+              if (pendingSuggestion) {
+                void handleGenerate()
+                return
+              }
+              confirmAiAction({
+                title: '确认生成 AI 岗位简历优化建议？',
+                description: '将对照所选简历母版（本机脱敏后）与目标岗位 JD，调用大模型生成关键词对齐矩阵、改写对照与专属开场白。',
+                confirmLabel: '确认生成',
+                onConfirm: () => void handleGenerate(),
+              })
+            }}
             className="h-9 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground px-4 text-xs font-medium shadow shrink-0"
           >
             {generating ? (
@@ -463,6 +476,7 @@ export default function TailorAdviceModal({
           </div>
         )}
       </CardContent>
+      {aiConfirmDialog}
     </Card>
   )
 

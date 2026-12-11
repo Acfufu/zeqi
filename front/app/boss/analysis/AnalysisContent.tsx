@@ -10,6 +10,7 @@ import { Select } from "@/components/ui/select"
 import { Label } from "@/components/ui/label"
 import { InfoTip, Tooltip } from "@/components/ui/tooltip"
 import PageHeader from "@/app/components/PageHeader"
+import { useAiActionConfirm } from "@/app/components/useAiActionConfirm"
 import { emitJobFeedbackPrompt } from "@/app/components/FeedbackReasonToast"
 import { createTimeoutSignal, isImeSafeEnter } from "@/lib/utils"
 import BossGreetingConfirmModal, {
@@ -42,7 +43,6 @@ import {
 } from "react-icons/bi"
 import {
   AlertTriangle,
-  ArrowRight,
   Check,
   ChevronDown,
   ChevronUp,
@@ -1071,6 +1071,23 @@ const AnalysisContent = memo(function AnalysisContent({
   const getActiveAiTask = (job: BossJob, trackId = selectedTrackId ?? job.bestTrackId ?? null) =>
     activeAiTasksByTrack.get(jobTrackKey(job.id, trackId)) ?? null
 
+  const { confirmAiAction, aiConfirmDialog } = useAiActionConfirm()
+
+  const requestQueueAiDeep = (jobs: BossJob[], forceRefreshCompany = false, explicitTrackId?: number | null) => {
+    if (jobs.length === 0 || queueSubmitting) return
+    const isBatch = jobs.length > 1
+    const firstJob = jobs[0]
+    confirmAiAction({
+      title: isBatch ? `确认送入 ${jobs.length} 个岗位进行 AI 深度分析？` : "确认发起 AI 深度分析？",
+      description: isBatch
+        ? `即将把已勾选的 ${jobs.length} 个岗位加入 AI 深度研判队列，逐岗生成 10 维评估、风险红旗与定制开场白。`
+        : `即将对「${firstJob.jobName || "当前岗位"}」发起 AI 深度研判，生成 10 维评估、风险红旗与定制开场白。`,
+      note: "将调用已配置的外部大模型（若开启联网背调还会触发对应联网检索；简历等个人敏感信息已先在本地脱敏）。",
+      confirmLabel: isBatch ? `确认送入 (${jobs.length})` : "确认分析",
+      onConfirm: () => void handleQueueAiDeep(jobs, forceRefreshCompany, explicitTrackId),
+    })
+  }
+
   const handleQueueAiDeep = async (jobs: BossJob[], forceRefreshCompany = false, explicitTrackId?: number | null) => {
     if (jobs.length === 0 || queueSubmitting) return
     try {
@@ -1974,43 +1991,31 @@ const AnalysisContent = memo(function AnalysisContent({
             </Button>
 
             {showCharts && (
-              <>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => setAiSummaryTriggerSeq((n) => n + 1)}
-                  disabled={insightsMeta?.aiSummaryLoading || insightsMeta?.loading || (insightsMeta != null && insightsMeta.uniqueJobCount === 0)}
-                  className={`h-8 px-2.5 text-xs gap-1 shrink-0 ${
-                    insightsMeta?.aiSummaryOpen
-                      ? "border-teal-600/45 bg-teal-500/12 text-teal-800 dark:text-teal-200"
-                      : "hover:border-teal-500/50 hover:text-teal-700 dark:hover:text-teal-300"
-                  }`}
-                >
-                  {insightsMeta?.aiSummaryLoading ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600 dark:text-teal-400" />
-                  ) : (
-                    <Wand2 className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
-                  )}
-                  <span>
-                    {insightsMeta?.aiSummaryLoading
-                      ? "提炼中…"
-                      : insightsMeta?.aiSummaryOpen
-                      ? "收起 AI 解读"
-                      : "AI 解读"}
-                  </span>
-                </Button>
-
-                <Tooltip content="前往跨 4 平台行情大盘查看合并去重后的完整薪资分位与商圈分布">
-                  <Link
-                    href={selectedTrackId != null ? `/market?trackId=${selectedTrackId}` : "/market"}
-                    className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-500/10 transition-colors shrink-0 whitespace-nowrap"
-                  >
-                    <span>跨平台</span>
-                    <ArrowRight className="h-3 w-3" />
-                  </Link>
-                </Tooltip>
-              </>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setAiSummaryTriggerSeq((n) => n + 1)}
+                disabled={insightsMeta?.aiSummaryLoading || insightsMeta?.loading || (insightsMeta != null && insightsMeta.uniqueJobCount === 0)}
+                className={`h-8 px-2.5 text-xs gap-1 shrink-0 ${
+                  insightsMeta?.aiSummaryOpen
+                    ? "border-teal-600/45 bg-teal-500/12 text-teal-800 dark:text-teal-200"
+                    : "hover:border-teal-500/50 hover:text-teal-700 dark:hover:text-teal-300"
+                }`}
+              >
+                {insightsMeta?.aiSummaryLoading ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600 dark:text-teal-400" />
+                ) : (
+                  <Wand2 className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                )}
+                <span>
+                  {insightsMeta?.aiSummaryLoading
+                    ? "提炼中…"
+                    : insightsMeta?.aiSummaryOpen
+                    ? "收起 AI 解读"
+                    : "AI 解读"}
+                </span>
+              </Button>
             )}
 
             {hasAnyFilter && (
@@ -3114,7 +3119,7 @@ const AnalysisContent = memo(function AnalysisContent({
                   <Button
                     type="button"
                     size="sm"
-                    onClick={() => handleQueueAiDeep(selectedJobObjects)}
+                    onClick={() => requestQueueAiDeep(selectedJobObjects)}
                     className="h-7 px-3 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
                   >
                     <Sparkles className="mr-1 h-3.5 w-3.5" />
@@ -4153,7 +4158,7 @@ const AnalysisContent = memo(function AnalysisContent({
                                         if (hasAiReport || runningAi) {
                                           openDrawer(it, "ai")
                                         } else {
-                                          void handleQueueAiDeep([it], false)
+                                          requestQueueAiDeep([it], false)
                                         }
                                       }}
                                       className={`inline-flex h-7 w-7 items-center justify-center rounded-md border transition-colors ${
@@ -4404,9 +4409,10 @@ const AnalysisContent = memo(function AnalysisContent({
               onClick={() => {
                 const target = rowMenu.job
                 setRowMenu(null)
-                openDrawer(target, "ai")
-                if (target.aiDeep?.totalScore == null && !getActiveAiTask(target)) {
-                  void handleQueueAiDeep([target], false)
+                if (target.aiDeep?.totalScore != null || getActiveAiTask(target)) {
+                  openDrawer(target, "ai")
+                } else {
+                  requestQueueAiDeep([target], false)
                 }
               }}
               className="w-full text-left rounded-lg px-2.5 py-1.5 text-violet-700 dark:text-violet-300 hover:bg-violet-500/10"
@@ -4618,6 +4624,7 @@ const AnalysisContent = memo(function AnalysisContent({
           }}
         />
       )}
+      {aiConfirmDialog}
     </div>
   )
 })

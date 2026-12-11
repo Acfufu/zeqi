@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Select } from "@/components/ui/select"
 import { usePrivacy } from "@/app/components/PrivacyProvider"
+import { useAiActionConfirm } from "@/app/components/useAiActionConfirm"
 import { API_BASE } from "@/lib/api"
 import { type PlatformId } from "@/lib/platforms"
 import type { MarketSalaryBenchmark } from "./AiDeepReportPanel"
@@ -102,6 +103,7 @@ export default function NegotiationCard({
   onFactsSaved?: () => void
 }) {
   const { privacyMode } = usePrivacy()
+  const { confirmAiAction, aiConfirmDialog } = useAiActionConfirm()
   const [loading, setLoading] = useState(true)
   const scope = `${platform}:${jobId}:${trackId ?? "default"}`
   const [cardResult, setCardResult] = useState<{ scope: string; card: NegotiationCardData } | null>(null)
@@ -478,7 +480,14 @@ export default function NegotiationCard({
             size="sm"
             variant={aiAdvice ? "outline" : "default"}
             disabled={generatingAi || loading || savingFacts || !card.aiConfigured}
-            onClick={() => void handleGenerateAi()}
+            onClick={() =>
+              confirmAiAction({
+                title: aiAdvice ? "确认重新生成 AI 谈薪策略？" : "确认生成 AI 谈薪策略？",
+                description: "将基于本地市场薪资分位、有效时薪与已录入情报，调用大模型生成报价区间、替代条款与谈薪话术。",
+                confirmLabel: aiAdvice ? "确认重新生成" : "确认生成",
+                onConfirm: () => void handleGenerateAi(),
+              })
+            }
             className={`h-8 px-3 text-xs ${
               aiAdvice ? "" : "bg-primary hover:bg-primary/90 text-primary-foreground"
             }`}
@@ -557,6 +566,7 @@ export default function NegotiationCard({
           </div>
         )}
       </div>
+      {aiConfirmDialog}
     </div>
   )
 }

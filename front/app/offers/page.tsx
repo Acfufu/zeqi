@@ -9,6 +9,7 @@ import { Card } from '@/components/ui/card'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Input } from '@/components/ui/input'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
+import { useAiActionConfirm } from '@/app/components/useAiActionConfirm'
 import { emitJobFeedbackPrompt } from '@/app/components/FeedbackReasonToast'
 import { FloatingTabBar, FloatingTopBar, floatingTabButtonClass } from '@/app/components/FloatingTopBar'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
@@ -44,6 +45,7 @@ import {
   ExternalLink,
   FileText,
   Inbox,
+  Layers,
   Loader2,
   MessageSquare,
   MessageSquarePlus,
@@ -388,6 +390,7 @@ function comparisonKey(refs: OfferRef[], mode: FocusMode) {
 
 function OffersWorkbenchInner() {
   const { privacyMode } = usePrivacy()
+  const { confirmAiAction, aiConfirmDialog } = useAiActionConfirm()
   const searchParams = useSearchParams()
 
   const initialUrlTab = searchParams.get('tab')
@@ -2182,7 +2185,7 @@ function OffersWorkbenchInner() {
       {/* ==================== 视图 2：平台动态（四平台只读沟通与投递收件箱） ==================== */}
       {mainTab === 'comm' && (
         <div className="space-y-4">
-          {/* 1. 五平台同步状态卡片网格（窄窗口 2 列、常规桌屏 3 列、超宽屏 5 列，避免标题截断与标签折行） */}
+          {/* 1. 平台同步状态与筛选卡片网格（视觉通道正交：外框/顶部指示线/虚线退隐专属于筛选态，卡内角标与文案专属于业务状态） */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5 gap-3">
             {effectiveCommStates.map((st) => {
               const ready = st.loggedIn || st.savedSession
@@ -2190,10 +2193,10 @@ function OffersWorkbenchInner() {
               const syncBlockReason = commSyncBlockReason(st)
               const isThisSyncing = syncingComm && (syncingTarget === st.platform || syncingTarget === 'ALL')
               const hasWarn = st.lastStatus === 'ERROR' || st.lastStatus === 'RISK_PAUSED' || st.lastStatus === 'SKIPPED_NOT_LOGGED_IN'
+              const isAllMode = commPlatformFilter === 'ALL'
               const isPlatformFiltered = commPlatformFilter === st.platform
+              const isDimmed = !isAllMode && !isPlatformFiltered
               const unreadThreads = st.unreadThreadCount ?? 0
-              const isEmptyPlatform = st.fetchedCount === 0 && st.pendingInboxCount === 0 && unreadThreads === 0
-              const descriptor = getPlatformDescriptor(st.platform)
               const statusText = st.loggedIn ? '在线' : st.savedSession ? '待命（已存会话）' : '未登录'
               const rawMsg = (st.lastMessage || '').trim()
               const isRedundantCountMsg = /^(?:读取|已读|已同步|同步)\s*\d+\s*条$/.test(rawMsg)
@@ -2204,34 +2207,36 @@ function OffersWorkbenchInner() {
                 : rawMsg && !isRedundantCountMsg
                 ? rawMsg
                 : unreadThreads > 0
-                ? `有 ${unreadThreads} 个会话含未读消息，点击可筛选`
+                ? isPlatformFiltered
+                  ? `有 ${unreadThreads} 个会话含未读消息`
+                  : `有 ${unreadThreads} 个会话含未读消息，点击可筛选`
                 : st.fetchedCount > 0
-                ? '同步正常 · 点击卡片可筛选该平台动态'
+                ? isPlatformFiltered
+                  ? '同步正常 · 再点卡片可恢复全部'
+                  : '同步正常 · 点击卡片可筛选该平台动态'
                 : '会话已就绪，可手动同步'
               return (
                 <Card
                   key={st.platform}
-                  style={
-                    isPlatformFiltered || st.pendingInboxCount > 0 || unreadThreads > 0
-                      ? { borderTopColor: descriptor.accentHex }
-                      : undefined
-                  }
-                  className={`relative p-3.5 space-y-2 transition-all select-none ${
+                  className={`group relative p-3.5 space-y-2 transition-all duration-200 select-none ${
                     isPlatformFiltered
-                      ? 'border-t-2 ring-1 ring-primary/35 border-primary/45 bg-primary/[0.04]'
-                      : commPlatformFilter !== 'ALL'
-                      ? 'opacity-55 hover:opacity-100 hover:border-slate-300 dark:hover:border-white/20'
-                      : unreadThreads > 0
-                      ? 'border-t-2 border-sky-500/35 bg-sky-500/[0.03] hover:border-primary/40'
-                      : st.pendingInboxCount > 0
-                      ? 'border-t-2 hover:border-primary/35'
-                      : hasWarn
-                      ? 'border-amber-500/35'
-                      : isEmptyPlatform
-                      ? 'opacity-75 hover:opacity-100 hover:border-slate-300 dark:hover:border-white/20'
-                      : 'hover:border-slate-300 dark:hover:border-white/20'
+                      ? 'border-primary/60 dark:border-primary/70 ring-2 ring-primary/15 dark:ring-primary/25 bg-primary/[0.035] dark:bg-primary/[0.10] shadow-md'
+                      : isDimmed
+                      ? 'border-dashed border-slate-300/85 dark:border-white/15 bg-slate-50/75 dark:bg-white/[0.02] shadow-none hover:border-solid hover:border-slate-300 dark:hover:border-white/25 hover:bg-white dark:hover:bg-[#171d29]'
+                      : 'hover:border-primary/40 dark:hover:border-primary/50 hover:shadow-md'
                   }`}
                 >
+                  {/* 顶部内嵌圆角指示线：全选时全体轻亮表示均在列，单选时仅选中卡加粗高亮、其余熄灭（内缩避开圆角无毛刺） */}
+                  <span
+                    aria-hidden="true"
+                    className={`pointer-events-none absolute top-0 inset-x-4 rounded-b-full transition-all duration-200 ${
+                      isPlatformFiltered
+                        ? 'h-[3px] bg-primary opacity-100'
+                        : isAllMode
+                        ? 'h-[2px] bg-primary/45 dark:bg-primary/55 group-hover:bg-primary/85'
+                        : 'h-[2px] bg-primary opacity-0 group-hover:opacity-50'
+                    }`}
+                  />
                   <div className="flex items-center justify-between gap-2">
                     <button
                       type="button"
@@ -2240,7 +2245,12 @@ function OffersWorkbenchInner() {
                       onClick={() => selectCommPlatformFilter(isPlatformFiltered ? 'ALL' : st.platform)}
                       className="flex items-center gap-1.5 min-w-0 text-left cursor-pointer before:absolute before:inset-0 before:rounded-2xl focus-visible:outline-none focus-visible:before:ring-2 focus-visible:before:ring-primary"
                     >
-                      <span className="relative inline-flex shrink-0" title={`${st.platformLabel} · ${statusText}`}>
+                      <span
+                        className={`relative inline-flex shrink-0 transition-all duration-200 ${
+                          isDimmed ? 'grayscale-[45%] opacity-60 group-hover:grayscale-0 group-hover:opacity-100' : ''
+                        }`}
+                        title={`${st.platformLabel} · ${statusText}`}
+                      >
                         <PlatformBrandLogo
                           platform={st.platform}
                           description={st.platformLabel}
@@ -2256,12 +2266,13 @@ function OffersWorkbenchInner() {
                           }`}
                         />
                       </span>
-                      <span className="text-xs font-semibold text-foreground whitespace-nowrap truncate">{st.platformLabel}</span>
-                      {isPlatformFiltered && (
-                        <span className="rounded-full bg-primary/12 px-1.5 py-0.5 text-[10px] leading-none font-medium text-primary whitespace-nowrap shrink-0">
-                          筛选中
-                        </span>
-                      )}
+                      <span
+                        className={`text-xs font-semibold whitespace-nowrap truncate transition-colors ${
+                          isDimmed ? 'text-foreground/60 group-hover:text-foreground' : 'text-foreground'
+                        }`}
+                      >
+                        {st.platformLabel}
+                      </span>
                       {unreadThreads > 0 && (
                         <span
                           title={`该平台当前有 ${unreadThreads} 个未读会话`}
@@ -2287,7 +2298,17 @@ function OffersWorkbenchInner() {
                     </button>
                   </div>
 
-                  <div className="flex items-center justify-between gap-1 text-[11px]">
+                  <div
+                    className={`flex items-center gap-1 text-[11px] min-w-0 transition-opacity duration-200 ${
+                      isDimmed ? 'opacity-65 group-hover:opacity-100' : ''
+                    }`}
+                  >
+                    {hasWarn && (
+                      <AlertTriangle
+                        className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400"
+                        aria-hidden="true"
+                      />
+                    )}
                     <span
                       className={`truncate ${hasWarn ? 'text-amber-700 dark:text-amber-300' : 'text-muted-foreground'}`}
                       title={subtitleText}
@@ -2296,7 +2317,13 @@ function OffersWorkbenchInner() {
                     </span>
                   </div>
 
-                  <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-100 dark:border-white/[0.06] text-[10.5px] text-muted-foreground/85 tabular-nums">
+                  <div
+                    className={`flex items-center justify-between gap-2 pt-1.5 border-t text-[10.5px] text-muted-foreground/85 tabular-nums transition-opacity duration-200 ${
+                      isDimmed
+                        ? 'border-slate-200/70 dark:border-white/[0.05] opacity-60 group-hover:opacity-100'
+                        : 'border-slate-100 dark:border-white/[0.06]'
+                    }`}
+                  >
                     <span className="whitespace-nowrap">
                       共 {st.fetchedCount} 条 ·{' '}
                       <span className={st.pendingInboxCount > 0 ? 'font-semibold text-foreground' : ''}>
@@ -2310,9 +2337,37 @@ function OffersWorkbenchInner() {
             })}
           </div>
 
-          {/* 2. 状态分类控制条（平台筛选统一由上方 4 张平台概览卡承载，避免重复排列 Logo） */}
+          {/* 2. 状态分类控制条（最左侧固定平台范围锚点，切换全选/单选时按钮位置不跳动） */}
           <div className="flex flex-wrap items-center justify-between gap-2.5 px-0.5">
             <div className="flex flex-wrap items-center gap-1.5">
+              {commPlatformFilter === 'ALL' ? (
+                <span
+                  title="当前展示全部平台动态；点击上方任意平台卡可单独筛选"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-primary/30 bg-primary/[0.07] px-2.5 py-1 text-xs font-medium text-primary select-none"
+                >
+                  <Layers className="h-3.5 w-3.5 shrink-0 opacity-85" aria-hidden="true" />
+                  <span>全部平台</span>
+                </span>
+              ) : (() => {
+                const activeDesc = getPlatformDescriptor(commPlatformFilter)
+                return (
+                  <button
+                    type="button"
+                    onClick={() => selectCommPlatformFilter('ALL')}
+                    title="点击恢复显示全部平台动态"
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer hover:opacity-85 ${activeDesc.badgeClassName}`}
+                  >
+                    <PlatformBrandLogo
+                      platform={commPlatformFilter}
+                      description={activeDesc.displayName}
+                      className="h-3.5 w-3.5 rounded-[3px] shrink-0"
+                    />
+                    <span>{activeDesc.displayName}</span>
+                    <X className="h-3 w-3 opacity-75" />
+                  </button>
+                )
+              })()}
+              <span className="mx-0.5 h-3.5 w-px bg-border/80 hidden sm:inline-block" />
               {COMM_CLAIM_FILTERS.map((f) => {
                 const active = commClaimFilter === f.key
                 const count = commFeed?.statusCounts?.[f.key]
@@ -2336,25 +2391,6 @@ function OffersWorkbenchInner() {
                   </button>
                 )
               })}
-              {commPlatformFilter !== 'ALL' && (() => {
-                const activeDesc = getPlatformDescriptor(commPlatformFilter)
-                return (
-                  <button
-                    type="button"
-                    onClick={() => selectCommPlatformFilter('ALL')}
-                    title="点击显示全部平台动态"
-                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition-colors cursor-pointer hover:opacity-85 ${activeDesc.badgeClassName}`}
-                  >
-                    <PlatformBrandLogo
-                      platform={commPlatformFilter}
-                      description={activeDesc.displayName}
-                      className="h-3.5 w-3.5 rounded-[3px] shrink-0"
-                    />
-                    <span>仅看：{activeDesc.displayName}</span>
-                    <X className="h-3 w-3 opacity-75" />
-                  </button>
-                )
-              })()}
               {(() => {
                 const feedItems = commFeed?.items ?? []
                 const awaitingCount = feedItems.filter(
@@ -2400,11 +2436,6 @@ function OffersWorkbenchInner() {
             </div>
 
             <div className="flex items-center gap-1.5">
-              {commPlatformFilter === 'ALL' && (
-                <span className="hidden md:inline text-[11px] text-muted-foreground/60 pr-1 select-none">
-                  点击上方平台卡可筛选
-                </span>
-              )}
               <span
                 title="纯只读同步：仅读取列表与投递反馈，绝不代发消息、不点进会话（不消手机未读红点）；单平台 3 分钟冷却，聊天摘要仅存本机。"
                 className="inline-flex items-center justify-center rounded-lg p-1.5 text-muted-foreground/70 hover:text-primary cursor-help transition-colors"
@@ -2453,7 +2484,7 @@ function OffersWorkbenchInner() {
                       ? syncBlockReason ?? `点击下方按钮，读取「${singleDesc.displayName}」的最新沟通回复、投递反馈与面试邀请。有回复的本地岗位会自动推进到「跟进与情报」。`
                       : '点击右上角「同步全部进展」即可只读拉取已登录平台的最新 HR 回复、投递反馈与面试邀请；有回复的本地岗位会自动推进到「跟进与情报」。'
                     : singleDesc
-                    ? `你可以切换其他分类或取消「仅看：${singleDesc.displayName}」，或单独同步该平台刷新最新状态。`
+                    ? `你可以切换其他分类或取消「${singleDesc.displayName}」筛选，或单独同步该平台刷新最新状态。`
                     : '你可以切换其他分类或平台筛选，或点击右上角「同步全部进展」刷新最新状态。'}
                 </div>
                 {commClaimFilter === 'PENDING' && (
@@ -2943,7 +2974,15 @@ function OffersWorkbenchInner() {
                     type="button"
                     size="sm"
                     disabled={generatingAiReport || !comparison?.aiConfigured}
-                    onClick={() => void runCompare(compareRefs, focusMode, true)}
+                    onClick={() => {
+                      if (!comparison?.aiConfigured) return
+                      confirmAiAction({
+                        title: '确认生成 AI 多 Offer 深度权衡报告？',
+                        description: `将对比已勾选的 ${compareRefs.length} 个意向岗位的薪资结构、折算时薪、风险与一手情报，调用大模型生成综合入职权衡分析。`,
+                        confirmLabel: '确认生成报告',
+                        onConfirm: () => void runCompare(compareRefs, focusMode, true),
+                      })
+                    }}
                     className="h-8 px-3 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
                   >
                     {generatingAiReport ? (
@@ -3823,6 +3862,7 @@ function OffersWorkbenchInner() {
         steps={offersLoopTourSteps}
         onClose={offersLoopTour.dismiss}
       />
+      {aiConfirmDialog}
     </div>
   )
 }

@@ -7,6 +7,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Button } from "@/components/ui/button"
 import { InfoTip, Tooltip } from "@/components/ui/tooltip"
 import { usePrivacy } from "@/app/components/PrivacyProvider"
+import { useAiActionConfirm } from "@/app/components/useAiActionConfirm"
 import { API_BASE } from "@/lib/api"
 import {
   isChartMotionReduced,
@@ -20,7 +21,6 @@ import {
   AlertTriangle,
   ArrowRight,
   BarChart3,
-  BookOpen,
   Building2,
   ChevronDown,
   Layers,
@@ -749,7 +749,6 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
   selectedTrackId = null,
   availableTracks,
   onSelectTrack,
-  showCrossPlatformLink,
   aiSummaryTriggerSeq = 0,
   hideInlineAiTrigger = false,
   compactSourceBar = false,
@@ -777,21 +776,8 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
   onMetaSnapshot?: (snapshot: MarketInsightsMetaSnapshot) => void
   onChangeSourceFilter?: (nextSourceFilter: string) => void
 }) {
-  const skillCatalogHref = useMemo(() => {
-    const sp = new URLSearchParams({ tab: "skills" })
-    if (platform && platform !== "all") sp.set("platform", platform)
-    if (selectedTrackId && selectedTrackId > 0) sp.set("trackId", String(selectedTrackId))
-    return `/env-config?${sp.toString()}`
-  }, [platform, selectedTrackId])
-
-  const skillDiscoverHref = useMemo(() => {
-    const sp = new URLSearchParams({ tab: "skills", discover: "1" })
-    if (platform && platform !== "all") sp.set("platform", platform)
-    if (selectedTrackId && selectedTrackId > 0) sp.set("trackId", String(selectedTrackId))
-    return `/env-config?${sp.toString()}`
-  }, [platform, selectedTrackId])
-
   const { privacyMode } = usePrivacy()
+  const { confirmAiAction, aiConfirmDialog } = useAiActionConfirm()
   const [mixedScopeHintDismissed, setMixedScopeHintDismissed] = useState(false)
   const [seniorityView, setSeniorityView] = useState<"salary" | "experience" | "histogram" | "share">("salary")
   const [skillSortMode, setSkillSortMode] = useState<"coverage" | "salary">("coverage")
@@ -957,7 +943,18 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
     aiSummaryAbortRef.current?.abort()
   }, [])
 
-  // 响应外部（如 /market 页顶栏「AI 解读行情」按钮）触发：已有最新结果时折叠/展开，否则按需提炼
+  const requestGenerateAiSummary = (isRetry = false) => {
+    const sampleCount = data?.meta?.uniqueJobCount ?? 0
+    confirmAiAction({
+      title: isRetry ? "确认重新提炼 AI 行情解读？" : "确认发起 AI 行情解读？",
+      description: `将调用大模型，根据当前筛选的 ${sampleCount} 条脱敏岗位样本、本地薪资分位，以及你的求职意向（如目标城市、期望薪资区间和技能）提炼 JD 隐性要求与议价要点（约 5–15 秒）。`,
+      note: "上述信息会发给已配置的外部大模型，请确认后继续。",
+      confirmLabel: isRetry ? "确认重新提炼" : "确认解读",
+      onConfirm: () => void handleGenerateAiSummary(),
+    })
+  }
+
+  // 响应外部（如 /market 页顶栏「AI 解读行情」按钮）触发：已有最新结果时折叠/展开，否则二次确认后再提炼
   useEffect(() => {
     if (aiSummaryTriggerSeq === lastAiTriggerSeqRef.current) return
     lastAiTriggerSeqRef.current = aiSummaryTriggerSeq
@@ -978,7 +975,7 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
       setAiSummaryOpen(true)
       return
     }
-    void handleGenerateAiSummary()
+    requestGenerateAiSummary(false)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [aiSummaryTriggerSeq])
 
@@ -1543,7 +1540,6 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
   const meta = data?.meta
   const kpi = data?.kpi
   const confidence = meta?.confidence
-  const shouldShowCrossLink = showCrossPlatformLink ?? platform !== "all"
 
   // 市场中位薪资 vs 用户期望薪资区间落位徽章（短文本避免窄卡折行）
   const salaryPositionBadge = (() => {
@@ -1597,7 +1593,7 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
       setAiSummaryOpen(true)
       return
     }
-    void handleGenerateAiSummary()
+    requestGenerateAiSummary(false)
   }
 
   return (
@@ -1615,8 +1611,8 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
           </Button>
         </div>
       )}
-      {/* 顶部极简状态与快捷条：低样本温和提醒（仅此一处，不与 KPI 重复） + 单平台页跨平台/AI 轻入口 */}
-      {(confidence?.lowSampleWarning || shouldShowCrossLink || !hideInlineAiTrigger) && (
+      {/* 顶部极简状态与快捷条：低样本温和提醒（仅此一处，不与 KPI 重复） */}
+      {(confidence?.lowSampleWarning || !hideInlineAiTrigger) && (
         <div
           className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs ${
             confidence?.lowSampleWarning
@@ -1637,26 +1633,10 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
                 </span>
                 <InfoTip content={confidence.message} label="样本置信度说明" maxWidth={320} />
               </>
-            ) : (
-              <>
-                <Layers className="h-3.5 w-3.5 shrink-0 text-teal-600 dark:text-teal-400" />
-                <span className="truncate">
-                  当前为单平台视角，可前往跨 4 平台行情大盘查看合并去重后的完整薪资分位与商圈分布
-                </span>
-              </>
-            )}
+            ) : null}
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {(shouldShowCrossLink || (confidence?.lowSampleWarning && platform !== "all")) && (
-              <Link
-                href={selectedTrackId != null ? `/market?trackId=${selectedTrackId}` : "/market"}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-500/10 transition-colors"
-              >
-                {confidence?.lowSampleWarning ? "聚合 4 平台扩大样本" : "跨平台大盘"}
-                <ArrowRight className="h-3 w-3" />
-              </Link>
-            )}
             {!hideInlineAiTrigger && (
               <button
                 type="button"
@@ -1843,7 +1823,7 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
           </CardContent>
         </Card>
 
-        {/* KPI 2：有效去重样本 & S/A 优质岗 */}
+        {/* KPI 2：有效去重样本 & S/A 优质岗（直接点数字/徽章直达对应岗位列表，去掉独立按钮文案） */}
         <Card className="min-w-0 transition-colors hover:border-blue-400/50">
           <CardHeader className="pb-1.5">
             <CardDescription className="text-xs flex items-center justify-between gap-2 min-w-0">
@@ -1853,71 +1833,103 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
                 {showRefreshingBar && <span className="text-[10px] text-teal-600 dark:text-teal-400 shrink-0">更新中</span>}
               </span>
               {kpi?.highGradeRatioPct != null && (
-                <span className="rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 text-[10.5px] font-semibold tabular-nums shrink-0 whitespace-nowrap">
-                  S/A <AnimatedNumber value={kpi.highGradeRatioPct} decimals={1} suffix="%" />
-                </span>
+                onNavigateToJobs ? (
+                  <Tooltip content="点击前往岗位列表筛选 S/A 优质岗">
+                    <button
+                      type="button"
+                      onClick={() => onNavigateToJobs({ grades: ["S", "A"] })}
+                      className="rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 text-[10.5px] font-semibold tabular-nums shrink-0 whitespace-nowrap transition-colors cursor-pointer"
+                    >
+                      S/A <AnimatedNumber value={kpi.highGradeRatioPct} decimals={1} suffix="%" />
+                    </button>
+                  </Tooltip>
+                ) : (
+                  <span className="rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 text-[10.5px] font-semibold tabular-nums shrink-0 whitespace-nowrap">
+                    S/A <AnimatedNumber value={kpi.highGradeRatioPct} decimals={1} suffix="%" />
+                  </span>
+                )
               )}
             </CardDescription>
             <CardTitle className="text-2xl tabular-nums">
-              <AnimatedNumber value={kpi?.uniqueJobs} decimals={0} />
-              <span className="ml-1 text-xs font-normal text-muted-foreground">岗</span>
+              {onNavigateToJobs ? (
+                <Tooltip content="点击前往岗位列表查看全部样本">
+                  <button
+                    type="button"
+                    onClick={() => onNavigateToJobs({})}
+                    className="inline-flex items-baseline hover:text-blue-600 dark:hover:text-blue-400 transition-colors cursor-pointer"
+                  >
+                    <AnimatedNumber value={kpi?.uniqueJobs} decimals={0} />
+                    <span className="ml-1 text-xs font-normal text-muted-foreground">岗</span>
+                  </button>
+                </Tooltip>
+              ) : (
+                <>
+                  <AnimatedNumber value={kpi?.uniqueJobs} decimals={0} />
+                  <span className="ml-1 text-xs font-normal text-muted-foreground">岗</span>
+                </>
+              )}
             </CardTitle>
           </CardHeader>
           <CardContent className="text-xs text-muted-foreground flex items-center justify-between gap-2 min-w-0">
-            <span className="truncate tabular-nums">
-              {kpi?.highGradeRatioPct != null
-                ? `S/A 优质 ${kpi.highGradeJobCount} 岗`
-                : `在招 ${kpi?.activeJobs ?? 0} 岗`}
-            </span>
-            {onNavigateToJobs && (
-              <button
-                type="button"
-                onClick={() =>
-                  kpi?.highGradeRatioPct != null
-                    ? onNavigateToJobs({ grades: ["S", "A"] })
-                    : onNavigateToJobs({})
-                }
-                className="inline-flex items-center gap-0.5 font-medium text-blue-600 dark:text-blue-400 hover:underline shrink-0 whitespace-nowrap"
-              >
-                {kpi?.highGradeRatioPct != null ? "看优质岗" : "查看列表"}
-                <ArrowRight className="h-3 w-3" />
-              </button>
+            {onNavigateToJobs ? (
+              <Tooltip content={kpi?.highGradeRatioPct != null ? "点击前往岗位列表筛选 S/A 优质岗" : "点击前往岗位列表"}>
+                <button
+                  type="button"
+                  onClick={() =>
+                    kpi?.highGradeRatioPct != null
+                      ? onNavigateToJobs({ grades: ["S", "A"] })
+                      : onNavigateToJobs({})
+                  }
+                  className="truncate tabular-nums hover:text-blue-600 dark:hover:text-blue-400 hover:underline underline-offset-2 transition-colors cursor-pointer"
+                >
+                  {kpi?.highGradeRatioPct != null
+                    ? `S/A 优质 ${kpi.highGradeJobCount} 岗`
+                    : `在招 ${kpi?.activeJobs ?? 0} 岗`}
+                </button>
+              </Tooltip>
+            ) : (
+              <span className="truncate tabular-nums">
+                {kpi?.highGradeRatioPct != null
+                  ? `S/A 优质 ${kpi.highGradeJobCount} 岗`
+                  : `在招 ${kpi?.activeJobs ?? 0} 岗`}
+              </span>
             )}
           </CardContent>
         </Card>
 
-        {/* KPI 3：高频技能缺口 Top 3 */}
-        <Card className="min-w-0">
-          <CardHeader className="pb-1.5">
+        {/* KPI 3：高频技能缺口 Top 3（直接点缺口技能胶囊跳往求职意向补齐，去掉底部提示行保持四卡等高舒展） */}
+        <Card className="min-w-0 flex flex-col">
+          <CardHeader className={data && data.topGapSkills.length > 0 ? "pb-2.5" : "pb-1.5"}>
             <CardDescription className="text-xs flex items-center gap-1.5">
               <span className="truncate">高频技能缺口</span>
-              <InfoTip content="对照你在「求职岗位」中填写的技能栈，统计当前样本 JD 高频出现但你尚未列出的能力项。" />
+              <InfoTip content="对照你在「求职岗位」中填写的技能栈，统计当前样本 JD 高频出现但你尚未列出的能力项；点击技能标签可前往求职意向补充。" />
             </CardDescription>
-            <CardTitle className="text-base leading-6 min-h-[2rem] flex items-center min-w-0">
-              {data && data.topGapSkills.length > 0 ? (
-                <div className="flex flex-wrap gap-1 min-w-0">
-                  {data.topGapSkills.slice(0, 3).map((s) => (
-                    <span
-                      key={s}
-                      className="max-w-full truncate rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 px-2 py-0.5 text-[11.5px] font-medium"
+            {!(data && data.topGapSkills.length > 0) && (
+              <CardTitle className="text-base leading-6 min-h-[2rem] flex items-center min-w-0">
+                <span className="text-sm font-medium text-emerald-600 dark:text-emerald-400">核心技能覆盖良好</span>
+              </CardTitle>
+            )}
+          </CardHeader>
+          {data && data.topGapSkills.length > 0 ? (
+            <CardContent className="flex-1 flex items-start pt-0 min-w-0">
+              <div className="flex flex-wrap gap-1.5 min-w-0">
+                {data.topGapSkills.slice(0, 3).map((s) => (
+                  <Tooltip key={s} content={`点击前往「求职意向」补充技能「${s}」`}>
+                    <Link
+                      href={selectedTrackId != null ? `/preferences?trackId=${selectedTrackId}` : "/preferences"}
+                      className="max-w-full truncate rounded-full bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 px-2.5 py-1 text-xs leading-4 font-medium transition-colors"
                     >
                       {s}
-                    </span>
-                  ))}
-                </div>
-              ) : (
-                <span className="text-sm font-medium text-emerald-600 dark:text-emerald-400">核心技能覆盖良好</span>
-              )}
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="text-xs text-muted-foreground flex items-center justify-end">
-            <Link
-              href={selectedTrackId != null ? `/preferences?trackId=${selectedTrackId}` : "/preferences"}
-              className="text-blue-600 dark:text-blue-400 hover:underline font-medium shrink-0"
-            >
-              去补技能 →
-            </Link>
-          </CardContent>
+                    </Link>
+                  </Tooltip>
+                ))}
+              </div>
+            </CardContent>
+          ) : (
+            <CardContent className="text-xs text-muted-foreground truncate">
+              已覆盖当前样本高频核心要求
+            </CardContent>
+          )}
         </Card>
 
         {/* KPI 4：商业平台展示近期活跃 HR 占比；央国企平台无 HR 在线概念，改为有效在招率 */}
@@ -2003,7 +2015,7 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
                     type="button"
                     size="sm"
                     variant="outline"
-                    onClick={handleGenerateAiSummary}
+                    onClick={() => requestGenerateAiSummary(true)}
                     disabled={aiSummaryLoading || loading || (meta?.uniqueJobCount ?? 0) === 0}
                     className="h-7 px-2.5 text-xs"
                   >
@@ -2217,15 +2229,6 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
                   />
                 </CardTitle>
                 <div className="flex items-center gap-1.5 shrink-0">
-                  <Tooltip content="查看、编辑或停用行业技能词条与同义简称，或从已采 JD 发现本行业新词">
-                    <Link
-                      href={skillCatalogHref}
-                      className="inline-flex items-center gap-1 rounded-full border border-slate-200 dark:border-white/15 bg-slate-50/80 dark:bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:border-teal-500/40 hover:text-teal-700 dark:hover:text-teal-300 transition-colors"
-                    >
-                      <BookOpen className="h-3 w-3" />
-                      <span>行业词库</span>
-                    </Link>
-                  </Tooltip>
                   <SegmentedSwitch
                     value={skillSortMode}
                     onChange={setSkillSortMode}
@@ -2276,15 +2279,9 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
                   heightClass={topRowChartHeight}
                 />
               ) : (
-                <div className="flex flex-1 flex-col items-center justify-center gap-2 py-8 text-center">
+                <div className="flex flex-1 flex-col items-center justify-center gap-1.5 py-8 text-center">
                   <p className="text-xs text-muted-foreground">当前样本暂无可解析的 JD 技能词</p>
-                  <Link
-                    href={skillDiscoverHref}
-                    className="inline-flex items-center gap-1 rounded-full border border-teal-500/35 bg-teal-500/10 px-3 py-1 text-xs font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-500/15 transition-colors"
-                  >
-                    <Sparkles className="h-3.5 w-3.5" />
-                    去行业词库发现本行业新词
-                  </Link>
+                  <p className="text-[11px] text-muted-foreground/80">可在「设置 → 行业词库」补充本行业技能词条</p>
                 </div>
               )}
             </CardContent>
@@ -2717,6 +2714,7 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
           时间跨度：{meta ? `${meta.windowStart} ~ ${meta.windowEnd}` : "-"}
         </div>
       </div>
+      {aiConfirmDialog}
     </div>
   )
 })

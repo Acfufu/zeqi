@@ -32,6 +32,7 @@ export interface ConfirmDialogProps {
   loadingLabel?: string
   confirmDisabled?: boolean
   hideCancel?: boolean
+  defaultFocus?: 'confirm' | 'cancel'
   privacyMaskTitle?: boolean
   privacyMaskSubtitle?: boolean
   maxWidthClassName?: string
@@ -115,6 +116,7 @@ export function ConfirmDialog({
   loadingLabel = '处理中...',
   confirmDisabled = false,
   hideCancel,
+  defaultFocus,
   privacyMaskTitle = false,
   privacyMaskSubtitle = false,
   maxWidthClassName = 'max-w-[380px]',
@@ -129,11 +131,11 @@ export function ConfirmDialog({
   const isNoticeOnly = hideCancel ?? !onConfirm
   const resolvedConfirmLabel = confirmLabel ?? (isNoticeOnly ? '知道了' : '确认')
   const toneStyle = TONE_STYLES[tone]
-  const dialogOptions = useRef({ isNoticeOnly, loading, onClose, tone })
+  const dialogOptions = useRef({ defaultFocus, isNoticeOnly, loading, onClose, tone })
 
   useLayoutEffect(() => {
-    dialogOptions.current = { isNoticeOnly, loading, onClose, tone }
-  }, [isNoticeOnly, loading, onClose, tone])
+    dialogOptions.current = { defaultFocus, isNoticeOnly, loading, onClose, tone }
+  }, [defaultFocus, isNoticeOnly, loading, onClose, tone])
 
   useLayoutEffect(() => {
     const dialog = dialogRef.current
@@ -144,8 +146,8 @@ export function ConfirmDialog({
     window.dispatchEvent(new CustomEvent('zeqi:confirm-dialog-opened', { detail: { dialogId } }))
     const isTopmost = () => openDialogs.at(-1) === dialog
     const focusDefault = () => {
-      const { isNoticeOnly, tone } = dialogOptions.current
-      const preferCancel = !isNoticeOnly && (tone === 'danger' || tone === 'warning')
+      const { defaultFocus, isNoticeOnly, tone } = dialogOptions.current
+      const preferCancel = !isNoticeOnly && (defaultFocus ? defaultFocus === 'cancel' : tone === 'danger' || tone === 'warning')
       const preferred = preferCancel ? cancelBtnRef.current : confirmBtnRef.current
       const tabStops = getTabStops(dialog)
       const next = preferred && tabStops.includes(preferred) ? preferred : tabStops[0] ?? dialog
@@ -163,6 +165,12 @@ export function ConfirmDialog({
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (!isTopmost()) return
+      if (event.repeat && (event.key === 'Enter' || event.key === ' ')
+          && event.target instanceof HTMLElement && event.target.closest('button')) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        return
+      }
       if (event.key === 'Escape') {
         if (hasOwnOpenSelect()) return
         event.preventDefault()
