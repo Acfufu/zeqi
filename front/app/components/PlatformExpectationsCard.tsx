@@ -165,6 +165,13 @@ export default function PlatformExpectationsCard({
   const [quotaOpen, setQuotaOpen] = useState(false)
   const [quotaWeightEdits, setQuotaWeightEdits] = useState<Record<number, number>>({})
   const latestOverviewRequest = useRef(0)
+  const latestTracksRef = useRef(tracks)
+  const latestBoundTracksRef = useRef(boundTracks)
+
+  useEffect(() => {
+    latestTracksRef.current = tracks
+    latestBoundTracksRef.current = boundTracks
+  }, [tracks, boundTracks])
 
   const loadOverview = useCallback(async () => {
     const requestId = ++latestOverviewRequest.current
@@ -380,7 +387,19 @@ export default function PlatformExpectationsCard({
 
   const hasNoneActive = tracks.length > 0 && enabledDirectionCount === 0
 
-  const saveQuotaWeight = async (trackId: number, next: number) => {
+  const restoreQuotaWeightOverride = (trackId: number, prevOverride: number | undefined) => {
+    setQuotaWeightEdits((prev) => {
+      if (prevOverride === undefined) {
+        if (!(trackId in prev)) return prev
+        const rest = { ...prev }
+        delete rest[trackId]
+        return rest
+      }
+      return { ...prev, [trackId]: prevOverride }
+    })
+  }
+
+  const saveQuotaWeight = async (trackId: number, next: number, prevOverride: number | undefined) => {
     setBusyKey(`weight-${trackId}`)
     setNotice(null)
     try {
@@ -391,23 +410,25 @@ export default function PlatformExpectationsCard({
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok || !data.success) {
-        setQuotaWeightEdits((prev) => {
-          const rest = { ...prev }
-          delete rest[trackId]
-          return rest
-        })
+        restoreQuotaWeightOverride(trackId, prevOverride)
         setNotice({ success: false, text: data.message || '比重没保存上，稍后再试' })
         return
       }
       // 以响应值为准：后端会把越界输入夹回 1..5
       const saved = typeof data.track?.quotaWeight === 'number' ? data.track.quotaWeight : next
-      setQuotaWeightEdits((prev) => ({ ...prev, [trackId]: saved }))
+      if (onBindingsUpdated) {
+        // 原地回写父级 tracks / boundTracks，避免切走再切回配置 Tab 时卡片重挂载回弹旧比重，也不发额外重拉请求
+        const patchTrack = (t: JobTrack) => (t.id === trackId ? { ...t, quotaWeight: saved } : t)
+        onBindingsUpdated(
+          latestTracksRef.current.map(patchTrack),
+          latestBoundTracksRef.current.map(patchTrack)
+        )
+        restoreQuotaWeightOverride(trackId, undefined)
+      } else {
+        setQuotaWeightEdits((prev) => ({ ...prev, [trackId]: saved }))
+      }
     } catch {
-      setQuotaWeightEdits((prev) => {
-        const rest = { ...prev }
-        delete rest[trackId]
-        return rest
-      })
+      restoreQuotaWeightOverride(trackId, prevOverride)
       setNotice({ success: false, text: '比重没保存上，请检查后端连接' })
     } finally {
       setBusyKey(null)
@@ -416,9 +437,10 @@ export default function PlatformExpectationsCard({
 
   const handleQuotaWeightChange = (trackId: number, next: number) => {
     if (isRunning || busyKey) return
-    // 面板乐观更新，不调 onTracksMutated：它会触发在途整表重取，把乐观值覆盖回旧比重
+    const prevOverride = quotaWeightEdits[trackId]
+    // 先做面板乐观更新，成功后经 onBindingsUpdated 同步回父级状态（不调 onTracksMutated 触发在途重取）
     setQuotaWeightEdits((prev) => ({ ...prev, [trackId]: next }))
-    void saveQuotaWeight(trackId, next)
+    void saveQuotaWeight(trackId, next, prevOverride)
   }
 
   return (
@@ -590,7 +612,7 @@ export default function PlatformExpectationsCard({
                     <div className="flex items-center gap-2 shrink-0">
                       {track ? (
                         <>
-                          {quotaEnabledPlatform && isEnabled && <QuotaWeightBadge weight={quotaWeightOf(track)} />}
+                          {quotaTracks.length >= 2 && isEnabled && <QuotaWeightBadge weight={quotaWeightOf(track)} />}
                           <Link
                             href={`/preferences?trackId=${track.id}`}
                             className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/12 px-2 py-1 text-[11px] font-medium text-muted-foreground hover:text-foreground hover:border-teal-400 transition-colors"
@@ -770,7 +792,7 @@ export default function PlatformExpectationsCard({
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
-                      {quotaEnabledPlatform && isEnabled && <QuotaWeightBadge weight={quotaWeightOf(track)} />}
+                      {quotaTracks.length >= 2 && isEnabled && <QuotaWeightBadge weight={quotaWeightOf(track)} />}
                       <Link
                         href={`/preferences?trackId=${track.id}`}
                         className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/12 px-2 py-1 text-[11px] font-medium text-muted-foreground hover:text-foreground hover:border-teal-400 transition-colors"
@@ -867,7 +889,9 @@ export default function PlatformExpectationsCard({
                               className={`inline-flex h-6 w-7 items-center justify-center rounded-md border text-[11px] font-semibold tabular-nums transition-colors ${
                                 active
                                   ? 'border-[#00BEBD]/45 bg-[#00BEBD]/12 text-[#008483] dark:text-[#2dd4bf]'
-                                  : 'border-slate-200/90 dark:border-white/12 bg-white dark:bg-white/5 text-muted-foreground hover:border-teal-400/70 hover:text-foreground'
+                                  : locked
+                                    ? 'border-slate-200/90 dark:border-white/12 bg-white dark:bg-white/5 text-muted-foreground'
+                                    : 'border-slate-200/90 dark:border-white/12 bg-white dark:bg-white/5 text-muted-foreground hover:border-teal-400/70 hover:text-foreground'
                               } ${locked ? 'opacity-55 cursor-not-allowed' : 'cursor-pointer'}`}
                             >
                               {level}x
