@@ -222,17 +222,28 @@ mod tests {
     use super::*;
 
     const BUNDLE_EXE: &str = "/Applications/ZeQi.app/Contents/MacOS";
+    const BUNDLE_ROOT: &str = "/Applications/ZeQi.app";
+    const USER_HOME: &str = "/Users/tester";
+
+    /// 这些断言依赖「绝对路径」语义，而 Windows 上 `/Users/...` 只有根没有盘符前缀、判为
+    /// 相对路径。夹具挂在 `temp_dir()` 这个平台自身的绝对根下（同一批 CI 里
+    /// `bundle_without_usable_home_still_avoids_the_bundle` 对临时目录的 `is_absolute`
+    /// 断言已成立），目录形状与判定逻辑都不变。
+    fn abs(path: &str) -> PathBuf {
+        std::env::temp_dir().join(path.trim_start_matches('/'))
+    }
 
     #[test]
     fn bundle_data_root_moves_outside_the_signed_bundle() {
-        let home = PathBuf::from("/Users/tester");
-        assert!(is_app_bundle_exe_dir(Path::new(BUNDLE_EXE)));
+        let home = abs(USER_HOME);
+        let bundle_exe = abs(BUNDLE_EXE);
+        assert!(is_app_bundle_exe_dir(&bundle_exe));
 
-        let root = resolve_data_root(Some(Path::new(BUNDLE_EXE)), Some(&home));
+        let root = resolve_data_root(Some(&bundle_exe), Some(&home));
         assert_eq!(root, home.join("Library").join("Application Support").join("ZeQi").join("data"));
-        assert!(!root.starts_with("/Applications/ZeQi.app"));
+        assert!(!root.starts_with(abs(BUNDLE_ROOT)));
         assert_eq!(
-            resolve_data_root(Some(Path::new(BUNDLE_EXE)), Some(&home)).join("logs"),
+            resolve_data_root(Some(&bundle_exe), Some(&home)).join("logs"),
             home.join("Library").join("Application Support").join("ZeQi").join("data").join("logs")
         );
     }
@@ -240,14 +251,15 @@ mod tests {
     /// `HOME` 不可用时也不能写回包内：宁走临时目录，保住签名密封，也不留下相对路径。
     #[test]
     fn bundle_without_usable_home_still_avoids_the_bundle() {
+        let bundle_exe = abs(BUNDLE_EXE);
         for bad_home in [
             None,
             Some(PathBuf::from("")),
             Some(PathBuf::from("relative/home")),
         ] {
-            let root = resolve_data_root(Some(Path::new(BUNDLE_EXE)), bad_home.as_deref());
+            let root = resolve_data_root(Some(&bundle_exe), bad_home.as_deref());
             assert!(
-                !root.starts_with("/Applications/ZeQi.app"),
+                !root.starts_with(abs(BUNDLE_ROOT)),
                 "HOME={bad_home:?} 时仍写进包内: {}",
                 root.display()
             );
@@ -261,10 +273,10 @@ mod tests {
 
     #[test]
     fn dev_and_non_bundle_roots_stay_next_to_the_executable() {
-        let home = PathBuf::from("/Users/tester");
+        let home = abs(USER_HOME);
         for exe_dir in ["/repo/desktop/src-tauri/target/debug", "/opt/zeqi/Contents/MacOS"] {
-            let exe_dir = Path::new(exe_dir);
-            assert_eq!(resolve_data_root(Some(exe_dir), Some(&home)), exe_dir.join("data"));
+            let exe_dir = abs(exe_dir);
+            assert_eq!(resolve_data_root(Some(&exe_dir), Some(&home)), exe_dir.join("data"));
         }
         // 只有 MacOS 那一层算 bundle 入口，Resources 与缺 Contents 的目录形状都不算。
         for not_bundle_exe_dir in [
@@ -272,7 +284,7 @@ mod tests {
             "/opt/zeqi/MacOS",
         ] {
             assert!(
-                !is_app_bundle_exe_dir(Path::new(not_bundle_exe_dir)),
+                !is_app_bundle_exe_dir(&abs(not_bundle_exe_dir)),
                 "{not_bundle_exe_dir} 不应判为 bundle"
             );
         }
@@ -286,7 +298,7 @@ mod tests {
         fs::create_dir_all(root.join("app")).expect("create app dir");
         fs::write(root.join("app").join("zeqi.jar"), b"jar").expect("write jar");
 
-        let home = PathBuf::from("/Users/tester");
+        let home = abs(USER_HOME);
         assert_eq!(resolve_data_root(Some(&root), Some(&home)), root.join("data"));
 
         let _ = fs::remove_dir_all(&root);
@@ -296,9 +308,7 @@ mod tests {
     fn only_an_absolute_non_empty_home_is_usable() {
         assert_eq!(normalize_home(Some(std::ffi::OsStr::new(""))), None);
         assert_eq!(normalize_home(Some(std::ffi::OsStr::new("relative/home"))), None);
-        assert_eq!(
-            normalize_home(Some(std::ffi::OsStr::new("/Users/tester"))),
-            Some(PathBuf::from("/Users/tester"))
-        );
+        let home = abs(USER_HOME);
+        assert_eq!(normalize_home(Some(home.as_os_str())), Some(home));
     }
 }

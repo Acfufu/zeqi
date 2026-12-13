@@ -30,6 +30,7 @@ use probe::{
 const HEALTH_POLL_TIMEOUT_SECS: u64 = 55;
 const GRACEFUL_SHUTDOWN_TIMEOUT_MS: u64 = 5_000;
 /// 优雅停机超时后，整组 SIGTERM 留给 Node driver 清理浏览器子进程的窗口。
+#[cfg(unix)]
 const GROUP_TERMINATE_GRACE_MS: u64 = 1_500;
 
 pub(crate) fn open_logs_dir(app: AppHandle) -> Result<(), String> {
