@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::platform::fallback_logs_dir;
+use crate::platform;
 
 /// 点击桌面端主窗口关闭按钮（×）时的行为策略。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,48 +59,10 @@ impl CloseBehavior {
     }
 }
 
+/// 偏好文件与后端数据目录同源；落点判定统一由 `platform::resolve_data_root` 负责，
+/// 已签名的 `.app` 布局必须改走用户目录。
 pub(crate) fn desktop_pref_file(file_name: &str) -> PathBuf {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(PathBuf::from));
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    resolve_pref_dir(exe_dir.as_deref(), home.as_deref()).join(file_name)
-}
-
-/// 偏好文件与后端数据目录同源。往已签名的 `.app` 内部写入任何文件都会作废签名密封
-/// （`codesign --verify` 报 `a sealed resource is missing or invalid`），因此 bundle
-/// 布局必须改走用户目录；便携布局沿用便携根，保证已分发的 Windows 行为不变。
-fn resolve_pref_dir(exe_dir: Option<&Path>, home: Option<&Path>) -> PathBuf {
-    if let Some(exe_dir) = exe_dir {
-        if exe_dir.join("app").join("zeqi.jar").is_file() {
-            return exe_dir.join("data");
-        }
-        if let Some(home) = home.filter(|_| is_app_bundle_exe_dir(exe_dir)) {
-            return home
-                .join("Library")
-                .join("Application Support")
-                .join("ZeQi")
-                .join("data");
-        }
-    }
-    fallback_pref_dir()
-}
-
-/// macOS 的 `.app` 把可执行文件放在 `<Name>.app/Contents/MacOS` 下。
-fn is_app_bundle_exe_dir(exe_dir: &Path) -> bool {
-    let Some(contents) = exe_dir.parent() else {
-        return false;
-    };
-    exe_dir.file_name() == Some(std::ffi::OsStr::new("MacOS"))
-        && contents.file_name() == Some(std::ffi::OsStr::new("Contents"))
-        && contents.parent().and_then(|b| b.extension()) == Some(std::ffi::OsStr::new("app"))
-}
-
-fn fallback_pref_dir() -> PathBuf {
-    fallback_logs_dir()
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."))
+    platform::desktop_data_root().join(file_name)
 }
 
 fn close_behavior_file() -> PathBuf {
@@ -170,50 +132,6 @@ mod tests {
         assert_eq!(load_close_behavior_from(&file), CloseBehavior::Ask);
 
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn app_bundle_prefs_stay_outside_the_signed_bundle() {
-        let home = PathBuf::from("/Users/tester");
-        let exe_dir = Path::new("/Users/tester/Applications/ZeQi.app/Contents/MacOS");
-        assert!(is_app_bundle_exe_dir(exe_dir));
-
-        let dir = resolve_pref_dir(Some(exe_dir), Some(&home));
-        assert_eq!(
-            dir,
-            home.join("Library")
-                .join("Application Support")
-                .join("ZeQi")
-                .join("data")
-        );
-        assert!(!dir.starts_with("/Users/tester/Applications/ZeQi.app"));
-    }
-
-    #[test]
-    fn only_a_bundle_directory_shape_is_redirected_to_home() {
-        let home = PathBuf::from("/Users/tester");
-        for not_bundle in [
-            "/opt/zeqi/Contents/MacOS",
-            "/Users/tester/Applications/ZeQi.app/Contents/Resources",
-            "/repo/desktop/src-tauri/target/debug",
-        ] {
-            let dir = Path::new(not_bundle);
-            assert!(!is_app_bundle_exe_dir(dir), "{not_bundle} 不应判为 bundle");
-            assert_eq!(resolve_pref_dir(Some(dir), Some(&home)), fallback_pref_dir());
-        }
-    }
-
-    #[test]
-    fn portable_root_keeps_prefs_in_the_portable_data_dir() {
-        let root = std::env::temp_dir().join(format!("zeqi-pref-portable-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("app")).expect("create app dir");
-        fs::write(root.join("app").join("zeqi.jar"), b"jar").expect("write jar");
-
-        let home = PathBuf::from("/Users/tester");
-        assert_eq!(resolve_pref_dir(Some(&root), Some(&home)), root.join("data"));
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     /// 把本测试可执行文件真正放进 `<Name>.app/Contents/MacOS` 下再跑一次子进程，
