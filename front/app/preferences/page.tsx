@@ -1870,6 +1870,7 @@ export default function PreferencesPage() {
               activeNameDraft={activeDraft?.name}
               activeColorDraft={activeDraft?.colorTag}
               renamePopoverOpen={renamePopoverOpen}
+              onDeleteTrack={handleDeleteTrack}
               busyAction={busyTrackAction}
               onSelectTrack={(id) => {
                 if (id !== selectedTrackId) {

@@ -448,7 +448,10 @@ class ZhilianApplyReceiptTest {
 
         AtomicBoolean stop = new AtomicBoolean(false);
         Locator applyBtn = visibleLocator("立即投递", "a-button");
-        bindAction(page, applyBtn);
+        ElementHandle firstHandle = bindAction(page, applyBtn);
+        AtomicBoolean firstPickerOpen = new AtomicBoolean(false);
+        doAnswer(inv -> { firstPickerOpen.set(true); return null; }).when(firstHandle)
+                .click(any(ElementHandle.ClickOptions.class));
 
         Locator panel = visibleLocator("选择投递简历", "a-job-apply-resume-selection-panel");
         when(panel.locator(anyString())).thenReturn(empty);
@@ -457,8 +460,12 @@ class ZhilianApplyReceiptTest {
             stop.set(true); // 模拟 DOM 查询期间用户点击停止
             return true;
         });
-        when(panel.locator(contains(".a-job-apply-resume-selection-panel__actions"))).thenReturn(submitBtn);
-        when(page.locator(startsWith(".a-job-apply-resume-selection-panel:"))).thenReturn(panel);
+        Locator selected = visibleLocator("在线简历", "");
+        when(panel.locator(contains("input[type=radio]:checked"))).thenReturn(selected);
+        when(panel.locator(contains(":is(button,"))).thenReturn(submitBtn);
+        when(submitBtn.filter(any(Locator.FilterOptions.class))).thenReturn(submitBtn);
+        when(page.locator(startsWith(".a-job-apply-resume-selection-panel:")))
+                .thenAnswer(inv -> firstPickerOpen.get() ? panel : empty);
 
         ZhiLian worker = new ZhiLian(svc);
         worker.setPage(page);
@@ -483,6 +490,9 @@ class ZhilianApplyReceiptTest {
         AtomicBoolean confirmClicked = new AtomicBoolean(false);
         Locator applyBtn2 = visibleLocator("立即投递", "a-button");
         ElementHandle handle2 = bindAction(page2, applyBtn2);
+        AtomicBoolean secondPickerOpen = new AtomicBoolean(false);
+        doAnswer(inv -> { secondPickerOpen.set(true); return null; }).when(handle2)
+                .click(any(ElementHandle.ClickOptions.class));
         when(handle2.textContent()).thenAnswer(inv -> confirmClicked.get() ? "继续沟通" : "立即投递");
 
         Locator panel2 = visibleLocator("选择投递简历", "a-job-apply-resume-selection-panel");
@@ -490,10 +500,14 @@ class ZhilianApplyReceiptTest {
         Locator submitBtn2 = visibleLocator("确定投递", "a-button--filled");
         doAnswer(inv -> {
             confirmClicked.set(true);
+            secondPickerOpen.set(false);
             throw new com.microsoft.playwright.TimeoutError("click wait timeout after send");
         }).when(submitBtn2).click(any(Locator.ClickOptions.class));
-        when(panel2.locator(contains(".a-job-apply-resume-selection-panel__actions"))).thenReturn(submitBtn2);
-        when(page2.locator(startsWith(".a-job-apply-resume-selection-panel:"))).thenReturn(panel2);
+        when(panel2.locator(contains("input[type=radio]:checked"))).thenReturn(selected);
+        when(panel2.locator(contains(":is(button,"))).thenReturn(submitBtn2);
+        when(submitBtn2.filter(any(Locator.FilterOptions.class))).thenReturn(submitBtn2);
+        when(page2.locator(startsWith(".a-job-apply-resume-selection-panel:")))
+                .thenAnswer(inv -> secondPickerOpen.get() ? panel2 : empty);
 
         ZhiLian worker2 = new ZhiLian(svc2);
         worker2.setPage(page2);

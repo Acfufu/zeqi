@@ -1,5 +1,6 @@
 package com.zeqi.application.diagnostics;
 
+import com.zeqi.application.config.ZeQiRuntimeProperties;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
@@ -19,7 +20,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * 内存环形黑匣子事件流服务（上限 200 条，零 SQLite 膨胀，入队即强脱敏）。
+ * 内存最多保留 600 条事件，仅将白名单内的阶段和计数保留到下次启动。
  * <p>
  * 覆盖 6 类关键事件：
  * {@code BROWSER_LAUNCH}、{@code BROWSER_FALLBACK}、{@code BROWSER_CLOSED}、
@@ -65,6 +66,22 @@ public class BrowserDiagnosticsService {
     private final AtomicLong seqGenerator = new AtomicLong(0);
     private final Object bufferLock = new Object();
 
+    private DeliveryHistory history;
+
+    @Autowired
+    void restoreHistory(ZeQiRuntimeProperties runtime) {
+        var root = runtime.hasExplicitDataDir() ? runtime.resolveDataRoot() : runtime.resolveWorkDir().resolve("data");
+        synchronized (bufferLock) {
+            history = new DeliveryHistory(root);
+            for (var prior : history.read()) {
+                ringBuffer.addLast(new DiagnosticEvent(seqGenerator.incrementAndGet(),
+                        TS_FMT.format(Instant.ofEpochMilli(prior.epochMillis())), prior.epochMillis(),
+                        prior.platform(), prior.category(), prior.level(), prior.code(),
+                        "上次运行记录 · " + prior.code(), prior.meta()));
+            }
+        }
+    }
+
     @Autowired
     public BrowserDiagnosticsService(@Autowired(required = false) DiagnosticLogSanitizer sanitizer) {
         this.sanitizer = sanitizer != null ? sanitizer : new DiagnosticLogSanitizer();
@@ -101,6 +118,7 @@ public class BrowserDiagnosticsService {
                 ringBuffer.removeFirst();
             }
             ringBuffer.addLast(event);
+            if (history != null) history.append(event);
         }
         return event;
     }

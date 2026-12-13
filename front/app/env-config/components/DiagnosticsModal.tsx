@@ -153,6 +153,7 @@ export default function DiagnosticsModal({
   const previewVersion = useRef(0)
   const [loadingPreview, setLoadingPreview] = useState(false)
   const [previewError, setPreviewError] = useState<string | null>(null)
+  const [downloadStarted, setDownloadStarted] = useState(false)
   const [downloading, setDownloading] = useState(false)
 
   const [copiedSummary, setCopiedSummary] = useState(false)
@@ -186,6 +187,7 @@ export default function DiagnosticsModal({
 
   const loadBundlePreview = useCallback(async () => {
     const version = ++previewVersion.current
+    setDownloadStarted(false)
     setBundlePreview(null)
     setLoadingPreview(true)
     setPreviewError(null)
@@ -209,6 +211,7 @@ export default function DiagnosticsModal({
     const dialog = dialogRef.current
     if (!dialog) return
     if (open) {
+      setDownloadStarted(false)
       setActiveTab(initialTab)
       if (!dialog.open) {
         dialog.showModal()
@@ -340,6 +343,7 @@ export default function DiagnosticsModal({
 
   const handleDownloadBundle = async () => {
     if (downloading || loadingPreview || !bundlePreview) return
+    setDownloadStarted(false)
     setDownloading(true)
     setPreviewError(null)
     try {
@@ -359,7 +363,8 @@ export default function DiagnosticsModal({
       document.body.appendChild(a)
       a.click()
       a.remove()
-      URL.revokeObjectURL(url)
+      window.setTimeout(() => URL.revokeObjectURL(url), 30_000)
+      setDownloadStarted(true)
     } catch {
       setPreviewError('下载脱敏诊断包失败，请检查本机服务连接')
     } finally {
@@ -589,7 +594,7 @@ export default function DiagnosticsModal({
                           <th className="px-2.5 py-1.5 font-medium">关键凭证元数据（无明文）</th>
                           <th className="px-2.5 py-1.5 font-medium text-right">
                             近 24 小时掉线 / 验证
-                            <span className="block font-normal">最近 200 条事件内</span>
+                            <span className="block font-normal">本次运行最近 600 条事件内</span>
                           </th>
                         </tr>
                       </thead>
@@ -774,10 +779,18 @@ export default function DiagnosticsModal({
 
       {/* 底栏 */}
       <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/80 dark:border-white/10 px-5 py-3 bg-slate-50/70 dark:bg-white/[0.02] shrink-0">
-        <span className="text-[11px] text-slate-500 dark:text-slate-400">
-          反馈问题时优先附带脱敏摘要或 .zip 诊断包，便于快速定位内核/代理/会话问题
+        <span role="status" className="flex min-w-0 flex-1 basis-64 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+          {activeTab === 'bundle' && downloadStarted ? (
+            <>
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 px-2 py-1 font-medium text-emerald-700 dark:text-emerald-300">
+                <CheckCircle2 aria-hidden="true" className="h-3.5 w-3.5" />
+                已发起下载
+              </span>
+              <span>请在下载记录或下载文件夹中查看</span>
+            </>
+          ) : '反馈前请检查诊断包内容。本机保留近 3 天最多 300 条脱敏投递和同步记录。'}
         </span>
-        <div className="flex items-center gap-2">
+        <div className="ml-auto flex items-center gap-2">
           {activeTab === 'bundle' ? (
             <Button
               type="button"

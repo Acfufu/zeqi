@@ -140,13 +140,11 @@ class Job51ApplyReceiptTest {
         worker.setPage(page);
         worker.setConfig(new Job51Config());
 
-        // 1. 原按钮 Locator 失效，但点击前绑定的 ElementHandle 已变为「已申请」
-        ElementHandle appliedHandle = mock(ElementHandle.class);
-        when(appliedHandle.textContent()).thenReturn("已申请");
-        assertEquals(
-                Job51.ApplyState.CONFIRMED_SUCCESS,
-                worker.evaluateApplyOutcome(page, empty, appliedHandle, null).state()
-        );
+        // 1. 投递后仅重新定位本岗操作区，旧页面的 ElementHandle 已不再可靠。
+        Locator scope = mock(Locator.class);
+        Locator applied = visibleLocator("已申请", "apply-btn");
+        when(scope.locator(anyString())).thenReturn(applied);
+        assertEquals(Job51.ApplyState.CONFIRMED_SUCCESS, worker.evaluateApplyOutcome(page, scope).state());
 
         // 2. 弹窗提示「投递成功 1 个」
         Locator okDialog = visibleLocator("投递成功 1 个，未投递 0 个", "el-dialog__body");
@@ -158,7 +156,7 @@ class Job51ApplyReceiptTest {
         Locator extErr = visibleLocator("该职位需要到企业招聘平台单独申请", "el-dialog__body");
         when(page.locator(argThat(s -> s != null && s.contains("[role='alert']") && s.contains(".el-dialog__body")))).thenReturn(extErr);
         Job51.ApplyOutcome failOutcome = worker.evaluateApplyOutcome(page, applyBtn);
-        assertEquals(Job51.ApplyState.EXPLICIT_FAILURE, failOutcome.state());
+        assertEquals(Job51.ApplyState.EXTERNAL_REQUIRED, failOutcome.state());
         assertTrue(failOutcome.message().contains("单独申请"));
     }
 
@@ -464,7 +462,8 @@ class Job51ApplyReceiptTest {
         ElementHandle handle = mock(ElementHandle.class);
         AtomicBoolean clicked = new AtomicBoolean(false);
         when(divApplyBtn.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(handle);
-        when(handle.textContent()).thenAnswer(inv -> clicked.get() ? "已投递" : "立即投递");
+        Locator receipt = visibleLocator("已投递", "apply-btn-new");
+        when(scope.locator(contains("已投递"))).thenAnswer(inv -> clicked.get() ? receipt : empty);
         when(handle.getAttribute("class")).thenAnswer(inv -> clicked.get() ? "apply-btn-new big disabled" : "apply-btn-new big");
         doAnswer(inv -> {
             clicked.set(true);
@@ -491,6 +490,7 @@ class Job51ApplyReceiptTest {
             assertEquals("已投递", res.deliveryStatus());
         }
         verify(handle).click(any(ElementHandle.ClickOptions.class));
+        verify(handle, never()).textContent();
         verify(svc).recordDeliverAttempt();
         verify(svc).markDelivered(174130299L);
 
@@ -543,7 +543,7 @@ class Job51ApplyReceiptTest {
                 """;
         var jump = Job51.parseLightApplyApiResponse(jumpJson, 174130299L);
         assertNotNull(jump);
-        assertEquals(Job51.ApplyState.EXPLICIT_FAILURE, jump.state());
+        assertEquals(Job51.ApplyState.EXTERNAL_REQUIRED, jump.state());
         assertTrue(jump.message().contains("单独申请"));
 
         assertNull(Job51.parseLightApplyApiResponse("{\"status\":\"510003\",\"message\":\"请选择简历\"}", 174130299L));

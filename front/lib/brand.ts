@@ -11,7 +11,7 @@ export const BRAND = {
   englishName: process.env.APP_ENGLISH_NAME || 'ZeQi',
   slogan: process.env.APP_SLOGAN || '良禽择善木而栖',
   subtitle: 'AI 求职决策工作台',
-  version: process.env.APP_VERSION || '1.1.10-beta.2',
+  version: process.env.APP_VERSION || '1.1.10-beta.3',
   author: 'banbanzhige',
   contactEmail: 'banbanzhige@gmail.com',
   repoUrl: 'https://github.com/banbanzhige/zeqi',
@@ -64,6 +64,22 @@ export const CHANGELOG_CATEGORY_META: Record<
 }
 
 export const CHANGELOG: ChangelogRelease[] = [
+  {
+    version: '1.1.10-beta.3',
+    date: '2026-12-13',
+    title: '投递跳转与停止保护、进展同步和诊断记录',
+    summary: '前程无忧申请后遇到跳转时可及时结束核对。猎聘明确下线的岗位自动跳过，智联同步覆盖更多记录。',
+    highlight: true,
+    items: [
+      { category: 'improve', text: '诊断记录：重启后保留近期的脱敏投递和同步记录。发起下载后会提示去哪里查看诊断包。' },
+      { category: 'improve', text: '求职意向：点击方向旁的铅笔即可找到删除入口，删除前仍需确认。' },
+      { category: 'fix', text: '前程无忧：申请后跳转或刷新页面时不再反复等待旧按钮。校招岗位明确要求外部网申时会提示手动办理，其他岗位继续处理。' },
+      { category: 'fix', text: '投递进度：修复申请时仍显示上次快扫结果的问题。未能确认投递结果时会暂停，避免重复申请。' },
+      { category: 'fix', text: '猎聘与智联：猎聘已确认停招的岗位会自动跳过。智联同步时会检查更多页的投递记录。' },
+      { category: 'fix', text: '智联投递：等待投递按钮可用，区分选简历和发送成功两步。无法确认简历或投递结果时暂停核对。' },
+      { category: 'fix', text: '岗位列表：扩大勾选区域，修复页面底部的更多操作菜单显示不全的问题。' },
+    ],
+  },
   {
     version: '1.1.10-beta.2',
     date: '2026-12-13',

@@ -20,6 +20,31 @@ import static org.mockito.Mockito.*;
  * 猎聘三态「聊一聊」回执、卡片身份核验、安全尝试上限、推荐位隔离与滚动停止竞态离线回归测试。
  */
 class LiepinChatReceiptTest {
+    @Test
+    void onlyMatchingClosedDetailIsSkippedWithoutAnAttempt() {
+        var page = mock(Page.class);
+        var svc = mock(LiepinService.class);
+        var worker = new Liepin();
+        worker.setPage(page);
+        worker.setConfig(new LiepinConfig());
+        worker.setLiepinService(svc);
+        var job = new LiepinEntity();
+        job.setJobId(75743832L);
+        job.setJobLink("https://www.liepin.com/job/1975743832.shtml");
+        var empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.evaluate(anyString())).thenReturn("该职位已暂停招聘");
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            when(page.url()).thenReturn("https://www.liepin.com/job/1900000000.shtml");
+            assertFalse(worker.deliverSingleJob(job).skipped());
+            verify(svc, never()).markLiepinJobClosedWithoutTouchingUpdatedAt(anyLong());
+            when(page.url()).thenReturn(job.getJobLink());
+            var result = worker.deliverSingleJob(job);
+            assertTrue(result.skipped());
+            assertFalse(result.success());
+            verify(svc).markLiepinJobClosedWithoutTouchingUpdatedAt(75743832L);
+        }
+    }
 
     private static Locator emptyLocator() {
         Locator loc = mock(Locator.class);

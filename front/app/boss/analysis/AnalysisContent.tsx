@@ -533,8 +533,20 @@ const AnalysisContent = memo(function AnalysisContent({
   }, [showJobs, focusJobId, handleOpenJobDetailById, onFocusJobConsumed])
 
   // 行内「⋯」Portal 菜单 & 可选补充列控制
-  const [rowMenu, setRowMenu] = useState<{ job: BossJob; top: number; right: number } | null>(null)
+  const [rowMenu, setRowMenu] = useState<{ job: BossJob; top: number; above: number; right: number } | null>(null)
   const rowMenuRef = useRef<HTMLDivElement | null>(null)
+  useLayoutEffect(() => {
+    const menu = rowMenuRef.current
+    if (!rowMenu || !menu) return
+    const reposition = () => {
+      const height = menu.offsetHeight
+      const top = rowMenu.top + height <= window.innerHeight - 8 ? rowMenu.top : rowMenu.above - height
+      menu.style.top = Math.max(8, Math.min(top, window.innerHeight - height - 8)) + "px"
+    }
+    reposition()
+    window.addEventListener("resize", reposition)
+    return () => window.removeEventListener("resize", reposition)
+  }, [rowMenu])
   const [showColMenu, setShowColMenu] = useState(false)
   const [colMenuPos, setColMenuPos] = useState<{ top: number; right: number } | null>(null)
   const colBtnRef = useRef<HTMLButtonElement | null>(null)
@@ -624,7 +636,8 @@ const AnalysisContent = memo(function AnalysisContent({
         setShowMoreQuickMenu(false)
       }
     }
-    const handleScroll = () => {
+    const handleScroll = (event: Event) => {
+      if (event.target instanceof Node && rowMenuRef.current?.contains(event.target)) return
       setRowMenu(null)
       setShowMoreQuickMenu(false)
     }
@@ -3376,7 +3389,11 @@ const AnalysisContent = memo(function AnalysisContent({
                                 ? "bg-blue-50/95 dark:bg-blue-950/90"
                                 : "bg-white dark:bg-neutral-900 group-hover:bg-slate-50 dark:group-hover:bg-neutral-800"
                             }`}
-                            onClick={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              if (e.target === e.currentTarget) toggleSelectOne(it.id)
+                            }}
+                            style={{ cursor: "pointer" }}
                           >
                             <input
                               type="checkbox"
@@ -4187,7 +4204,8 @@ const AnalysisContent = memo(function AnalysisContent({
                                       ? null
                                       : {
                                           job: it,
-                                          top: Math.min(window.innerHeight - 190, rect.bottom + 6),
+                                          top: rect.bottom + 6,
+                                          above: rect.top - 6,
                                           right: Math.max(12, window.innerWidth - rect.right),
                                         }
                                   )
@@ -4381,8 +4399,8 @@ const AnalysisContent = memo(function AnalysisContent({
         createPortal(
           <div
             ref={rowMenuRef}
-            style={{ top: `${rowMenu.top}px`, right: `${rowMenu.right}px` }}
-            className="fixed z-[9999] w-44 origin-top-right rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-neutral-900 shadow-2xl p-1.5 text-xs space-y-0.5 animate-in fade-in zoom-in-95 duration-150"
+            style={{ top: rowMenu.top, right: rowMenu.right }}
+            className="fixed z-[9999] max-h-[calc(100dvh-16px)] overflow-y-auto overscroll-contain w-44 origin-top-right rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-neutral-900 shadow-2xl p-1.5 text-xs space-y-0.5 animate-in fade-in zoom-in-95 duration-150"
           >
             <button
               type="button"

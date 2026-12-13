@@ -128,8 +128,13 @@ public class Liepin {
             boolean success,
             String deliveryStatus,
             String message,
-            DeliveryBlock block
+            DeliveryBlock block,
+            boolean skipped
     ) {
+        public SingleDeliverResult(boolean success, String deliveryStatus, String message, DeliveryBlock block) {
+            this(success, deliveryStatus, message, block, false);
+        }
+
         public SingleDeliverResult(boolean success, String deliveryStatus, String message) {
             this(success, deliveryStatus, message, DeliveryBlock.NONE);
         }
@@ -448,6 +453,19 @@ public class Liepin {
                 return new SingleDeliverResult(false, "未投递", "检测到猎聘登录跳转或安全验证，请在浏览器核对后重试", block);
             }
 
+            if (!isDetailPageMatchingJob(safeUrl(page), entity.getJobId())) {
+                return new SingleDeliverResult(false, safeDeliveryStatus(entity), "猎聘打开的岗位与所选岗位不符，已取消沟通");
+            }
+            boolean closed = isClosedOrPausedJobPage(page);
+            if (!isDetailPageMatchingJob(safeUrl(page), entity.getJobId())) {
+                return new SingleDeliverResult(false, safeDeliveryStatus(entity), "猎聘页面已切换，已取消沟通");
+            }
+            if (closed) {
+                if (liepinService != null) liepinService.markLiepinJobClosedWithoutTouchingUpdatedAt(entity.getJobId());
+                return new SingleDeliverResult(false, safeDeliveryStatus(entity),
+                        "猎聘显示该职位已下线或暂停招聘，本次已跳过", DeliveryBlock.NONE, true);
+            }
+
             // 顺手补抓一次详情 JD
             try {
                 enrichDetailFromCurrentPage(page, entity.getJobId());
@@ -492,6 +510,9 @@ public class Liepin {
                 return new SingleDeliverResult(false, "未投递", "猎聘要求登录或安全验证，本次未沟通", block);
             }
 
+            if (!isDetailPageMatchingJob(safeUrl(page), entity.getJobId())) {
+                return new SingleDeliverResult(false, safeDeliveryStatus(entity), "猎聘页面已切换，已取消沟通");
+            }
             if (liepinService != null) {
                 liepinService.recordDeliverAttempt();
             }
@@ -1905,15 +1926,16 @@ public class Liepin {
                   const parts = [];
                   for (const sel of selectors) {
                     const el = document.querySelector(sel);
-                    if (el) {
-                      const t = (el.innerText || el.textContent || '').trim();
+                    if (el && el.getClientRects().length && !el.closest("aside, [class*='recommend' i], [class*='similar' i]")) {
+                      const t = (el.innerText || '').trim();
                       if (t) parts.push(t.slice(0, 300));
                     }
                   }
                   if (parts.length > 0) return parts.join(' ');
                   const mainEl = document.querySelector('main, #root, #app');
-                  const mainText = mainEl ? (mainEl.innerText || '').trim().slice(0, 400) : '';
-                  return mainText;
+                  if (!mainEl || mainEl.querySelector("aside, [class*='recommend' i], [class*='similar' i]")) return '';
+                  const mainText = (mainEl.innerText || '').trim();
+                  return mainText.length <= 400 ? mainText : '';
                 }
                 """);
             return scoped != null && isClosedOrPausedJobText(String.valueOf(scoped));

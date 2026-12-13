@@ -832,6 +832,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
 
         int initialFeedbackBatches = feedbackPayloads.size();
         List<String> tabTrace = new ArrayList<>();
+        blocked = readMoreZhilianFeedback(page, feedbackPayloads, initialFeedbackBatches);
+        if (blocked != null) return blocked;
         // 智联「求职进展」按状态分栏（默认仅拉取 status=send 投递成功），顺手只读切换「被查看 / 有意向 / 不合适」以补全已流转的投递反馈
         for (String statusTab : List.of("被查看", "有意向", "不合适")) {
             try {
@@ -844,7 +846,12 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 if (tab.count() > 0 && tab.isVisible()) {
                     tab.click(new com.microsoft.playwright.Locator.ClickOptions().setTimeout(2_000));
                     waitUntil(page, () -> feedbackPayloads.size() > before || isZhilianLoginOrVerify(page), 2_000);
-                    tabTrace.add(statusTab + ":" + (feedbackPayloads.size() > before ? "ok" : "noResp"));
+                    int received = feedbackPayloads.size() - before;
+                    if (received > 0) {
+                        blocked = readMoreZhilianFeedback(page, feedbackPayloads, received);
+                        if (blocked != null) return blocked;
+                    }
+                    tabTrace.add(statusTab + ":" + (received > 0 ? feedbackPayloads.size() - before : "noResp"));
                 } else {
                     tabTrace.add(statusTab + ":missing");
                 }
@@ -938,6 +945,33 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         int unreadSum = merged.values().stream().mapToInt(FetchedCommItem::unreadCount).sum();
         return new FetchedCommBatch(ScoringModels.PLATFORM_ZHILIAN, STATUS_SUCCESS,
                 "智联招聘同步成功", reportedUnread.get() >= 0 ? reportedUnread.get() : unreadSum, new ArrayList<>(merged.values()));
+    }
+
+    // 每个分栏最多三页。仅在进展区操作明确的下一页，重复页、未收到列表和验证页立即停止。
+    private FetchedCommBatch readMoreZhilianFeedback(Page page, List<String> payloads, int received) {
+        if (received <= 0 || payloads.isEmpty()) return null;
+        for (int n = 1; n < 3; n++) {
+            FetchedCommBatch blocked = checkSyncPage(ScoringModels.PLATFORM_ZHILIAN, page);
+            if (blocked != null) return blocked;
+            try {
+                String last = payloads.getLast();
+                if (!hasNonEmptyListPayload(last, PlaywrightPlatformCommFetcher::zhilianListArray)) break;
+                var next = page.locator(":is(.schedule, .schedule-content, .schedule-list, .feedback-list, "
+                        + ".scheduletab ~ div, main) :is(.pagination, .el-pagination, .soupager, .page-box, .a-pagination) "
+                        + ":is(button.btn-next, a.next, button.next, [aria-label='下一页'], a:text-is('下一页'), button:text-is('下一页'))"
+                        + ":visible:not(:disabled, [aria-disabled='true'], [class*='disabled'], [class*='disabled'] *)");
+                if (next.count() != 1 || !next.isEnabled(new com.microsoft.playwright.Locator.IsEnabledOptions().setTimeout(800))) break;
+                int before = payloads.size();
+                next.click(new com.microsoft.playwright.Locator.ClickOptions().setTimeout(1500));
+                waitUntil(page, () -> payloads.size() > before || isZhilianLoginOrVerify(page), 2000);
+                blocked = checkSyncPage(ScoringModels.PLATFORM_ZHILIAN, page);
+                if (blocked != null) return blocked;
+                if (payloads.size() == before || last.equals(payloads.getLast())) break;
+            } catch (RuntimeException unavailable) {
+                break;
+            }
+        }
+        return checkSyncPage(ScoringModels.PLATFORM_ZHILIAN, page);
     }
 
     private void recordZhilianCommSyncDiag(

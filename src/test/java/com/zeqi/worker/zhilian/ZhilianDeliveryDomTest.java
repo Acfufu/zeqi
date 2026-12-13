@@ -20,6 +20,160 @@ import static org.mockito.Mockito.*;
 @EnabledIfEnvironmentVariable(named = "BOSS_TEST_CHROME", matches = ".+")
 class ZhilianDeliveryDomTest {
     @Test
+    void resumeChoiceAndGreetingReceiptStayWithTheOriginalJob() {
+        try (var driver = Playwright.create(new Playwright.CreateOptions()
+                .setEnv(Map.of("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD", "1")));
+             var browser = driver.chromium().launch(new BrowserType.LaunchOptions()
+                     .setExecutablePath(Path.of(System.getenv("BOSS_TEST_CHROME"))).setHeadless(true));
+             var context = browser.newContext()) {
+            String url = "https://www.zhaopin.com/jobdetail/CC123.htm";
+            String list = "https://www.zhaopin.com/jobs/?pageMode=recommend";
+            String html = """
+                    <!DOCTYPE html><body>
+                    <div class="job-list-panel"><div class="job-card" data-job-id="CC123">示例岗位</div></div>
+                    <div class="job-detail-panel" data-job-id="CC123">
+                      <div class="job-detail-summary">
+                        <button>先聊聊</button>
+                        <button id="apply" onclick="window.actions.push('apply'); openPicker()">立即投递</button>
+                      </div>
+                    </div>
+                    <div role="dialog" hidden id="picker">
+                      <h3>请选择要投递的简历</h3>
+                      <label><input name="cv" type="radio" checked>在线简历</label>
+                      <label><input name="cv" type="radio">附件简历</label>
+                      <label><input type="checkbox">每次投递默认发送该简历</label>
+                      <button onclick="window.actions.push('wrong')">取消</button>
+                      <button onclick="submitOnce()"><span>投递简历</span></button>
+                    </div>
+                    <div class="deliver-greeting-modal" hidden id="receipt">
+                      <h3>已向对方发送简历和打招呼语</h3>
+                      <button class="deliver-greeting-modal__btn--secondary"
+                              onclick="window.actions.push('stay');receipt.hidden=true">留在此页</button>
+                      <button onclick="window.actions.push('chat')">继续沟通</button>
+                    </div>
+                    <script>
+                      window.actions=[];
+                      function openPicker() { picker.hidden=false; }
+                      function submitOnce() {
+                        window.actions.push('submit');
+                        picker.hidden=true;
+                        document.querySelector('#apply').outerHTML='<button>继续沟通</button>';
+                        setTimeout(()=>receipt.hidden=false,400);
+                      }
+                    </script>
+                    """;
+            var body = new AtomicReference<>(html);
+            context.route("**/*", route -> {
+                String target = route.request().url();
+                if (target.equals(url) || target.equals(list)) {
+                    route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8")
+                            .setBody(body.get()));
+                } else route.abort();
+            });
+            var page = context.newPage();
+            var service = mock(ZhilianService.class);
+            when(service.reserveDeliverAttempt(anyLong())).thenReturn(true);
+            var worker = new ZhiLian(service);
+            worker.setPage(page);
+            worker.setConfig(new ZhilianConfig());
+            var job = new ZhilianJobDataEntity();
+            job.setId(123L);
+            job.setJobLink(url);
+            job.setJobId("CC123");
+            job.setDeliveryStatus("未投递");
+            var first = worker.deliverSingleJob(job);
+            assertTrue(first.success(), first.message());
+            assertEquals("apply,submit,stay", page.evaluate("actions.join(',')"));
+            assertFalse(page.locator("input[type=checkbox]").isChecked());
+            assertTrue(page.locator("input[type=radio]").first().isChecked());
+
+            page.navigate(list);
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(worker, "tryDeliverOnModernSplitPane", job);
+            assertEquals("apply,submit,stay", page.evaluate("actions.join(',')"));
+            assertFalse(page.locator("input[type=checkbox]").isChecked());
+            verify(service, times(2)).markDeliveredById(123L);
+
+            body.set(html.replace("picker.hidden=false;", "picker.hidden=false;"
+                    + "document.querySelector('.job-detail-panel').dataset.jobId='CC987';"));
+            page.navigate(list);
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(worker, "tryDeliverOnModernSplitPane", job);
+            assertEquals("apply", page.evaluate("actions.join(',')"));
+
+            body.set(html.replace("type=\"radio\" checked", "type=\"radio\"")
+                    .replace("picker.hidden=false;", "picker.hidden=false;document.querySelector('#apply').innerText='继续沟通';"));
+            var pending = worker.deliverSingleJob(job);
+            assertEquals("待核对", pending.deliveryStatus());
+            assertTrue(pending.message().contains("选择简历"));
+            assertEquals("apply", page.evaluate("actions.join(',')"));
+            verify(service, times(2)).markDeliveredById(123L);
+        }
+    }
+
+    @Test
+    void delayedControlsAndScopedReceipts() {
+        try (var driver = Playwright.create(new Playwright.CreateOptions()
+                .setEnv(Map.of("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD", "1")));
+             var browser = driver.chromium().launch(new BrowserType.LaunchOptions()
+                     .setExecutablePath(Path.of(System.getenv("BOSS_TEST_CHROME"))).setHeadless(true));
+             var context = browser.newContext()) {
+            String url = "https://jobs.zhaopin.com/CC123.htm";
+            var body = new AtomicReference<String>();
+            context.route("**/*", route -> {
+                if (url.equals(route.request().url())) {
+                    route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8")
+                            .setBody("<!DOCTYPE html><body><script>window.clicks=0</script>" + body.get()));
+                } else route.abort();
+            });
+            var page = context.newPage();
+            var service = mock(ZhilianService.class);
+            var worker = new ZhiLian(service);
+            worker.setPage(page);
+            worker.setConfig(new ZhilianConfig());
+            var job = new ZhilianJobDataEntity();
+            job.setId(123L);
+            job.setJobLink(url);
+            job.setJobId("CC123");
+            job.setDeliveryStatus("未投递");
+            String action = """
+                    <div class="summary-planes__right">
+                      <button class="summary-planes__prechat">先聊聊</button>
+                      <div class="summary-planes__action"><button>收藏</button>
+                        <button id="submit" class="a-button a--bordered a--filled"
+                          onclick="window.clicks++; %s">立即投递</button>
+                      </div>
+                    </div>
+                    """;
+            String hidden = "<div class='summary-planes__action' hidden><button>立即投递</button></div>".repeat(9);
+            String success = action.formatted("this.innerText='已申请'");
+            assertAll(
+                    () -> {
+                        body.set(hidden + success);
+                        assertTrue(worker.deliverSingleJob(job).success(), "隐藏操作栏不应挤掉当前按钮");
+                        assertEquals(1, page.evaluate("window.clicks"));
+                    },
+                    () -> {
+                        body.set(success.replace("id=\"submit\"", "id=\"submit\" disabled")
+                                + "<script>setTimeout(()=>document.querySelector('#submit').disabled=false,1800)</script>");
+                        assertTrue(worker.deliverSingleJob(job).success(), "收藏先出现时仍需等申请按钮可用");
+                        assertEquals(1, page.evaluate("window.clicks"));
+                    },
+                    () -> {
+                        body.set(action.formatted("setTimeout(()=>document.querySelector('[role=status]').innerText='投递成功',5200)")
+                                + "<div role='status'></div>");
+                        assertTrue(worker.deliverSingleJob(job).success(), "延迟到达的明确回执");
+                        assertEquals(1, page.evaluate("window.clicks"));
+                    },
+                    () -> {
+                        body.set("<div class='toast'>投递成功</div>" + action.formatted(
+                                "this.outerHTML='<button>继续沟通</button>'")
+                                + "<aside><div role='status'>投递成功</div></aside>");
+                        assertEquals("待核对", worker.deliverSingleJob(job).deliveryStatus(), "旧提示与替换后的继续沟通不是本次回执");
+                        assertEquals(1, page.evaluate("window.clicks"));
+                    });
+        }
+    }
+
+    @Test
     void recommendationsAndConversationsCannotClaimAnApplication() {
         try (var driver = Playwright.create(new Playwright.CreateOptions()
                 .setEnv(Map.of("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD", "1")));

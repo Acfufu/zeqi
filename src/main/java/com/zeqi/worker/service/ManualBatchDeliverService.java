@@ -221,6 +221,8 @@ public class ManualBatchDeliverService {
 
     private final ConcurrentHashMap<String, ActiveRun> runsByPlatform = new ConcurrentHashMap<>();
     private final Object startLock = new Object();
+    private final AtomicBoolean job51InFlight = new AtomicBoolean();
+    private Job51JobService job51BatchService;
 
     @Autowired(required = false)
     private com.zeqi.application.diagnostics.BrowserDiagnosticsService diagnosticsService;
@@ -251,6 +253,7 @@ public class ManualBatchDeliverService {
                 adapterRegistry,
                 trackerService
         );
+        this.job51BatchService = job51JobService;
     }
 
     /** 测试专用构造器，支持注入假投递器、上限解析器与零等待睡眠器。 */
@@ -357,6 +360,9 @@ public class ManualBatchDeliverService {
                 }
             }
 
+            if (job51InFlight.get()) {
+                throw new IllegalStateException("前程无忧的上一条申请仍在收尾，请先核对投递记录，持续无响应时请重启择栖");
+            }
             ActiveRun run = new ActiveRun(runId != null ? runId : UUID.randomUUID().toString(), platform, items);
             runsByPlatform.put(platform, run);
             run.future = executor.submit(() -> executeRun(run));
@@ -372,7 +378,9 @@ public class ManualBatchDeliverService {
                 return BatchDeliverSnapshot.idle(platform);
             }
             if ((runId == null || run.runId.equals(runId)) && "RUNNING".equals(run.state)) {
-                run.stopRequested.set(true);
+                if (run.stopRequested.compareAndSet(false, true)) {
+                    recordItemProgress(run, run.toSnapshot().processed(), "BATCH_STOP_REQUESTED", 0);
+                }
                 // 仅打断条间等待，已开始的单条投递继续收尾。
                 if (run.waitingNext && run.future != null) {
                     run.future.cancel(true);
@@ -380,6 +388,58 @@ public class ManualBatchDeliverService {
             }
             return run.toSnapshot();
         }
+    }
+
+    /** 队列停止等待后，仍由原服务持有浏览器槽位直到真正返回，避免重复提交。 */
+    private Map<String, Object> deliverOne(ActiveRun run, MutableItem item, int index, long started) throws Exception {
+        if (!ScoringModels.PLATFORM_JOB51.equals(run.platform)) {
+            return invoker.deliver(run.platform, item.request);
+        }
+        AtomicBoolean expired = new AtomicBoolean();
+        java.util.function.BooleanSupplier cancelled = () -> expired.get() || run.stopRequested.get();
+        job51InFlight.set(true);
+        CompletableFuture<Map<String, Object>> task = CompletableFuture.supplyAsync(() -> {
+            try {
+                if (cancelled.getAsBoolean()) return Map.of("skipped", true, "message", "已停止，未发送");
+                return job51BatchService != null
+                        ? job51BatchService.deliverSingleJob(item.request.jobId(), cancelled)
+                        : invoker.deliver(run.platform, item.request);
+            } finally {
+                job51InFlight.set(false);
+            }
+        }, Thread::startVirtualThread);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(75);
+        boolean stopping = false;
+        while (true) {
+            try {
+                return task.get(250, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException waiting) {
+                if (!stopping && run.stopRequested.get()) {
+                    stopping = true;
+                    deadline = Math.min(deadline, System.nanoTime() + TimeUnit.SECONDS.toNanos(4));
+                }
+                if (System.nanoTime() >= deadline) {
+                    expired.set(true);
+                    recordItemProgress(run, index, "BATCH_ITEM_TIMEOUT", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+                    return Map.of("unconfirmed", true, "message",
+                            "前程无忧未及时返回，当前申请待核对。请查看官网投递记录，勿重复申请");
+                }
+            } catch (InterruptedException interrupted) {
+                expired.set(true);
+                Thread.currentThread().interrupt();
+                return Map.of("unconfirmed", true, "message", "已中断等待，当前申请待核对");
+            }
+        }
+    }
+
+    private void recordItemProgress(ActiveRun run, int index, String code, long elapsedMs) {
+        if (diagnosticsService == null) return;
+        try {
+            String platform = ScoringModels.PLATFORM_JOB51.equals(run.platform) ? "51job" : run.platform;
+            diagnosticsService.record(platform, com.zeqi.application.diagnostics.BrowserDiagnosticsService.CAT_DELIVER_DIAG,
+                    "INFO", code, "批量投递第 " + (index + 1) + " 项",
+                    Map.of("index", Math.min(index + 1, run.items.size()), "total", run.items.size(), "elapsedMs", elapsedMs));
+        } catch (RuntimeException ignored) {}
     }
 
     private void executeRun(ActiveRun run) {
@@ -398,6 +458,7 @@ public class ManualBatchDeliverService {
                 try {
                     String skipReason = getSkipReason(run.platform, item.request.jobId());
                     if (skipReason != null) {
+                        consecutiveFailures = 0;
                         item.message = skipReason;
                         item.status = "SKIPPED";
                         continue;
@@ -418,7 +479,9 @@ public class ManualBatchDeliverService {
                     item.status = "SENDING";
 
                     sendAttempts++;
-                    Map<String, Object> res = invoker.deliver(run.platform, item.request);
+                    long started = System.nanoTime();
+                    recordItemProgress(run, i, "BATCH_ITEM_START", 0);
+                    Map<String, Object> res = deliverOne(run, item, i, started);
                     boolean unconfirmed = flag(res, "unconfirmed");
                     boolean loginExpired = flag(res, "loginExpired");
                     boolean riskPaused = flag(res, "riskPaused");
@@ -433,9 +496,11 @@ public class ManualBatchDeliverService {
 
                     item.message = msg;
                     item.status = nonFailureSkipped ? "SKIPPED" : ok ? "SUCCESS" : unconfirmed ? "UNCONFIRMED" : "FAILED";
-                    if (ok) {
+                    recordItemProgress(run, i, "BATCH_ITEM_" + item.status,
+                            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+                    if (ok || nonFailureSkipped) {
                         consecutiveFailures = 0;
-                    } else if (!nonFailureSkipped) {
+                    } else {
                         consecutiveFailures++;
                     }
                     if (unconfirmed || loginExpired || riskPaused

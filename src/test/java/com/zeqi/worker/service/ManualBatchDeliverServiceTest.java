@@ -77,6 +77,35 @@ class ManualBatchDeliverServiceTest {
     }
 
     @Test
+    void stopTimesOutButKeepsBrowserReservedForUnfinishedJob() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var svc = service("job51", (platform, item) -> {
+            entered.countDown();
+            try {
+                release.await(15, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return Map.of("success", true);
+        }, p -> 10, ms -> {}, 0, 0);
+        var jobs = List.of(zhilianItem(1), zhilianItem(2));
+        try {
+            var run = svc.startBatch("job51", jobs);
+            assertTrue(entered.await(3, TimeUnit.SECONDS));
+            svc.stopBatch("job51", run.runId());
+            var stopped = awaitTerminal(svc, "job51");
+            assertEquals("CIRCUIT_BROKEN", stopped.state());
+            assertEquals("UNCONFIRMED", stopped.items().getFirst().status());
+            assertEquals("SKIPPED", stopped.items().getLast().status());
+            assertThrows(IllegalStateException.class, () -> svc.startBatch("job51", jobs));
+        } finally {
+            release.countDown();
+            svc.shutdown();
+        }
+    }
+
+    @Test
     void runsSeriallyInBackgroundAndCompletesAllItems() throws Exception {
         List<Long> executed = new CopyOnWriteArrayList<>();
         ManualBatchDeliverService svc = service("boss",
