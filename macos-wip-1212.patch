@@ -1,0 +1,39 @@
+diff --git a/desktop/src-tauri/src/backend/discovery.rs b/desktop/src-tauri/src/backend/discovery.rs
+index e38699b..2ede22c 100644
+--- a/desktop/src-tauri/src/backend/discovery.rs
++++ b/desktop/src-tauri/src/backend/discovery.rs
+@@ -120,9 +120,14 @@ pub(super) fn discover_launch_layout() -> Result<LaunchLayout, String> {
+         .ok_or_else(|| "无法解析程序所在目录".to_string())?
+         .to_path_buf();
+ 
+-    // 1. 便携分发目录：<exe_dir>/app/zeqi.jar
+-    let portable_jar = exe_dir.join("app").join("zeqi.jar");
+-    if portable_jar.is_file() {
++    // 1. 便携分发目录：<root>/app/zeqi.jar。macOS 的 .app 把可执行文件放在
++    //    Contents/MacOS 下，便携根目录位于其祖先层，因此从 exe 目录向上查找。
++    let portable_root = exe_dir
++        .ancestors()
++        .find(|dir| dir.join("app").join("zeqi.jar").is_file());
++    if let Some(root) = portable_root {
++        let exe_dir = root.to_path_buf();
++        let portable_jar = exe_dir.join("app").join("zeqi.jar");
+         let runtime_dir = exe_dir.join("runtime");
+         let data_dir = exe_dir.join("data");
+         let logs_dir = data_dir.join("logs");
+diff --git a/desktop/src-tauri/tauri.conf.json b/desktop/src-tauri/tauri.conf.json
+index 5753ace..83ae3d8 100644
+--- a/desktop/src-tauri/tauri.conf.json
++++ b/desktop/src-tauri/tauri.conf.json
+@@ -20,7 +20,11 @@
+       "icons/32x32.png",
+       "icons/128x128.png",
+       "icons/128x128@2x.png",
++      "icons/icon.icns",
+       "icons/icon.ico"
+-    ]
++    ],
++    "macOS": {
++      "minimumSystemVersion": "11.0"
++    }
+   }
+ }
