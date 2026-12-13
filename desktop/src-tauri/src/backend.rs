@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::{AppHandle, Manager, Url};
 
-use crate::platform::{fallback_logs_dir, open_path_in_os};
+use crate::platform::{fallback_logs_dir, is_running_in_app_bundle, open_path_in_os};
 #[cfg(windows)]
 use crate::platform::{WinJobGuard, CREATE_NO_WINDOW};
 use crate::state::{
@@ -367,13 +367,22 @@ pub(crate) fn spawn_backend_worker(app: AppHandle) {
             .arg(&layout.jar_path)
             .env("ZEQI_RUN_MODE", "desktop")
             .env("ZEQI_SHELL_VERSION", env!("CARGO_PKG_VERSION"))
-            .env("ZEQI_UPDATER_PROTOCOL", "1")
             .env("SERVER_ADDRESS", "127.0.0.1")
             .env("SERVER_PORT", port.to_string())
             .env("ZEQI_SHUTDOWN_TOKEN", &shutdown_token)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(err_file));
+
+        // 「壳停机交接 + 原子替换」协议只在便携根布局成立。`.app` 包内的
+        // `work_dir/app/zeqi.jar` 同样存在，会让 Java 侧 `UpdateService.isPortableLayout()`
+        // 误判为便携布局，进而尝试往已签名包内原地替换组件；包内布局既不宣告协议，
+        // 也直接关掉内置自更新。开发态本就不满足 `isPortableLayout()`，行为不变。
+        if layout.mode == "PORTABLE" {
+            cmd.env("ZEQI_UPDATER_PROTOCOL", "1");
+        } else if is_running_in_app_bundle() {
+            cmd.env("ZEQI_UPDATE_ENABLED", "false");
+        }
 
         if let Some(ref rt) = layout.runtime_dir {
             cmd.env("ZEQI_RUNTIME_DIR", rt);
