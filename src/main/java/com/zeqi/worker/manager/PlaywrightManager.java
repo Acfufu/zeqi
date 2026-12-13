@@ -2415,7 +2415,7 @@ public class PlaywrightManager {
     }
 
     private void logZhilianProbeDiagnosticIfNeeded(Page page, ZhilianLoginState observed) {
-        if (isLoggedIn("zhilian") || page == null) {
+        if (!detailedDiagnostics() || isLoggedIn("zhilian") || page == null) {
             return;
         }
         String url = safePageUrl(page);
@@ -2428,8 +2428,9 @@ public class PlaywrightManager {
         String diagKey = observed + "|" + hostPath + "|" + hasAuthCookie + "|" + openZhilianTabs;
         if (!diagKey.equals(lastZhilianDiagKey)) {
             lastZhilianDiagKey = diagKey;
-            log.info("智联登录探测未命中已登录态：state={}，url={}，hasAuthCookie={}，openZhilianTabs={}",
-                    observed, hostPath, hasAuthCookie, openZhilianTabs);
+            recordDiagnostic("zhilian", BrowserDiagnosticsService.CAT_LOGIN_DIAG, "INFO",
+                    "ZHILIAN_LOGIN_STATE", "智联未识别到登录状态",
+                    Map.of("state", String.valueOf(observed), "hasAuthCookie", hasAuthCookie, "tabs", openZhilianTabs));
         }
     }
 
@@ -4380,7 +4381,7 @@ public class PlaywrightManager {
             meta.put("from", fromState);
             meta.put("to", toState);
             meta.put("reason", effectiveCode);
-            if (currentUrl != null && !currentUrl.isBlank()) {
+            if (detailedDiagnostics() && currentUrl != null && !currentUrl.isBlank()) {
                 if ("51job".equals(key)) meta.put("site", diagnosticSite(currentUrl));
                 else meta.put("url", DiagnosticLogSanitizer.stripUrlQuery(currentUrl));
             }
@@ -4412,6 +4413,7 @@ public class PlaywrightManager {
      * 向黑匣子记录一次安全验证 / 滑块命中事件（供 5 个平台采集器调用）。
      */
     public void recordRiskVerifyHit(String platform, String code, String summary, String url) {
+        if (diagnosticsService == null || !diagnosticsService.isEnabled()) return;
         String key;
         try {
             key = normalizePlatform(platform);
@@ -4419,7 +4421,7 @@ public class PlaywrightManager {
             key = "system";
         }
         Map<String, Object> meta = new java.util.LinkedHashMap<>();
-        if (url != null && !url.isBlank()) {
+        if (detailedDiagnostics() && url != null && !url.isBlank()) {
             meta.put("url", DiagnosticLogSanitizer.stripUrlQuery(url));
         }
         recordDiagnostic(key, BrowserDiagnosticsService.CAT_RISK_VERIFY_HIT, "WARN",
@@ -4432,13 +4434,14 @@ public class PlaywrightManager {
      * 向黑匣子记录一次平台接口异常摘要（严禁传入业务列表、聊天正文或 Cookie 明文）。
      */
     public void recordPlatformApiAnomaly(String platform, String path, int httpStatus, Integer apiCode, String apiMsg) {
+        if (diagnosticsService == null || !diagnosticsService.isEnabled()) return;
         String key;
         try {
             key = normalizePlatform(platform);
         } catch (Exception e) {
             key = "system";
         }
-        String cleanPath = DiagnosticLogSanitizer.stripUrlQuery(path);
+        String cleanPath = detailedDiagnostics() ? DiagnosticLogSanitizer.stripUrlQuery(path) : "";
         String throttleKey = key + "|" + cleanPath + "|" + httpStatus + "|" + (apiCode == null ? "" : apiCode);
         long now = System.currentTimeMillis();
         Long last = lastApiAnomalyThrottleMs.get(throttleKey);
@@ -4447,12 +4450,12 @@ public class PlaywrightManager {
         }
         lastApiAnomalyThrottleMs.put(throttleKey, now);
         Map<String, Object> meta = new java.util.LinkedHashMap<>();
-        meta.put("path", cleanPath);
+        if (detailedDiagnostics()) meta.put("path", cleanPath);
         meta.put("httpStatus", httpStatus);
         if (apiCode != null) {
             meta.put("apiCode", apiCode);
         }
-        if (apiMsg != null && !apiMsg.isBlank()) {
+        if (detailedDiagnostics() && apiMsg != null && !apiMsg.isBlank()) {
             meta.put("apiMsg", apiMsg.length() > 80 ? apiMsg.substring(0, 80) : apiMsg);
         }
         String code = apiCode != null ? ("API_CODE_" + apiCode) : ("HTTP_" + httpStatus);
@@ -4463,7 +4466,7 @@ public class PlaywrightManager {
 
     /** 只检查业务代码已经读取的短响应，诊断监听器本身不会读取正文。 */
     public void recordConsumedPlatformApiResponse(String platform, String url, String body) {
-        if (diagnosticsService == null || body == null || body.length() > 4096 || !isMonitoredApiPath(platform, url)) {
+        if (!detailedDiagnostics() || body == null || body.length() > 4096 || !isMonitoredApiPath(platform, url)) {
             return;
         }
         try {
@@ -4517,20 +4520,29 @@ public class PlaywrightManager {
         return out;
     }
 
+    private boolean detailedDiagnostics() {
+        return diagnosticsService != null && diagnosticsService.isDetailedEnabled();
+    }
+
+    // 回调每次检查当前模式，让已打开的页面也能立即停止详细采样。
     private void attachDiagnosticResponseListener(String key, Page page) {
         if (page == null) {
             return;
         }
         try {
             page.onResponse(response -> {
-                if (diagnosticsService == null || response == null) {
+                if (diagnosticsService == null || !diagnosticsService.isEnabled() || response == null) {
                     return;
                 }
                 try {
                     String url = response.url();
                     int status = response.status();
                     if ("51job".equals(key)) {
-                        handle51jobDiagnosticResponse(url, status, response);
+                        if (detailedDiagnostics()) {
+                            handle51jobDiagnosticResponse(url, status, response);
+                        } else if (status >= 400 && isMonitoredApiPath(key, url)) {
+                            recordPlatformApiAnomaly(key, url, status, null, null);
+                        }
                         return;
                     }
                     if (!isMonitoredApiPath(key, url)) {
@@ -4545,7 +4557,7 @@ public class PlaywrightManager {
             });
             if ("51job".equals(key) || "zhilian".equals(key)) {
                 page.onRequestFailed(request -> {
-                    if (diagnosticsService == null || request == null) {
+                    if (!detailedDiagnostics() || request == null) {
                         return;
                     }
                     try {
@@ -4583,11 +4595,11 @@ public class PlaywrightManager {
             if ("51job".equals(key)) {
                 // 部分内核不转发页面脚本报错，保留登录页加载后的控件可见性以便排查。
                 page.onLoad(loaded -> {
-                    if (is51jobLoginPageUrl(safePageUrl(loaded))) record51jobLoginPageSnapshot(loaded, "LOGIN_LOADED");
+                    if (detailedDiagnostics() && is51jobLoginPageUrl(safePageUrl(loaded))) record51jobLoginPageSnapshot(loaded, "LOGIN_LOADED");
                 });
                 page.onPageError(error -> record51jobScriptError(page, "JOB51_PAGE_ERROR", error));
                 page.onConsoleMessage(msg -> {
-                    if (msg != null && "error".equalsIgnoreCase(msg.type())) {
+                    if (detailedDiagnostics() && msg != null && "error".equalsIgnoreCase(msg.type())) {
                         record51jobScriptError(page, "JOB51_CONSOLE_ERROR", msg.text());
                     }
                 });
@@ -4597,7 +4609,7 @@ public class PlaywrightManager {
     }
 
     private void record51jobScriptError(Page page, String code, String text) {
-        if (diagnosticsService == null || text == null || text.isBlank()) return;
+        if (!detailedDiagnostics() || text == null || text.isBlank()) return;
         try {
             String url = safePageUrl(page);
             if (!is51jobLoginPageUrl(url) && !isOAuthOrThirdPartyLoginUrl(url)) return;
@@ -4677,7 +4689,7 @@ public class PlaywrightManager {
             }
             lastApiAnomalyThrottleMs.put(throttleKey, now);
             Map<String, Object> meta = new java.util.LinkedHashMap<>();
-            meta.put("path", cleanPath);
+            if (detailedDiagnostics()) meta.put("path", cleanPath);
             meta.put("httpStatus", status);
             meta.put("method", method);
             meta.put("resourceType", resourceType);
@@ -4705,7 +4717,7 @@ public class PlaywrightManager {
             }
             lastApiAnomalyThrottleMs.put(throttleKey, now);
             Map<String, Object> meta = new java.util.LinkedHashMap<>();
-            meta.put("path", cleanPath);
+            if (detailedDiagnostics()) meta.put("path", cleanPath);
             meta.put("httpStatus", 200);
             meta.put("method", method);
             meta.put("resourceType", resourceType);
@@ -4748,7 +4760,7 @@ public class PlaywrightManager {
                 }
                 lastApiAnomalyThrottleMs.put(throttleKey, now);
                 Map<String, Object> meta = new java.util.LinkedHashMap<>();
-                meta.put("path", cleanPath);
+                if (detailedDiagnostics()) meta.put("path", cleanPath);
                 meta.put("method", method);
                 meta.put("httpStatus", 200);
                 if (!apiStatus.isEmpty()) meta.put("apiStatus", apiStatus);
@@ -4799,7 +4811,7 @@ public class PlaywrightManager {
     }
 
     private void record51jobAuthObservation(Job51LoginObservation obs, boolean prevOnline, String phase) {
-        if (diagnosticsService == null || obs == null) {
+        if (!detailedDiagnostics() || obs == null) {
             return;
         }
         try {
@@ -4832,7 +4844,7 @@ public class PlaywrightManager {
     }
 
     private void record51jobLoginPageSnapshot(Page targetPage, String trigger) {
-        if (diagnosticsService == null || targetPage == null) {
+        if (!detailedDiagnostics() || targetPage == null) {
             return;
         }
         try {

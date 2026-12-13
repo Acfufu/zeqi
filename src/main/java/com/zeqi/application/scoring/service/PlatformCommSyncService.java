@@ -537,7 +537,7 @@ public class PlatformCommSyncService {
             unreadSum += Math.max(0, item.unreadCount());
         }
 
-        if (diagnosticsService != null
+        if (diagnosticsService != null && diagnosticsService.isEnabled()
                 && (ScoringModels.PLATFORM_ZHILIAN.equals(platform) || ScoringModels.PLATFORM_JOB51.equals(platform))) {
             try {
                 Map<String, Object> meta = new LinkedHashMap<>();

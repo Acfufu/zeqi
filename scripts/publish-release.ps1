@@ -321,6 +321,10 @@ foreach ($k in $ExpectedSums.Keys) {
     }
 }
 
+# 同时检查主包与热更新包，包括 DryRun。诊断模式的默认值由 DiagnosticModeTest 覆盖。
+& $JavaExe (Join-Path $RepoRoot 'scripts\CheckReleaseDiagnostics.java') $AppVersion $FullZipPath $BundleAssetPath
+if ($LASTEXITCODE -ne 0) { throw '发布包诊断隔离检查失败，请检查构建版本、测试文件和本机诊断数据' }
+
 Write-Host "  ✓ 全部 $($UploadAssets.Count) 个发布资产完整性、SHA256SUMS 与 Ed25519 签名校验通过：" -ForegroundColor Green
 foreach ($f in $UploadAssets) {
     $mb = [math]::Round(((Get-Item -LiteralPath $f).Length / 1MB), 2)

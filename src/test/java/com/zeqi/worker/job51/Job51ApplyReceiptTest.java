@@ -25,6 +25,23 @@ import static org.mockito.Mockito.*;
  * 51job 三态申请回执、主操作区隔离、风控 URL 判定、卡片核验与滚动后停止竞态离线回归测试。
  */
 class Job51ApplyReceiptTest {
+    @Test
+    void onlyDetailedModeReadsExtraExpectationAndReceiptDom() throws Exception {
+        var diagnostics = new com.zeqi.application.diagnostics.BrowserDiagnosticsService();
+        var provider = new Job51PlatformFeedProvider(mock(com.zeqi.worker.manager.PlaywrightManager.class));
+        ReflectionTestUtils.setField(provider, "diagnosticsService", diagnostics);
+        var page = mock(Page.class);
+        var worker = new Job51(mock(Job51Service.class));
+        worker.setDiagnosticsServiceForTest(diagnostics);
+        ReflectionTestUtils.invokeMethod(provider, "logMyJobExpectationDiagnostics", page, java.util.List.of());
+        ReflectionTestUtils.invokeMethod(worker, "record51jobApplyDiag", page, "NO_BUTTON", DeliveryBlock.NONE, null);
+        verifyNoInteractions(page);
+        assertEquals("JOB51_APPLY_NO_BUTTON", diagnostics.getRecentEvents(1).getFirst().code());
+        diagnostics.setMode(com.zeqi.application.diagnostics.DiagnosticMode.DETAILED);
+        ReflectionTestUtils.invokeMethod(provider, "logMyJobExpectationDiagnostics", page, java.util.List.of());
+        verify(page).evaluate(anyString());
+    }
+
 
     private static Locator emptyLocator() {
         Locator loc = mock(Locator.class);

@@ -373,7 +373,7 @@ class PlaywrightManagerJob51LoginTest {
     }
 
     @Test
-    void loginListenersOnlyStoreCategorizedErrorsAndShortCodes() {
+    void loginListenersOnlyStoreCategorizedErrorsAndShortCodes() throws Exception {
         PlaywrightManager manager = new PlaywrightManager();
         BrowserDiagnosticsService diagnostics = new BrowserDiagnosticsService();
         ReflectionTestUtils.setField(manager, "diagnosticsService", diagnostics);
@@ -399,12 +399,23 @@ class PlaywrightManagerJob51LoginTest {
                 {"status":false,"code":429,"msg":"发送过于频繁"}
                 """);
         api.getValue().accept(response);
+        verify(response, never()).text();
+        verify(response, never()).headers();
+        assertEquals(0, diagnostics.getEventCount());
+        diagnostics.setMode(com.zeqi.application.diagnostics.DiagnosticMode.DETAILED);
+        script.getValue().accept("短信验证码 631924 已失效 private-marker");
+        api.getValue().accept(response);
         api.getValue().accept(response);
         var events = diagnostics.getRecentEvents(5);
         assertEquals(3, events.size());
         String all = events.toString();
         assertTrue(all.contains("NETWORK_ERR") && all.contains("FREQ_LIMIT") && all.contains("JOB51_PAGE_ERROR"));
         assertEquals("429", events.getFirst().meta().get("apiCode"));
+        diagnostics.setMode(com.zeqi.application.diagnostics.DiagnosticMode.OFF);
+        clearInvocations(response);
+        api.getValue().accept(response);
+        verifyNoInteractions(response);
+        assertEquals(0, diagnostics.getEventCount());
         assertFalse(all.contains("631924") || all.contains("private-marker") || all.contains("13800138000"));
     }
 

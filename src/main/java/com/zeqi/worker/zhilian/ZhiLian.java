@@ -648,7 +648,10 @@ public class ZhiLian {
             String branchCode,
             DeliveryBlock block
     ) {
-        if (diagnosticsService == null) {
+        if (diagnosticsService == null) return;
+        if (!diagnosticsService.isDetailedEnabled()) {
+            diagnosticsService.recordBasicFailure("zhilian", BrowserDiagnosticsService.CAT_DELIVER_DIAG,
+                    "ZHILIAN_APPLY_" + branchCode);
             return;
         }
         try {

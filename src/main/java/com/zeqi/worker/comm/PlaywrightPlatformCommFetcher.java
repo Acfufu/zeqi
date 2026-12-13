@@ -985,6 +985,11 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             int mergedCount
     ) {
         if (diagnosticsService == null) return;
+        if (!diagnosticsService.isDetailedEnabled()) {
+            diagnosticsService.recordBasicFailure("zhilian", BrowserDiagnosticsService.CAT_COMM_SYNC_DIAG,
+                    "ZHILIAN_COMM_SYNC_" + status);
+            return;
+        }
         try {
             Map<String, Object> meta = new LinkedHashMap<>();
             meta.put("status", status);
@@ -1305,6 +1310,11 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             int parsedItems
     ) {
         if (diagnosticsService == null) return;
+        if (!diagnosticsService.isDetailedEnabled()) {
+            diagnosticsService.recordBasicFailure("51job", BrowserDiagnosticsService.CAT_COMM_SYNC_DIAG,
+                    "JOB51_COMM_SYNC_" + status);
+            return;
+        }
         try {
             Map<String, Object> meta = new LinkedHashMap<>();
             meta.put("status", status);

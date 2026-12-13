@@ -35,6 +35,8 @@ import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.io.BufferedReader;
@@ -104,6 +106,33 @@ public class DiagnosticsController {
     private final ObjectMapper prettyMapper;
 
     private volatile Map<String, Object> lastSelfCheckReport;
+    private volatile long modeRevision;
+
+    public record ModeRequest(DiagnosticMode mode) {}
+    public record ModeStatus(DiagnosticMode mode, DiagnosticMode startupMode) {}
+
+    @GetMapping("/mode")
+    public ResponseEntity<ModeStatus> diagnosticMode(HttpServletRequest request) {
+        LocalAccessGuard.requireLocalAccess(request, "仅允许本机查看诊断设置");
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(new ModeStatus(diagnosticsService.mode(), diagnosticsService.startupMode()));
+    }
+
+    @PutMapping("/mode")
+    public synchronized ResponseEntity<ModeStatus> setDiagnosticMode(HttpServletRequest request,
+            @RequestBody ModeRequest change) throws IOException {
+        LocalAccessGuard.requireLocalAccess(request, "仅允许本机修改诊断设置");
+        if (change == null || change.mode() == null) return ResponseEntity.badRequest().build();
+        diagnosticsService.setMode(change.mode());
+        modeRevision++;
+        lastSelfCheckReport = null;
+        return diagnosticMode(request);
+    }
+
+    private Map<String, Object> reportForExport(int port) {
+        var cached = lastSelfCheckReport;
+        return cached != null ? cached : buildSelfCheckReport(port, false);
+    }
 
     @Autowired
     public DiagnosticsController(
@@ -155,8 +184,11 @@ public class DiagnosticsController {
     public ResponseEntity<Map<String, Object>> runSelfCheck(HttpServletRequest request) {
         LocalAccessGuard.requireLocalAccess(request, "一键体检仅允许本机运行");
         int localPort = request != null && request.getLocalPort() > 0 ? request.getLocalPort() : 9527;
+        long revision = modeRevision;
         Map<String, Object> report = buildSelfCheckReport(localPort, true);
-        lastSelfCheckReport = report;
+        synchronized (this) {
+            if (revision == modeRevision) lastSelfCheckReport = report;
+        }
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
                 .body(report);
@@ -168,9 +200,7 @@ public class DiagnosticsController {
     @GetMapping("/summary")
     public ResponseEntity<Map<String, Object>> getDiagnosticSummary(HttpServletRequest request) {
         LocalAccessGuard.requireLocalAccess(request, "诊断摘要仅允许本机读取");
-        Map<String, Object> report = lastSelfCheckReport != null
-                ? lastSelfCheckReport
-                : buildSelfCheckReport(request != null ? request.getLocalPort() : 9527, false);
+        Map<String, Object> report = reportForExport(request != null ? request.getLocalPort() : 9527);
         String markdown = sanitizer.sanitizeText(renderSummaryMarkdown(report));
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("success", true);
@@ -696,8 +726,9 @@ public class DiagnosticsController {
         details.put("totalRiskVerifyHits24h", totalRiskHits);
 
         String summary = "当前在线 " + onlineCount + " 个平台，本地已存凭证 " + savedCount
-                + " 个 · 近 24 小时（最近 " + BrowserDiagnosticsService.MAX_EVENTS + " 条事件内）掉线 "
-                + totalDisconnects + " 次 / 安全验证 " + totalRiskHits + " 次";
+                + " 个" + (diagnosticsService.isEnabled()
+                ? " · 近 24 小时（最近 " + BrowserDiagnosticsService.MAX_EVENTS + " 条事件内）掉线 "
+                + totalDisconnects + " 次 / 安全验证 " + totalRiskHits + " 次" : " · 后台诊断已关闭");
         return checkItem("sessions", "多平台会话与凭证健康度", status, summary, details, suggestions);
     }
 
@@ -711,7 +742,8 @@ public class DiagnosticsController {
         details.put("totalBuffered", diagnosticsService.getEventCount());
         details.put("recentEvents", recent);
 
-        String summary = recent.isEmpty()
+        details.put("mode", diagnosticsService.mode());
+        String summary = !diagnosticsService.isEnabled() ? "后台诊断已关闭，未记录事件" : recent.isEmpty()
                 ? "黑匣子尚无会话或浏览器事件记录（服务刚启动或尚未拉起受控浏览器）"
                 : "近 " + recent.size() + " 条事件（含 " + warnOrError + " 条告警/异常，总缓存 "
                 + diagnosticsService.getEventCount() + "/" + BrowserDiagnosticsService.MAX_EVENTS + "）";
@@ -795,9 +827,7 @@ public class DiagnosticsController {
         Map<String, Integer> totalCounts = new LinkedHashMap<>();
         List<BundleFile> files = new ArrayList<>();
 
-        Map<String, Object> report = lastSelfCheckReport != null
-                ? lastSelfCheckReport
-                : buildSelfCheckReport(localPort, false);
+        Map<String, Object> report = reportForExport(localPort);
 
         DiagnosticLogSanitizer.SanitizeResult reportSanitized = sanitizeBundleJson(report);
         mergeCounts(totalCounts, reportSanitized.categoryCounts());
@@ -805,6 +835,7 @@ public class DiagnosticsController {
 
         DiagnosticLogSanitizer.SanitizeResult eventsSanitized = sanitizeBundleJson(Map.of(
                 "exportedAt", LocalDateTime.now().format(DISPLAY_TS_FMT),
+                "mode", diagnosticsService.mode(),
                 "totalBuffered", diagnosticsService.getEventCount(),
                 "events", diagnosticsService.getRecentEvents(BrowserDiagnosticsService.MAX_EVENTS)
         ));
@@ -812,7 +843,7 @@ public class DiagnosticsController {
         files.add(buildBundleFile("events.json", "黑匣子最近事件流（最多 " + BrowserDiagnosticsService.MAX_EVENTS + " 条）", eventsSanitized));
 
         Path zeqiLog = runtimeProperties.resolveLogFile();
-        if (Files.isRegularFile(zeqiLog)) {
+        if (diagnosticsService.isEnabled() && Files.isRegularFile(zeqiLog)) {
             String tail = DiagnosticLogSanitizer.filterExportableLog(readTailLines(zeqiLog, LOG_TAIL_MAX_LINES), false);
             DiagnosticLogSanitizer.SanitizeResult logSanitized = sanitizer.sanitizeWithReport(tail);
             mergeCounts(totalCounts, logSanitized.categoryCounts());
@@ -821,7 +852,7 @@ public class DiagnosticsController {
 
         // launcher.log 仅桌面壳模式下存在，开发态/脚本/Docker 下静默跳过
         Path launcherLog = runtimeProperties.resolveLauncherLogFile();
-        if (Files.isRegularFile(launcherLog)) {
+        if (diagnosticsService.isEnabled() && Files.isRegularFile(launcherLog)) {
             String tail = DiagnosticLogSanitizer.filterExportableLog(readTailLines(launcherLog, LOG_TAIL_MAX_LINES), true);
             DiagnosticLogSanitizer.SanitizeResult launcherSanitized = sanitizer.sanitizeWithReport(tail);
             mergeCounts(totalCounts, launcherSanitized.categoryCounts());

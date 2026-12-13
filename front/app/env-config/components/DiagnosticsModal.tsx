@@ -788,7 +788,7 @@ export default function DiagnosticsModal({
               </span>
               <span>请在下载记录或下载文件夹中查看</span>
             </>
-          ) : '反馈前请检查诊断包内容。本机保留近 3 天最多 300 条脱敏投递和同步记录。'}
+          ) : '反馈前请检查诊断包内容。开启后台诊断时，本机最多保留近 3 天的 300 条脱敏投递和同步记录。'}
         </span>
         <div className="ml-auto flex items-center gap-2">
           {activeTab === 'bundle' ? (

@@ -166,6 +166,10 @@ class DiagnosticsAndSanitizerTest {
         assertThrows(ResponseStatusException.class, () -> controller.previewDiagnosticBundle(remoteReq));
         assertThrows(ResponseStatusException.class, () -> controller.downloadDiagnosticBundle(remoteReq));
 
+        assertThrows(ResponseStatusException.class, () -> controller.diagnosticMode(remoteReq));
+        assertThrows(ResponseStatusException.class, () -> controller.setDiagnosticMode(remoteReq,
+                new DiagnosticsController.ModeRequest(DiagnosticMode.DETAILED)));
+
         // 本机回环请求仅回显白名单安全头，绝不回显 Cookie / Authorization / Shutdown-Token
         MockHttpServletRequest localReq = loopbackRequest("GET", "/api/diagnostics/echo-headers");
         localReq.addHeader("User-Agent", "Mozilla/5.0 Chrome/136.0.0.0");
@@ -248,6 +252,15 @@ class DiagnosticsAndSanitizerTest {
             }
         }
 
+        var off = controller.setDiagnosticMode(req, new DiagnosticsController.ModeRequest(DiagnosticMode.OFF));
+        assertEquals(DiagnosticMode.OFF, off.getBody().mode());
+        try (var zip = new ZipInputStream(new ByteArrayInputStream(controller.downloadDiagnosticBundle(req).getBody()))) {
+            assertEquals("diagnostics-report.json", zip.getNextEntry().getName());
+            assertFalse(new String(zip.readAllBytes(), StandardCharsets.UTF_8).contains("API_AUTH_EXPIRED"));
+            assertEquals("events.json", zip.getNextEntry().getName());
+            assertTrue(new ObjectMapper().readTree(zip.readAllBytes()).path("events").isEmpty());
+            assertNull(zip.getNextEntry());
+        }
         // 严格白名单文件断言
         assertEquals(
                 List.of("diagnostics-report.json", "events.json", "zeqi-sanitized-tail.log", "launcher-sanitized-tail.log"),

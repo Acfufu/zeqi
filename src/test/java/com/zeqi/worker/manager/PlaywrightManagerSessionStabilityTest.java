@@ -808,7 +808,7 @@ class PlaywrightManagerSessionStabilityTest {
 
     @Test
     @SuppressWarnings({"rawtypes", "unchecked"})
-    void responseListenerUsesHeadersAndBusinessSamplingOnlyUsesAlreadyReadText() {
+    void responseListenerUsesHeadersAndBusinessSamplingOnlyUsesAlreadyReadText() throws Exception {
         var diagnostics = new BrowserDiagnosticsService();
         var pm = new PlaywrightManager();
         ReflectionTestUtils.setField(pm, "diagnosticsService", diagnostics);
@@ -824,6 +824,7 @@ class PlaywrightManagerSessionStabilityTest {
             listener.getValue().accept(response);
             listener.getValue().accept(response);
             verify(response, never()).text();
+            diagnostics.setMode(com.zeqi.application.diagnostics.DiagnosticMode.DETAILED);
             pm.recordConsumedPlatformApiResponse("boss", url, "{\"code\":37}");
             assertEquals(List.of("API_CODE_37", "HTTP_429"), diagnostics.getRecentEvents(10).stream()
                     .map(BrowserDiagnosticsService.DiagnosticEvent::code).toList());

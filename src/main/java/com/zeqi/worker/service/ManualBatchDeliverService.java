@@ -433,7 +433,9 @@ public class ManualBatchDeliverService {
     }
 
     private void recordItemProgress(ActiveRun run, int index, String code, long elapsedMs) {
-        if (diagnosticsService == null) return;
+        if (diagnosticsService == null || !diagnosticsService.isEnabled()) return;
+        if (!diagnosticsService.isDetailedEnabled() && !"BATCH_ITEM_TIMEOUT".equals(code)
+                && !"BATCH_ITEM_FAILED".equals(code) && !"BATCH_ITEM_UNCONFIRMED".equals(code)) return;
         try {
             String platform = ScoringModels.PLATFORM_JOB51.equals(run.platform) ? "51job" : run.platform;
             diagnosticsService.record(platform, com.zeqi.application.diagnostics.BrowserDiagnosticsService.CAT_DELIVER_DIAG,
@@ -563,7 +565,7 @@ public class ManualBatchDeliverService {
     }
 
     private void recordBatchDeliverSummary(ActiveRun run, int consecutiveFailures) {
-        if (diagnosticsService == null || run == null) {
+        if (diagnosticsService == null || !diagnosticsService.isEnabled() || run == null) {
             return;
         }
         try {

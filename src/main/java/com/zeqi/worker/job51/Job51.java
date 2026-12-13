@@ -644,7 +644,7 @@ public class Job51 {
     }
 
     private void recordApplyPhase(String code) {
-        if (diagnosticsService != null) {
+        if (diagnosticsService != null && diagnosticsService.isDetailedEnabled()) {
             diagnosticsService.record("51job", BrowserDiagnosticsService.CAT_DELIVER_DIAG, "INFO",
                     code, "前程无忧申请进度", Map.of());
         }
@@ -1205,7 +1205,7 @@ public class Job51 {
                     }
                 }
                 log.debug("拦截到 51job 搜索接口 {} 条岗位数据", parsed.size());
-            } else {
+            } else if (diagnosticsService != null && diagnosticsService.isDetailedEnabled()) {
                 record51jobSearchDiag("JOB51_SEARCH_EMPTY_PARSED", 200, ct, summarize51jobSearchJsonSchema(text));
             }
         } catch (Exception e) {
@@ -1214,7 +1214,7 @@ public class Job51 {
     }
 
     private void record51jobSearchDiag(String code, int httpStatus, String contentType, String schemaNote) {
-        if (diagnosticsService == null) return;
+        if (diagnosticsService == null || !diagnosticsService.isDetailedEnabled()) return;
         try {
             Map<String, Object> meta = new LinkedHashMap<>();
             meta.put("httpStatus", httpStatus);
@@ -1246,6 +1246,11 @@ public class Job51 {
 
     private void record51jobApplyDiag(Page targetPage, String outcomeCode, DeliveryBlock block, ApplyOutcome apiOutcome) {
         if (diagnosticsService == null) return;
+        if (!diagnosticsService.isDetailedEnabled()) {
+            diagnosticsService.recordBasicFailure("51job", BrowserDiagnosticsService.CAT_DELIVER_DIAG,
+                    "JOB51_APPLY_" + outcomeCode);
+            return;
+        }
         try {
             Map<String, Object> meta = new LinkedHashMap<>();
             meta.put("outcome", outcomeCode);

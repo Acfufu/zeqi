@@ -654,7 +654,7 @@ class ZhilianApplyReceiptTest {
     }
 
     @Test
-    void continueChatSkipRecordsSanitizedDiagnosticEventWithoutLeakingBusinessInfo() {
+    void continueChatSkipRecordsSanitizedDiagnosticEventWithoutLeakingBusinessInfo() throws Exception {
         ZhilianService svc = mock(ZhilianService.class);
         when(svc.findPeerDeliveredRelation(eq(609L), eq("张私密HR"), eq("机密科技有限公司")))
                 .thenReturn(new ZhilianService.PeerDeliveredRelation(true, true));
@@ -691,6 +691,12 @@ class ZhilianApplyReceiptTest {
             assertTrue(res.skipped());
         }
 
+        verifyNoInteractions(svc);
+        assertEquals(0, diag.getEventCount());
+        diag.setMode(com.zeqi.application.diagnostics.DiagnosticMode.DETAILED);
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            assertTrue(worker.deliverSingleJob(job).skipped());
+        }
         var events = diag.getRecentEvents(5);
         assertEquals(1, events.size());
         var ev = events.get(0);

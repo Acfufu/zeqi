@@ -1,6 +1,11 @@
 package com.zeqi.application.diagnostics;
 
 import com.zeqi.application.config.ZeQiRuntimeProperties;
+import jakarta.annotation.PreDestroy;
+import org.springframework.boot.info.BuildProperties;
+import org.springframework.scheduling.annotation.Scheduled;
+import java.io.IOException;
+import java.util.Objects;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
@@ -66,14 +71,50 @@ public class BrowserDiagnosticsService {
     private final AtomicLong seqGenerator = new AtomicLong(0);
     private final Object bufferLock = new Object();
 
-    private DeliveryHistory history;
+    private volatile DeliveryHistory history;
+    private final DiagnosticMode defaultMode;
+    private volatile DiagnosticMode startupMode;
+    private volatile DiagnosticMode mode;
+
+    public DiagnosticMode mode() { return mode; }
+    public DiagnosticMode startupMode() { return startupMode; }
+    public boolean isEnabled() { return mode != DiagnosticMode.OFF; }
+    public boolean isDetailedEnabled() { return mode == DiagnosticMode.DETAILED; }
+
+    public void setMode(DiagnosticMode next) throws IOException {
+        Objects.requireNonNull(next);
+        synchronized (bufferLock) {
+            if (mode == next) return;
+            if (next != DiagnosticMode.DETAILED || defaultMode == DiagnosticMode.DETAILED) {
+                if (history != null) history.savePreference(next);
+                startupMode = next;
+            }
+            mode = next;
+            if (next != DiagnosticMode.DETAILED) {
+                ringBuffer.clear();
+                if (history != null) history.restrictTo(next);
+            }
+        }
+        if (next != DiagnosticMode.DETAILED) flushHistory();
+    }
+
+    @Scheduled(fixedDelay = 3000)
+    @PreDestroy
+    void flushHistory() {
+        if (history != null) history.flush();
+    }
 
     @Autowired
     void restoreHistory(ZeQiRuntimeProperties runtime) {
         var root = runtime.hasExplicitDataDir() ? runtime.resolveDataRoot() : runtime.resolveWorkDir().resolve("data");
         synchronized (bufferLock) {
             history = new DeliveryHistory(root);
-            for (var prior : history.read()) {
+            startupMode = mode = history.startupMode(defaultMode);
+            if (!isEnabled()) return;
+            var restored = history.read();
+            history.restrictTo(mode);
+            for (var prior : restored) {
+                if (!isDetailedEnabled() && !DeliveryHistory.basicCode(prior.code())) continue;
                 ringBuffer.addLast(new DiagnosticEvent(seqGenerator.incrementAndGet(),
                         TS_FMT.format(Instant.ofEpochMilli(prior.epochMillis())), prior.epochMillis(),
                         prior.platform(), prior.category(), prior.level(), prior.code(),
@@ -83,12 +124,27 @@ public class BrowserDiagnosticsService {
     }
 
     @Autowired
-    public BrowserDiagnosticsService(@Autowired(required = false) DiagnosticLogSanitizer sanitizer) {
+    public BrowserDiagnosticsService(DiagnosticLogSanitizer sanitizer, java.util.Optional<BuildProperties> build) {
+        this(sanitizer, DiagnosticMode.defaultForVersion(build.map(BuildProperties::getVersion).orElse("")));
+    }
+
+    BrowserDiagnosticsService(DiagnosticLogSanitizer sanitizer, DiagnosticMode defaultMode) {
+        this.defaultMode = this.startupMode = this.mode = defaultMode;
         this.sanitizer = sanitizer != null ? sanitizer : new DiagnosticLogSanitizer();
+    }
+
+    public BrowserDiagnosticsService(DiagnosticLogSanitizer sanitizer) {
+        this(sanitizer, DiagnosticMode.BASIC);
     }
 
     public BrowserDiagnosticsService() {
         this(new DiagnosticLogSanitizer());
+    }
+
+    public void recordBasicFailure(String platform, String category, String code) {
+        if (mode == DiagnosticMode.BASIC && DeliveryHistory.basicCode(code)) {
+            record(platform, category, "WARN", code, "操作异常 · " + code, Map.of());
+        }
     }
 
     public DiagnosticEvent record(
@@ -99,15 +155,31 @@ public class BrowserDiagnosticsService {
             String summary,
             Map<String, Object> meta
     ) {
+        DiagnosticMode current = mode;
+        if (current == DiagnosticMode.OFF) return null;
         String safePlatform = (platform == null || platform.isBlank()) ? "system" : platform.trim().toLowerCase(Locale.ROOT);
         String safeCategory = (category == null || category.isBlank()) ? "GENERAL" : category.trim().toUpperCase(Locale.ROOT);
         String safeLevel = normalizeLevel(level);
         String safeCode = (code == null || code.isBlank()) ? safeCategory : code.trim().toUpperCase(Locale.ROOT);
+        // 采集端先判断模式。写入时再次收窄，避免切换模式时仍有在途回调。
+        if (current == DiagnosticMode.BASIC) {
+            if (CAT_LOGIN_DIAG.equals(safeCategory) || CAT_COLLECT_DIAG.equals(safeCategory)) return null;
+            if (CAT_PLATFORM_API_ANOMALY.equals(safeCategory) || CAT_RISK_VERIFY_HIT.equals(safeCategory)) {
+                summary = "平台异常 · " + safeCode;
+                meta = Map.of();
+            }
+            if (CAT_DELIVER_DIAG.equals(safeCategory) || CAT_COMM_SYNC_DIAG.equals(safeCategory)) {
+                if (!DeliveryHistory.basicCode(safeCode)) return null;
+                summary = "操作记录 · " + safeCode;
+                meta = DeliveryHistory.counters(meta);
+            }
+        }
         String safeSummary = truncate(sanitizer.sanitizeText(summary == null ? "" : summary), 260);
         Map<String, Object> safeMeta = sanitizeMeta(meta);
 
         DiagnosticEvent event;
         synchronized (bufferLock) {
+            if (mode != current) return null;
             long seq = seqGenerator.incrementAndGet();
             long nowMs = System.currentTimeMillis();
             String ts = TS_FMT.format(Instant.ofEpochMilli(nowMs));
