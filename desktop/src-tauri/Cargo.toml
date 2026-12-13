@@ -23,6 +23,10 @@ hex = "0.4"
 sha2 = "0.10"
 zip = { version = "4", default-features = false, features = ["deflate"] }
 
+[target.'cfg(unix)'.dependencies]
+# 仅用于终端信号（SIGINT / SIGTERM）的 self-pipe 桥接；已在依赖树内，不新增传递依赖。
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",

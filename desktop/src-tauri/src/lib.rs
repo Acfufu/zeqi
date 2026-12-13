@@ -2,6 +2,8 @@ mod backend;
 mod close_behavior;
 mod commands;
 mod platform;
+#[cfg(unix)]
+mod signals;
 mod state;
 mod theme;
 mod tray;
@@ -154,6 +156,11 @@ pub fn run() {
                     }
                 }
             });
+
+            // 从终端直启时，Ctrl+C / kill 必须走同一条优雅停机路径：后端已独立成组，
+            // 终端信号不再下发给它，壳按默认处置消亡会让后端残留并占住端口。
+            #[cfg(unix)]
+            signals::watch(app_handle.clone());
 
             spawn_backend_worker(app_handle);
             Ok(())
