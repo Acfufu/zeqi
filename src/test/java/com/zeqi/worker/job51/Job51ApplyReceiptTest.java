@@ -1009,4 +1009,107 @@ class Job51ApplyReceiptTest {
         assertFalse(attempted.get());
         verify(confirmBtn, never()).click(any());
     }
+
+    @Test
+    void detailVerificationFailsClosedWithoutPositiveEvidenceOrOnDomErrorAndScopesApplyButton() {
+        Job51Service svc = mock(Job51Service.class);
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+
+        Job51 worker = new Job51(svc);
+        worker.setPage(page);
+        worker.setConfig(new Job51Config());
+
+        // 1. URL 无 jobId 且无 canonical / 主岗位 DOM 标识 -> 必须 fail-closed 返回 false，禁止点击申请
+        when(page.url()).thenReturn("https://we.51job.com/pc/search");
+        assertFalse(worker.verifyDetailPageMatchesJob(page, 188050L),
+                "页面缺失任何主岗位身份正面证据时必须拒绝匹配");
+
+        Locator pageWideApply = visibleLocator("申请职位", "apply-btn");
+        when(page.locator("button:has-text('申请职位')")).thenReturn(pageWideApply);
+        Job51Entity missingIdJob = new Job51Entity();
+        missingIdJob.setJobId(188050L);
+        missingIdJob.setJobTitle("测试岗");
+        missingIdJob.setCompName("测试公司");
+        missingIdJob.setJobLink("https://we.51job.com/pc/jobdetail?jobId=188050");
+        missingIdJob.setDelivered(0);
+        missingIdJob.setDeliveryStatus("未投递");
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            Job51.SingleDeliverResult res = worker.deliverSingleJob(missingIdJob);
+            assertFalse(res.success());
+            assertEquals("未投递", res.deliveryStatus());
+        }
+        verify(pageWideApply, never()).click(any());
+        verify(svc, never()).recordDeliverAttempt();
+        verify(svc, never()).markDelivered(anyLong());
+
+        // 2. 非 51job 域 URL（含第三方域与 about:blank）即使 DOM 存在同号隐藏字段也必须拒绝
+        Page offOriginPage = mock(Page.class);
+        when(offOriginPage.url()).thenReturn("https://evil.example.com/188050.html");
+        when(offOriginPage.locator(anyString())).thenReturn(empty);
+        Locator spoofInput = visibleLocator("", "");
+        when(spoofInput.locator(anyString())).thenReturn(empty);
+        when(spoofInput.getAttribute("value")).thenReturn("188050");
+        when(offOriginPage.locator(contains("input[name='jobid']"))).thenReturn(spoofInput);
+        assertFalse(worker.verifyDetailPageMatchesJob(offOriginPage, 188050L),
+                "非 51job 域页面即使含同号 DOM 隐藏字段也不应通过身份核验");
+
+        when(offOriginPage.url()).thenReturn("about:blank");
+        assertFalse(worker.verifyDetailPageMatchesJob(offOriginPage, 188050L),
+                "about:blank 页面不应通过生产详情页身份核验");
+
+        // 2b. URL 同时携带冲突的 query jobId 与路径 html jobId 时必须判冲突拒绝（即使 DOM 隐藏字段匹配目标）
+        when(offOriginPage.url()).thenReturn("https://jobs.51job.com/chengdu/188050.html?jobId=188999");
+        assertNull(Job51.parseJobIdFromHref("https://jobs.51job.com/chengdu/188050.html?jobId=188999"));
+        assertFalse(worker.verifyDetailPageMatchesJob(offOriginPage, 188050L),
+                "URL query 与 path 岗位编号冲突时必须拒绝匹配");
+
+        // 3. DOM 读取抛出异常时必须 fail-closed 返回 false（即使 URL 含同号 ID）
+        Page brokenPage = mock(Page.class);
+        when(brokenPage.url()).thenReturn("https://we.51job.com/pc/jobdetail?jobId=188050");
+        when(brokenPage.locator(anyString())).thenThrow(new RuntimeException("frame detached"));
+        assertFalse(worker.verifyDetailPageMatchesJob(brokenPage, 188050L),
+                "读取主岗位 DOM 抛出异常时必须 fail-closed");
+
+        // 4. 51job 域内无 URL ID 参数但含主岗位隐藏域 <input name='jobid' value='188050'> -> 允许匹配
+        Page domOnlyPage = mock(Page.class);
+        when(domOnlyPage.url()).thenReturn("https://we.51job.com/pc/jobdetail");
+        when(domOnlyPage.locator(anyString())).thenReturn(empty);
+        Locator idInput = visibleLocator("", "");
+        when(idInput.locator(anyString())).thenReturn(empty);
+        when(idInput.getAttribute("value")).thenReturn("188050");
+        when(domOnlyPage.locator(contains("input[name='jobid']"))).thenReturn(idInput);
+        assertTrue(worker.verifyDetailPageMatchesJob(domOnlyPage, 188050L));
+
+        // 5. 页面已命中主操作区(.tHeader .op)但区内无可用申请按钮时，绝不扩散到整页乱点其他申请入口
+        Job51Service svc2 = mock(Job51Service.class);
+        Page scopedPage = mock(Page.class);
+        when(scopedPage.url()).thenReturn("https://jobs.51job.com/chengdu/188051.html");
+        when(scopedPage.locator(anyString())).thenReturn(empty);
+        Locator primaryScope = mock(Locator.class);
+        when(primaryScope.first()).thenReturn(primaryScope);
+        when(primaryScope.count()).thenReturn(1);
+        when(primaryScope.locator(anyString())).thenReturn(empty);
+        when(scopedPage.locator(".tHeader .op")).thenReturn(primaryScope);
+        Locator strayPageBtn = visibleLocator("立即投递", "apply-btn-new");
+        when(scopedPage.locator("div.apply-btn-new")).thenReturn(strayPageBtn);
+
+        Job51 worker2 = new Job51(svc2);
+        worker2.setPage(scopedPage);
+        worker2.setConfig(new Job51Config());
+        Job51Entity scopedJob = new Job51Entity();
+        scopedJob.setJobId(188051L);
+        scopedJob.setJobLink("https://jobs.51job.com/chengdu/188051.html");
+        scopedJob.setDelivered(0);
+        scopedJob.setDeliveryStatus("未投递");
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            Job51.SingleDeliverResult scopedRes = worker2.deliverSingleJob(scopedJob);
+            assertFalse(scopedRes.success());
+            assertEquals("未投递", scopedRes.deliveryStatus());
+        }
+        verify(strayPageBtn, never()).click(any());
+        verify(svc2, never()).recordDeliverAttempt();
+        verify(svc2, never()).markDelivered(anyLong());
+    }
 }

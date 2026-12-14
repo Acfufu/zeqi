@@ -629,4 +629,133 @@ class ExploreSearchAndStarTest {
         assertEquals("OK", PlaywrightTargetedSearchClient
                 .classifySearchApiPayload("boss", 200, "{\"code\":0,\"zpData\":{\"jobList\":[]}}").kind());
     }
+
+    @Test
+    void ingestCandidatePersistsAndAttachesTrackIdAndStarListNeverMixesTracks() {
+        // 1. 新收录到非默认求职方向 (trackId=2) 时必须写入 trackIdsJson=[2]
+        BossService bossService = mock(BossService.class);
+        when(bossService.listAllBossJobs()).thenReturn(List.of());
+        AtomicReference<BossJobDataEntity> insertedRef = new AtomicReference<>();
+        when(bossService.insertBossJob(any(BossJobDataEntity.class))).thenAnswer(inv -> {
+            BossJobDataEntity e = inv.getArgument(0);
+            e.setId(601L);
+            insertedRef.set(e);
+            return true;
+        });
+
+        StarredJobService svc = new StarredJobService(null);
+        svc.setBossServiceForTesting(bossService);
+
+        ExploreJobItemDto candidate = ExploreJobItemDto.builder()
+                .platform("boss")
+                .jobKey("eid_t2:uid_hr1")
+                .encryptId("eid_t2")
+                .encryptUserId("uid_hr1")
+                .companyName("新方向公司")
+                .jobName("内容策划")
+                .build();
+        StarredJobService.IngestResult newRes = svc.ingestCandidate(IngestAndStarRequest.builder()
+                .candidate(candidate)
+                .trackId(2L)
+                .star(false)
+                .build());
+        assertTrue(newRes.insertedNew());
+        assertNotNull(insertedRef.get());
+        assertEquals("[2]", insertedRef.get().getTrackIdsJson(), "定向收录到非默认方向时必须写入对应 track_ids_json");
+
+        // 2. 已有本地岗位再次在其他方向 (trackId=3) 收录时，必须增量附加 trackId=3
+        PlatformJobAdapter bossAdapter = mock(PlatformJobAdapter.class);
+        CanonicalJob existingCanon = CanonicalJob.builder()
+                .platform("boss").id(601L).jobKey("eid_t2:uid_hr1")
+                .companyName("新方向公司").jobName("内容策划").trackIdsJson("[2]").build();
+        when(bossAdapter.getJobById(601L)).thenReturn(existingCanon);
+        when(bossAdapter.getJobByKey("eid_t2:uid_hr1")).thenReturn(existingCanon);
+        PlatformJobAdapterRegistry registry = mock(PlatformJobAdapterRegistry.class);
+        when(registry.find("boss")).thenReturn(java.util.Optional.of(bossAdapter));
+        svc.setAdapterRegistryForTesting(registry);
+
+        StarredJobService.IngestResult existingRes = svc.ingestCandidate(IngestAndStarRequest.builder()
+                .candidate(candidate)
+                .trackId(3L)
+                .star(false)
+                .build());
+        assertFalse(existingRes.insertedNew());
+        verify(bossAdapter, times(1)).attachTrackId(601L, 3L);
+
+        // 3. 星标列表未传 trackId 时，绝不能混拼方向 A 的规则分与方向 B 的 AI 分
+        var starMapper = mock(com.zeqi.application.scoring.mapper.UserStarredJobMapper.class);
+        var evalMapper = mock(JobEvaluationMapper.class);
+
+        var rowTrack2 = new com.zeqi.application.scoring.entity.UserStarredJobEntity();
+        rowTrack2.setId(11L);
+        rowTrack2.setPlatform("boss");
+        rowTrack2.setJobKey("k_dual");
+        rowTrack2.setSourceRowId(701L);
+        rowTrack2.setCompanyName("双方向公司");
+        rowTrack2.setJobName("运营专家");
+        rowTrack2.setTrackId(2L);
+        rowTrack2.setOriginType(com.zeqi.application.scoring.entity.UserStarredJobEntity.ORIGIN_TARGETED_SEARCH);
+        rowTrack2.setCreatedAt(LocalDateTime.now());
+
+        var rowUntracked = new com.zeqi.application.scoring.entity.UserStarredJobEntity();
+        rowUntracked.setId(12L);
+        rowUntracked.setPlatform("boss");
+        rowUntracked.setJobKey("k_dual_no_track");
+        rowUntracked.setSourceRowId(702L);
+        rowUntracked.setCompanyName("双方向公司B");
+        rowUntracked.setJobName("增长运营");
+        rowUntracked.setTrackId(null);
+        rowUntracked.setOriginType(com.zeqi.application.scoring.entity.UserStarredJobEntity.ORIGIN_PLATFORM_LIST);
+        rowUntracked.setCreatedAt(LocalDateTime.now().minusMinutes(1));
+
+        when(starMapper.selectList(any())).thenReturn(List.of(rowTrack2, rowUntracked));
+
+        // 岗位 k_dual 与 k_dual_no_track 均有：方向 1 (pre=72, ai=88)，方向 2 (pre=95, 无 AI)
+        JobEvaluationEntity d1Pre = eval("boss", "k_dual", 1L, ScoringModels.STAGE_PRE_SCREEN, 72.0, "B");
+        JobEvaluationEntity d1Ai = eval("boss", "k_dual", 1L, ScoringModels.STAGE_AI_DEEP, 88.0, "S");
+        JobEvaluationEntity d2Pre = eval("boss", "k_dual", 2L, ScoringModels.STAGE_PRE_SCREEN, 95.0, "S");
+
+        JobEvaluationEntity u1Pre = eval("boss", "k_dual_no_track", 1L, ScoringModels.STAGE_PRE_SCREEN, 72.0, "B");
+        JobEvaluationEntity u1Ai = eval("boss", "k_dual_no_track", 1L, ScoringModels.STAGE_AI_DEEP, 88.0, "S");
+        JobEvaluationEntity u2Pre = eval("boss", "k_dual_no_track", 2L, ScoringModels.STAGE_PRE_SCREEN, 95.0, "S");
+        when(evalMapper.selectList(any())).thenReturn(List.of(d1Pre, d1Ai, d2Pre, u1Pre, u1Ai, u2Pre));
+
+        PlatformJobAdapter listAdapter = mock(PlatformJobAdapter.class);
+        when(listAdapter.listAllJobs()).thenReturn(List.of(
+                CanonicalJob.builder().platform("boss").id(701L).jobKey("k_dual").companyName("双方向公司")
+                        .jobName("运营专家").trackIdsJson("[1,2]").build(),
+                CanonicalJob.builder().platform("boss").id(702L).jobKey("k_dual_no_track").companyName("双方向公司B")
+                        .jobName("增长运营").trackIdsJson("[1,2]").build()
+        ));
+        PlatformJobAdapterRegistry listRegistry = mock(PlatformJobAdapterRegistry.class);
+        when(listRegistry.find("boss")).thenReturn(java.util.Optional.of(listAdapter));
+
+        StarredJobService listSvc = new StarredJobService(starMapper);
+        listSvc.setAdapterRegistryForTesting(listRegistry);
+        listSvc.setEvaluationMapperForTesting(evalMapper);
+
+        List<StarredJobItemDto> items = listSvc.listStarredJobs("boss", null, null, "latest");
+        assertEquals(2, items.size());
+
+        StarredJobItemDto track2Item = items.stream().filter(i -> "k_dual".equals(i.getJobKey())).findFirst().orElseThrow();
+        assertEquals(2L, track2Item.getTrackId());
+        assertEquals(95.0, track2Item.getScore());
+        assertNull(track2Item.getAiScore(), "星标绑定方向 2 且方向 2 无 AI 分时，绝不能借用方向 1 的 AI 分");
+
+        StarredJobItemDto untrackedItem = items.stream().filter(i -> "k_dual_no_track".equals(i.getJobKey())).findFirst().orElseThrow();
+        assertEquals(1L, untrackedItem.getTrackId(), "未绑定方向时应选定唯一有效方向（优先已有 AI 研判的方向 1）");
+        assertEquals(72.0, untrackedItem.getScore(), "规则分必须与所选有效方向 1 一致，不能混用方向 2 的 95 分");
+        assertEquals(88.0, untrackedItem.getAiScore(), "AI 分必须来自同一有效方向 1");
+    }
+
+    private static JobEvaluationEntity eval(String platform, String jobKey, Long trackId, String stage, double score, String grade) {
+        JobEvaluationEntity e = new JobEvaluationEntity();
+        e.setPlatform(platform);
+        e.setJobKey(jobKey);
+        e.setTrackId(trackId);
+        e.setEvalStage(stage);
+        e.setTotalScore(score);
+        e.setGrade(grade);
+        return e;
+    }
 }

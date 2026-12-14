@@ -140,6 +140,16 @@ fn discover_app_bundle_layout(
     let runtime_dir = resources.join("runtime");
     let data_dir = platform::app_bundle_data_dir(valid_home);
     let logs_dir = data_dir.join("logs");
+    let db_dir = data_dir.join("db");
+    if platform::is_path_inside_bundle(&data_dir, exe_dir)
+        || platform::is_path_inside_bundle(&logs_dir, exe_dir)
+        || platform::is_path_inside_bundle(&db_dir, exe_dir)
+    {
+        return Some(Err(format!(
+            "当前 HOME（{}）会导致用户数据或日志/数据库子目录落入已签名的应用包内部，已中止启动以保护签名完整性。",
+            valid_home.display()
+        )));
+    }
     let template_db = resources.join("app").join("template").join("zeqi.db");
     let java_exe = match find_java_executable(Some(&runtime_dir), None) {
         Some(java) => java,
@@ -303,10 +313,15 @@ mod tests {
             Some(res_dir.join("app").join("template").join("zeqi.db"))
         );
 
-        for bad_home in [None, Some(PathBuf::from("")), Some(PathBuf::from("relative/home"))] {
+        for bad_home in [
+            None,
+            Some(PathBuf::from("")),
+            Some(PathBuf::from("relative/home")),
+            Some(tmp.join("ZeQi.app").join("Contents")),
+        ] {
             let err = discover_app_bundle_layout(&exe_dir, bad_home.as_deref())
                 .expect("bundle recognized")
-                .expect_err("must reject missing or relative HOME without falling back to /tmp");
+                .expect_err("must reject missing, relative, or in-bundle HOME without falling back to /tmp");
             assert!(err.contains("HOME"), "unexpected error: {err}");
         }
 

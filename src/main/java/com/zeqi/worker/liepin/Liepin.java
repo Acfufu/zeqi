@@ -1235,6 +1235,7 @@ public class Liepin {
                     }
 
                     ElementHandle clickedHandle = null;
+                    boolean clickStarted = false;
                     try {
                         // 卡片可能在悬停时重排。标记具体节点，让后续查找始终限于这张卡片。
                         String cardToken = UUID.randomUUID().toString();
@@ -1284,12 +1285,29 @@ public class Liepin {
                         }
                         if (!pj.verifiedCardJobId().equals(extractJobIdFromCard(currentJobCard))) continue;
 
+                        clickStarted = true;
                         clickedHandle.click(new ElementHandle.ClickOptions().setTimeout(8000));
                         waitForChatOverlayBriefly(page);
 
-                        Locator receiptScope = pj.verifiedCardJobId().equals(extractJobIdFromCard(currentJobCard)) ? currentJobCard : null;
-                        ChatOutcome outcome = evaluateChatOutcome(page, null, clickedHandle, receiptScope, chatOverlayPreExisting);
+                        boolean sameCardAfterClick = pj.verifiedCardJobId().equals(extractJobIdFromCard(currentJobCard));
+                        if (!sameCardAfterClick) {
+                            if (checkAndRecordBlock(page)) {
+                                return -1;
+                            }
+                            stoppedByUser = true;
+                            log.warn("猎聘自动沟通点击后目标卡片身份变化，已暂停本轮避免盲发 ({} - {})",
+                                    pj.companyName(), pj.jobTitle());
+                            return -1;
+                        }
+
+                        ChatOutcome outcome = evaluateChatOutcome(page, null, clickedHandle, currentJobCard, chatOverlayPreExisting);
                         if (isBlocked() || isLimit) {
+                            return -1;
+                        }
+                        if (outcome.state() == ChatState.UNCONFIRMED) {
+                            stoppedByUser = true;
+                            log.warn("猎聘自动沟通未确认回执（待核对），已暂停本轮避免连续盲发：{} - {}，原因：{}",
+                                    pj.companyName(), pj.jobTitle(), outcome.message());
                             return -1;
                         }
                         if (outcome.state() == ChatState.CONFIRMED_SUCCESS) {
@@ -1303,6 +1321,12 @@ public class Liepin {
                                     outcome.state(), pj.companyName(), pj.jobTitle(), outcome.message());
                         }
                     } catch (Exception clickEx) {
+                        if (clickStarted) {
+                            checkAndRecordBlock(page);
+                            stoppedByUser = true;
+                            log.warn("猎聘自动沟通点击后出现异常，已暂停本轮避免盲发 ({}): {}", pj.jobTitle(), clickEx.getMessage());
+                            return -1;
+                        }
                         log.warn("猎聘自动沟通点击失败，跳过岗位 {}: {}", pj.jobTitle(), clickEx.getMessage());
                     } finally {
                         if (clickedHandle != null) {

@@ -66,7 +66,7 @@ jobs:
         working-directory: front
         run: |
           corepack enable
-          pnpm install --frozen-lockfile || pnpm install
+          pnpm install --frozen-lockfile
           test -d node_modules/next
 
       - name: Build Driver, Frontend & Backend JAR
@@ -120,15 +120,18 @@ jobs:
           "$NODE_BIN" -v
           "$NODE_BIN" "$DRIVER_CLI" --version
 
-          # 4. 按桌面壳 APP_BUNDLE 约定参数启动内置 JRE + JAR，验证健康检查、前端、自更新禁用、包外落库与优雅停机
+          # 4. 按桌面壳 APP_BUNDLE 约定参数启动内置 JRE + JAR，验证健康检查、版本与就绪态、前端、自更新禁用、模板库初始化与优雅停机
+          EXPECTED_VER="$(grep -oE '^[[:space:]]*version[[:space:]]*=[[:space:]]*"[^"]+"' build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          [ -n "$EXPECTED_VER" ]
           SMOKE_PORT=19528
           SMOKE_TOKEN="macos-smoke-token"
           mkdir -p "$SMOKE_DATA/logs"
           (
             cd "$RES"
-            exec env \
+            exec env -u ZEQI_DB_URL -u ZEQI_LOG_FILE -u SPRING_DATASOURCE_URL -u LOGGING_FILE_NAME \
               ZEQI_RUN_MODE=desktop \
               ZEQI_UPDATE_ENABLED=false \
+              ZEQI_UPDATER_PROTOCOL=0 \
               ZEQI_RUNTIME_DIR="$RES/runtime" \
               ZEQI_DATA_DIR="$SMOKE_DATA" \
               ZEQI_DB_TEMPLATE="$RES/app/template/zeqi.db" \
@@ -141,18 +144,23 @@ jobs:
           JAVA_PID=$!
 
           HEALTH_OK=0
+          HEALTH_JSON=""
           for _ in $(seq 1 50); do
-            if curl -fsS --noproxy '*' "http://127.0.0.1:${SMOKE_PORT}/api/health" | grep -q '"service":"ZeQi"'; then
+            HEALTH_JSON="$(curl -fsS --noproxy '*' "http://127.0.0.1:${SMOKE_PORT}/api/health" 2>/dev/null || true)"
+            if printf '%s' "$HEALTH_JSON" | grep -q '"service":"ZeQi"' \
+              && printf '%s' "$HEALTH_JSON" | grep -q '"ready":true' \
+              && printf '%s' "$HEALTH_JSON" | grep -q "\"version\":\"${EXPECTED_VER}\""; then
               HEALTH_OK=1
               break
             fi
             sleep 1
           done
           if [ "$HEALTH_OK" -ne 1 ]; then
-            echo "后端未在 50 秒内就绪：" >&2
+            echo "后端未在 50 秒内达到预期版本(${EXPECTED_VER})与就绪态，最后返回: ${HEALTH_JSON}" >&2
             tail -n 80 "$SMOKE_DATA/logs/smoke-stdout.log" "$SMOKE_DATA/logs/smoke-stderr.log" >&2 || true
             exit 1
           fi
+          echo "health check: $HEALTH_JSON"
 
           curl -fsS --noproxy '*' "http://127.0.0.1:${SMOKE_PORT}/" | grep -qi '<html'
 
@@ -162,6 +170,8 @@ jobs:
           printf '%s' "$UPDATE_JSON" | grep -q '"autoCheckEnabled":false'
 
           [ -f "$SMOKE_DATA/db/zeqi.db" ] || { echo "未在用户目录生成 zeqi.db: $SMOKE_DATA/db/zeqi.db" >&2; exit 1; }
+          TABLE_CNT="$(sqlite3 "$SMOKE_DATA/db/zeqi.db" "SELECT COUNT(*) FROM sqlite_master WHERE type='table';")"
+          [ "${TABLE_CNT:-0}" -gt 0 ] || { echo "模板库初始化异常，数据表数为 ${TABLE_CNT:-0}" >&2; exit 1; }
 
           curl -fsS --noproxy '*' -X POST -H "X-ZeQi-Shutdown-Token: ${SMOKE_TOKEN}" \
             "http://127.0.0.1:${SMOKE_PORT}/api/system/shutdown" >/dev/null
@@ -175,7 +185,13 @@ jobs:
             echo "后端未能在优雅停机后退出" >&2
             exit 1
           fi
+          SHUTDOWN_RC=0
+          wait "$JAVA_PID" || SHUTDOWN_RC=$?
           unset JAVA_PID
+          if [ "$SHUTDOWN_RC" -ne 0 ]; then
+            echo "后端优雅停机退出码异常（期望 0，实际 ${SHUTDOWN_RC}）" >&2
+            exit 1
+          fi
           if lsof -nP -iTCP:"$SMOKE_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
             echo "退出后端口 $SMOKE_PORT 仍被占用" >&2
             exit 1

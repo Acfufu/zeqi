@@ -49,6 +49,10 @@ pub(crate) fn watch(app: AppHandle) {
         eprintln!("[zeqi] 无法创建信号管道，终端中断将退回默认处置");
         return;
     }
+    unsafe {
+        let _ = libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
+        let _ = libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
+    }
     SIGNAL_WRITE_FD.store(fds[1], Ordering::SeqCst);
 
     // 读端交给观察线程阻塞等待；写端保持常开，随进程结束回收。

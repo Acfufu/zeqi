@@ -174,21 +174,24 @@ pub(crate) fn stop_backend_gracefully(app: &AppHandle, detach_webview: bool) {
 
 pub(crate) fn spawn_backend_worker(app: AppHandle) {
     std::thread::spawn(move || {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(work) = exe.parent() {
-                let data = work.join("data");
-                if updater::has_update_journal(&data) {
-                    let logs = data.join("logs");
-                    update_startup_state(&app, StartupState {
-                        phase: "updating".into(),
-                        message: "正在恢复上一次中断的更新…".into(),
-                        log_tail: String::new(),
-                        port: DEFAULT_PORT,
-                        logs_dir: logs.display().to_string(),
-                    });
-                    if let Err(err) = updater::recover_interrupted_update(work, &data) {
-                        show_update_recovery_error(&app, &logs, &err);
-                        return;
+        // .app 布局禁止触碰可执行文件同级 Contents/MacOS/data，中断更新恢复仅用于便携布局
+        if !is_running_in_app_bundle() {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(work) = exe.parent() {
+                    let data = work.join("data");
+                    if updater::has_update_journal(&data) {
+                        let logs = data.join("logs");
+                        update_startup_state(&app, StartupState {
+                            phase: "updating".into(),
+                            message: "正在恢复上一次中断的更新…".into(),
+                            log_tail: String::new(),
+                            port: DEFAULT_PORT,
+                            logs_dir: logs.display().to_string(),
+                        });
+                        if let Err(err) = updater::recover_interrupted_update(work, &data) {
+                            show_update_recovery_error(&app, &logs, &err);
+                            return;
+                        }
                     }
                 }
             }
@@ -377,12 +380,17 @@ pub(crate) fn spawn_backend_worker(app: AppHandle) {
 
         // 「壳停机交接 + 原子替换」协议只在便携根布局成立。`.app` 包内的
         // `work_dir/app/zeqi.jar` 同样存在，会让 Java 侧 `UpdateService.isPortableLayout()`
-        // 误判为便携布局，进而尝试往已签名包内原地替换组件；包内布局既不宣告协议，
-        // 也直接关掉内置自更新。开发态本就不满足 `isPortableLayout()`，行为不变。
+        // 误判为便携布局，进而尝试往已签名包内原地替换组件；包内布局既显式把协议归零、
+        // 关掉内置自更新，也清除父进程可能继承的数据库/日志路径覆盖，防止写入 Contents/Resources。
         if layout.mode == "PORTABLE" {
             cmd.env("ZEQI_UPDATER_PROTOCOL", "1");
-        } else if is_running_in_app_bundle() {
+        } else if layout.mode == "APP_BUNDLE" || is_running_in_app_bundle() {
             cmd.env("ZEQI_UPDATE_ENABLED", "false");
+            cmd.env("ZEQI_UPDATER_PROTOCOL", "0");
+            cmd.env_remove("ZEQI_DB_URL");
+            cmd.env_remove("ZEQI_LOG_FILE");
+            cmd.env_remove("SPRING_DATASOURCE_URL");
+            cmd.env_remove("LOGGING_FILE_NAME");
         }
 
         if let Some(ref rt) = layout.runtime_dir {
@@ -448,6 +456,12 @@ pub(crate) fn spawn_backend_worker(app: AppHandle) {
                 #[cfg(windows)]
                 _job: job,
             });
+        }
+
+        // 若退出请求恰好在 spawn 完成、写入 BackendHandle 之前抵达，立即回收刚拉起的子进程防止残留
+        if app.state::<AppState>().quitting.load(Ordering::SeqCst) {
+            stop_backend_gracefully(&app, false);
+            return;
         }
 
         let start = Instant::now();

@@ -142,6 +142,32 @@ final class SqlPlatformTableHelper {
         }
     }
 
+    static boolean attachTrackId(DataSource dataSource, String table, String pkCol, Long id, Long trackId) {
+        if (dataSource == null || id == null || trackId == null || trackId <= 0) return false;
+        try (Connection conn = dataSource.getConnection()) {
+            String existing;
+            try (PreparedStatement q = conn.prepareStatement("SELECT track_ids_json FROM " + table + " WHERE " + pkCol + " = ?")) {
+                q.setLong(1, id);
+                try (ResultSet rs = q.executeQuery()) {
+                    if (!rs.next()) return false;
+                    existing = rs.getString(1);
+                }
+            }
+            String merged = com.zeqi.application.scoring.service.JobTrackService.mergeTrackIdsJson(existing, trackId);
+            if (merged == null || merged.equals(existing)) {
+                return true;
+            }
+            try (PreparedStatement ps = conn.prepareStatement("UPDATE " + table + " SET track_ids_json = ? WHERE " + pkCol + " = ?")) {
+                ps.setString(1, merged);
+                ps.setLong(2, id);
+                return ps.executeUpdate() > 0;
+            }
+        } catch (Exception e) {
+            log.warn("补充 {} 岗位方向归属失败 ({}={}, trackId={}): {}", table, pkCol, id, trackId, e.getMessage());
+            return false;
+        }
+    }
+
     static boolean markDelivered(DataSource dataSource, String table, String pkCol, Long id, boolean hasDeliveredFlag) {
         if (dataSource == null || id == null) return false;
         String now = LocalDateTime.now().toString();

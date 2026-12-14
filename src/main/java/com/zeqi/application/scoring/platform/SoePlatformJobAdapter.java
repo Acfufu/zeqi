@@ -112,6 +112,11 @@ public class SoePlatformJobAdapter implements PlatformJobAdapter {
     }
 
     @Override
+    public boolean attachTrackId(Long id, Long trackId) {
+        return SqlPlatformTableHelper.attachTrackId(dataSource, "soe_data", "id", id, trackId);
+    }
+
+    @Override
     public Set<String> getBlackCompanies() {
         return bossService != null ? bossService.getBlackCompanies() : Set.of();
     }

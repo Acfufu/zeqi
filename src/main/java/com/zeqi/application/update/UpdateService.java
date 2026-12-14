@@ -1177,7 +1177,9 @@ public class UpdateService {
     }
 
     public boolean isAutoApplySupported() {
-        return isPortableLayout() && runtimeProperties.getUpdate().getUpdaterProtocol() == 1
+        return runtimeProperties.getUpdate().isEnabled()
+                && isPortableLayout()
+                && runtimeProperties.getUpdate().getUpdaterProtocol() == 1
                 && UpdateModels.isValidVersion(runtimeProperties.getUpdate().getShellVersion());
     }
 

@@ -179,7 +179,7 @@ export default function StarredJobsTab({
               value={keyword}
               onChange={(e) => setKeyword(e.target.value)}
               placeholder="筛选公司、岗位、城市或个人备注..."
-              className="h-9 pl-8 text-xs"
+              className="h-9 pl-8 text-xs privacy-mask"
             />
           </div>
           <Select

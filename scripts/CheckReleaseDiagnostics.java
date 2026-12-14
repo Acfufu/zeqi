@@ -16,12 +16,13 @@ class CheckReleaseDiagnostics {
     }
 
     private static void checkPackage(Path path, String version, String prefix) throws IOException {
+        String allowedTemplate = prefix + "app/template/zeqi.db";
         try (ZipFile zip = new ZipFile(path.toFile())) {
             ZipEntry app = null;
             for (var entries = zip.entries(); entries.hasMoreElements();) {
                 ZipEntry entry = entries.nextElement();
                 String name = entry.getName().replace('\\', '/');
-                checkName(name);
+                checkName(name, allowedTemplate);
                 if (name.equals(prefix + "app/zeqi.jar")) {
                     if (app != null) throw new IOException("应用 JAR 重复");
                     app = entry;
@@ -33,7 +34,7 @@ class CheckReleaseDiagnostics {
                 boolean hasBuild = false;
                 for (ZipEntry entry; (entry = jar.getNextEntry()) != null;) {
                     String name = entry.getName().replace('\\', '/');
-                    checkName(name);
+                    checkName(name, null);
                     if (name.equals("BOOT-INF/classes/com/zeqi/application/diagnostics/DiagnosticMode.class")) {
                         hasPolicy = true;
                     }
@@ -52,12 +53,16 @@ class CheckReleaseDiagnostics {
         }
     }
 
-    private static void checkName(String name) throws IOException {
-        String lower = "/" + name.toLowerCase(Locale.ROOT);
+    static void checkName(String name, String allowedTemplatePath) throws IOException {
+        String normalized = name.replace('\\', '/');
+        String lower = "/" + normalized.toLowerCase(Locale.ROOT);
+        boolean isAllowedTemplate = allowedTemplatePath != null
+                && normalized.equalsIgnoreCase(allowedTemplatePath);
+        boolean isDatabaseArtifact = lower.matches(".*\\.(?:db|db-wal|db-shm|db-journal|sqlite|sqlite3)$");
         if (lower.matches(".*/(?:tests?|fixtures?|test-data|testdata|qa|__tests__)/.*")
-                || lower.matches(".*/(?:delivery-history\\.json|zeqi-diagnostics-.*\\.zip|zeqipatch\\.ps1|\\.env|.*\\.log)$")
+                || lower.matches(".*/(?:delivery-history\\.json|zeqi-diagnostics-.*\\.zip|zeqipatch\\.ps1|\\.env(?:\\.[^/]+)?|.*\\.log)$")
                 || lower.endsWith("/diagnostics/mode.txt")
-                || (lower.endsWith(".db") && !lower.endsWith("/app/template/zeqi.db"))
+                || (isDatabaseArtifact && !isAllowedTemplate)
                 || lower.matches(".*/[^/]*(?:tests?|testcase)(?:\\$[^/]*)?\\.class$")
                 || lower.matches(".*/[^/]+\\.(?:test|spec)\\.[jt]sx?$")) {
             throw new IOException("发布包混入测试或本机诊断文件 " + name);

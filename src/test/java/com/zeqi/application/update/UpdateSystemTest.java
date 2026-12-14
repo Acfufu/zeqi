@@ -240,6 +240,9 @@ class UpdateSystemTest {
             props.getUpdate().setUpdaterProtocol(0);
             assertFalse(service.getStatus().isAutoApplySupported());
             props.getUpdate().setUpdaterProtocol(1);
+            props.getUpdate().setEnabled(false);
+            assertFalse(service.getStatus().isAutoApplySupported(), "总更新开关关闭时绝不能宣称支持自动应用更新");
+            props.getUpdate().setEnabled(true);
 
             // 触发异步下载并等待 READY_TO_APPLY
             service.startDownload();

@@ -1932,8 +1932,8 @@ public class PlaywrightManager {
             if ("LOGIN_URL".equals(obs.reason())) {
                 record51jobLoginPageSnapshot(page, "LOGIN_CHECK");
             }
-            boolean hadAuthCookie = context != null && !browserClosed && hasActivePlatformAuthCookie("51job");
-            if (wasLoggedIn || hadAuthCookie) {
+            if (detailedDiagnostics() && (wasLoggedIn
+                    || (context != null && !browserClosed && hasActivePlatformAuthCookie("51job")))) {
                 record51jobAuthObservation(obs, wasLoggedIn, "CHECK_SIGNED_OUT");
             }
             recordStale51jobAuthIfNeeded(obs, wasLoggedIn);

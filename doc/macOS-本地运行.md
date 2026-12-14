@@ -13,9 +13,9 @@
 | 桌面壳 `cargo test` | 可通过（依赖本目录下的单点 `generate_context!` 展开） |
 | 免登录采集（央国企：国聘 / 24365 / 官网公告） | 可用——纯 `java.net.http.HttpClient`，不碰浏览器 |
 | 需登录四平台采集（Boss / 智联 / 猎聘 / 51job） | 驱动与启动入口代码已接通，**四平台真机登录采集尚待验证**，见「采集链路接通到哪一步」 |
-| `.app` / `.dmg` 打包 | 由另一条 PR 负责，本文不涉及 |
+| `.app` / `.dmg` 打包 | 已接通 `scripts/package-desktop-macos.sh` 与 GitHub Actions Apple Silicon 自动化打包冒烟（ad-hoc 签名，复用宿主 Chrome / Edge） |
 
-> 因此对外表述只能是「macOS 可源码运行、桌面壳可构建，四平台采集代码已接通、真机待验证」，不能写成「支持 macOS 采集」。
+> 因此对外表述只能是「macOS 已提供源码运行与预览版 `.dmg` 构建，四平台采集代码已接通、真机登录采集尚待验证」，不能写成「已完整验证 macOS 全平台采集」。
 
 ## 1. JDK：必须显式给到 21
 
@@ -57,13 +57,7 @@ corepack pnpm install --frozen-lockfile          # 在 front/ 下
 
 **开发态（`./gradlew bootRun`）已经接通**：`bootRun` 依赖 `installPatchrightDriver`（`build.gradle.kts:254`，任务内部 `npm install patchright-core@1.62.1` 并摊平成 `package/cli.js`）并把 `playwright.cli.dir` 指到 `build/patchright-driver`（`:265`）；即使没走 bootRun，`BrowserLauncherResolver.resolvePatchrightDriver()` 也会按 `runtime/patchright-driver` → `build/patchright-driver` → 仓库父目录的顺序自行探测 `package/cli.js`。前提是本机有 node/npm 且能联网装包。
 
-**分发态仍然会硬失败**，三件事叠在一起，按发生顺序：
-
-1. **驱动缺失只 warn，不降级**。`PlaywrightManager.createPlaywright()` 找不到 patchright driver 时仅记日志（`PlaywrightManager.java:1081`）、不会置 `playwright.cli.dir`，随后的 node 解析以它为前提，于是走到无参 `Playwright.create()`；
-2. **没有兜底**。`build.gradle.kts` 在两个平台都排除了 `driver-bundle`（为了省体积），Windows 靠打包脚本内置 driver，Mac 缺这一环 → 直接抛 `Failed to create driver`；
-3. **`BrowserLauncherResolver` 里 Mac 的系统 Chrome 候选根本没轮到执行**——它在 driver 层之前就死了。
-
-即便手工补上 `runtime/patchright-driver/package/cli.js`（注意是 `package/` 这一层，Java 侧按这个层级找），起的是**宿主 Chrome**，其版本随浏览器自动升级漂移；Windows 打包期会用 `browsers.json` 的 Chromium 主版本做硬校验并拒绝不匹配，Mac 目前没有这一步。所以 Mac 上「浏览器能起」≠「跑的是与 patchright 配对的那个构建」，故障不可复现，不宜拿真实账号做采集验证。
+**`.app` 打包分发态已内置运行时，但浏览器仍复用宿主**：`scripts/package-desktop-macos.sh` 现已将精简 JRE 21、固定版本 Node.js、Patchright 驱动（`Contents/Resources/runtime/patchright-driver/package/cli.js`）与脱敏模板库一并打入 `ZeQi.app`。但为控制包体积与简化签名，`.app` 暂未内置开源 Chromium，运行时由 `BrowserLauncherResolver` 探测宿主机安装的 Google Chrome / Microsoft Edge；因宿主浏览器版本可能随自动更新漂移，且尚未在 macOS 真机跑通四平台实机登录与采集回归，目前仍标为「四平台真机登录采集尚待验证」。
 
 ## 4. 桌面壳
 
@@ -84,11 +78,11 @@ cargo build --release
 | --- | --- | --- | --- |
 | 便携分发 | `<exe 目录>/app/zeqi.jar` 存在 | 壳注入 `ZEQI_DATA_DIR`，落在 `<exe 目录>/data/db/zeqi.db` | `<exe 目录>/data/` |
 | 开发态（仓库内产物） | 以上都不满足 | **仓库根 `db/zeqi.db`**（`application.yaml` 的 `./db/zeqi.db`，相对 work dir；壳不注入 `ZEQI_DATA_DIR`） | 可执行文件同级的 `data/`——**只有偏好与启动日志**，备份数据请找仓库根 `db/` |
-| macOS `.app` | `<名称>.app/Contents/MacOS` | 本 PR 的布局探测还认不出 `.app`（`APP_BUNDLE` 分支在 #17），当前会直接报「未找到 app/zeqi.jar」 | `~/Library/Application Support/ZeQi/data`；`HOME` 缺失或不可用时退到 `$TMPDIR/ZeQi/data` |
+| macOS `.app` | `<名称>.app/Contents/MacOS`（优先于便携 JAR 判定） | 壳通过 `APP_BUNDLE` 布局加载 `Contents/Resources/app/zeqi.jar`，注入 `ZEQI_DATA_DIR` 并清除父进程继承的数据库/日志覆盖，落盘于 `~/Library/Application Support/ZeQi/data/db/zeqi.db` | `~/Library/Application Support/ZeQi/data`（启动前校验落点绝不在 `.app` 包内；`HOME` 缺失或指向包内时拒绝启动后端，壳日志退至包外临时目录） |
 
 `.app` 之所以必须改走用户目录：往已签名的 bundle 内部写入任何一个文件，都会作废签名密封，`codesign --verify --deep --strict` 报 `a sealed resource is missing or invalid`；而在 `.dmg` 里直接运行时 App Translocation 会让写入静默丢失。偏好文件（主题、关闭行为）、启动日志与后端数据目录共用 `platform::resolve_data_root()` 这同一个判定，不再各写一套。
 
-同一个根目录判定还决定注入给 Java 的更新变量：只有便携根布局才宣告 `ZEQI_UPDATER_PROTOCOL=1`，`.app` 包内布局改为注入 `ZEQI_UPDATE_ENABLED=false`。原因是 Java 侧 `UpdateService.isPortableLayout()` 看的是「`work_dir/app/zeqi.jar` 是否存在」，`.app` 里的 `Contents/Resources/app/zeqi.jar` 恰好也满足，不区分会让自更新把已签名包当成便携根去原地替换组件。
+同一个根目录判定还决定注入给 Java 的更新变量：只有便携根布局才宣告 `ZEQI_UPDATER_PROTOCOL=1`，`.app` 包内布局显式注入 `ZEQI_UPDATE_ENABLED=false` 与 `ZEQI_UPDATER_PROTOCOL=0` 并跳过包内更新恢复。原因是 Java 侧 `UpdateService.isPortableLayout()` 看的是「`work_dir/app/zeqi.jar` 是否存在」，`.app` 里的 `Contents/Resources/app/zeqi.jar` 恰好也满足，不区分会让自更新把已签名包当成便携根去原地替换组件。
 
 ## 6. Gatekeeper 与运行时路径
 

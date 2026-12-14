@@ -823,6 +823,35 @@ public class BossService {
     }
 
     /**
+     * 补充单条岗位的求职方向归属（仅增量合并 track_ids_json，绝不修改 updated_at 或投递状态）。
+     */
+    public boolean attachTrackId(Long rowId, Long trackId) {
+        if (dataSource == null || rowId == null || trackId == null || trackId <= 0) return false;
+        try (Connection conn = dataSource.getConnection()) {
+            String existing = null;
+            try (java.sql.PreparedStatement qps = conn.prepareStatement("SELECT track_ids_json FROM boss_data WHERE id = ?")) {
+                qps.setLong(1, rowId);
+                try (ResultSet rs = qps.executeQuery()) {
+                    if (!rs.next()) return false;
+                    existing = rs.getString(1);
+                }
+            }
+            String merged = com.zeqi.application.scoring.service.JobTrackService.mergeTrackIdsJson(existing, trackId);
+            if (merged == null || merged.equals(existing)) {
+                return true;
+            }
+            try (java.sql.PreparedStatement ps = conn.prepareStatement("UPDATE boss_data SET track_ids_json = ? WHERE id = ?")) {
+                ps.setString(1, merged);
+                ps.setLong(2, rowId);
+                return ps.executeUpdate() > 0;
+            }
+        } catch (Exception e) {
+            log.warn("补充 Boss 岗位方向归属失败 (id={}, trackId={}): {}", rowId, trackId, e.getMessage());
+            return false;
+        }
+    }
+
+    /**
      * 在同一写事务中判重并插入。招聘者未知时仅阻止重复新增，不将详情归给任意一位招聘者。
      */
     public boolean insertBossJob(BossJobDataEntity entity) {

@@ -186,6 +186,7 @@ function ExplorePageContent() {
   // 原地复用完整 BossJobDetailDrawer
   const [drawerPlatform, setDrawerPlatform] = useState<PlatformId>('boss')
   const [drawerJob, setDrawerJob] = useState<BossJob | null>(null)
+  const [drawerTrackId, setDrawerTrackId] = useState<number | null>(null)
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('jd')
   const [fetchingOriginalJd, setFetchingOriginalJd] = useState(false)
   const [originalJdError, setOriginalJdError] = useState<string | null>(null)
@@ -346,6 +347,7 @@ function ExplorePageContent() {
         drawerSeqRef.current += 1
         activeDrawerRef.current = null
         setDrawerJob(null)
+        setDrawerTrackId(null)
         setFetchingOriginalJd(false)
         setOriginalJdError(null)
         void executeSearch({
@@ -376,6 +378,7 @@ function ExplorePageContent() {
           activeDrawerRef.current = { platform, id: loaded.id }
           setDrawerPlatform(platform)
           setDrawerJob(loaded)
+          setDrawerTrackId(trackId ?? loaded.bestTrackId ?? loaded.trackScores?.[0]?.trackId ?? null)
           setDrawerTab('jd')
           setFetchingOriginalJd(false)
           setOriginalJdError(null)
@@ -484,6 +487,7 @@ function ExplorePageContent() {
             activeDrawerRef.current = { platform: item.platform, id: rec.id }
             setDrawerPlatform(item.platform)
             setDrawerJob(rec)
+            setDrawerTrackId(selectedTrackId ?? rec.bestTrackId ?? rec.trackScores?.[0]?.trackId ?? null)
             setDrawerTab('jd')
             setFetchingOriginalJd(false)
             setOriginalJdError(null)
@@ -516,7 +520,7 @@ function ExplorePageContent() {
     setFetchingOriginalJd(true)
     setOriginalJdError(null)
     try {
-      const sp = selectedTrackId ? `?trackId=${selectedTrackId}` : ''
+      const sp = drawerTrackId ? `?trackId=${drawerTrackId}` : ''
       const res = await fetch(
         `${API_BASE}/api/scoring/${targetPlatform}/jobs/${targetJobId}/fetch-jd${sp}`,
         { method: 'POST' }
@@ -606,8 +610,13 @@ function ExplorePageContent() {
     }
   }
 
-  const handleDrawerToggleStar = async (target: BossJob, nextStarred: boolean) => {
+  const handleDrawerToggleStar = async (
+    target: BossJob,
+    nextStarred: boolean,
+    explicitTrackId?: number | null
+  ) => {
     const targetPlatform = drawerPlatform
+    const effectiveTrackId = explicitTrackId ?? drawerTrackId
     const res = await fetch(`${API_BASE}/api/scoring/stars/toggle`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -616,7 +625,7 @@ function ExplorePageContent() {
         sourceRowId: target.id,
         jobKey: target.jobKey,
         starred: nextStarred,
-        trackId: selectedTrackId,
+        trackId: effectiveTrackId,
       }),
     })
     const data = await res.json().catch(() => ({}))
@@ -731,7 +740,7 @@ function ExplorePageContent() {
               platform: targetPlatform,
               jobIds: [target.id],
               forceRefreshCompany,
-              trackId: explicitTrackId ?? selectedTrackId ?? null,
+              trackId: explicitTrackId ?? drawerTrackId ?? null,
             }),
           })
           const data = await res.json().catch(() => ({}))
@@ -1697,7 +1706,7 @@ function ExplorePageContent() {
       <BossJobDetailDrawer
         platform={drawerPlatform}
         job={drawerJob}
-        selectedTrackId={selectedTrackId}
+        selectedTrackId={drawerTrackId}
         activeTab={drawerTab}
         onTabChange={setDrawerTab}
         currentIndex={-1}
@@ -1708,6 +1717,7 @@ function ExplorePageContent() {
           drawerSeqRef.current += 1
           activeDrawerRef.current = null
           setDrawerJob(null)
+          setDrawerTrackId(null)
           setFetchingOriginalJd(false)
           setOriginalJdError(null)
         }}
@@ -1720,7 +1730,7 @@ function ExplorePageContent() {
         fetchingOriginalJd={fetchingOriginalJd}
         originalJdError={originalJdError}
         onFetchOriginalJd={drawerJob && drawerPlatform !== 'soe' ? () => void handleDrawerFetchJd() : undefined}
-        onToggleStar={(target, next) => handleDrawerToggleStar(target, next)}
+        onToggleStar={(target, next, trackId) => handleDrawerToggleStar(target, next, trackId)}
         onToggleIgnore={(target) => void handleDrawerToggleIgnore(target)}
         onBlacklistCompany={(comp) => void handleDrawerBlacklistCompany(comp)}
         onQueueAiDeep={handleDrawerQueueAiDeep}

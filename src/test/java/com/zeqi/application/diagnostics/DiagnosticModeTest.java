@@ -80,4 +80,46 @@ class DiagnosticModeTest {
         service.setMode(BASIC);
         assertEquals(BASIC, start("1.1.10-beta.3").mode());
     }
+
+    @Test
+    void releaseDiagnosticsCheckerBlocksDbSidecarsSqliteAndNestedTemplatePaths() throws Exception {
+        Path script = Path.of("scripts/CheckReleaseDiagnostics.java").toAbsolutePath();
+        assertTrue(Files.isRegularFile(script), "CheckReleaseDiagnostics.java 应存在");
+        Path classesDir = root.resolve("checker-classes");
+        Files.createDirectories(classesDir);
+
+        var compiler = javax.tools.ToolProvider.getSystemJavaCompiler();
+        assertNotNull(compiler);
+        int rc = compiler.run(null, null, null, "-d", classesDir.toString(), script.toString());
+        assertEquals(0, rc, "CheckReleaseDiagnostics.java 编译失败");
+
+        try (var cl = new java.net.URLClassLoader(new java.net.URL[]{classesDir.toUri().toURL()})) {
+            Class<?> checker = Class.forName("CheckReleaseDiagnostics", true, cl);
+            var checkName = checker.getDeclaredMethod("checkName", String.class, String.class);
+            checkName.setAccessible(true);
+
+            // 精确匹配的白名单模板库路径允许通过
+            assertDoesNotThrow(() -> checkName.invoke(null, "ZeQi-Portable-Full/app/template/zeqi.db", "ZeQi-Portable-Full/app/template/zeqi.db"));
+            assertDoesNotThrow(() -> checkName.invoke(null, "app/template/zeqi.db", "app/template/zeqi.db"));
+
+            // 嵌套伪装路径、JAR 内模板库、WAL/SHM/Journal、sqlite3、.env.* 均必须拦截
+            String[][] forbidden = {
+                    {"ZeQi-Portable-Full/extra/app/template/zeqi.db", "ZeQi-Portable-Full/app/template/zeqi.db"},
+                    {"app/template/zeqi.db", null},
+                    {"ZeQi-Portable-Full/app/template/zeqi.db-wal", "ZeQi-Portable-Full/app/template/zeqi.db"},
+                    {"ZeQi-Portable-Full/app/template/zeqi.db-shm", "ZeQi-Portable-Full/app/template/zeqi.db"},
+                    {"ZeQi-Portable-Full/data/zeqi.db-journal", "ZeQi-Portable-Full/app/template/zeqi.db"},
+                    {"ZeQi-Portable-Full/data/user.sqlite", "ZeQi-Portable-Full/app/template/zeqi.db"},
+                    {"ZeQi-Portable-Full/data/user.sqlite3", "ZeQi-Portable-Full/app/template/zeqi.db"},
+                    {"ZeQi-Portable-Full/.env.local", "ZeQi-Portable-Full/app/template/zeqi.db"},
+                    {"BOOT-INF/classes/.env.production", null}
+            };
+            for (String[] pair : forbidden) {
+                var ex = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                        () -> checkName.invoke(null, pair[0], pair[1]),
+                        "敏感或非法发布文件必须被拦截: " + pair[0]);
+                assertInstanceOf(java.io.IOException.class, ex.getCause());
+            }
+        }
+    }
 }

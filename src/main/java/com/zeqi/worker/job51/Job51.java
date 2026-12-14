@@ -594,15 +594,15 @@ public class Job51 {
                 return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在滚动后取消点击申请");
             }
 
-            if (job51Service != null) {
-                job51Service.recordDeliverAttempt();
-            }
             block = findDeliveryBlock(page);
             if (block != DeliveryBlock.NONE || !verifyDetailPageMatchesJob(page, entity.getJobId())) {
                 return new SingleDeliverResult(false, "未投递", "51job 详情页已变化，已取消投递", block);
             }
             if (shouldStop()) {
                 return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消投递");
+            }
+            if (job51Service != null) {
+                job51Service.recordDeliverAttempt();
             }
             // 点击前可绑定节点。点击后仅在同页同岗未跳转时检查该节点是否原位变为已投递；发生跳转或换岗后绝不再访问旧节点。
             ElementHandle button = clickedHandle;
@@ -1043,10 +1043,10 @@ public class Job51 {
         String[] scopeSelectors = {
                 ".tHeader .op",
                 ".tHeader .in",
+                ".jobapply-wrapper",
                 ".job-apply-bar",
                 ".job-header-box",
                 "[class*='job-detail-header']",
-                ".bmsg.job_msg",
                 "div.tHjob"
         };
         for (String sel : scopeSelectors) {
@@ -1156,6 +1156,8 @@ public class Job51 {
                     }
                 } catch (Exception ignored) {}
             }
+            // 页面已存在主岗位操作区但未找到可点击申请按钮（如已下线/不可申请/结构异常），绝不扩散到整页乱点其他入口
+            return null;
         }
         for (String sel : selectors) {
             try {
@@ -2377,21 +2379,42 @@ public class Job51 {
     }
 
     /**
-     * 核对详情页主岗位身份，防止岗位下线/跳转至其他推荐岗位后错写 JD 或错投目标岗位。
-     * 仅在 URL 或主内容区显式携带了与目标不一致的 jobId 时判定为不匹配（兼容无 URL ID 的离线夹具）。
+     * 核对详情页主岗位身份，防止岗位下线/跳转至其他推荐岗位、外跳第三方域或 DOM 异常后错写 JD 或错投目标岗位。
+     * 要求当前页面必须属于 51job 官方域，且至少存在一项可靠的主岗位身份证据（URL jobId、canonical 链接 jobId 或非推荐区主岗位标识）
+     * 与目标一致；任何跨域、URL 多源编号冲突、缺失正面证据或 DOM 读取异常均 fail-closed 返回 false。
      */
     boolean verifyDetailPageMatchesJob(Page detailPage, Long expectedJobId) {
         if (detailPage == null || expectedJobId == null) return false;
-        Long urlJobId = parseJobIdFromHref(safeUrl(detailPage));
-        if (urlJobId != null && !expectedJobId.equals(urlJobId)) {
+        String currentUrl = safeUrl(detailPage);
+        if (!is51jobUrl(currentUrl)) {
             return false;
+        }
+        boolean positiveMatch = false;
+        ParsedHrefJobId parsedUrl = parseHrefJobIdChecked(currentUrl);
+        if (parsedUrl.conflicting()) {
+            return false;
+        }
+        if (parsedUrl.jobId() != null) {
+            if (!expectedJobId.equals(parsedUrl.jobId())) {
+                return false;
+            }
+            positiveMatch = true;
         }
         try {
             Locator canonical = detailPage.locator("link[rel='canonical'][href]").first();
             if (canonical.count() > 0) {
-                Long canonId = parseJobIdFromHref(canonical.getAttribute("href"));
-                if (canonId != null && !expectedJobId.equals(canonId)) {
+                String canonHref = canonical.getAttribute("href");
+                ParsedHrefJobId parsedCanon = parseHrefJobIdChecked(canonHref);
+                if (parsedCanon.conflicting()) {
                     return false;
+                }
+                if (parsedCanon.jobId() != null) {
+                    if (!expectedJobId.equals(parsedCanon.jobId())) {
+                        return false;
+                    }
+                    if (is51jobUrl(canonHref) || (canonHref != null && canonHref.startsWith("/"))) {
+                        positiveMatch = true;
+                    }
                 }
             }
             Locator primaryIdEls = detailPage.locator(
@@ -2408,17 +2431,65 @@ public class Job51 {
                     String v = el.getAttribute(attr);
                     if (v != null && !v.isBlank()) {
                         String digits = v.replaceAll("[^0-9]", "");
-                        if (!digits.isEmpty()) {
+                        if (!digits.isEmpty() && digits.length() <= 18) {
                             long found = Long.parseLong(digits);
-                            if (found > 0 && found != expectedJobId) {
-                                return false;
+                            if (found > 0) {
+                                if (found != expectedJobId) {
+                                    return false;
+                                }
+                                positiveMatch = true;
                             }
                         }
                     }
                 }
             }
-        } catch (Exception ignored) {}
-        return true;
+        } catch (Exception e) {
+            return false;
+        }
+        return positiveMatch;
+    }
+
+    private record ParsedHrefJobId(Long jobId, boolean conflicting) {}
+
+    private static ParsedHrefJobId parseHrefJobIdChecked(String href) {
+        if (href == null || href.isBlank()) return new ParsedHrefJobId(null, false);
+        try {
+            Long paramId = null;
+            Matcher m = JOB_ID_PARAM_PATTERN.matcher(href);
+            while (m.find()) {
+                long found = Long.parseLong(m.group(1));
+                if (paramId != null && paramId != found) {
+                    return new ParsedHrefJobId(null, true);
+                }
+                paramId = found;
+            }
+            Long htmlId = null;
+            Matcher m2 = JOB_ID_HTML_PATTERN.matcher(href);
+            if (m2.find()) {
+                htmlId = Long.parseLong(m2.group(1));
+            }
+            if (paramId != null && htmlId != null && !paramId.equals(htmlId)) {
+                return new ParsedHrefJobId(null, true);
+            }
+            return new ParsedHrefJobId(paramId != null ? paramId : htmlId, false);
+        } catch (Exception ignored) {
+            return new ParsedHrefJobId(null, false);
+        }
+    }
+
+    private static boolean is51jobUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.isBlank()) return false;
+        try {
+            URI uri = URI.create(rawUrl.trim());
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (scheme == null || host == null) return false;
+            if (!"https".equalsIgnoreCase(scheme) && !"http".equalsIgnoreCase(scheme)) return false;
+            String lower = host.toLowerCase(Locale.ROOT);
+            return "51job.com".equals(lower) || lower.endsWith(".51job.com");
+        } catch (IllegalArgumentException ignored) {
+            return false;
+        }
     }
 
     /**
@@ -2646,14 +2717,7 @@ public class Job51 {
     }
 
     public static Long parseJobIdFromHref(String href) {
-        if (href == null || href.isBlank()) return null;
-        try {
-            Matcher m = JOB_ID_PARAM_PATTERN.matcher(href);
-            if (m.find()) return Long.parseLong(m.group(1));
-            Matcher m2 = JOB_ID_HTML_PATTERN.matcher(href);
-            if (m2.find()) return Long.parseLong(m2.group(1));
-        } catch (Exception ignored) {}
-        return null;
+        return parseHrefJobIdChecked(href).jobId();
     }
 
     public static String normalizeJobLink(String raw, Long jobId) {

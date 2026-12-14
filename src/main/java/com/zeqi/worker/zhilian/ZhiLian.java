@@ -2024,25 +2024,60 @@ public class ZhiLian {
                     if (isBlocked() || checkAndRecordBlock(page)) {
                         return -1;
                     }
-                    if ("已投递".equals(pj.deliveryStatus()) || pj.skipAutoDeliver()) {
+                    if ("已投递".equals(pj.deliveryStatus()) || pj.skipAutoDeliver() || isBlank(pj.jobId())) {
                         continue;
                     }
 
-                    Locator card = page.locator("div.joblist-box__item").nth(pj.index());
-                    Locator applyBtn = card.locator("button.collect-and-apply__btn").first();
-                    if (applyBtn.count() == 0) {
+                    Locator verifiedCard = resolveVerifiedLegacyCardForJob(pj.index(), pj.jobId());
+                    ElementHandle cardHandle = safeElementHandle(verifiedCard);
+                    if (cardHandle == null) {
+                        log.debug("智联旧版列表自动投递前未核对到与 jobId={} 一致的卡片，安全跳过", pj.jobId());
                         continue;
                     }
+                    ElementHandle clickedHandle = null;
                     boolean clickStarted = false;
                     try {
-                        ElementHandle clickedHandle = safeElementHandle(applyBtn);
+                        // 标记已核验卡片节点，避免滚动或列表重排期间按旧下标误点其他岗位
+                        String cardToken = UUID.randomUUID().toString();
+                        cardHandle.evaluate("(el, token) => el.dataset.zeqiZhilianCard = token", cardToken);
+                        Locator currentCard = page.locator("[data-zeqi-zhilian-card='" + cardToken + "']");
+                        if (!pj.jobId().equalsIgnoreCase(extractLegacyCardJobId(currentCard))) {
+                            continue;
+                        }
+                        Locator applyBtn = currentCard.locator("button.collect-and-apply__btn").first();
+                        if (applyBtn.count() == 0 || !isVisibleSafe(applyBtn)) {
+                            continue;
+                        }
+                        String btnText = safeStr(applyBtn.textContent()).trim();
+                        if (isAlreadyAppliedText(btnText)) {
+                            if (pj.rowId() != null) {
+                                zhilianService.syncAlreadyDeliveredById(pj.rowId());
+                            }
+                            continue;
+                        }
+                        if (!isExplicitApplyButtonText(btnText)
+                                || applyBtn.getAttribute("disabled") != null
+                                || "true".equals(applyBtn.getAttribute("aria-disabled"))) {
+                            continue;
+                        }
+
+                        clickedHandle = safeElementHandle(applyBtn);
+                        if (clickedHandle == null) {
+                            continue;
+                        }
                         ApplicationPopup popup = new ApplicationPopup();
                         boolean receiptAbsentBeforeClick;
                         try {
-                            applyBtn.scrollIntoViewIfNeeded();
+                            clickedHandle.scrollIntoViewIfNeeded(new ElementHandle.ScrollIntoViewIfNeededOptions().setTimeout(8_000));
                             if (shouldStop()) {
                                 stoppedByUser = true;
                                 return -1;
+                            }
+                            if (!pj.jobId().equalsIgnoreCase(extractLegacyCardJobId(currentCard))
+                                    || !isExplicitApplyButtonText(clickedHandle.textContent())
+                                    || !Boolean.TRUE.equals(clickedHandle.evaluate(
+                                            "el => el.isConnected && !el.matches(':disabled, [aria-disabled=true]')"))) {
+                                continue;
                             }
                             receiptAbsentBeforeClick = resumeSentReceiptMatches(page, false);
                             if (!zhilianService.reserveDeliverAttempt(dailyCap)) {
@@ -2054,12 +2089,27 @@ public class ZhiLian {
                                 stoppedByUser = true;
                                 return -1;
                             }
+                            if (!pj.jobId().equalsIgnoreCase(extractLegacyCardJobId(currentCard))
+                                    || !isExplicitApplyButtonText(clickedHandle.textContent())) {
+                                continue;
+                            }
                             page.onPopup(popup);
                             clickStarted = true;
-                            applyBtn.click();
+                            clickedHandle.click(new ElementHandle.ClickOptions().setTimeout(10_000));
                             pumpPlaywrightBriefly(page, 1000);
                         } finally {
                             try { page.offPopup(popup); } catch (Exception ignored) {}
+                        }
+
+                        boolean sameCardAfterClick = pj.jobId().equalsIgnoreCase(extractLegacyCardJobId(currentCard));
+                        if (!popup.opened() && !sameCardAfterClick) {
+                            if (checkAndRecordBlock(page)) {
+                                return -1;
+                            }
+                            stoppedByUser = true;
+                            log.warn("智联旧版列表点击后目标卡片身份变化，已暂停本轮避免盲投 ({} - {})",
+                                    pj.companyName(), pj.jobTitle());
+                            return -1;
                         }
 
                         // 与单岗共用同一三态回执判定：仅在明确确认成功时写入已投并进入漏斗
@@ -2086,11 +2136,18 @@ public class ZhiLian {
                         }
                     } catch (Exception clickEx) {
                         if (clickStarted) {
+                            checkAndRecordBlock(page);
                             stoppedByUser = true;
                             log.warn("智联自动投递点击后出现异常，已暂停本轮避免盲投 ({}): {}", pj.jobTitle(), clickEx.getMessage());
                             return -1;
                         }
                         log.warn("智联自动投递点击失败，跳过岗位 {}: {}", pj.jobTitle(), clickEx.getMessage());
+                    } finally {
+                        if (clickedHandle != null) {
+                            try { clickedHandle.dispose(); } catch (Exception ignored) {}
+                        }
+                        try { cardHandle.evaluate("el => delete el.dataset.zeqiZhilianCard"); } catch (Exception ignored) {}
+                        try { cardHandle.dispose(); } catch (Exception ignored) {}
                     }
                 }
             }
@@ -2099,6 +2156,62 @@ public class ZhiLian {
         } catch (Exception e) {
             log.error("采集智联当前页失败", e);
             return -1;
+        }
+    }
+
+    String extractLegacyCardJobId(Locator card) {
+        if (card == null) return null;
+        try {
+            String found = null;
+            for (String attr : MODERN_JOB_ID_ATTRIBUTES) {
+                String candidate = safeStr(card.getAttribute(attr)).trim();
+                if (!candidate.matches("[A-Za-z0-9_-]+")) continue;
+                if (found != null && !found.equalsIgnoreCase(candidate)) return null;
+                found = candidate;
+            }
+            Locator linkLoc = card.locator("a.jobinfo__name");
+            if (linkLoc != null && linkLoc.count() > 0) {
+                String href = linkLoc.first().getAttribute("href");
+                if (!isBlank(href)) {
+                    String linkedId = extractJobIdFromLinkStatic(href);
+                    if (!isBlank(linkedId)) {
+                        if (found != null && !found.equalsIgnoreCase(linkedId)) return null;
+                        found = linkedId;
+                    }
+                }
+            }
+            return found;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    Locator resolveVerifiedLegacyCardForJob(int hintIndex, String expectedJobId) {
+        if (page == null || isBlank(expectedJobId)) return null;
+        try {
+            Locator cards = page.locator("div.joblist-box__item");
+            int count = cards.count();
+            if (count <= 0) return null;
+            Locator matched = null;
+            if (hintIndex >= 0 && hintIndex < count) {
+                Locator hintCard = cards.nth(hintIndex);
+                if (expectedJobId.equalsIgnoreCase(extractLegacyCardJobId(hintCard))) {
+                    matched = hintCard;
+                }
+            }
+            for (int i = 0; i < count; i++) {
+                if (i == hintIndex) continue;
+                Locator candidate = cards.nth(i);
+                if (expectedJobId.equalsIgnoreCase(extractLegacyCardJobId(candidate))) {
+                    if (matched != null) {
+                        return null;
+                    }
+                    matched = candidate;
+                }
+            }
+            return matched;
+        } catch (Exception ignored) {
+            return null;
         }
     }
 

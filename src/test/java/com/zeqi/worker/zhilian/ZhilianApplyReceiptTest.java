@@ -809,11 +809,19 @@ class ZhilianApplyReceiptTest {
         when(legacyCard.locator("a.jobinfo__name")).thenReturn(titleEl);
         Locator compEl = visibleLocator("旧版列表公司", "companyinfo__name");
         when(legacyCard.locator("a.companyinfo__name, div.companyinfo__name")).thenReturn(compEl);
+        ElementHandle cardHandle = mock(ElementHandle.class);
+        when(legacyCard.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(cardHandle);
         Locator applyBtn = visibleLocator("立即申请", "collect-and-apply__btn");
-        doThrow(new RuntimeException("click detached after submit")).when(applyBtn).click();
+        ElementHandle applyHandle = mock(ElementHandle.class);
+        when(applyHandle.textContent()).thenReturn("立即申请");
+        when(applyHandle.evaluate(anyString())).thenReturn(true);
+        doThrow(new RuntimeException("click detached after submit"))
+                .when(applyHandle).click(any(ElementHandle.ClickOptions.class));
+        when(applyBtn.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(applyHandle);
         when(legacyCard.locator("button.collect-and-apply__btn")).thenReturn(applyBtn);
 
         when(page.locator("div.joblist-box__item")).thenReturn(legacyCard);
+        when(page.locator(argThat(s -> s != null && s.startsWith("[data-zeqi-zhilian-card='")))).thenReturn(legacyCard);
         when(page.evaluate(anyString())).thenReturn("");
 
         ZhilianConfig cfg = new ZhilianConfig();
@@ -830,7 +838,55 @@ class ZhilianApplyReceiptTest {
             assertTrue(summary.stoppedByUser(), "旧版列表点击申请后抛出异常必须立即停止后续自动投递");
         }
         verify(page, times(1)).navigate(anyString(), any());
-        verify(applyBtn, times(1)).click();
+        verify(applyHandle, times(1)).click(any(ElementHandle.ClickOptions.class));
+        verify(applyBtn, never()).click();
         verify(svc, never()).markDeliveredById(anyLong());
+    }
+
+    @Test
+    void legacyListResolvesReorderedCardByJobIdAndRejectsShiftedOrNonApplyButtons() {
+        ZhilianService svc = mock(ZhilianService.class);
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+
+        // 卡片 0 为重排后插入的推荐岗位 CC999，原岗位 CC701 已移至下标 1；卡片 2 属性与链接冲突应被拒绝
+        Locator cardB = visibleLocator("推荐岗", "joblist-box__item");
+        when(cardB.locator(anyString())).thenReturn(empty);
+        Locator linkB = visibleLocator("推荐岗", "jobinfo__name");
+        when(linkB.getAttribute("href")).thenReturn("https://www.zhaopin.com/jobdetail/CC999.htm");
+        when(cardB.locator("a.jobinfo__name")).thenReturn(linkB);
+
+        Locator cardA = visibleLocator("目标岗", "joblist-box__item");
+        when(cardA.locator(anyString())).thenReturn(empty);
+        Locator linkA = visibleLocator("目标岗", "jobinfo__name");
+        when(linkA.getAttribute("href")).thenReturn("https://www.zhaopin.com/jobdetail/CC701.htm");
+        when(cardA.locator("a.jobinfo__name")).thenReturn(linkA);
+
+        Locator conflictedCard = visibleLocator("冲突岗", "joblist-box__item");
+        when(conflictedCard.locator(anyString())).thenReturn(empty);
+        when(conflictedCard.getAttribute("data-job-id")).thenReturn("CC703");
+        Locator linkConflict = visibleLocator("冲突岗", "jobinfo__name");
+        when(linkConflict.getAttribute("href")).thenReturn("https://www.zhaopin.com/jobdetail/CC704.htm");
+        when(conflictedCard.locator("a.jobinfo__name")).thenReturn(linkConflict);
+
+        Locator cards = mock(Locator.class);
+        when(cards.count()).thenReturn(3);
+        when(cards.nth(0)).thenReturn(cardB);
+        when(cards.nth(1)).thenReturn(cardA);
+        when(cards.nth(2)).thenReturn(conflictedCard);
+        when(page.locator("div.joblist-box__item")).thenReturn(cards);
+
+        ZhiLian worker = new ZhiLian(svc);
+        worker.setPage(page);
+        worker.setConfig(new ZhilianConfig());
+
+        assertSame(cardA, worker.resolveVerifiedLegacyCardForJob(0, "CC701"),
+                "旧版列表发生重排后，必须按稳定 jobId 重新定位目标卡片而非盲点原下标 0");
+        assertNull(worker.resolveVerifiedLegacyCardForJob(0, "CC888"),
+                "页面不存在目标 jobId 时必须返回 null");
+        assertNull(worker.extractLegacyCardJobId(conflictedCard),
+                "旧版卡片属性与标题链接 jobId 冲突时必须判冲突返回 null");
+        assertNull(worker.resolveVerifiedLegacyCardForJob(2, "CC703"));
     }
 }

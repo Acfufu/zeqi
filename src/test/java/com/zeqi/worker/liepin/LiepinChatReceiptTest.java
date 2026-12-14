@@ -443,4 +443,153 @@ class LiepinChatReceiptTest {
         verify(svc, never()).markLiepinJobClosedWithoutTouchingUpdatedAt(75743831L);
         verify(svc, times(1)).markLiepinJobClosedWithoutTouchingUpdatedAt(75743832L);
     }
+
+    @Test
+    void autoChatStopsRemainingCardsAndKeywordsOnUnconfirmedOrPostClickExceptionOrCardDrift() {
+        // 场景 1：首张卡片点击「聊一聊」后无回执（UNCONFIRMED）-> 立即置 stoppedByUser 并中止第二张卡与第二个关键词
+        LiepinService svc1 = mock(LiepinService.class);
+        when(svc1.reserveDeliverAttempt(anyLong())).thenReturn(true);
+        LiepinEntity job1 = new LiepinEntity();
+        job1.setJobId(910001L);
+        job1.setJobTitle("后端架构师");
+        job1.setCompName("测试科技");
+        job1.setJobDescription("已有描述");
+        job1.setDelivered(0);
+        job1.setDeliveryStatus("未投递");
+        LiepinEntity job2 = new LiepinEntity();
+        job2.setJobId(910002L);
+        job2.setJobTitle("高级开发");
+        job2.setCompName("测试科技B");
+        job2.setJobDescription("已有描述");
+        job2.setDelivered(0);
+        job2.setDeliveryStatus("未投递");
+        when(svc1.upsertObservedJob(any(), anyString(), anyBoolean()))
+                .thenReturn(new LiepinService.UpsertObservationResult(job1, true, false))
+                .thenReturn(new LiepinService.UpsertObservationResult(job2, true, false));
+
+        Page page1 = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page1.locator(anyString())).thenReturn(empty);
+        when(page1.url()).thenReturn("https://www.liepin.com/zhaopin/?key=Java");
+
+        Locator c1 = visibleLocator("后端架构师", "job-card-pc-container");
+        when(c1.locator(anyString())).thenReturn(empty);
+        when(c1.getAttribute("data-tlg-scm")).thenReturn("jobId=910001");
+        ElementHandle h1 = mock(ElementHandle.class);
+        when(c1.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(h1);
+        Locator chatBtn1 = visibleLocator("聊一聊", "ant-btn");
+        ElementHandle btnHandle1 = mock(ElementHandle.class);
+        when(btnHandle1.textContent()).thenReturn("聊一聊");
+        when(chatBtn1.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(btnHandle1);
+        when(c1.locator(contains("聊一聊"))).thenReturn(chatBtn1);
+
+        Locator c2 = visibleLocator("高级开发", "job-card-pc-container");
+        when(c2.locator(anyString())).thenReturn(empty);
+        when(c2.getAttribute("data-tlg-scm")).thenReturn("jobId=910002");
+        ElementHandle h2 = mock(ElementHandle.class);
+        when(c2.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(h2);
+        Locator chatBtn2 = visibleLocator("聊一聊", "ant-btn");
+        ElementHandle btnHandle2 = mock(ElementHandle.class);
+        when(chatBtn2.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(btnHandle2);
+        when(c2.locator(contains("聊一聊"))).thenReturn(chatBtn2);
+
+        Locator cards1 = mock(Locator.class);
+        when(cards1.count()).thenReturn(2);
+        when(cards1.nth(0)).thenReturn(c1);
+        when(cards1.nth(1)).thenReturn(c2);
+        when(page1.locator(Locators.JOB_CARDS)).thenReturn(cards1);
+        when(page1.locator(argThat(s -> s != null && s.startsWith("[data-zeqi-chat-card='")))).thenReturn(c1);
+
+        LiepinConfig cfg1 = new LiepinConfig();
+        cfg1.setAutoDeliver(true);
+        cfg1.setKeywords(java.util.List.of("Java", "Go"));
+        cfg1.setFullMaxScan(2);
+        Liepin worker1 = new Liepin();
+        worker1.setLiepinService(svc1);
+        worker1.setPage(page1);
+        worker1.setConfig(cfg1);
+        worker1.prepare();
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            Liepin.RunSummary summary1 = worker1.execute(Liepin.ExecutionMode.FULL_DELIVERY, true);
+            assertTrue(summary1.stoppedByUser(), "猎聘批量沟通出现 UNCONFIRMED 后必须立即停止本轮及后续关键词");
+        }
+        verify(page1, times(1)).navigate(anyString(), any());
+        verify(btnHandle1, times(1)).click(any(ElementHandle.ClickOptions.class));
+        verify(btnHandle2, never()).click(any());
+        verify(svc1, never()).markDelivered(anyLong());
+
+        // 场景 2：点击后抛出异常 -> 同样必须立即停止，不得继续发下一张卡或下一关键词
+        LiepinService svc2 = mock(LiepinService.class);
+        when(svc2.reserveDeliverAttempt(anyLong())).thenReturn(true);
+        when(svc2.upsertObservedJob(any(), anyString(), anyBoolean()))
+                .thenReturn(new LiepinService.UpsertObservationResult(job1, true, false));
+        Page page2 = mock(Page.class);
+        when(page2.locator(anyString())).thenReturn(empty);
+        when(page2.url()).thenReturn("https://www.liepin.com/zhaopin/?key=Java");
+        Locator cErr = visibleLocator("后端架构师", "job-card-pc-container");
+        when(cErr.locator(anyString())).thenReturn(empty);
+        when(cErr.getAttribute("data-tlg-scm")).thenReturn("jobId=910001");
+        ElementHandle hErr = mock(ElementHandle.class);
+        when(cErr.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(hErr);
+        Locator chatBtnErr = visibleLocator("聊一聊", "ant-btn");
+        ElementHandle btnHandleErr = mock(ElementHandle.class);
+        doThrow(new RuntimeException("click detached after dispatch"))
+                .when(btnHandleErr).click(any(ElementHandle.ClickOptions.class));
+        when(chatBtnErr.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(btnHandleErr);
+        when(cErr.locator(contains("聊一聊"))).thenReturn(chatBtnErr);
+        when(page2.locator(Locators.JOB_CARDS)).thenReturn(cErr);
+        when(page2.locator(argThat(s -> s != null && s.startsWith("[data-zeqi-chat-card='")))).thenReturn(cErr);
+
+        Liepin worker2 = new Liepin();
+        worker2.setLiepinService(svc2);
+        worker2.setPage(page2);
+        worker2.setConfig(cfg1);
+        worker2.prepare();
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            Liepin.RunSummary summary2 = worker2.execute(Liepin.ExecutionMode.FULL_DELIVERY, true);
+            assertTrue(summary2.stoppedByUser(), "猎聘批量沟通点击后抛出异常必须立即停止后续沟通");
+        }
+        verify(page2, times(1)).navigate(anyString(), any());
+        verify(svc2, never()).markDelivered(anyLong());
+
+        // 场景 3：点击后目标卡片身份漂移为另一岗位 -> 即使页面有聊天窗也绝不标已投，且立即停止本轮
+        LiepinService svc3 = mock(LiepinService.class);
+        when(svc3.reserveDeliverAttempt(anyLong())).thenReturn(true);
+        when(svc3.upsertObservedJob(any(), anyString(), anyBoolean()))
+                .thenReturn(new LiepinService.UpsertObservationResult(job1, true, false));
+        Page page3 = mock(Page.class);
+        when(page3.locator(anyString())).thenReturn(empty);
+        when(page3.url()).thenReturn("https://www.liepin.com/zhaopin/?key=Java");
+        AtomicBoolean drifted = new AtomicBoolean(false);
+        Locator cDrift = visibleLocator("后端架构师", "job-card-pc-container");
+        when(cDrift.locator(anyString())).thenReturn(empty);
+        when(cDrift.getAttribute("data-tlg-scm")).thenAnswer(inv -> drifted.get() ? "jobId=999999" : "jobId=910001");
+        ElementHandle hDrift = mock(ElementHandle.class);
+        when(cDrift.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(hDrift);
+        Locator chatBtnDrift = visibleLocator("聊一聊", "ant-btn");
+        ElementHandle btnHandleDrift = mock(ElementHandle.class);
+        doAnswer(inv -> {
+            drifted.set(true);
+            return null;
+        }).when(btnHandleDrift).click(any(ElementHandle.ClickOptions.class));
+        when(chatBtnDrift.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(btnHandleDrift);
+        when(cDrift.locator(contains("聊一聊"))).thenReturn(chatBtnDrift);
+        when(page3.locator(Locators.JOB_CARDS)).thenReturn(cDrift);
+        when(page3.locator(argThat(s -> s != null && s.startsWith("[data-zeqi-chat-card='")))).thenReturn(cDrift);
+
+        Liepin worker3 = new Liepin();
+        worker3.setLiepinService(svc3);
+        worker3.setPage(page3);
+        worker3.setConfig(cfg1);
+        worker3.prepare();
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            Liepin.RunSummary summary3 = worker3.execute(Liepin.ExecutionMode.FULL_DELIVERY, true);
+            assertTrue(summary3.stoppedByUser(), "猎聘批量沟通点击后卡片身份变化必须立即停止本轮");
+        }
+        verify(page3, times(1)).navigate(anyString(), any());
+        verify(svc3, never()).markDelivered(anyLong());
+    }
 }

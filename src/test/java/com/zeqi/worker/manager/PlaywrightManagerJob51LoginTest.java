@@ -552,4 +552,32 @@ class PlaywrightManagerJob51LoginTest {
         mgr.check51jobLoginStatus(page);
         assertTrue(mgr.isLoggedIn("51job"));
     }
+
+    @Test
+    void basicDiagnosticsDoesNotReadExtraAuthCookiesWhen51jobSignedOut() throws Exception {
+        PlaywrightManager mgr = new PlaywrightManager();
+        BrowserContext ctx = mock(BrowserContext.class);
+        when(ctx.cookies()).thenReturn(List.of());
+        mgr.setContextForTest(ctx);
+        var diagnostics = new com.zeqi.application.diagnostics.BrowserDiagnosticsService();
+        assertFalse(diagnostics.isDetailedEnabled(), "正式版默认基础诊断模式");
+        org.springframework.test.util.ReflectionTestUtils.setField(mgr, "diagnosticsService", diagnostics);
+
+        Page page = mockLoginPage();
+        Locator empty = emptyLocator();
+        when(page.url()).thenReturn("https://login.51job.com/login.php");
+        when(page.locator(anyString())).thenReturn(empty);
+        mgr.setJob51PageForTest(page);
+
+        // 基础诊断模式在登录页轮询未登录态时，绝不为纯诊断目的额外读取 Cookie
+        mgr.check51jobLoginStatus(page);
+        assertFalse(mgr.isLoggedIn("51job"));
+        verify(ctx, never()).cookies();
+        verify(ctx, never()).cookies(anyList());
+
+        // 切到详细诊断模式后，才会执行该处补充诊断 Cookie 读取
+        diagnostics.setMode(com.zeqi.application.diagnostics.DiagnosticMode.DETAILED);
+        mgr.check51jobLoginStatus(page);
+        verify(ctx, atLeastOnce()).cookies();
+    }
 }

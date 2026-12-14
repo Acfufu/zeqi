@@ -47,6 +47,23 @@ esac
 VERSION="${1:-$(grep -oE '^[[:space:]]*version[[:space:]]*=[[:space:]]*"[^"]+"' build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')}"
 [ -n "$VERSION" ] || { echo "无法从 build.gradle.kts 解析版本号" >&2; exit 1; }
 
+validate_semver() {
+  local label="$1"
+  local val="$2"
+  case "$val" in
+    ""|*..*|*/*|*\\*)
+      echo "${label} 格式非法（禁止空值、路径分隔符与回退段）: ${val}" >&2
+      exit 1
+      ;;
+  esac
+  if ! printf '%s\n' "$val" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+    echo "${label} 格式非法（仅允许标准语义化版本号）: ${val}" >&2
+    exit 1
+  fi
+}
+
+validate_semver "构建版本号" "$VERSION"
+
 assert_no_symlink_under_repo() {
   local target="$1"
   local cur="$target"
@@ -133,6 +150,7 @@ echo "-- JDK: $JDK_HOME"
 fetch_verified_update_bundle() {
   local rel_ver="$1"
   local out_dir="$2"
+  validate_semver "官方更新包版本号" "$rel_ver"
   local cache_dir="$WORK_DIR/verified-v$rel_ver"
   mkdir -p "$cache_dir"
 
@@ -191,14 +209,25 @@ fetch_verified_update_bundle() {
   [ "$actual_sha" = "$expected_sha" ] \
     || { echo "更新包 sha256 不符: 期望 ${expected_sha}，实际 ${actual_sha}" >&2; exit 1; }
 
-  if unzip -l "$zip_path" | grep -Ei '\.(exe|dll|pdb)$' >/dev/null; then
+  local zip_entries=""
+  zip_entries="$(unzip -Z1 "$zip_path")" \
+    || { echo "无法读取更新包目录清单（ZIP 可能损坏）: ${zip_path}" >&2; exit 1; }
+  [ -n "$zip_entries" ] || { echo "更新包内容为空，装配中止" >&2; exit 1; }
+  if printf '%s\n' "$zip_entries" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+    echo "更新包包含绝对路径或路径回退段，装配中止" >&2
+    exit 1
+  fi
+  if printf '%s\n' "$zip_entries" | grep -Eiq '\.(exe|dll|pdb)$'; then
     echo "更新包包含 Windows 二进制（.exe/.dll/.pdb），装配中止" >&2
     exit 1
   fi
-  local bad_entries=""
-  bad_entries="$(unzip -l "$zip_path" | awk 'NR>3 && $4 != "" && $4 !~ /^-+$/ {print $4}' \
-    | grep -vE '/$|^(app/zeqi\.jar|app/template/zeqi\.db|LICENSE|NOTICE|THIRD_PARTY_NOTICES\.md|runtime/patchright-driver/.*)$' || true)"
-  [ -z "$bad_entries" ] || { echo "更新包包含未允许条目: $bad_entries" >&2; exit 1; }
+  local bad_entries="" grep_rc=0
+  bad_entries="$(printf '%s\n' "$zip_entries" \
+    | grep -vE '/$|^(app/zeqi\.jar|app/template/zeqi\.db|LICENSE|NOTICE|THIRD_PARTY_NOTICES\.md|runtime/patchright-driver/.*)$')" || grep_rc=$?
+  if [ "$grep_rc" -eq 0 ] || [ "$grep_rc" -ge 2 ]; then
+    echo "更新包包含未允许条目或清单校验失败: ${bad_entries}" >&2
+    exit 1
+  fi
 
   echo "-- 更新包验签与哈希校验通过: $expected_asset ($actual_size 字节)"
   rm -rf "$out_dir"
@@ -290,6 +319,7 @@ elif [ -n "$REMOTE_UNPACK" ] && [ -f "$REMOTE_UNPACK/app/template/zeqi.db" ]; th
   build_clean_template_db "$REMOTE_UNPACK/app/template/zeqi.db" "$JAR" "$TEMPLATE_DB"
 else
   TPL_REL_VER="${ZEQI_TEMPLATE_RELEASE_VERSION:-$VERSION}"
+  validate_semver "模板库来源版本号" "$TPL_REL_VER"
   TPL_UNPACK="$STAGE_DIR/verified-template-release"
   echo "-- 未找到本地 db/zeqi.db，尝试从已验签官方发布 v$TPL_REL_VER 获取纯净模板库"
   fetch_verified_update_bundle "$TPL_REL_VER" "$TPL_UNPACK"
@@ -304,6 +334,7 @@ echo "-- 纯净模板库: $TEMPLATE_DB"
 # 默认总是下载固定版本，避免发布构建随宿主 nvm/系统 node 版本漂移；
 # 只有显式设置 ZEQI_NODE_BIN 时才复用宿主 node（仍做架构校验）。
 NODE_VER="${ZEQI_NODE_VERSION:-22.24.0}"
+validate_semver "Node.js 版本号" "$NODE_VER"
 if [ -n "${ZEQI_NODE_BIN:-}" ]; then
   NODE_BIN="$ZEQI_NODE_BIN"
   [ -x "$NODE_BIN" ] || { echo "ZEQI_NODE_BIN 指定的 node 不可执行: $NODE_BIN" >&2; exit 1; }
@@ -314,6 +345,13 @@ if [ -n "${ZEQI_NODE_BIN:-}" ]; then
   echo "-- Node: 使用 ZEQI_NODE_BIN $NODE_BIN ($("$NODE_BIN" -v))"
 else
   NODE_DIR="$WORK_DIR/node-v$NODE_VER-darwin-$NODE_ARCH"
+  if [ -x "$NODE_DIR/bin/node" ]; then
+    cached_node_ver="$("$NODE_DIR/bin/node" -v 2>/dev/null || true)"
+    if [ "$cached_node_ver" != "v$NODE_VER" ] || ! file -b "$NODE_DIR/bin/node" | grep -q "$ARCH"; then
+      echo "-- 本地 Node 缓存版本或架构不匹配（期望 v${NODE_VER}/${ARCH}，实际 ${cached_node_ver:-未知}），将重新下载校验"
+      rm -rf "$NODE_DIR"
+    fi
+  fi
   if [ ! -x "$NODE_DIR/bin/node" ]; then
     echo "-- 下载并校验固定版本 Node v$NODE_VER ($NODE_ARCH)"
     NODE_TGZ="$WORK_DIR/node-v$NODE_VER-darwin-$NODE_ARCH.tar.gz"
@@ -427,11 +465,14 @@ chmod +x "$RES/runtime/jre/bin/java"
 
 # --------------------------------------------------- 7. 在 stage 中签名与校验
 echo "-- ad-hoc 签名并校验暂存 .app"
-find "$RES/runtime/jre" -type f \( -name '*.dylib' -o -name 'jspawnhelper' -o -name 'java' \) -print0 \
-  | while IFS= read -r -d '' bin; do
-      codesign --force --timestamp=none -s - "$bin" >/dev/null 2>&1 || true
-    done
-codesign --force --timestamp=none -s - "$RES/runtime/node/bin/node" >/dev/null 2>&1 || true
+while IFS= read -r -d '' bin; do
+  codesign --force --timestamp=none -s - "$bin" \
+    || { echo "签名内置 JRE 文件失败: ${bin}" >&2; exit 1; }
+done < <(find "$RES/runtime/jre" -type f \( -name '*.dylib' -o -name 'jspawnhelper' -o -name 'java' \) -print0)
+codesign --force --timestamp=none -s - "$RES/runtime/node/bin/node" \
+  || { echo "签名内置 Node 失败: $RES/runtime/node/bin/node" >&2; exit 1; }
+codesign --verify --strict "$RES/runtime/jre/bin/java"
+codesign --verify --strict "$RES/runtime/node/bin/node"
 codesign --force --deep --timestamp=none -s - "$STAGED_APP"
 codesign --verify --deep --strict "$STAGED_APP"
 
@@ -441,19 +482,64 @@ echo "-- 生成暂存 DMG: $DMG_NAME"
 hdiutil create -volname "$APP_NAME" -srcfolder "$STAGED_APP" -ov -format UDZO "$STAGED_DMG" >/dev/null
 [ -s "$STAGED_DMG" ] || { echo "生成的 DMG 文件为空，已中止替换旧产物" >&2; exit 1; }
 
-# 全部校验通过后再原子替换目标目录产物，确保中途失败不破坏已有可用包
+# 全部校验通过后再成组替换 .app 与 .dmg；备份放在 STAGE_DIR 之外，确保任何失败都能完整回滚（含清理首次新增的新产物）
 DMG="$DIST_DIR/$DMG_NAME"
-BACKUP_APP="$STAGE_DIR/prev-app.bak"
+BACKUP_DIR="$(mktemp -d "$WORK_DIR/swap-backup.XXXXXX")"
+BACKUP_APP="$BACKUP_DIR/$APP_NAME.app"
+BACKUP_DMG="$BACKUP_DIR/$DMG_NAME"
+INSTALLED_APP=0
+INSTALLED_DMG=0
+
+rollback_swap() {
+  local rollback_ok=1
+  if [ -e "$BACKUP_APP" ]; then
+    rm -rf "$APP_BUNDLE" 2>/dev/null || true
+    if ! mv "$BACKUP_APP" "$APP_BUNDLE"; then
+      rollback_ok=0
+    fi
+  elif [ "$INSTALLED_APP" -eq 1 ]; then
+    rm -rf "$APP_BUNDLE" 2>/dev/null || rollback_ok=0
+  fi
+  if [ -e "$BACKUP_DMG" ]; then
+    rm -f "$DMG" 2>/dev/null || true
+    if ! mv "$BACKUP_DMG" "$DMG"; then
+      rollback_ok=0
+    fi
+  elif [ "$INSTALLED_DMG" -eq 1 ]; then
+    rm -f "$DMG" 2>/dev/null || rollback_ok=0
+  fi
+  if [ "$rollback_ok" -eq 1 ]; then
+    rm -rf "$BACKUP_DIR"
+    echo "替换或终检失败，已回滚至操作前状态: $APP_BUNDLE 与 $DMG" >&2
+  else
+    echo "警告：自动回滚未完全成功，旧版产物备份已保留在: $BACKUP_DIR" >&2
+  fi
+}
+
 if [ -e "$APP_BUNDLE" ]; then
   mv "$APP_BUNDLE" "$BACKUP_APP"
 fi
+if [ -e "$DMG" ]; then
+  if ! mv "$DMG" "$BACKUP_DMG"; then
+    rollback_swap
+    exit 1
+  fi
+fi
 if ! mv "$STAGED_APP" "$APP_BUNDLE"; then
-  [ -e "$BACKUP_APP" ] && mv "$BACKUP_APP" "$APP_BUNDLE" || true
-  echo "替换 $APP_BUNDLE 失败，已恢复旧产物" >&2
+  rollback_swap
   exit 1
 fi
-mv -f "$STAGED_DMG" "$DMG"
-codesign --verify --deep --strict "$APP_BUNDLE"
+INSTALLED_APP=1
+if ! mv "$STAGED_DMG" "$DMG"; then
+  rollback_swap
+  exit 1
+fi
+INSTALLED_DMG=1
+if ! codesign --verify --deep --strict "$APP_BUNDLE"; then
+  rollback_swap
+  exit 1
+fi
+rm -rf "$BACKUP_DIR"
 
 # ------------------------------------------------- 8. 驱动/宿主浏览器版本对照
 echo "-- 浏览器版本对照"

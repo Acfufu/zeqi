@@ -49,6 +49,11 @@ public interface PlatformJobAdapter {
     /** 标记岗位为已投递（人工确认原链投递或站内直投成功后调用） */
     boolean markDelivered(Long id);
 
+    /** 增量附加求职方向归属（仅更新 track_ids_json，严禁改动 updated_at 与投递状态） */
+    default boolean attachTrackId(Long id, Long trackId) {
+        return false;
+    }
+
     /** 共享黑名单（默认复用全局黑名单表） */
     default Set<String> getBlackCompanies() {
         return Set.of();

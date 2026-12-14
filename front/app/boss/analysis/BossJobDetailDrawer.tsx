@@ -408,7 +408,7 @@ export default function BossJobDetailDrawer({
   onTrackerChanged?: (jobId: number, next: ApplicationTracker | null) => void
   onCompanyNotesChanged?: (jobId: number, notes: SavedCompanyNotes) => void
   onSoeJobsImported?: () => void
-  onToggleStar?: (job: BossJob, nextStarred: boolean) => void | Promise<void>
+  onToggleStar?: (job: BossJob, nextStarred: boolean, explicitTrackId?: number | null) => void | Promise<void>
 }) {
   const platformDesc = getPlatformDescriptor(platform)
   const [copiedField, setCopiedField] = useState<string | null>(null)
@@ -434,7 +434,7 @@ export default function BossJobDetailDrawer({
     setLocalStarOverride({ key: currentStarKey, starred: nextStarred })
     try {
       if (onToggleStar) {
-        await onToggleStar(job, nextStarred)
+        await onToggleStar(job, nextStarred, viewTrackId ?? selectedTrackId ?? null)
       } else {
         const res = await fetch(`${API_BASE}/api/scoring/stars/toggle`, {
           method: "POST",

@@ -90,6 +90,11 @@ public class ZhilianPlatformJobAdapter implements PlatformJobAdapter {
     }
 
     @Override
+    public boolean attachTrackId(Long id, Long trackId) {
+        return SqlPlatformTableHelper.attachTrackId(dataSource, "zhilian_data", "id", id, trackId);
+    }
+
+    @Override
     public Set<String> getBlackCompanies() {
         return bossService != null ? bossService.getBlackCompanies() : Set.of();
     }

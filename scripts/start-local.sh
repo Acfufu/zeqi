@@ -209,7 +209,7 @@ if ! is_loopback_port_free "$preferred_port"; then
   stop_if_existing_zeqi_on_port "$preferred_port"
 
   selected_port=""
-  for candidate in 19527 29527 39527; do
+  for candidate in 9527 19527 29527 39527; do
     [ "$candidate" -eq "$preferred_port" ] && continue
     if is_loopback_port_free "$candidate"; then
       if [ -z "$selected_port" ]; then
@@ -231,7 +231,7 @@ if ! is_loopback_port_free "$preferred_port"; then
   export SERVER_PORT="$selected_port"
   printf '[择栖] 首选端口 %s 已被其他程序占用，已自动切换至空闲端口 %s 启动。\n' "$preferred_port" "$selected_port"
 else
-  for candidate in 19527 29527 39527; do
+  for candidate in 9527 19527 29527 39527; do
     if [ "$candidate" -ne "$preferred_port" ] && ! is_loopback_port_free "$candidate"; then
       stop_if_existing_zeqi_on_port "$candidate"
     fi

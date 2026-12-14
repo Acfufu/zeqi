@@ -92,6 +92,11 @@ public class BossPlatformJobAdapter implements PlatformJobAdapter {
     }
 
     @Override
+    public boolean attachTrackId(Long id, Long trackId) {
+        return bossService.attachTrackId(id, trackId);
+    }
+
+    @Override
     public Set<String> getBlackCompanies() {
         return bossService.getBlackCompanies();
     }

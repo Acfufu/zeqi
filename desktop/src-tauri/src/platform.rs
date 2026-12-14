@@ -91,9 +91,58 @@ pub(crate) fn is_running_in_app_bundle() -> bool {
     exe_dir().is_some_and(|dir| is_app_bundle_exe_dir(&dir))
 }
 
+/// 若 `exe_dir` 位于 `<Name>.app/Contents/MacOS`，返回外层 `<Name>.app` 根目录。
+pub(crate) fn app_bundle_root(exe_dir: &Path) -> Option<PathBuf> {
+    if !is_app_bundle_exe_dir(exe_dir) {
+        return None;
+    }
+    exe_dir.parent().and_then(Path::parent).map(Path::to_path_buf)
+}
+
+/// 纯词法规范化路径（折叠 `.` 与 `..`），用于在不触碰文件系统的前提下做包边界判断。
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// 检查目标路径是否落在已签名 `.app` 包边界之内（含词法 `..` 折叠与已存在路径的真实符号链接解析）。
+pub(crate) fn is_path_inside_bundle(path: &Path, exe_dir: &Path) -> bool {
+    let Some(bundle_root) = app_bundle_root(exe_dir) else {
+        return false;
+    };
+    let lex_target = normalize_lexical(path);
+    let lex_root = normalize_lexical(&bundle_root);
+    if lex_target.starts_with(&lex_root) {
+        return true;
+    }
+    if let Ok(real_root) = std::fs::canonicalize(&bundle_root) {
+        let mut probe = lex_target.as_path();
+        while !probe.as_os_str().is_empty() {
+            if let Ok(real_probe) = std::fs::canonicalize(probe) {
+                return real_probe.starts_with(&real_root);
+            }
+            match probe.parent() {
+                Some(parent) if parent != probe => probe = parent,
+                _ => break,
+            }
+        }
+    }
+    false
+}
+
 /// bundle 布局唯一允许写入的用户数据根目录。
 pub(crate) fn app_bundle_data_dir(home: &Path) -> PathBuf {
-    home.join("Library")
+    normalize_lexical(home)
+        .join("Library")
         .join("Application Support")
         .join("ZeQi")
         .join("data")
@@ -114,23 +163,35 @@ fn is_usable_home(home: &Path) -> bool {
 }
 
 /// 桌面壳自有文件（偏好 + 启动日志）的写入根，也是后端 `ZEQI_DATA_DIR` 的同源目录。
-/// 便携布局留在便携根以维持既有分发行为；`.app` 布局必须逃出已签名包——往包内写任何
-/// 文件都会作废签名密封（`codesign --verify` 报 `a sealed resource is missing or
-/// invalid`），`HOME` 缺失或不可用时宁可退到临时目录。
+/// `.app` 布局优先于便携 JAR 判定，必须逃出已签名包——往包内写任何文件都会作废签名密封
+/// （`codesign --verify` 报 `a sealed resource is missing or invalid`）；`HOME` 缺失、
+/// 相对或指向包内时宁可退到包外临时目录。
 ///
-/// `home` 在本函数内校验，调用方无法用空串或相对值把落点带回包内。
+/// `home` 在本函数内校验，调用方无法用空串、相对值或包内路径把落点带回包内。
 pub(crate) fn resolve_data_root(exe_dir: Option<&Path>, home: Option<&Path>) -> PathBuf {
     let Some(exe_dir) = exe_dir else {
         return PathBuf::from(".");
     };
+    if is_app_bundle_exe_dir(exe_dir) {
+        if let Some(valid_home) = home.filter(|h| is_usable_home(h)) {
+            let candidate = app_bundle_data_dir(valid_home);
+            if !is_path_inside_bundle(&candidate, exe_dir)
+                && !is_path_inside_bundle(&candidate.join("logs"), exe_dir)
+                && !is_path_inside_bundle(&candidate.join("db"), exe_dir)
+            {
+                return candidate;
+            }
+        }
+        let tmp_cand = std::env::temp_dir().join("ZeQi").join("data");
+        if !is_path_inside_bundle(&tmp_cand, exe_dir)
+            && !is_path_inside_bundle(&tmp_cand.join("logs"), exe_dir)
+        {
+            return tmp_cand;
+        }
+        return PathBuf::from("/tmp").join("ZeQi").join("data");
+    }
     if exe_dir.join("app").join("zeqi.jar").is_file() {
         return exe_dir.join("data");
-    }
-    if is_app_bundle_exe_dir(exe_dir) {
-        return match home.filter(|h| is_usable_home(h)) {
-            Some(home) => app_bundle_data_dir(home),
-            None => std::env::temp_dir().join("ZeQi").join("data"),
-        };
     }
     exe_dir.join("data")
 }
@@ -310,5 +371,34 @@ mod tests {
         assert_eq!(normalize_home(Some(std::ffi::OsStr::new("relative/home"))), None);
         let home = abs(USER_HOME);
         assert_eq!(normalize_home(Some(home.as_os_str())), Some(home));
+    }
+
+    #[test]
+    fn app_bundle_takes_precedence_over_stray_portable_jar_and_blocks_in_bundle_home() {
+        let tmp = std::env::temp_dir().join(format!("zeqi-hybrid-bundle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let bundle_root = tmp.join("ZeQi.app");
+        let exe_dir = bundle_root.join("Contents").join("MacOS");
+        fs::create_dir_all(exe_dir.join("app")).expect("create stray app dir");
+        fs::write(exe_dir.join("app").join("zeqi.jar"), b"stray").expect("write stray jar");
+
+        // 即使 Contents/MacOS/app/zeqi.jar 异常存在，.app 布局仍必须优先识别并逃出包外
+        let safe_home = tmp.join("user-home");
+        let resolved = resolve_data_root(Some(&exe_dir), Some(&safe_home));
+        assert_eq!(resolved, app_bundle_data_dir(&safe_home));
+        assert!(!is_path_inside_bundle(&resolved, &exe_dir));
+
+        // HOME 指向包内（直接或经 .. 折叠）时绝不能落回 .app 内部
+        let in_bundle_home = bundle_root.join("Contents").join("Resources");
+        assert!(is_path_inside_bundle(&app_bundle_data_dir(&in_bundle_home), &exe_dir));
+        let escaped = resolve_data_root(Some(&exe_dir), Some(&in_bundle_home));
+        assert!(!is_path_inside_bundle(&escaped, &exe_dir));
+
+        let traversal_home = tmp.join("other").join("..").join("ZeQi.app");
+        assert!(is_path_inside_bundle(&app_bundle_data_dir(&traversal_home), &exe_dir));
+        let escaped_traversal = resolve_data_root(Some(&exe_dir), Some(&traversal_home));
+        assert!(!is_path_inside_bundle(&escaped_traversal, &exe_dir));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

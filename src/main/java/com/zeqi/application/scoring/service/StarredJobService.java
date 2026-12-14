@@ -64,6 +64,14 @@ public class StarredJobService {
         this.bossService = bossService;
     }
 
+    public void setAdapterRegistryForTesting(PlatformJobAdapterRegistry adapterRegistry) {
+        this.adapterRegistry = adapterRegistry;
+    }
+
+    public void setEvaluationMapperForTesting(JobEvaluationMapper evaluationMapper) {
+        this.evaluationMapper = evaluationMapper;
+    }
+
     @Autowired(required = false)
     private ZhilianService zhilianService;
 
@@ -216,6 +224,11 @@ public class StarredJobService {
             return null;
         }
 
+        Long requestedTrackId = (req.getTrackId() != null && req.getTrackId() > 0) ? req.getTrackId() : null;
+        if (requestedTrackId != null && job != null && job.getId() != null) {
+            attachTrackIdToPlatformRow(normPlatform, job.getId(), requestedTrackId);
+        }
+
         UserStarredJobEntity entity = upsertStarRecord(
                 normPlatform,
                 jobKey,
@@ -225,11 +238,11 @@ public class StarredJobService {
                 job != null ? job.getSalary() : null,
                 job != null ? job.getLocation() : null,
                 job != null ? job.getJobUrl() : null,
-                req.getTrackId(),
+                requestedTrackId,
                 UserStarredJobEntity.ORIGIN_PLATFORM_LIST,
                 req.getNote()
         );
-        return enrichStarItem(entity, job, null);
+        return enrichStarItem(entity, job, requestedTrackId);
     }
 
     /**
@@ -326,6 +339,7 @@ public class StarredJobService {
         String keyword = safeTrim(req.getSearchKeyword());
 
         // 1. 先检查本地是否已有同记录（有则绝不覆盖历史 updated_at / 笔记 / 投递态）
+        Long requestedTrackId = (req.getTrackId() != null && req.getTrackId() > 0) ? req.getTrackId() : null;
         CanonicalJob existing = resolveCanonicalJob(normPlatform, c.getLocalRowId(), c.getJobKey());
         Long rowId;
         String resolvedJobKey;
@@ -334,11 +348,17 @@ public class StarredJobService {
         if (existing != null && existing.getId() != null) {
             rowId = existing.getId();
             resolvedJobKey = isNonBlank(existing.getJobKey()) ? existing.getJobKey().trim() : safeTrim(c.getJobKey());
+            if (requestedTrackId != null) {
+                attachTrackIdToPlatformRow(normPlatform, rowId, requestedTrackId);
+            }
         } else {
-            PersistedRef persisted = persistCandidateIntoPlatformTable(normPlatform, c, keyword);
+            PersistedRef persisted = persistCandidateIntoPlatformTable(normPlatform, c, keyword, requestedTrackId);
             rowId = persisted.rowId();
             resolvedJobKey = persisted.jobKey();
             insertedNew = persisted.insertedNew();
+            if (!insertedNew && requestedTrackId != null && rowId != null) {
+                attachTrackIdToPlatformRow(normPlatform, rowId, requestedTrackId);
+            }
         }
 
         if (rowId == null) {
@@ -455,24 +475,28 @@ public class StarredJobService {
         }
         List<UserStarredJobEntity> rows = new ArrayList<>(activeRowByCk.values());
 
-        // 批量加载最新评分快照
-        Map<String, JobEvaluationEntity> preScreenMap = new HashMap<>();
-        Map<String, JobEvaluationEntity> aiDeepMap = new HashMap<>();
+        // 批量加载最新评分快照（按岗位 + 求职方向分层索引，避免同一卡片混拼不同方向的规则分与 AI 分）
+        Long explicitTrackId = (trackId != null && trackId > 0) ? trackId : null;
+        Map<String, Map<Long, JobEvaluationEntity>> preScreenByJobTrack = new HashMap<>();
+        Map<String, Map<Long, JobEvaluationEntity>> aiDeepByJobTrack = new HashMap<>();
         if (evaluationMapper != null && !neededPlatforms.isEmpty()) {
             QueryWrapper<JobEvaluationEntity> eq = new QueryWrapper<JobEvaluationEntity>()
                     .in("platform", neededPlatforms);
-            if (trackId != null && trackId > 0) {
-                eq.eq("track_id", trackId);
+            if (explicitTrackId != null) {
+                eq.eq("track_id", explicitTrackId);
             }
             List<JobEvaluationEntity> evals = evaluationMapper.selectList(eq);
             if (evals != null) {
                 for (JobEvaluationEntity ev : evals) {
                     if (ev == null || !isNonBlank(ev.getPlatform()) || !isNonBlank(ev.getJobKey())) continue;
                     String ck = compositeKey(ev.getPlatform(), ev.getJobKey());
+                    long tid = normalizeEvalTrackId(ev.getTrackId());
                     if (ScoringModels.STAGE_AI_DEEP.equalsIgnoreCase(ev.getEvalStage())) {
-                        aiDeepMap.merge(ck, ev, (a, b) -> pickHigherScore(a, b));
+                        aiDeepByJobTrack.computeIfAbsent(ck, ignored -> new HashMap<>())
+                                .merge(tid, ev, StarredJobService::pickHigherScore);
                     } else if (ScoringModels.STAGE_PRE_SCREEN.equalsIgnoreCase(ev.getEvalStage())) {
-                        preScreenMap.merge(ck, ev, (a, b) -> pickHigherScore(a, b));
+                        preScreenByJobTrack.computeIfAbsent(ck, ignored -> new HashMap<>())
+                                .merge(tid, ev, StarredJobService::pickHigherScore);
                     }
                 }
             }
@@ -493,7 +517,9 @@ public class StarredJobService {
                 if (byId != null) job = byId.get(row.getSourceRowId());
             }
             String ck = compositeKey(p, row.getJobKey());
-            StarredJobItemDto dto = buildStarItem(row, job, preScreenMap.get(ck), aiDeepMap.get(ck));
+            ResolvedTrackScores resolved = resolveConsistentTrackScores(
+                    row, job, explicitTrackId, preScreenByJobTrack.get(ck), aiDeepByJobTrack.get(ck));
+            StarredJobItemDto dto = buildStarItem(row, job, resolved.preScreen(), resolved.aiDeep(), resolved.trackId());
             if (!kw.isEmpty() && !matchesKeyword(dto, kw)) {
                 continue;
             }
@@ -516,9 +542,17 @@ public class StarredJobService {
 
     private record PersistedRef(Long rowId, String jobKey, boolean insertedNew) {}
 
-    private PersistedRef persistCandidateIntoPlatformTable(String platform, ExploreJobItemDto c, String searchKeyword) {
+    private PersistedRef persistCandidateIntoPlatformTable(
+            String platform,
+            ExploreJobItemDto c,
+            String searchKeyword,
+            Long requestedTrackId
+    ) {
         LocalDateTime now = LocalDateTime.now();
         String labelsJson = writeLabelsJson(c.getJobLabels());
+        String initialTrackIdsJson = (requestedTrackId != null && requestedTrackId > 0)
+                ? JobTrackService.mergeTrackIdsJson(null, requestedTrackId)
+                : null;
         switch (platform) {
             case ScoringModels.PLATFORM_BOSS -> {
                 if (bossService == null) throw new IllegalStateException("BossService 未就绪");
@@ -558,6 +592,7 @@ public class StarredJobService {
                 entity.setObservationStatus(BossService.OBS_ACTIVE);
                 entity.setSourceType(CanonicalJob.SOURCE_TARGETED_SEARCH);
                 entity.setSearchKeywords(isNonBlank(searchKeyword) ? searchKeyword : null);
+                entity.setTrackIdsJson(initialTrackIdsJson);
                 entity.setFirstSeenAt(now);
                 entity.setLastSeenAt(now);
                 entity.setSeenCount(1);
@@ -603,6 +638,7 @@ public class StarredJobService {
                 e.setLatitude(c.getLatitude());
                 e.setDeliveryStatus("未投递");
                 e.setSourceType(CanonicalJob.SOURCE_TARGETED_SEARCH);
+                e.setTrackIdsJson(initialTrackIdsJson);
                 ZhilianService.UpsertObservationResult res = zhilianService.upsertObservedJob(e, searchKeyword, false);
                 ZhilianJobDataEntity saved = res != null && res.entity() != null ? res.entity() : zhilianService.findByJobId(jobId);
                 if (saved != null && saved.getId() != null) {
@@ -642,6 +678,7 @@ public class StarredJobService {
                 e.setDelivered(0);
                 e.setDeliveryStatus("未投递");
                 e.setSourceType(CanonicalJob.SOURCE_TARGETED_SEARCH);
+                e.setTrackIdsJson(initialTrackIdsJson);
                 LiepinService.UpsertObservationResult res = liepinService.upsertObservedJob(e, searchKeyword, false);
                 LiepinEntity saved = res != null && res.entity() != null ? res.entity() : e;
                 return new PersistedRef(saved.getJobId(), LiepinPlatformJobAdapter.buildLiepinJobKey(saved), res != null && res.isNew());
@@ -678,6 +715,7 @@ public class StarredJobService {
                 e.setDelivered(0);
                 e.setDeliveryStatus("未投递");
                 e.setSourceType(CanonicalJob.SOURCE_TARGETED_SEARCH);
+                e.setTrackIdsJson(initialTrackIdsJson);
                 Job51Service.UpsertObservationResult res = job51Service.upsertObservedJob(e, searchKeyword, false);
                 Job51Entity saved = res != null && res.entity() != null ? res.entity() : e;
                 return new PersistedRef(saved.getJobId(), Job51PlatformJobAdapter.buildJob51JobKey(saved), res != null && res.isNew());
@@ -710,7 +748,9 @@ public class StarredJobService {
                 e.setDeliveryStatus("未投递");
                 e.setSourceType(CanonicalJob.SOURCE_TARGETED_SEARCH);
                 boolean hasJd = isNonBlank(c.getJobDescription()) && c.getJobDescription().trim().length() >= 40;
-                WpinService.UpsertOutcome outcome = wpinService.upsertJob(e, hasJd, Collections.emptyList(), searchKeyword);
+                List<Long> wpinTrackIds = (requestedTrackId != null && requestedTrackId > 0)
+                        ? List.of(requestedTrackId) : Collections.emptyList();
+                WpinService.UpsertOutcome outcome = wpinService.upsertJob(e, hasJd, wpinTrackIds, searchKeyword);
                 if (outcome != null && outcome.entity() != null && outcome.entity().getId() != null) {
                     return new PersistedRef(outcome.entity().getId(), outcome.entity().getJobKey(), outcome.insertedNew());
                 }
@@ -747,6 +787,7 @@ public class StarredJobService {
                 e.setObservationStatus(BossService.OBS_ACTIVE);
                 e.setSourceType(CanonicalJob.SOURCE_TARGETED_SEARCH);
                 e.setSearchKeywords(isNonBlank(searchKeyword) ? searchKeyword : null);
+                e.setTrackIdsJson(initialTrackIdsJson);
                 e.setFirstSeenAt(now);
                 e.setLastSeenAt(now);
                 e.setSeenCount(1);
@@ -759,6 +800,24 @@ public class StarredJobService {
                 return new PersistedRef(e.getId(), e.getJobKey(), true);
             }
             default -> throw new IllegalArgumentException("暂不支持收录该平台的临时卡片: " + platform);
+        }
+    }
+
+    private void attachTrackIdToPlatformRow(String normPlatform, Long rowId, Long trackId) {
+        if (rowId == null || trackId == null || trackId <= 0) return;
+        try {
+            if (adapterRegistry != null) {
+                Optional<PlatformJobAdapter> opt = adapterRegistry.find(normPlatform);
+                if (opt.isPresent()) {
+                    opt.get().attachTrackId(rowId, trackId);
+                    return;
+                }
+            }
+            if (ScoringModels.PLATFORM_BOSS.equals(normPlatform) && bossService != null) {
+                bossService.attachTrackId(rowId, trackId);
+            }
+        } catch (Exception e) {
+            log.debug("附加岗位方向归属失败 (platform={}, rowId={}, trackId={}): {}", normPlatform, rowId, trackId, e.getMessage());
         }
     }
 
@@ -881,35 +940,119 @@ public class StarredJobService {
         return null;
     }
 
+    private record ResolvedTrackScores(Long trackId, JobEvaluationEntity preScreen, JobEvaluationEntity aiDeep) {}
+
     private StarredJobItemDto enrichStarItem(UserStarredJobEntity row, CanonicalJob job, Long trackId) {
-        JobEvaluationEntity pre = null;
-        JobEvaluationEntity deep = null;
+        Long explicitTrackId = (trackId != null && trackId > 0) ? trackId : null;
+        Map<Long, JobEvaluationEntity> preByTrack = new HashMap<>();
+        Map<Long, JobEvaluationEntity> aiByTrack = new HashMap<>();
         if (evaluationMapper != null && row != null && isNonBlank(row.getJobKey())) {
             QueryWrapper<JobEvaluationEntity> qw = new QueryWrapper<JobEvaluationEntity>()
                     .eq("platform", row.getPlatform())
                     .eq("job_key", row.getJobKey());
-            if (trackId != null && trackId > 0) {
-                qw.eq("track_id", trackId);
+            if (explicitTrackId != null) {
+                qw.eq("track_id", explicitTrackId);
             }
             List<JobEvaluationEntity> evals = evaluationMapper.selectList(qw);
             if (evals != null) {
                 for (JobEvaluationEntity ev : evals) {
+                    if (ev == null) continue;
+                    long tid = normalizeEvalTrackId(ev.getTrackId());
                     if (ScoringModels.STAGE_AI_DEEP.equalsIgnoreCase(ev.getEvalStage())) {
-                        deep = pickHigherScore(deep, ev);
+                        aiByTrack.merge(tid, ev, StarredJobService::pickHigherScore);
                     } else if (ScoringModels.STAGE_PRE_SCREEN.equalsIgnoreCase(ev.getEvalStage())) {
-                        pre = pickHigherScore(pre, ev);
+                        preByTrack.merge(tid, ev, StarredJobService::pickHigherScore);
                     }
                 }
             }
         }
-        return buildStarItem(row, job, pre, deep);
+        ResolvedTrackScores resolved = resolveConsistentTrackScores(row, job, explicitTrackId, preByTrack, aiByTrack);
+        return buildStarItem(row, job, resolved.preScreen(), resolved.aiDeep(), resolved.trackId());
+    }
+
+    private ResolvedTrackScores resolveConsistentTrackScores(
+            UserStarredJobEntity row,
+            CanonicalJob job,
+            Long explicitTrackId,
+            Map<Long, JobEvaluationEntity> preByTrack,
+            Map<Long, JobEvaluationEntity> aiByTrack
+    ) {
+        Map<Long, JobEvaluationEntity> preMap = preByTrack != null ? preByTrack : Map.of();
+        Map<Long, JobEvaluationEntity> aiMap = aiByTrack != null ? aiByTrack : Map.of();
+        List<Long> jobTracks = job != null ? JobTrackService.parseTrackIds(job.getTrackIdsJson()) : List.of();
+
+        Long effectiveTrackId = null;
+        if (explicitTrackId != null && explicitTrackId > 0) {
+            effectiveTrackId = explicitTrackId;
+        } else if (row != null && row.getTrackId() != null && row.getTrackId() > 0) {
+            Long starredTrack = row.getTrackId();
+            boolean validForJob = jobTracks.isEmpty()
+                    || jobTracks.contains(starredTrack)
+                    || preMap.containsKey(starredTrack)
+                    || aiMap.containsKey(starredTrack);
+            effectiveTrackId = validForJob ? starredTrack : pickBestCandidateTrack(jobTracks, preMap, aiMap);
+        } else {
+            LinkedHashSet<Long> candidates = new LinkedHashSet<>();
+            if (!jobTracks.isEmpty()) {
+                candidates.addAll(jobTracks);
+            } else {
+                candidates.addAll(aiMap.keySet());
+                candidates.addAll(preMap.keySet());
+            }
+            effectiveTrackId = pickBestCandidateTrack(candidates, preMap, aiMap);
+        }
+
+        if (effectiveTrackId == null) {
+            return new ResolvedTrackScores(null, null, null);
+        }
+        return new ResolvedTrackScores(effectiveTrackId, preMap.get(effectiveTrackId), aiMap.get(effectiveTrackId));
+    }
+
+    private static Long pickBestCandidateTrack(
+            Collection<Long> candidates,
+            Map<Long, JobEvaluationEntity> preMap,
+            Map<Long, JobEvaluationEntity> aiMap
+    ) {
+        if (candidates == null || candidates.isEmpty()) return null;
+        Long bestId = null;
+        boolean bestHasAi = false;
+        double bestPrimaryScore = -1.0;
+        double bestSecondaryScore = -1.0;
+        for (Long tid : candidates) {
+            if (tid == null || tid <= 0) continue;
+            JobEvaluationEntity ai = aiMap.get(tid);
+            JobEvaluationEntity pre = preMap.get(tid);
+            boolean hasAi = ai != null;
+            double primary = hasAi
+                    ? (ai.getTotalScore() != null ? ai.getTotalScore() : -1.0)
+                    : (pre != null && pre.getTotalScore() != null ? pre.getTotalScore() : -1.0);
+            double secondary = pre != null && pre.getTotalScore() != null ? pre.getTotalScore() : -1.0;
+            if (bestId == null
+                    || (hasAi && !bestHasAi)
+                    || (hasAi == bestHasAi && primary > bestPrimaryScore)
+                    || (hasAi == bestHasAi && primary == bestPrimaryScore && secondary > bestSecondaryScore)
+                    || (hasAi == bestHasAi && primary == bestPrimaryScore && secondary == bestSecondaryScore && tid < bestId)) {
+                bestId = tid;
+                bestHasAi = hasAi;
+                bestPrimaryScore = primary;
+                bestSecondaryScore = secondary;
+            }
+        }
+        return bestId;
+    }
+
+    private static long normalizeEvalTrackId(Long trackId) {
+        return (trackId != null && trackId > 0)
+                ? trackId
+                : com.zeqi.application.scoring.dto.JobTrackModels.DEFAULT_TRACK_ID;
     }
 
     private StarredJobItemDto buildStarItem(
             UserStarredJobEntity row,
             CanonicalJob job,
             JobEvaluationEntity pre,
-            JobEvaluationEntity deep
+            JobEvaluationEntity deep,
+            Long resolvedTrackId
     ) {
         String p = ScoringModels.normalizePlatform(row.getPlatform());
         String salary = job != null && isNonBlank(job.getSalary()) ? job.getSalary() : row.getSalary();
@@ -943,7 +1086,7 @@ public class StarredJobService {
                 .grade(pre != null ? pre.getGrade() : null)
                 .aiScore(deep != null ? deep.getTotalScore() : null)
                 .aiGrade(deep != null ? deep.getGrade() : null)
-                .trackId(row.getTrackId() != null ? row.getTrackId() : (pre != null ? pre.getTrackId() : null))
+                .trackId(resolvedTrackId)
                 .originType(row.getOriginType())
                 .note(row.getNote())
                 .localRowExists(job != null && job.getId() != null)
