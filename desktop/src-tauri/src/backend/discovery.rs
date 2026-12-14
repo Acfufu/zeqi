@@ -2,6 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(any(target_os = "macos", test))]
+use crate::platform;
 use crate::state::LaunchLayout;
 
 fn find_java_executable(runtime_dir: Option<&Path>, repo_root: Option<&Path>) -> Option<PathBuf> {
@@ -113,12 +115,69 @@ fn find_repo_jar(repo_root: &Path) -> Option<PathBuf> {
     candidates.into_iter().next().map(|(_, p)| p)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn discover_app_bundle_layout(
+    exe_dir: &Path,
+    home: Option<&Path>,
+) -> Option<Result<LaunchLayout, String>> {
+    if !platform::is_app_bundle_exe_dir(exe_dir) {
+        return None;
+    }
+    let contents_dir = exe_dir.parent()?;
+    let resources = contents_dir.join("Resources");
+    let bundle_jar = resources.join("app").join("zeqi.jar");
+    if !bundle_jar.is_file() {
+        return Some(Err(format!(
+            "macOS 应用包缺少后端程序 {}，请重新下载完整安装包。",
+            bundle_jar.display()
+        )));
+    }
+    let Some(valid_home) = home.filter(|h| !h.as_os_str().is_empty() && h.is_absolute()) else {
+        return Some(Err(
+            "无法解析有效的用户主目录 HOME，为避免个人数据落入临时目录已中止启动。".to_string(),
+        ));
+    };
+    let runtime_dir = resources.join("runtime");
+    let data_dir = platform::app_bundle_data_dir(valid_home);
+    let logs_dir = data_dir.join("logs");
+    let template_db = resources.join("app").join("template").join("zeqi.db");
+    let java_exe = match find_java_executable(Some(&runtime_dir), None) {
+        Some(java) => java,
+        None => {
+            return Some(Err(format!(
+                "未找到 Java 21 运行时（已检查 {} 与系统 JAVA_HOME）。请确认安装包 runtime/jre 目录完整。",
+                runtime_dir.join("jre").display()
+            )));
+        }
+    };
+    Some(Ok(LaunchLayout {
+        mode: "APP_BUNDLE",
+        work_dir: resources,
+        jar_path: bundle_jar,
+        java_exe,
+        runtime_dir: Some(runtime_dir),
+        data_dir: Some(data_dir),
+        template_db: template_db.is_file().then_some(template_db),
+        launcher_log: logs_dir.join("launcher.log"),
+        logs_dir,
+    }))
+}
+
 pub(super) fn discover_launch_layout() -> Result<LaunchLayout, String> {
     let exe_dir = std::env::current_exe()
         .map_err(|e| format!("无法获取当前可执行文件路径: {e}"))?
         .parent()
         .ok_or_else(|| "无法解析程序所在目录".to_string())?
         .to_path_buf();
+
+    // 0. macOS .app 包：<ZeQi.app>/Contents/Resources/app/zeqi.jar，数据放用户目录
+    #[cfg(target_os = "macos")]
+    {
+        let home = platform::usable_home_dir();
+        if let Some(result) = discover_app_bundle_layout(&exe_dir, home.as_deref()) {
+            return result;
+        }
+    }
 
     // 1. 便携分发目录：<exe_dir>/app/zeqi.jar
     let portable_jar = exe_dir.join("app").join("zeqi.jar");
@@ -185,8 +244,9 @@ pub(super) fn discover_launch_layout() -> Result<LaunchLayout, String> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::PathBuf;
 
-    use super::find_repo_jar;
+    use super::{discover_app_bundle_layout, find_repo_jar};
 
     #[test]
     fn find_repo_jar_prefers_current_crate_version_over_older_jars() {
@@ -201,6 +261,65 @@ mod tests {
 
         let found = find_repo_jar(&tmp).expect("should find jar");
         assert_eq!(found.file_name().and_then(|n| n.to_str()), Some(expected_name.as_str()));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn app_bundle_layout_uses_user_library_data_dir_and_rejects_missing_home() {
+        let tmp = std::env::temp_dir().join(format!("zeqi-bundle-layout-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let exe_dir = tmp.join("ZeQi.app").join("Contents").join("MacOS");
+        let res_dir = tmp.join("ZeQi.app").join("Contents").join("Resources");
+        let home_dir = tmp.join("fake-home");
+        fs::create_dir_all(&exe_dir).expect("create MacOS");
+        fs::create_dir_all(res_dir.join("app").join("template")).expect("create app");
+        fs::create_dir_all(res_dir.join("runtime").join("jre").join("bin")).expect("create jre");
+        fs::create_dir_all(&home_dir).expect("create home");
+
+        fs::write(res_dir.join("app").join("zeqi.jar"), b"jar").expect("write jar");
+        fs::write(res_dir.join("app").join("template").join("zeqi.db"), b"db").expect("write db");
+        #[cfg(windows)]
+        let fake_java = res_dir.join("runtime").join("jre").join("bin").join("java.exe");
+        #[cfg(not(windows))]
+        let fake_java = res_dir.join("runtime").join("jre").join("bin").join("java");
+        fs::write(&fake_java, b"java").expect("write java");
+
+        let layout = discover_app_bundle_layout(&exe_dir, Some(&home_dir))
+            .expect("bundle recognized")
+            .expect("valid bundle layout");
+        assert_eq!(layout.mode, "APP_BUNDLE");
+        assert_eq!(layout.work_dir, res_dir);
+        assert_eq!(layout.jar_path, res_dir.join("app").join("zeqi.jar"));
+        assert_eq!(layout.java_exe, fake_java);
+        let expected_data = home_dir
+            .join("Library")
+            .join("Application Support")
+            .join("ZeQi")
+            .join("data");
+        assert_eq!(layout.data_dir, Some(expected_data.clone()));
+        assert_eq!(layout.logs_dir, expected_data.join("logs"));
+        assert_eq!(
+            layout.template_db,
+            Some(res_dir.join("app").join("template").join("zeqi.db"))
+        );
+
+        for bad_home in [None, Some(PathBuf::from("")), Some(PathBuf::from("relative/home"))] {
+            let err = discover_app_bundle_layout(&exe_dir, bad_home.as_deref())
+                .expect("bundle recognized")
+                .expect_err("must reject missing or relative HOME without falling back to /tmp");
+            assert!(err.contains("HOME"), "unexpected error: {err}");
+        }
+
+        // 非 .app 路径返回 None（继续走便携/开发模式），不误判为应用包。
+        assert!(discover_app_bundle_layout(&tmp.join("ZeQi").join("Contents").join("MacOS"), Some(&home_dir)).is_none());
+
+        // .app 内缺少 jar 时应直接报错，而不是静默回退到开发态或包内写盘。
+        fs::remove_file(res_dir.join("app").join("zeqi.jar")).expect("remove jar");
+        let missing_jar_err = discover_app_bundle_layout(&exe_dir, Some(&home_dir))
+            .expect("bundle recognized")
+            .expect_err("must fail when jar missing");
+        assert!(missing_jar_err.contains("zeqi.jar"), "unexpected error: {missing_jar_err}");
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }
