@@ -42,7 +42,8 @@ echo 'org.gradle.java.installations.paths=/opt/homebrew/opt/openjdk@21' >> ~/.gr
 ```bash
 corepack pnpm install --frozen-lockfile          # 在 front/ 下
 ./gradlew installPatchrightDriver buildFrontend -PrebuildFrontend bootJar
-./gradlew bootRun                                 # 默认监听 http://127.0.0.1:9527
+./scripts/start-local.sh                         # 推荐：自动定位 JDK 21、校验 db/zeqi.db、端口防冲突与防多开
+# 或手动：./gradlew bootRun                      # 默认监听 http://127.0.0.1:9527
 ```
 
 - 端口被占：`lsof -nP -iTCP:9527 -sTCP:LISTEN` 先看是谁占的。开发态与桌面壳会抢同一个端口，二选一。

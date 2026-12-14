@@ -349,7 +349,7 @@ zeqi/
 4. 首次构建需联网下载依赖。在仓库根目录执行 `cd front`、`corepack pnpm install --frozen-lockfile`，再回到根目录执行以下命令。
    - Windows 使用 `.\gradlew.bat installPatchrightDriver buildFrontend -PrebuildFrontend bootJar`。
    - macOS / Linux 使用 `./gradlew installPatchrightDriver buildFrontend -PrebuildFrontend bootJar`。
-5. Windows 可以双击 `start-zeqi.bat` 或运行 `.\start-local.ps1`。macOS / Linux 执行 `./gradlew bootRun`，默认监听 `http://127.0.0.1:9527`。
+5. Windows 可以双击 `start-zeqi.bat` 或运行 `.\start-local.ps1`。macOS / Linux 推荐运行 `./scripts/start-local.sh`（自动定位 JDK 21、检查初始库并做端口防冲突与防多开），或直接执行 `./gradlew bootRun`，默认监听 `http://127.0.0.1:9527`。
 6. 前端热更新开发可在 `front/` 运行 `corepack pnpm dev`。要重新生成后端内置的静态页面，运行 `./gradlew buildFrontend -PrebuildFrontend`。
 
 ### 打包 Windows 便携桌面版
