@@ -352,6 +352,8 @@ public final class ScoringModels {
         private String sourceExpectId;
         private String sourceExpectLabel;
         private boolean platformFavorite;
+        private boolean starred;
+        private LocalDateTime starredAt;
         @Builder.Default
         private List<Long> matchedTrackIds = new ArrayList<>();
         private Long activeTrackId;

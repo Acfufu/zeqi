@@ -49,6 +49,13 @@ public class BossRecommendationService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private GeoLocationService geoLocationService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private StarredJobService starredJobService;
+
+    public void setStarredJobServiceForTesting(StarredJobService starredJobService) {
+        this.starredJobService = starredJobService;
+    }
+
     public void setJobTrackServiceForTesting(JobTrackService jobTrackService) {
         this.jobTrackService = jobTrackService;
     }
@@ -554,6 +561,9 @@ public class BossRecommendationService {
         Map<String, List<JobChangeItemDto>> recentChangesMap = jobChangeLogService != null
                 ? jobChangeLogService.loadRecentChangesByJobKey(normPlatform, 14)
                 : Collections.emptyMap();
+        Map<String, LocalDateTime> starredTimeMap = starredJobService != null
+                ? starredJobService.loadStarredTimeMap(normPlatform)
+                : Collections.emptyMap();
 
         // 实时黑名单兜底：无论快照是否刚重算完毕，实时黑名单均立即生效，确保「隐藏红线岗」绝不放行
         boolean vetoBlacklistEnabled = profile.getHardVetoRules() == null || profile.getHardVetoRules().isVetoBlacklist();
@@ -665,7 +675,14 @@ public class BossRecommendationService {
                 if (!within7d || !trueFresh) continue;
             }
 
-            boolean matchesSource = matchesSourceFilter(job, sourceFilter);
+            boolean isFavoriteOrStarred = starredJobService != null
+                    ? starredTimeMap.containsKey(jobKey)
+                    : com.zeqi.application.scoring.platform.CanonicalJob.isPlatformFavorite(
+                            job.getIsPlatformFavorite(), job.getSourceType());
+            boolean matchesSource = com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_FAVORITE
+                    .equals(normalizeSourceFilter(sourceFilter))
+                    ? isFavoriteOrStarred
+                    : matchesSourceFilter(job, sourceFilter);
 
             boolean observationMatches = matchesObservationFilter(obsStatus, demotedByUnseen, obsFilter);
             com.zeqi.application.scoring.dto.Phase3Models.ApplicationTrackerDto tracker = trackerMap.get(jobKey);
@@ -681,7 +698,7 @@ public class BossRecommendationService {
                 } else if (com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_KEYWORD_SEARCH.equals(st)) {
                     sourceCounts.merge(com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_KEYWORD_SEARCH, 1L, Long::sum);
                 }
-                if (com.zeqi.application.scoring.platform.CanonicalJob.isPlatformFavorite(job.getIsPlatformFavorite(), st)) {
+                if (isFavoriteOrStarred) {
                     sourceCounts.merge(com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_FAVORITE, 1L, Long::sum);
                 }
             }
@@ -780,6 +797,8 @@ public class BossRecommendationService {
                     .sourceExpectLabel(job.getSourceExpectLabel())
                     .platformFavorite(com.zeqi.application.scoring.platform.CanonicalJob.isPlatformFavorite(
                             job.getIsPlatformFavorite(), job.getSourceType()))
+                    .starred(starredTimeMap.containsKey(jobKey))
+                    .starredAt(starredTimeMap.get(jobKey))
                     .matchedTrackIds(matchedTrackIds)
                     .activeTrackId(requestedTrackId != null ? requestedTrackId : bestTrackId)
                     .bestTrackId(bestTrackId)
@@ -1008,6 +1027,9 @@ public class BossRecommendationService {
         List<JobChangeItemDto> changeHistory = jobChangeLogService != null
                 ? jobChangeLogService.loadChangesForJob(normPlatform, jobKey, 20)
                 : Collections.emptyList();
+        Map<String, LocalDateTime> singleStarMap = starredJobService != null
+                ? starredJobService.loadStarredTimeMap(normPlatform)
+                : Collections.emptyMap();
 
         RecommendationItemDto dto = RecommendationItemDto.builder()
                 .platform(normPlatform)
@@ -1047,6 +1069,8 @@ public class BossRecommendationService {
                 .sourceExpectLabel(job.getSourceExpectLabel())
                 .platformFavorite(com.zeqi.application.scoring.platform.CanonicalJob.isPlatformFavorite(
                         job.getIsPlatformFavorite(), job.getSourceType()))
+                .starred(singleStarMap.containsKey(jobKey))
+                .starredAt(singleStarMap.get(jobKey))
                 .createdAt(job.getCreatedAt())
                 .firstSeenAt(job.getFirstSeenAt())
                 .lastSeenAt(job.getLastSeenAt())

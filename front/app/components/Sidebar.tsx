@@ -9,6 +9,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Compass,
   Eye,
   EyeOff,
   FileText,
@@ -40,6 +41,7 @@ import {
 } from '@/lib/brand'
 import { createSSEWithBackoff, readAiQueueSummary } from '@/lib/sse'
 import { OFFERS_BADGE_REFRESH_EVENT, type OffersBadgeSummary } from '@/lib/offers-badge'
+import { STARS_CHANGED_EVENT } from '@/lib/explore-search'
 import {
   PLATFORM_VISIBILITY_CHANGED_EVENT,
   normalizePlatformId,
@@ -122,6 +124,8 @@ export default function Sidebar({
 
   // 面试与 Offer 双色分级气泡（纯本地 SQLite 毫秒聚合，随 30 秒心跳与前端事件即时刷新）
   const [offersBadge, setOffersBadge] = useState<OffersBadgeSummary | null>(null)
+  // 全站跨平台星标关注数量（通过事件实时同步，0 额外轮询）
+  const [starredCount, setStarredCount] = useState<number>(0)
   // 招聘平台侧栏显隐状态（默认 6 平台全显，用户可将不常用平台收纳至「已隐藏平台」折叠分组）
   const [hiddenPlatforms, setHiddenPlatforms] = useState<string[]>([])
   const [hiddenGroupExpanded, setHiddenGroupExpanded] = useState(false)
@@ -205,6 +209,30 @@ export default function Sidebar({
       window.removeEventListener(OFFERS_BADGE_REFRESH_EVENT, onRefresh)
     }
   }, [fetchOffersBadge, pathname])
+
+  useEffect(() => {
+    const fetchStarCount = async () => {
+      try {
+        const res = await fetch(`${API_BASE}/api/scoring/explore/platforms`, { cache: 'no-store' })
+        if (!res.ok) return
+        const data = await res.json().catch(() => ({}))
+        if (typeof data.starredCount === 'number') {
+          setStarredCount(data.starredCount)
+        }
+      } catch {}
+    }
+    void fetchStarCount()
+    const onStarsChanged = (ev: Event) => {
+      const custom = ev as CustomEvent<number | null>
+      if (typeof custom.detail === 'number') {
+        setStarredCount(custom.detail)
+      } else {
+        void fetchStarCount()
+      }
+    }
+    window.addEventListener(STARS_CHANGED_EVENT, onStarsChanged)
+    return () => window.removeEventListener(STARS_CHANGED_EVENT, onStarsChanged)
+  }, [])
 
   useEffect(() => {
     setMounted(true)
@@ -486,6 +514,7 @@ export default function Sidebar({
 
   const isHomeActive = pathname === '/'
   const isMarketActive = pathname === '/market' || pathname.startsWith('/market/')
+  const isExploreActive = pathname === '/explore' || pathname.startsWith('/explore/')
   const isOffersActive = pathname === '/offers' || pathname.startsWith('/offers/')
 
   return (
@@ -641,6 +670,48 @@ export default function Sidebar({
                 }`}
               />
               {!collapsed && <span className="truncate text-[13.5px]">市场行情</span>}
+            </Link>
+          </Tooltip>
+
+          <Tooltip
+            content={
+              collapsed
+                ? `探索寻岗（跨平台定向搜索、AI 方向探索与我关注的岗位${starredCount > 0 ? ` · 已关注 ${starredCount}` : ''}）`
+                : undefined
+            }
+            side="right"
+            asBlock
+          >
+            <Link
+              href="/explore"
+              prefetch={false}
+              aria-label={collapsed ? '探索寻岗' : undefined}
+              className={`group relative flex items-center rounded-xl transition-all duration-150 ${
+                collapsed ? 'justify-center h-10 w-full' : 'gap-2.5 px-3 py-2'
+              } ${
+                isExploreActive
+                  ? 'bg-primary/10 text-primary font-semibold shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100/90 dark:hover:bg-white/[0.06] font-medium'
+              }`}
+            >
+              {isExploreActive && !collapsed && (
+                <span className="celadon-nav-bar absolute left-0 top-1/2 -translate-y-1/2 h-5 w-[3px] rounded-r-full bg-primary" />
+              )}
+              <Compass
+                className={`h-[18px] w-[18px] shrink-0 transition-transform group-hover:scale-105 ${
+                  isExploreActive ? 'text-primary' : 'text-slate-500 dark:text-slate-400'
+                }`}
+              />
+              {!collapsed && (
+                <>
+                  <span className="flex-1 truncate text-[13.5px]">探索寻岗</span>
+                  {starredCount > 0 && (
+                    <span className="shrink-0 rounded-full border border-amber-500/25 bg-amber-500/12 px-1.5 py-0.2 text-[10.5px] font-semibold leading-4 text-amber-800 dark:text-amber-300 tabular-nums">
+                      {starredCount > 99 ? '99+' : starredCount}
+                    </span>
+                  )}
+                </>
+              )}
             </Link>
           </Tooltip>
 

@@ -73,6 +73,7 @@ import { useCommuteOriginStore, type CommuteOriginSummary } from "@/lib/commute-
 import { CommuteOriginQuickDialog } from "@/app/components/CommuteOriginField"
 import { handleControlledJobLinkClick, openInControlledBrowser } from "@/lib/controlled-browser"
 import { getPlatformDescriptor, type PlatformId } from "@/lib/platforms"
+import { notifyStarsChanged } from "@/lib/explore-search"
 import { createSSEWithBackoff } from "@/lib/sse"
 import { usePrivacy } from "@/app/components/PrivacyProvider"
 import { getTrackColorStyle } from "@/app/preferences/components/job-track-types"
@@ -379,6 +380,7 @@ const AnalysisContent = memo(function AnalysisContent({
   const [sourceKeywordCounts, setSourceKeywordCounts] = useState<Array<{ name: string; count: number }>>([])
   const [sourceCounts, setSourceCounts] = useState<Record<string, number>>({})
   const [syncingFavorites, setSyncingFavorites] = useState(false)
+  const [starringJobId, setStarringJobId] = useState<number | null>(null)
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false)
   const [windowDays, setWindowDays] = useState<number>(0)
   const [includeInactive, setIncludeInactive] = useState<boolean>(false)
@@ -891,6 +893,60 @@ const AnalysisContent = memo(function AnalysisContent({
       setActionNotice({ success: false, text: "触发重算失败，请检查后端连接" })
     } finally {
       setRescoring(false)
+    }
+  }
+
+  const handleToggleStarJob = async (job: BossJob, nextStarred?: boolean) => {
+    if (starringJobId === job.id) return
+    const targetStarred = typeof nextStarred === "boolean" ? nextStarred : !Boolean(job.starred)
+    setStarringJobId(job.id)
+    setItems((prev) =>
+      prev.map((row) =>
+        row.id === job.id
+          ? { ...row, starred: targetStarred, starredAt: targetStarred ? new Date().toISOString() : null }
+          : row
+      )
+    )
+    setExternalDrawerJob((prev) =>
+      prev && prev.id === job.id
+        ? { ...prev, starred: targetStarred, starredAt: targetStarred ? new Date().toISOString() : null }
+        : prev
+    )
+    try {
+      const res = await fetch(`${API_BASE}/api/scoring/stars/toggle`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          platform,
+          sourceRowId: job.id,
+          jobKey: job.jobKey,
+          starred: targetStarred,
+          trackId: selectedTrackId ?? null,
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || !data.success) {
+        setItems((prev) => prev.map((row) => (row.id === job.id ? { ...row, starred: !targetStarred } : row)))
+        setExternalDrawerJob((prev) => (prev && prev.id === job.id ? { ...prev, starred: !targetStarred } : prev))
+        setActionNotice({ success: false, text: data.message || "更新星标关注状态失败" })
+      } else {
+        notifyStarsChanged(typeof data.starredCount === "number" ? data.starredCount : undefined)
+        setSourceCounts((prev) => ({
+          ...prev,
+          PLATFORM_FAVORITE: Math.max(0, (prev.PLATFORM_FAVORITE ?? 0) + (targetStarred ? 1 : -1)),
+        }))
+        onDataMutated?.()
+        setActionNotice({
+          success: true,
+          text: targetStarred ? `已将「${job.jobName || "该岗位"}」加入「我关注的岗位」` : `已取消关注「${job.jobName || "该岗位"}」`,
+        })
+      }
+    } catch {
+      setItems((prev) => prev.map((row) => (row.id === job.id ? { ...row, starred: !targetStarred } : row)))
+      setExternalDrawerJob((prev) => (prev && prev.id === job.id ? { ...prev, starred: !targetStarred } : prev))
+      setActionNotice({ success: false, text: "更新星标关注状态失败，请检查后端连接" })
+    } finally {
+      setStarringJobId((cur) => (cur === job.id ? null : cur))
     }
   }
 
@@ -4194,6 +4250,25 @@ const AnalysisContent = memo(function AnalysisContent({
                                 )
                               })()}
 
+                              <Tooltip content={it.starred ? "已关注，点击取消星标" : "星标关注此岗位，统一汇入探索寻岗「我关注的岗位」"}>
+                                <button
+                                  type="button"
+                                  disabled={starringJobId === it.id}
+                                  aria-label={it.starred ? "取消关注岗位" : "星标关注岗位"}
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    void handleToggleStarJob(it)
+                                  }}
+                                  className={`inline-flex h-7 w-7 items-center justify-center rounded-md border transition-colors ${
+                                    it.starred
+                                      ? "border-amber-400/60 bg-amber-500/15 text-amber-600 dark:text-amber-300 hover:bg-amber-500/25"
+                                      : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:border-amber-400/60 hover:text-amber-600"
+                                  }`}
+                                >
+                                  <Star className={`h-3.5 w-3.5 ${it.starred ? "fill-amber-500 text-amber-500" : ""}`} />
+                                </button>
+                              </Tooltip>
+
                               <button
                                 type="button"
                                 aria-label="更多岗位操作"
@@ -4551,6 +4626,7 @@ const AnalysisContent = memo(function AnalysisContent({
             : null
         }
         onFetchOriginalJd={drawerJob && platform !== "soe" ? () => void handleFetchOriginalJd(drawerJob) : undefined}
+        onToggleStar={(target, next) => handleToggleStarJob(target, next)}
         onToggleIgnore={handleToggleIgnoreJob}
         onMarkClosed={handleMarkJobClosed}
         onBlacklistCompany={handleQuickBlacklistCompany}

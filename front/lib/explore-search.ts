@@ -1,0 +1,268 @@
+import type { PlatformId } from '@/lib/platforms'
+
+export const STARS_CHANGED_EVENT = 'zeqi:stars-changed'
+
+export function notifyStarsChanged(starredCount?: number): void {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(
+    new CustomEvent(STARS_CHANGED_EVENT, {
+      detail: typeof starredCount === 'number' ? starredCount : null,
+    })
+  )
+}
+
+export function buildExploreUrl(params: {
+  company?: string | null
+  role?: string | null
+  city?: string | null
+  tab?: 'search' | 'stars'
+  autoLocal?: boolean
+}): string {
+  const sp = new URLSearchParams()
+  if (params.tab && params.tab !== 'search') sp.set('tab', params.tab)
+  if (params.company?.trim()) sp.set('company', params.company.trim())
+  if (params.role?.trim()) sp.set('role', params.role.trim())
+  if (params.city?.trim()) sp.set('city', params.city.trim())
+  if (params.autoLocal) sp.set('autoLocal', '1')
+  const qs = sp.toString()
+  return qs ? `/explore?${qs}` : '/explore'
+}
+
+export interface PlatformReadinessDto {
+  platform: PlatformId
+  displayName: string
+  shortLabel: string
+  supportsLiveSearch: boolean
+  requiresLogin: boolean
+  loggedIn: boolean
+  savedSession: boolean
+  riskCooldown: boolean
+  cooldownRemainSeconds: number
+  readyForLiveSearch: boolean
+  statusText: string
+}
+
+export interface PlatformSearchStatusDto {
+  platform: PlatformId
+  displayName: string
+  shortLabel: string
+  status:
+    | 'SUCCESS'
+    | 'LOCAL_ONLY'
+    | 'SKIPPED'
+    | 'NOT_LOGGED_IN'
+    | 'RISK_COOLDOWN'
+    | 'VERIFY_REQUIRED'
+    | 'ERROR'
+  localHitCount: number
+  liveHitCount: number
+  elapsedMs: number
+  message: string
+}
+
+export interface ExploreJobItemDto {
+  platform: PlatformId
+  platformLabel: string
+  jobKey: string
+  localRowId?: number | null
+  externalJobId?: string | null
+  encryptId?: string | null
+  encryptUserId?: string | null
+
+  companyName?: string | null
+  jobName?: string | null
+  salary?: string | null
+  parsedSalaryMedianK?: number | null
+  location?: string | null
+  district?: string | null
+  experience?: string | null
+  degree?: string | null
+  industry?: string | null
+  companyScale?: string | null
+  financingStage?: string | null
+  companyAddress?: string | null
+  hrName?: string | null
+  hrPosition?: string | null
+  hrActiveStatus?: string | null
+  jobDescription?: string | null
+  hasFullJd: boolean
+  jobLabels: string[]
+  jobUrl?: string | null
+  longitude?: number | null
+  latitude?: number | null
+
+  sourceOrigin: 'LOCAL' | 'LIVE' | 'BOTH'
+  localExists: boolean
+  localDeliveryStatus?: string | null
+  localObservationStatus?: string | null
+  localIgnored: boolean
+  localClosed: boolean
+  localFirstSeenAt?: string | null
+  localLastSeenAt?: string | null
+  localScore?: number | null
+  localGrade?: string | null
+
+  starred: boolean
+  starredAt?: string | null
+
+  previewScore?: number | null
+  previewGrade?: string | null
+  previewVetoed: boolean
+  previewVetoReasons: string[]
+  previewReasons: string[]
+
+  relevanceRank: number
+  exactCompanyMatch: boolean
+  outsourceSuspect: boolean
+  outsourceHint?: string | null
+}
+
+export interface BucketCountDto {
+  label: string
+  count: number
+  ratio: number
+}
+
+export interface PlatformComparisonDto {
+  platform: PlatformId
+  platformLabel: string
+  jobCount: number
+  salaryValidCount: number
+  salaryMedianK?: number | null
+  salaryMinK?: number | null
+  salaryMaxK?: number | null
+}
+
+export interface ExploreSearchAnalyticsDto {
+  totalCount: number
+  platformCount: number
+  localObservedCount: number
+  liveNewCount: number
+  jdCoverageCount: number
+  salaryValidCount: number
+  salaryP25K?: number | null
+  salaryMedianK?: number | null
+  salaryP75K?: number | null
+  lowSampleWarning: boolean
+  lowSampleMessage?: string | null
+  salaryBuckets: BucketCountDto[]
+  platformComparisons: PlatformComparisonDto[]
+  experienceBuckets: BucketCountDto[]
+  degreeBuckets: BucketCountDto[]
+  topSkills: BucketCountDto[]
+  topCities: BucketCountDto[]
+}
+
+export interface SearchHistoryItemDto {
+  id: number
+  companyQuery?: string | null
+  roleQuery?: string | null
+  cityQuery?: string | null
+  trackId?: number | null
+  selectedPlatforms: string[]
+  localHitCount: number
+  liveHitCount: number
+  lastSearchedAt?: string | null
+}
+
+export interface TargetedSearchResponse {
+  company: string
+  role: string
+  city: string
+  trackId?: number | null
+  liveSearch: boolean
+  searchQueryText: string
+  platformStatuses: PlatformSearchStatusDto[]
+  items: ExploreJobItemDto[]
+  analytics: ExploreSearchAnalyticsDto
+  history: SearchHistoryItemDto[]
+  generatedAt?: string | null
+}
+
+export interface StarredJobItemDto {
+  starId: number
+  platform: PlatformId
+  platformLabel: string
+  jobKey: string
+  sourceRowId?: number | null
+  companyName?: string | null
+  jobName?: string | null
+  salary?: string | null
+  parsedSalaryMedianK?: number | null
+  location?: string | null
+  experience?: string | null
+  degree?: string | null
+  jobUrl?: string | null
+  deliveryStatus?: string | null
+  observationStatus?: string | null
+  platformClosed: boolean
+  userIgnored: boolean
+  hasFullJd: boolean
+  score?: number | null
+  grade?: string | null
+  aiScore?: number | null
+  aiGrade?: string | null
+  trackId?: number | null
+  originType?: string | null
+  note?: string | null
+  localRowExists: boolean
+  starredAt?: string | null
+  firstSeenAt?: string | null
+}
+
+export interface DirectionCardDto {
+  directionName: string
+  fitSummary: string
+  searchKeywords: string[]
+  entryThreshold: string
+  pitfallWarning: string
+  suggestedCoreSkills: string[]
+  suggestedCity?: string | null
+}
+
+export interface DirectionExploreResponse {
+  overallSummary: string
+  directions: DirectionCardDto[]
+  resumeIncluded: boolean
+  modelUsed?: string | null
+  generatedAt?: string | null
+}
+
+export interface ExploreAiInsightResponse {
+  mode: 'OVERVIEW' | 'DEEP_JD'
+  headline: string
+  marketVerdict: string
+  dailyWorkPlainText: string
+  coreRequirements: string[]
+  bonusSkills: string[]
+  hiddenRisks: string[]
+  personalGapSummary: string
+  prepActionPlan: string[]
+  interviewTopics: string[]
+  sampleDisclaimer: string
+  totalSampleCount: number
+  jdSampleCount: number
+  resumeIncluded: boolean
+  modelUsed?: string | null
+  generatedAt?: string | null
+}
+
+export interface SampleJdFetchItemResult {
+  platform: PlatformId
+  jobKey: string
+  localRowId?: number | null
+  companyName?: string | null
+  jobName?: string | null
+  fetched: boolean
+  closed: boolean
+  jdLength: number
+  message: string
+  jobDescription?: string | null
+}
+
+export interface SampleJdFetchResponse {
+  attemptedCount: number
+  successCount: number
+  closedCount: number
+  results: SampleJdFetchItemResult[]
+}

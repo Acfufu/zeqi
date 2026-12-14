@@ -87,6 +87,9 @@ public interface PlatformJobAdapter {
             if (Integer.valueOf(1).equals(job.getUserIgnored()) || Integer.valueOf(1).equals(job.getUserArchived())) {
                 continue;
             }
+            if (CanonicalJob.SOURCE_TARGETED_SEARCH.equals(CanonicalJob.normalizeSourceType(job.getSourceType()))) {
+                continue;
+            }
             if (BossService.OBS_IGNORED.equals(job.getObservationStatus())
                     || BossService.OBS_CLOSED_CONFIRMED.equals(job.getObservationStatus())
                     || BossService.isClosedRecruitmentStatus(job.getRecruitmentStatus())
