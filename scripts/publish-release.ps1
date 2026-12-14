@@ -131,7 +131,7 @@ function Assert-VersionSync([string]$Expected) {
 function Extract-ChangelogSection([string]$ExpectedVersion) {
     $changelogPath = Join-Path $RepoRoot 'doc\更新日志.md'
     $raw = Get-Content -LiteralPath $changelogPath -Raw -Encoding UTF8
-    $pattern = "(?ms)^##\s+v$([regex]::Escape($ExpectedVersion))\b[^\r\n]*\r?\n(?<body>.*?)(?=^##\s+v\d|\z)"
+    $pattern = "(?ms)^##\s+v$([regex]::Escape($ExpectedVersion))(?=\s|$)[^\r\n]*\r?\n(?<body>.*?)(?=^##\s+v\d|\z)"
     $m = [regex]::Match($raw, $pattern)
     if (-not $m.Success) {
         throw "doc/更新日志.md 中未找到 ## v$ExpectedVersion 章节，请先补齐更新日志"

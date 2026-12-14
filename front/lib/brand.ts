@@ -11,7 +11,7 @@ export const BRAND = {
   englishName: process.env.APP_ENGLISH_NAME || 'ZeQi',
   slogan: process.env.APP_SLOGAN || '良禽择善木而栖',
   subtitle: 'AI 求职决策工作台',
-  version: process.env.APP_VERSION || '1.1.10-beta.3',
+  version: process.env.APP_VERSION || '1.1.10',
   author: 'banbanzhige',
   contactEmail: 'banbanzhige@gmail.com',
   repoUrl: 'https://github.com/banbanzhige/zeqi',
@@ -64,6 +64,48 @@ export const CHANGELOG_CATEGORY_META: Record<
 }
 
 export const CHANGELOG: ChangelogRelease[] = [
+  {
+    version: '1.1.10',
+    date: '2026-12-14',
+    title: '跨平台探索寻岗、全站星标关注与多平台投递及登录加固',
+    summary:
+      '全新上线「探索寻岗」与全站 6 平台「我关注的岗位」汇总，支持本机秒搜与只读跨平台查第 1 页对照薪资、AI 找方向与一页看懂岗位；同步完成 51job、智联招聘与猎聘多轮实机投递保护、登录态稳定性及诊断分级加固。',
+    highlight: true,
+    items: [
+      {
+        category: 'feat',
+        text: '跨平台「探索寻岗」与即时数据速览：按公司、岗位与城市毫秒检索本机 6 平台岗位，并可勾选就绪平台（含免登录央国企公开源）只读查第 1 页实时对照薪资分位、平台分布与高频技能，默认不占采集配额与水位闸',
+      },
+      {
+        category: 'feat',
+        text: '全站 6 平台星标与「我关注的岗位」汇总：全站任意列表或详情一键星标集中追踪，融合平台已同步收藏并支持备注、直达补拉完整 JD、手动标记已投递与 AI 深度研判，行情大盘同步支持按关注岗位筛选',
+      },
+      {
+        category: 'feat',
+        text: 'AI「帮我找方向」与「一页看懂这个岗位」：按需结合自我描述与可选当前方向脱敏简历拆解可搜方向词，并在搜索后提供即时概览与抽样补拉 4 条代表岗完整 JD 两档深拆，全程二次确认与隐私遮蔽',
+      },
+      {
+        category: 'improve',
+        text: '诊断分级与重启保留：正式版默认仅开启基础诊断，临时开启详细诊断重启后自动恢复、关闭后绝不自动重开；保留近期脱敏投递与同步诊断记录，精简 51job 登录诊断携带信息',
+      },
+      {
+        category: 'improve',
+        text: '求职意向管理与跨页找同岗：求职方向编辑入口支持带确认删除，详情抽屉支持一键跳往探索寻岗查找同岗，切换参考方向即时重置旧方向 AI 报告',
+      },
+      {
+        category: 'fix',
+        text: '51job 投递保护与登录态加固：严查申请前后的岗位编号、链接一致性、单卡勾选数量及停止信号，修复二次确认回执时序、列表遇校招外部弹窗遮挡与申请后跳转等待，修复过渡期掉线误判与退出后缓存页假在线',
+      },
+      {
+        category: 'fix',
+        text: '智联招聘与猎聘投递护栏及同步修复：智联区分「继续沟通」与已投递并安全跳过不误熔断、排除推荐区干扰、待核对或点击异常立即停止后续投递并扩展同步翻页；猎聘加固跨标签停招识别并自动跳过',
+      },
+      {
+        category: 'fix',
+        text: '岗位列表操作与诊断预览修复：扩大列表勾选区域，修复底部更多菜单显示不全、投递进度残留上次快扫结果及切换诊断模式后预览未刷新问题',
+      },
+    ],
+  },
   {
     version: '1.1.10-beta.3',
     date: '2026-12-13',
