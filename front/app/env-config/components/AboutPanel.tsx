@@ -44,6 +44,91 @@ function formatBuildTime(iso?: string | null): string | null {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
+const modeLabels = { OFF: '关闭', BASIC: '基础', DETAILED: '详细' } as const
+type DiagnosticMode = keyof typeof modeLabels
+type DiagnosticStatus = { mode: DiagnosticMode; startupMode: DiagnosticMode }
+
+function DiagnosticModeRow() {
+  const [status, setStatus] = useState<DiagnosticStatus | null>(null)
+  const [pending, setPending] = useState(true)
+  const [error, setError] = useState(false)
+
+  async function loadMode(mode?: DiagnosticMode, parentSignal = new AbortController().signal) {
+    const { signal, cleanup } = createTimeoutSignal(parentSignal, 5000)
+    setPending(true)
+    setError(false)
+    try {
+      const response = await fetch(`${API_BASE}/api/diagnostics/mode`, {
+        cache: 'no-store',
+        signal,
+        ...(mode && {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode }),
+        }),
+      })
+      if (!response.ok) throw new Error()
+      const data: DiagnosticStatus = await response.json()
+      if (!modeLabels[data.mode] || !modeLabels[data.startupMode]) throw new Error()
+      if (!parentSignal.aborted) setStatus(data)
+    } catch {
+      if (!parentSignal.aborted) {
+        setStatus(null)
+        setError(true)
+      }
+    } finally {
+      cleanup()
+      if (!parentSignal.aborted) setPending(false)
+    }
+  }
+
+  useEffect(() => {
+    const controller = new AbortController()
+    void loadMode(undefined, controller.signal)
+    return () => controller.abort()
+  }, [])
+
+  const hint = status?.mode === 'OFF'
+    ? '暂停记录后台诊断事件，仍可手动体检。'
+    : status?.mode === 'BASIC'
+      ? '记录运行状态、异常和操作统计。'
+      : status?.mode === 'DETAILED'
+        ? '额外记录登录、同步和投递时的页面状态与错误类型。'
+        : ''
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4">
+      <div className="min-w-0 flex-1 basis-64 space-y-1">
+        <div id="diagnostic-mode-label" className="text-sm font-medium text-slate-900 dark:text-slate-100">
+          后台诊断
+          {status?.startupMode === 'DETAILED' && <span className="ml-2 text-xs text-primary">测试版默认详细</span>}
+        </div>
+        <p id="diagnostic-mode-help" aria-live="polite" className="text-xs leading-5 text-slate-500 dark:text-slate-400">
+          {error ? '暂时无法确认当前设置，请重新读取。' : pending ? '正在确认设置…' : status && (
+            <>
+              {hint}诊断记录仅保存在本机，不会自动上传。
+              {status.mode !== status.startupMode && `重启后恢复「${modeLabels[status.startupMode]}」。`}
+            </>
+          )}
+        </p>
+      </div>
+      {error ? (
+        <button type="button" onClick={() => void loadMode()} className="cursor-pointer text-xs text-primary">重新读取</button>
+      ) : (
+        <div role="group" aria-labelledby="diagnostic-mode-label" aria-describedby="diagnostic-mode-help"
+          className="inline-flex shrink-0 rounded-full border border-slate-200/90 bg-slate-50 p-0.5 dark:border-white/12 dark:bg-white/[0.05]">
+          {(Object.keys(modeLabels) as DiagnosticMode[]).map(mode => (
+            <button key={mode} type="button" aria-pressed={status?.mode === mode} disabled={pending}
+              onClick={() => { if (mode !== status?.mode) void loadMode(mode) }}
+              className="h-8 cursor-pointer rounded-full px-3.5 text-xs font-medium text-slate-600 transition-colors hover:text-primary aria-pressed:bg-primary/10 aria-pressed:text-primary disabled:opacity-60 dark:text-slate-300 dark:aria-pressed:text-primary">
+              {modeLabels[mode]}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
 export default function AboutPanel() {
   const [changelogOpen, setChangelogOpen] = useState(false)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
@@ -249,6 +334,8 @@ export default function AboutPanel() {
             {copyError && <p role="alert" className="basis-full text-xs text-rose-700 dark:text-rose-300">{copyError}</p>}
           </div>
         </div>
+
+        <DiagnosticModeRow />
 
         <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4">
           <div className="min-w-0 space-y-0.5">

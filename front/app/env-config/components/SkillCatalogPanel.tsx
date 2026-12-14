@@ -24,6 +24,7 @@ import {
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { useAiActionConfirm } from '@/app/components/useAiActionConfirm'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
@@ -189,6 +190,7 @@ export default function SkillCatalogPanel({
   const [entries, setEntries] = useState<SkillCatalogEntry[]>([])
   const [summary, setSummary] = useState<SkillCatalogSummary | null>(null)
   const [aiConfigured, setAiConfigured] = useState(false)
+  const { confirmAiAction, aiConfirmDialog } = useAiActionConfirm()
   const [loading, setLoading] = useState(true)
   const [feedback, setFeedback] = useState<{ success: boolean; text: string } | null>(null)
 
@@ -1117,7 +1119,14 @@ export default function SkillCatalogPanel({
                     size="sm"
                     variant="outline"
                     disabled={discovering !== null || !aiConfigured}
-                    onClick={() => void runDiscovery(true)}
+                    onClick={() =>
+                      confirmAiAction({
+                        title: '确认发起 AI 行业新词深度提炼？',
+                        description: '将抽取最多 28 条本地脱敏岗位样本，调用大模型提炼细分行业专属技能与别名归并建议（结果会在本地回源核验）。',
+                        confirmLabel: '确认提炼',
+                        onConfirm: () => void runDiscovery(true),
+                      })
+                    }
                     className="h-8 rounded-lg text-xs px-3 gap-1.5 border-violet-500/35 text-violet-700 dark:text-violet-300 hover:bg-violet-500/10"
                   >
                     {discovering === 'ai' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
@@ -2026,6 +2035,7 @@ export default function SkillCatalogPanel({
           )}
         </div>
       </ConfirmDialog>
+      {aiConfirmDialog}
     </div>
   )
 }

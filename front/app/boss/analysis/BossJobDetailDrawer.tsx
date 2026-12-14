@@ -22,7 +22,7 @@ import {
   Loader2,
   MapPin,
   MessageSquarePlus,
-  Scale,
+  Search,
   ShieldAlert,
   Sparkles,
   Star,
@@ -35,6 +35,7 @@ import NegotiationCard from "./NegotiationCard"
 import type { ApplicationTracker } from "./ApplicationTrackerBar"
 import type { SavedCompanyNotes } from "./CompanyResearchSection"
 import { getPlatformDescriptor, type PlatformId } from "@/lib/platforms"
+import { buildExploreUrl, notifyStarsChanged } from "@/lib/explore-search"
 import { API_BASE } from "@/lib/api"
 import { getTrackColorStyle, type TrackScoreSummary } from "@/app/preferences/components/job-track-types"
 import SoeNoticeScreeningPanel from "@/app/soe/components/SoeNoticeScreeningPanel"
@@ -134,6 +135,8 @@ export type BossJob = {
   sourceExpectId?: string | null
   sourceExpectLabel?: string | null
   platformFavorite?: boolean
+  starred?: boolean
+  starredAt?: string | null
   createdAt?: string
   firstSeenAt?: string
   lastSeenAt?: string
@@ -356,11 +359,11 @@ export default function BossJobDetailDrawer({
   blacklistingCompany,
   ignoreDisabledReason,
   onDeliver,
+  onMarkDelivered,
   originalJobUrl,
   onFetchOriginalJd,
   fetchingOriginalJd = false,
   originalJdError,
-  onOpenOfferFollow,
   onToggleIgnore,
   onMarkClosed,
   onBlacklistCompany,
@@ -371,6 +374,7 @@ export default function BossJobDetailDrawer({
   onTrackerChanged,
   onCompanyNotesChanged,
   onSoeJobsImported,
+  onToggleStar,
 }: {
   platform?: PlatformId
   job: BossJob | null
@@ -388,6 +392,7 @@ export default function BossJobDetailDrawer({
   blacklistingCompany: string | null
   ignoreDisabledReason?: string
   onDeliver?: (job: BossJob, customGreeting?: string, explicitTrackId?: number | null) => void
+  onMarkDelivered?: (job: BossJob) => void
   originalJobUrl?: string
   onFetchOriginalJd?: () => void
   fetchingOriginalJd?: boolean
@@ -403,6 +408,7 @@ export default function BossJobDetailDrawer({
   onTrackerChanged?: (jobId: number, next: ApplicationTracker | null) => void
   onCompanyNotesChanged?: (jobId: number, notes: SavedCompanyNotes) => void
   onSoeJobsImported?: () => void
+  onToggleStar?: (job: BossJob, nextStarred: boolean) => void | Promise<void>
 }) {
   const platformDesc = getPlatformDescriptor(platform)
   const [copiedField, setCopiedField] = useState<string | null>(null)
@@ -411,7 +417,57 @@ export default function BossJobDetailDrawer({
   const [trackOverrideJob, setTrackOverrideJob] = useState<BossJob | null>(null)
   const [loadingTrackView, setLoadingTrackView] = useState(false)
   const [intelRefreshTick, setIntelRefreshTick] = useState(0)
+  const [localStarOverride, setLocalStarOverride] = useState<{ key: string; starred: boolean } | null>(null)
+  const [togglingStar, setTogglingStar] = useState(false)
   const trackViewSeqRef = useRef(0)
+
+  const currentStarKey = job ? `${platform}:${job.id}` : ""
+  const isJobStarred =
+    localStarOverride && localStarOverride.key === currentStarKey
+      ? localStarOverride.starred
+      : Boolean(job?.starred)
+
+  const handleStarButtonClick = async () => {
+    if (!job || togglingStar) return
+    const nextStarred = !isJobStarred
+    setTogglingStar(true)
+    setLocalStarOverride({ key: currentStarKey, starred: nextStarred })
+    try {
+      if (onToggleStar) {
+        await onToggleStar(job, nextStarred)
+      } else {
+        const res = await fetch(`${API_BASE}/api/scoring/stars/toggle`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            platform,
+            sourceRowId: job.id,
+            jobKey: job.jobKey,
+            starred: nextStarred,
+            trackId: viewTrackId ?? selectedTrackId ?? null,
+          }),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok || !data.success) {
+          setLocalStarOverride({ key: currentStarKey, starred: !nextStarred })
+          onReportNotice?.({ success: false, text: data.message || "更新星标状态失败" })
+        } else {
+          notifyStarsChanged(typeof data.starredCount === "number" ? data.starredCount : undefined)
+          onReportNotice?.({ success: true, text: nextStarred ? "已加入「我关注的岗位」" : "已取消关注" })
+        }
+      }
+    } catch (err) {
+      setLocalStarOverride({ key: currentStarKey, starred: !nextStarred })
+      const msg = err instanceof Error && err.message ? err.message : "更新星标状态失败，请检查后端连接"
+      onReportNotice?.({ success: false, text: msg })
+    } finally {
+      setTogglingStar(false)
+    }
+  }
+
+  useEffect(() => {
+    setLocalStarOverride(null)
+  }, [platform, job?.id, job?.starred])
 
   useEffect(() => {
     trackViewSeqRef.current += 1
@@ -548,16 +604,47 @@ export default function BossJobDetailDrawer({
               </Tooltip>
             )}
           </div>
-          <Tooltip content="关闭抽屉（Esc）">
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="关闭抽屉"
-              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground hover:bg-slate-200/70 dark:hover:bg-white/10 hover:text-foreground"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </Tooltip>
+          <div className="flex items-center gap-1.5">
+            <Tooltip content={isJobStarred ? "已加入「我关注的岗位」，点击取消关注" : "星标关注此岗位，统一汇入探索寻岗「我关注的岗位」"}>
+              <button
+                type="button"
+                disabled={togglingStar}
+                onClick={() => void handleStarButtonClick()}
+                className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors ${
+                  isJobStarred
+                    ? "border-amber-400/60 bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25"
+                    : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:border-amber-400/60 hover:text-amber-600"
+                }`}
+              >
+                <Star className={`h-3.5 w-3.5 ${isJobStarred ? "fill-amber-500 text-amber-500" : ""}`} />
+                <span>{isJobStarred ? "已关注" : "关注"}</span>
+              </button>
+            </Tooltip>
+            <Tooltip content="带入公司、岗位和城市去「探索寻岗」跨平台找同岗与比薪资">
+              <Link
+                href={buildExploreUrl({
+                  company: job.companyName,
+                  role: job.jobName,
+                  city: job.location?.split(/[·\-\s,/]+/)[0] || undefined,
+                  autoLocal: true,
+                })}
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-2 text-xs text-muted-foreground hover:border-primary/45 hover:text-primary transition-colors"
+              >
+                <Search className="h-3 w-3" />
+                <span>找同岗</span>
+              </Link>
+            </Tooltip>
+            <Tooltip content="关闭抽屉（Esc）">
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="关闭抽屉"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground hover:bg-slate-200/70 dark:hover:bg-white/10 hover:text-foreground"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </Tooltip>
+          </div>
         </div>
 
         {/* 岗位摘要头部 */}
@@ -1286,24 +1373,6 @@ export default function BossJobDetailDrawer({
 
           {activeTab === "intel" && (
             <div className="space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/60 dark:bg-white/[0.02] px-3.5 py-2 text-xs">
-                <span className="text-muted-foreground">可在此记录一手沟通/面试情报、重评对比，或前往工作台横向对比多个 Offer</span>
-                <Link
-                  href={`/offers?platform=${encodeURIComponent(platform)}&jobId=${job.id}`}
-                  onClick={(e) => {
-                    if (onOpenOfferFollow) {
-                      e.preventDefault()
-                      onOpenOfferFollow()
-                    } else {
-                      onClose()
-                    }
-                  }}
-                  className="inline-flex items-center gap-1 font-medium text-primary hover:underline shrink-0"
-                >
-                  <Scale className="h-3.5 w-3.5" />
-                  {onOpenOfferFollow ? "查看跟进 →" : "去「面试与 Offer」对比 →"}
-                </Link>
-              </div>
               <JobIntelPanel
                 key={`intel:${platform}:${job.id}:${effectiveTrackId ?? "default"}`}
                 platform={platform}
@@ -1348,13 +1417,17 @@ export default function BossJobDetailDrawer({
                     </a>
                   </Button>
                 )}
-                {onDeliver && (
+                {(onDeliver || onMarkDelivered) && (
                   <Button
                     type="button"
                     size="sm"
                     variant="outline"
                     disabled={loadingTrackView || deliveringId != null || isDelivered || isClosed}
-                    onClick={() => onDeliver(activeJob, undefined, effectiveTrackId)}
+                    onClick={() =>
+                      onDeliver
+                        ? onDeliver(activeJob, undefined, effectiveTrackId)
+                        : onMarkDelivered?.(activeJob)
+                    }
                     className={`h-8 px-3 text-xs ${
                       isDelivered ? "text-emerald-700 dark:text-emerald-300 border-emerald-500/40" : ""
                     }`}
@@ -1364,37 +1437,69 @@ export default function BossJobDetailDrawer({
                 )}
               </>
             ) : onDeliver ? (
-              <Button
-                type="button"
-                size="sm"
-                disabled={loadingTrackView || deliveringId != null || isDelivered || isClosed}
-                onClick={() => onDeliver(activeJob, undefined, effectiveTrackId)}
-                className={`h-8 px-3.5 text-xs ${
-                  isDelivered
-                    ? "bg-slate-200 dark:bg-white/15 text-muted-foreground"
-                    : "bg-primary hover:bg-primary/90 text-primary-foreground"
-                }`}
-              >
-                {deliveringId === job.id
-                  ? `${platformDesc.deliverActionLabel}中...`
-                  : isDelivered
-                  ? `✓ ${platformDesc.deliveryMode === "CHAT_GREETING" ? "已打招呼" : platformDesc.deliverDoneLabel}`
-                  : platformDesc.supportsSingleDeliver
-                  ? `一键${platformDesc.deliverActionLabel}`
-                  : platformDesc.externalLinkFallbackLabel}
-              </Button>
-            ) : originalJobUrl ? (
-              <Button asChild size="sm" className="h-8 px-3 text-xs">
-                <a
-                  href={originalJobUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={(e) => handleControlledJobLinkClick(e, originalJobUrl, platform)}
-                  title={`在择栖已登录的受控浏览器中打开${platformDesc.shortLabel}原页`}
+              <>
+                {platformDesc.supportsSingleDeliver && !isDelivered && !isClosed && onMarkDelivered && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={loadingTrackView || deliveringId != null}
+                    onClick={() => onMarkDelivered(activeJob)}
+                    title={`已在${platformDesc.shortLabel}原页手动投递？点此同步为已投递并加入投后追踪`}
+                    className="h-8 px-3 text-xs border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10"
+                  >
+                    {deliveringId === job.id ? "标记中..." : "标记已投递"}
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={loadingTrackView || deliveringId != null || isDelivered || isClosed}
+                  onClick={() => onDeliver(activeJob, undefined, effectiveTrackId)}
+                  className={`h-8 px-3.5 text-xs ${
+                    isDelivered
+                      ? "bg-slate-200 dark:bg-white/15 text-muted-foreground"
+                      : "bg-primary hover:bg-primary/90 text-primary-foreground"
+                  }`}
                 >
-                  去原平台查看 <ExternalLink aria-hidden="true" className="ml-1 h-3.5 w-3.5" />
-                </a>
-              </Button>
+                  {deliveringId === job.id
+                    ? `${platformDesc.deliverActionLabel}中...`
+                    : isDelivered
+                    ? `✓ ${platformDesc.deliveryMode === "CHAT_GREETING" ? "已打招呼" : platformDesc.deliverDoneLabel}`
+                    : platformDesc.supportsSingleDeliver
+                    ? `一键${platformDesc.deliverActionLabel}`
+                    : platformDesc.externalLinkFallbackLabel}
+                </Button>
+              </>
+            ) : onMarkDelivered || originalJobUrl ? (
+              <>
+                {onMarkDelivered && !isClosed && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={loadingTrackView || deliveringId != null || isDelivered}
+                    onClick={() => onMarkDelivered(activeJob)}
+                    title={`已在${platformDesc.shortLabel}原页手动投递？点此同步为已投递并加入投后追踪`}
+                    className="h-8 px-3 text-xs border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10"
+                  >
+                    {deliveringId === job.id ? "标记中..." : isDelivered ? "✓ 已投递" : "标记已投递"}
+                  </Button>
+                )}
+                {originalJobUrl && (
+                  <Button asChild size="sm" className="h-8 px-3 text-xs">
+                    <a
+                      href={originalJobUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={(e) => handleControlledJobLinkClick(e, originalJobUrl, platform)}
+                      title={`在择栖已登录的受控浏览器中打开${platformDesc.shortLabel}原页`}
+                    >
+                      去原平台查看 <ExternalLink aria-hidden="true" className="ml-1 h-3.5 w-3.5" />
+                    </a>
+                  </Button>
+                )}
+              </>
             ) : null}
 
             <Button

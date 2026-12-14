@@ -7,6 +7,7 @@ import { InfoTip, Tooltip } from "@/components/ui/tooltip"
 import { API_BASE } from "@/lib/api"
 import { getPlatformDescriptor, type PlatformId } from "@/lib/platforms"
 import { usePrivacy } from "@/app/components/PrivacyProvider"
+import { useAiActionConfirm } from "@/app/components/useAiActionConfirm"
 import Radar10DimChart from "./Radar10DimChart"
 import CompanyResearchSection, { type SavedCompanyNotes } from "./CompanyResearchSection"
 import ApplicationTrackerBar, { type ApplicationTracker } from "./ApplicationTrackerBar"
@@ -346,6 +347,7 @@ export default function AiDeepReportPanel({
   onCompanyNotesChanged?: (jobId: number, notes: SavedCompanyNotes) => void
 }) {
   const { privacyMode } = usePrivacy()
+  const { confirmAiAction, aiConfirmDialog } = useAiActionConfirm()
   const [report, setReport] = useState<AiDeepReport | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -361,6 +363,26 @@ export default function AiDeepReportPanel({
   } | null>(null)
 
   const reqSeqRef = useRef(0)
+
+  const requestStartAnalysis = (title: string, description: string) => {
+    confirmAiAction({
+      title,
+      description,
+      note: "将调用已配置的外部大模型（若开启联网背调还会触发对应联网检索；简历与情报记录已先在本地脱敏）。",
+      confirmLabel: "确认分析",
+      onConfirm: () => onStartAnalysis(job, false),
+    })
+  }
+
+  const requestRefreshCompanyCache = () => {
+    confirmAiAction({
+      title: "确认刷新公司联网背调？",
+      description: `将重新联网检索「${job.companyName || "该公司"}」公开信息并更新 14 天缓存，不会级联重跑该公司其他岗位。`,
+      note: "按当前设置使用外部搜索服务或大模型联网查询企业公开信息。",
+      confirmLabel: "确认刷新",
+      onConfirm: () => void handleRefreshCompanyCache(),
+    })
+  }
 
   const loadReport = async (background = false) => {
     const seq = ++reqSeqRef.current
@@ -584,7 +606,12 @@ export default function AiDeepReportPanel({
               type="button"
               size="sm"
               disabled={Boolean(isRunning) || !report?.aiConfigured}
-              onClick={() => onStartAnalysis(job, false)}
+              onClick={() =>
+                requestStartAnalysis(
+                  "确认发起 AI 深度分析？",
+                  `即将对「${job.jobName || "当前岗位"}」执行 AI 深度评估，产出 10 维打分、风险红旗与定制开场白。`
+                )
+              }
               className="h-8 px-4 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
             >
               <Sparkles className="mr-1.5 h-3.5 w-3.5" />
@@ -665,7 +692,7 @@ export default function AiDeepReportPanel({
                       size="sm"
                       variant="outline"
                       disabled={refreshingCompany || Boolean(isRunning)}
-                      onClick={handleRefreshCompanyCache}
+                      onClick={requestRefreshCompanyCache}
                       className="h-7 px-2.5 text-[11px] bg-white/80 dark:bg-blacksection"
                     >
                       <RefreshCw className={`mr-1 h-3 w-3 ${refreshingCompany ? "animate-spin" : ""}`} />
@@ -678,7 +705,12 @@ export default function AiDeepReportPanel({
                   size="sm"
                   variant="outline"
                   disabled={Boolean(isRunning)}
-                  onClick={() => onStartAnalysis(job, false)}
+                  onClick={() =>
+                    requestStartAnalysis(
+                      "确认重新执行 AI 深度分析？",
+                      `即将基于最新简历、偏好与背调重新评估「${job.jobName || "当前岗位"}」。`
+                    )
+                  }
                   className="h-7 px-2.5 text-[11px] border-violet-500/40 text-violet-700 dark:text-violet-300 hover:bg-violet-500/10"
                 >
                   <Sparkles className="mr-1 h-3 w-3" />
@@ -726,7 +758,12 @@ export default function AiDeepReportPanel({
                 <button
                   type="button"
                   disabled={Boolean(isRunning)}
-                  onClick={() => onStartAnalysis(job, false)}
+                  onClick={() =>
+                    requestStartAnalysis(
+                      "确认立即重评该岗位？",
+                      `将按最新偏好与公司背调口径重新生成「${job.jobName || "当前岗位"}」的 AI 深度报告。`
+                    )
+                  }
                   className="font-semibold underline shrink-0"
                 >
                   立即重评
@@ -742,7 +779,12 @@ export default function AiDeepReportPanel({
                 <button
                   type="button"
                   disabled={Boolean(isRunning)}
-                  onClick={() => onStartAnalysis(job, false)}
+                  onClick={() =>
+                    requestStartAnalysis(
+                      "确认结合新情报增量重评？",
+                      `将结合你录入的 ${report.intelCount ?? 0} 条一手情报重新研判「${job.jobName || "当前岗位"}」并生成分数变化对比。`
+                    )
+                  }
                   className="font-semibold text-primary underline shrink-0"
                 >
                   增量重评
@@ -758,16 +800,15 @@ export default function AiDeepReportPanel({
                   </span>
                 )}
                 {report.resumeTailor && (
-                  <span className="rounded-md bg-teal-500/15 text-teal-700 dark:text-teal-300 px-2 py-0.5 font-semibold">
-                    ✓ 已生成一岗一策 AI 简历优化方案
-                  </span>
+                  <Tooltip content="点击前往「简历中心」查看与精修该岗位的 AI 简历优化方案">
+                    <Link
+                      href={`/resumes?tab=tailor&platform=${encodeURIComponent(platform)}&jobId=${job.id}`}
+                      className="rounded-md bg-teal-500/15 hover:bg-teal-500/25 text-teal-700 dark:text-teal-300 px-2 py-0.5 font-semibold transition-colors"
+                    >
+                      ✓ 已生成一岗一策 AI 简历优化方案
+                    </Link>
+                  </Tooltip>
                 )}
-                <Link
-                  href={`/resumes?tab=tailor&platform=${encodeURIComponent(platform)}&jobId=${job.id}`}
-                  className="inline-flex items-center gap-0.5 rounded-md border border-teal-500/35 bg-teal-500/[0.06] px-2 py-0.5 font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-500/15 transition-colors"
-                >
-                  去简历中心精修落盘 →
-                </Link>
               </div>
             )}
 
@@ -1114,6 +1155,7 @@ export default function AiDeepReportPanel({
           )}
         </>
       )}
+      {aiConfirmDialog}
     </div>
   )
 }

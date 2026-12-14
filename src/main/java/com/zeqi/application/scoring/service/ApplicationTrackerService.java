@@ -864,6 +864,13 @@ public class ApplicationTrackerService implements ApplicationRunner {
     }
 
     public Map<String, Object> getPipelineSummary(String platform) {
+        return getPipelineSummary(platform, null);
+    }
+
+    /**
+     * 投后漏斗汇总，支持复用调用方已按 job_key 去重后的平台岗位列表，避免重复全表扫描。
+     */
+    public Map<String, Object> getPipelineSummary(String platform, Map<String, List<BossJobDataEntity>> preloadedCanonicalJobsByPlatform) {
         Map<String, Integer> stageCounts = new LinkedHashMap<>();
         for (String st : VALID_STAGES) {
             stageCounts.put(st, 0);
@@ -890,7 +897,10 @@ public class ApplicationTrackerService implements ApplicationRunner {
             involvedPlatforms.add(ScoringModels.normalizePlatform(r.getPlatform()));
         }
         for (String p : involvedPlatforms) {
-            for (BossJobDataEntity j : MarketInsightService.deduplicateByJobKey(loadPlatformJobs(p))) {
+            List<BossJobDataEntity> jobs = (preloadedCanonicalJobsByPlatform != null && preloadedCanonicalJobsByPlatform.containsKey(p))
+                    ? preloadedCanonicalJobsByPlatform.getOrDefault(p, Collections.emptyList())
+                    : MarketInsightService.deduplicateByJobKey(loadPlatformJobs(p));
+            for (BossJobDataEntity j : jobs) {
                 String jk = BossService.buildBossJobKey(j);
                 if (!jk.isBlank()) jobByPlatformKey.put(p + ":" + jk, j);
             }

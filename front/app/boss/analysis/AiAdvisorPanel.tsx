@@ -12,6 +12,7 @@ import { InlineConfirm } from "@/components/ui/inline-confirm"
 import { API_BASE } from "@/lib/api"
 import { handleControlledJobLinkClick, openInControlledBrowser } from "@/lib/controlled-browser"
 import { usePrivacy } from "@/app/components/PrivacyProvider"
+import { useAiActionConfirm } from "@/app/components/useAiActionConfirm"
 import { emitJobFeedbackPrompt } from "@/app/components/FeedbackReasonToast"
 import { getPlatformDescriptor, type PlatformId } from "@/lib/platforms"
 import { createSSEWithBackoff } from "@/lib/sse"
@@ -322,6 +323,7 @@ export default function AiAdvisorPanel({
 }) {
   const platformDesc = getPlatformDescriptor(platform)
   const { privacyMode } = usePrivacy()
+  const { confirmAiAction, aiConfirmDialog } = useAiActionConfirm()
   const [loadingPool, setLoadingPool] = useState(true)
   const [loadedItems, setItems] = useState<AiAdvisorPoolItem[]>([])
   const [loadedInactiveItems, setInactiveItems] = useState<AiAdvisorPoolItem[]>([])
@@ -783,6 +785,57 @@ export default function AiAdvisorPanel({
       policyPendingRef.current = false
       setSavingPolicy(false)
     }
+  }
+
+  const requestEnqueueEligible = () => {
+    if (enqueuingEligible || !aiConfigured || policy.eligibleUnanalyzedCount === 0) return
+    confirmAiAction({
+      title: `确认将达标岗位送入 AI 深度研判队列？`,
+      description: `当前有 ${policy.eligibleUnanalyzedCount} 个符合门槛的待研判岗位，将按今日剩余额度依次调用大模型进行深度评估。`,
+      note: "将调用已配置的外部大模型（若开启联网背调还会触发对应联网检索；个人敏感信息已先在本地脱敏）。",
+      confirmLabel: "确认入队",
+      onConfirm: () => void handleEnqueueEligible(),
+    })
+  }
+
+  const requestReanalyzeJob = (jobId: number, title: string, description: string) => {
+    confirmAiAction({
+      title,
+      description,
+      note: "将调用已配置的外部大模型（若开启联网背调还会触发对应联网检索；个人敏感信息已先在本地脱敏）。",
+      confirmLabel: "确认研判",
+      onConfirm: () => void handleReanalyzeJob(jobId, false),
+    })
+  }
+
+  const requestRefreshCompany = () => {
+    const companyName = selectedPoolItem?.companyName || report?.companyName
+    if (!companyName || refreshingCompany) return
+    confirmAiAction({
+      title: "确认刷新公司联网背调？",
+      description: `将重新联网检索「${companyName}」公开信息并刷新 14 天缓存。`,
+      note: "按当前设置使用外部搜索服务或大模型联网查询企业公开信息。",
+      confirmLabel: "确认刷新",
+      onConfirm: () => void handleRefreshCompany(),
+    })
+  }
+
+  const requestGenerateInterviewPrep = (jobId: number, force = false) => {
+    confirmAiAction({
+      title: force ? "确认重新生成 AI 面试攻略？" : "确认生成 AI 面试攻略与 STAR 腹稿？",
+      description: `将结合「${selectedPoolItem?.jobName || "当前岗位"}」JD、研判风险点与脱敏简历，调用大模型生成高频考点、STAR 回答思路与反问策略。`,
+      confirmLabel: force ? "确认重新生成" : "确认生成",
+      onConfirm: () => void handleGenerateInterviewPrep(jobId, force),
+    })
+  }
+
+  const requestGenerateResumeTailor = (jobId: number, force = false) => {
+    confirmAiAction({
+      title: force ? "确认重新生成一岗一策简历优化方案？" : "确认生成一岗一策简历优化方案？",
+      description: `将结合所选简历母版（本机脱敏后）与「${selectedPoolItem?.jobName || "当前岗位"}」JD，调用大模型生成关键词对齐矩阵与改写建议（约 10–25 秒）。`,
+      confirmLabel: force ? "确认重新生成" : "确认生成",
+      onConfirm: () => void handleGenerateResumeTailor(jobId, force),
+    })
   }
 
   const handleEnqueueEligible = async () => {
@@ -1464,7 +1517,7 @@ export default function AiAdvisorPanel({
               size="sm"
               variant="outline"
               disabled={enqueuingEligible || !aiConfigured || policy.eligibleUnanalyzedCount === 0}
-              onClick={handleEnqueueEligible}
+              onClick={requestEnqueueEligible}
               className="h-8 text-xs border-violet-500/35 text-violet-700 dark:text-violet-300 hover:bg-violet-500/10"
             >
               {enqueuingEligible ? (
@@ -1555,7 +1608,7 @@ export default function AiAdvisorPanel({
               type="button"
               size="sm"
               disabled={enqueuingEligible || !aiConfigured || policy.eligibleUnanalyzedCount === 0}
-              onClick={handleEnqueueEligible}
+              onClick={requestEnqueueEligible}
               className="h-9 px-4 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
             >
               <Sparkles className="mr-1.5 h-3.5 w-3.5" />
@@ -1883,7 +1936,7 @@ export default function AiAdvisorPanel({
                           size="sm"
                           variant="outline"
                           disabled={refreshingCompany || Boolean(selectedPoolItem.activeTask)}
-                          onClick={handleRefreshCompany}
+                          onClick={requestRefreshCompany}
                           className="h-7 px-2.5 text-[11.5px]"
                         >
                           <RefreshCw className={`mr-1 h-3 w-3 ${refreshingCompany ? "animate-spin" : ""}`} />
@@ -1895,7 +1948,13 @@ export default function AiAdvisorPanel({
                         size="sm"
                         variant="outline"
                         disabled={submittingReeval || Boolean(selectedPoolItem.activeTask)}
-                        onClick={() => handleReanalyzeJob(selectedPoolItem.jobId, false)}
+                        onClick={() =>
+                          requestReanalyzeJob(
+                            selectedPoolItem.jobId,
+                            selectedPoolItem.evaluated ? "确认重评此岗？" : "确认发起 AI 深度研判？",
+                            `即将对「${selectedPoolItem.jobName || "当前岗位"}」执行 AI 深度评估。`
+                          )
+                        }
                         className="h-7 px-2.5 text-[11.5px] border-violet-500/35 text-violet-700 dark:text-violet-300"
                       >
                         <Sparkles className="mr-1 h-3 w-3" />
@@ -2096,7 +2155,13 @@ export default function AiAdvisorPanel({
                       <Button
                         type="button"
                         size="sm"
-                        onClick={() => handleReanalyzeJob(selectedPoolItem.jobId, false)}
+                        onClick={() =>
+                          requestReanalyzeJob(
+                            selectedPoolItem.jobId,
+                            "确认开始 Stage 1 深度研判？",
+                            `即将对「${selectedPoolItem.jobName || "当前岗位"}」执行 AI 深度评估与投递策略生成。`
+                          )
+                        }
                         className="h-8 px-4 text-xs bg-violet-600 hover:bg-violet-700 text-white"
                       >
                         <Sparkles className="mr-1.5 h-3.5 w-3.5" /> 立即开始 Stage 1 研判
@@ -2117,7 +2182,13 @@ export default function AiAdvisorPanel({
                         </span>
                         <button
                           type="button"
-                          onClick={() => handleReanalyzeJob(selectedPoolItem.jobId, false)}
+                          onClick={() =>
+                            requestReanalyzeJob(
+                              selectedPoolItem.jobId,
+                              "确认立即重评该岗位？",
+                              `将按最新偏好与背调重新研判「${selectedPoolItem.jobName || "当前岗位"}」。`
+                            )
+                          }
                           disabled={Boolean(selectedPoolItem.activeTask)}
                           className="font-semibold underline shrink-0 disabled:opacity-50"
                         >
@@ -2655,7 +2726,7 @@ export default function AiAdvisorPanel({
                           type="button"
                           size="sm"
                           disabled={generatingPrep || !aiConfigured}
-                          onClick={() => handleGenerateInterviewPrep(selectedPoolItem.jobId, false)}
+                          onClick={() => requestGenerateInterviewPrep(selectedPoolItem.jobId, false)}
                           className="h-9 px-5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
                         >
                           {generatingPrep ? (
@@ -2705,7 +2776,7 @@ export default function AiAdvisorPanel({
                               size="sm"
                               variant="outline"
                               disabled={generatingPrep}
-                              onClick={() => handleGenerateInterviewPrep(selectedPoolItem.jobId, true)}
+                              onClick={() => requestGenerateInterviewPrep(selectedPoolItem.jobId, true)}
                               className="h-8 text-xs bg-white dark:bg-black/20"
                             >
                               {generatingPrep ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="mr-1 h-3.5 w-3.5" />}
@@ -2903,7 +2974,15 @@ export default function AiAdvisorPanel({
                         <div className="flex flex-wrap items-center gap-2 text-violet-900 dark:text-violet-200">
                           <FileCheck2 className="h-4 w-4 text-violet-600 shrink-0" />
                           <span className="font-semibold">
-                            已同步至简历中心 <span className="inline-block privacy-mask-strong">《{savedJobTailored.title}》</span>
+                            已同步至简历中心{' '}
+                            <Tooltip content="点击前往「简历中心」查看完整优化看板">
+                              <Link
+                                href={`/resumes?resumeId=${savedJobTailored.id}`}
+                                className="inline-block underline decoration-violet-400/60 underline-offset-2 hover:text-violet-700 dark:hover:text-violet-100 privacy-mask-strong"
+                              >
+                                《{savedJobTailored.title}》
+                              </Link>
+                            </Tooltip>
                           </span>
                           <span className="rounded-full bg-white/80 dark:bg-black/25 px-2 py-0.2 text-[10.5px] font-medium">
                             {savedJobTailored.hasImageResume ? "含 Boss 图片简历" : "暂未配图"}
@@ -2929,12 +3008,6 @@ export default function AiAdvisorPanel({
                             <Printer className="mr-1 h-3 w-3" />
                             打印 / 存 PDF
                           </Button>
-                          <Link
-                            href={`/resumes?resumeId=${savedJobTailored.id}`}
-                            className="inline-flex h-7 items-center gap-1 rounded-lg border border-violet-500/40 bg-white dark:bg-black/25 px-2.5 text-[11px] font-medium text-violet-700 dark:text-violet-200 hover:bg-violet-500/15 transition-colors"
-                          >
-                            在简历中心查看优化看板 →
-                          </Link>
                         </div>
                       </div>
                     )}
@@ -2998,7 +3071,7 @@ export default function AiAdvisorPanel({
                             type="button"
                             size="sm"
                             disabled={generatingTailor || !aiConfigured}
-                            onClick={() => handleGenerateResumeTailor(selectedPoolItem.jobId, false)}
+                            onClick={() => requestGenerateResumeTailor(selectedPoolItem.jobId, false)}
                             className="h-9 px-5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
                           >
                             {generatingTailor ? (
@@ -3013,12 +3086,6 @@ export default function AiAdvisorPanel({
                               </>
                             )}
                           </Button>
-                          <Link
-                            href={`/resumes?tab=tailor&platform=${encodeURIComponent(platform)}&jobId=${selectedPoolItem.jobId}`}
-                            className="inline-flex h-9 items-center gap-1 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-white/5 px-3 text-xs font-medium text-foreground hover:border-teal-500 hover:text-teal-700 transition-colors"
-                          >
-                            在简历中心自定义侧重生成 →
-                          </Link>
                         </div>
                       </div>
                     ) : (
@@ -3071,7 +3138,7 @@ export default function AiAdvisorPanel({
                                 size="sm"
                                 variant="outline"
                                 disabled={generatingTailor}
-                                onClick={() => handleGenerateResumeTailor(selectedPoolItem.jobId, true)}
+                                onClick={() => requestGenerateResumeTailor(selectedPoolItem.jobId, true)}
                                 className="h-8 text-xs bg-white dark:bg-black/20"
                               >
                                 {generatingTailor ? (
@@ -3530,6 +3597,7 @@ export default function AiAdvisorPanel({
         loading={batchIgnoringSkip}
         loadingLabel="处理中..."
       />
+      {aiConfirmDialog}
     </div>
   )
 }

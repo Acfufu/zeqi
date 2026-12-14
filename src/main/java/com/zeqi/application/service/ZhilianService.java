@@ -835,13 +835,13 @@ public class ZhilianService {
     }
 
     /** 标记智联收藏/同步岗位已在平台关闭停招（绝不修改 update_time 与投递状态）。 */
-    public void markZhilianJobClosedWithoutTouchingUpdatedAt(Long rowId) {
-        if (zhilianJobDataMapper == null || rowId == null) return;
-        zhilianJobDataMapper.update(null, new UpdateWrapper<ZhilianJobDataEntity>()
+    public boolean markZhilianJobClosedWithoutTouchingUpdatedAt(Long rowId) {
+        if (zhilianJobDataMapper == null || rowId == null) return false;
+        return zhilianJobDataMapper.update(null, new UpdateWrapper<ZhilianJobDataEntity>()
                 .eq("id", rowId)
                 .set("observation_status", BossService.OBS_CLOSED_CONFIRMED)
                 .set("recruitment_status", "已关闭")
-                .setSql("closed_at = COALESCE(closed_at, {0})", LocalDateTime.now().toString()));
+                .setSql("closed_at = COALESCE(closed_at, {0})", LocalDateTime.now().toString())) > 0;
     }
 
     public void reopenZhilianJobWithoutTouchingUpdatedAt(Long rowId) {
@@ -958,8 +958,41 @@ public class ZhilianService {
         zhilianJobDataMapper.update(null, new UpdateWrapper<ZhilianJobDataEntity>()
                 .eq("id", id)
                 .set("delivery_status", "已投递")
-                .set("update_time", LocalDateTime.now())
                 .setSql("delivered_at_unknown = CASE WHEN delivered_at IS NULL THEN 1 ELSE 0 END"));
+    }
+
+    public record PeerDeliveredRelation(boolean sameHrDelivered, boolean sameCompanyDelivered) {
+    }
+
+    /**
+     * 只读检查本地智联库中，同公司或同公司同 HR 是否已有其他已投递岗位（仅返回脱敏布尔标志，用于诊断「继续沟通」成因）。
+     */
+    public PeerDeliveredRelation findPeerDeliveredRelation(Long excludeId, String hrName, String companyName) {
+        if (zhilianJobDataMapper == null || !nonBlank(companyName)) {
+            return new PeerDeliveredRelation(false, false);
+        }
+        try {
+            QueryWrapper<ZhilianJobDataEntity> compQw = new QueryWrapper<>();
+            compQw.eq("delivery_status", "已投递").eq("company_name", companyName.trim());
+            if (excludeId != null) {
+                compQw.ne("id", excludeId);
+            }
+            boolean sameComp = zhilianJobDataMapper.selectCount(compQw) > 0;
+            boolean sameHr = false;
+            if (sameComp && nonBlank(hrName)) {
+                QueryWrapper<ZhilianJobDataEntity> hrQw = new QueryWrapper<>();
+                hrQw.eq("delivery_status", "已投递")
+                        .eq("company_name", companyName.trim())
+                        .eq("hr_name", hrName.trim());
+                if (excludeId != null) {
+                    hrQw.ne("id", excludeId);
+                }
+                sameHr = zhilianJobDataMapper.selectCount(hrQw) > 0;
+            }
+            return new PeerDeliveredRelation(sameHr, sameComp);
+        } catch (Exception ignored) {
+            return new PeerDeliveredRelation(false, false);
+        }
     }
 
     public void markDeliveredByJobId(String jobId) {

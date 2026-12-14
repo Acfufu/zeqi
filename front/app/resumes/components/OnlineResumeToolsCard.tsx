@@ -2,6 +2,7 @@
 
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
+import { useAiActionConfirm } from '@/app/components/useAiActionConfirm'
 import {
   AlertCircle,
   Check,
@@ -89,6 +90,7 @@ export default function OnlineResumeToolsCard({
   onImportLocalFile,
 }: OnlineResumeToolsCardProps) {
   const { privacyMode } = usePrivacy()
+  const { confirmAiAction, aiConfirmDialog } = useAiActionConfirm()
   const localSelectId = useId()
   const trackSelectId = useId()
 
@@ -176,7 +178,7 @@ export default function OnlineResumeToolsCard({
     }
   }
 
-  const handleRunCompare = async () => {
+  const handleRunCompare = async (effectiveUseAi: boolean) => {
     if (comparing || !effectiveOnline || !effectiveLocal) return
     const seq = ++compareRequestSeq.current
     setComparing(true)
@@ -188,7 +190,7 @@ export default function OnlineResumeToolsCard({
         body: JSON.stringify({
           onlineResumeId: effectiveOnline.id,
           localMasterResumeId: effectiveLocal.id,
-          useAi,
+          useAi: effectiveUseAi,
         }),
       })
       const data = await res.json().catch(() => ({}))
@@ -205,7 +207,7 @@ export default function OnlineResumeToolsCard({
     }
   }
 
-  const handleRunOptimizeAdvantage = async () => {
+  const handleRunOptimizeAdvantage = async (effectiveUseAi: boolean) => {
     if (optimizing) return
     const seq = ++advantageRequestSeq.current
     setOptimizing(true)
@@ -217,7 +219,7 @@ export default function OnlineResumeToolsCard({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           trackId: parsedTrackId && parsedTrackId > 0 ? parsedTrackId : null,
-          useAi,
+          useAi: effectiveUseAi,
         }),
       })
       const data = await res.json().catch(() => ({}))
@@ -452,7 +454,18 @@ export default function OnlineResumeToolsCard({
                     type="button"
                     size="sm"
                     disabled={comparing || !effectiveOnline || !effectiveLocal}
-                    onClick={() => void handleRunCompare()}
+                    onClick={() => {
+                      if (aiActive) {
+                        confirmAiAction({
+                          title: compareReport ? '确认重新发起 AI 简历一致性体检？' : '确认发起 AI 简历一致性体检？',
+                          description: '将对比在线简历与本地母版（已先在本机脱敏），调用大模型生成差异清单与 1 分钟同步文案。',
+                          confirmLabel: compareReport ? '确认重新体检' : '确认体检',
+                          onConfirm: () => void handleRunCompare(true),
+                        })
+                      } else {
+                        void handleRunCompare(false)
+                      }
+                    }}
                     className="h-8 rounded-lg bg-teal-600 hover:bg-teal-700 text-white px-3 text-xs shrink-0 ml-auto"
                   >
                     {comparing ? (
@@ -631,7 +644,18 @@ export default function OnlineResumeToolsCard({
                 type="button"
                 size="sm"
                 disabled={optimizing}
-                onClick={() => void handleRunOptimizeAdvantage()}
+                onClick={() => {
+                  if (aiActive) {
+                    confirmAiAction({
+                      title: advantageResult ? '确认重新生成 AI 个人优势？' : '确认生成 AI 个人优势？',
+                      description: '将基于脱敏简历原文调用大模型，零编造生成两版 HR 首屏 150 字「个人优势」参考。',
+                      confirmLabel: advantageResult ? '确认重新生成' : '确认生成',
+                      onConfirm: () => void handleRunOptimizeAdvantage(true),
+                    })
+                  } else {
+                    void handleRunOptimizeAdvantage(false)
+                  }
+                }}
                 className="h-8 rounded-lg bg-teal-600 hover:bg-teal-700 text-white px-3 text-xs shrink-0 ml-auto"
               >
                 {optimizing ? (
@@ -796,6 +820,7 @@ export default function OnlineResumeToolsCard({
           </div>
         )}
       </CardContent>
+      {aiConfirmDialog}
     </Card>
   )
 }

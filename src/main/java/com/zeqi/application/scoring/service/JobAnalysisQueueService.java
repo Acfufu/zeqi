@@ -19,6 +19,7 @@ import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.catalina.connector.ClientAbortException;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.DependsOn;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -84,6 +85,9 @@ public class JobAnalysisQueueService {
     @Autowired(required = false)
     private com.zeqi.application.service.ConfigService configService;
 
+    @Autowired(required = false)
+    private ApplicationEventPublisher eventPublisher;
+
     private long resolveTrackId(Long requestedTrackId) {
         if (requestedTrackId != null && requestedTrackId > 0) return requestedTrackId;
         return jobTrackService != null
@@ -116,6 +120,7 @@ public class JobAnalysisQueueService {
     private final Set<Long> cancelledTaskIds = ConcurrentHashMap.newKeySet();
     private final List<SseEmitter> sseEmitters = new CopyOnWriteArrayList<>();
     private final Object broadcastLock = new Object();
+    private long queueSummaryVersion;
     private volatile boolean autoDispatchEnabled = true;
 
     public record EnqueueResult(
@@ -124,6 +129,10 @@ public class JobAnalysisQueueService {
             int notFoundCount,
             String message
     ) {}
+
+    public record AiQueueSummarySnapshot(long activeTotal, String runningLabel, long version) {}
+
+    public record AiQueueSummaryChanged(AiQueueSummarySnapshot snapshot) {}
 
     @Autowired
     public JobAnalysisQueueService(
@@ -327,15 +336,18 @@ public class JobAnalysisQueueService {
 
         if (result.queuedTasks().size() == 1) {
             broadcastTaskUpdate(result.queuedTasks().getFirst(), null, null);
-        } else if (result.queuedTasks().size() > 1 && !sseEmitters.isEmpty()) {
+        } else if (result.queuedTasks().size() > 1) {
             synchronized (broadcastLock) {
-                try {
-                    Map<String, Object> snapshot = queueSnapshot();
-                    snapshot.put("batchEnqueued", true);
-                    broadcastRawEvent("snapshot", MAPPER.writeValueAsString(snapshot));
-                } catch (Exception e) {
-                    log.debug("推送批量队列快照失败: {}", e.getMessage());
+                if (!sseEmitters.isEmpty()) {
+                    try {
+                        Map<String, Object> snapshot = queueSnapshot();
+                        snapshot.put("batchEnqueued", true);
+                        broadcastRawEvent("snapshot", MAPPER.writeValueAsString(snapshot));
+                    } catch (Exception e) {
+                        log.debug("推送批量队列快照失败: {}", e.getMessage());
+                    }
                 }
+                publishQueueSummaryChanged();
             }
         }
         if (!result.queuedTasks().isEmpty() && autoDispatchEnabled) {
@@ -439,6 +451,45 @@ public class JobAnalysisQueueService {
         return taskMapper.selectList(new QueryWrapper<JobAnalysisTaskEntity>()
                         .in("status", ACTIVE_STATUSES).orderByDesc("id"))
                 .stream().map(JobAnalysisQueueService::toDto).toList();
+    }
+
+    public AiQueueSummarySnapshot getActiveSummarySnapshot() {
+        synchronized (broadcastLock) {
+            long activeTotal = taskMapper != null
+                    ? taskMapper.selectCount(new QueryWrapper<JobAnalysisTaskEntity>().in("status", ACTIVE_STATUSES))
+                    : 0;
+            if (activeTotal == 0) {
+                return new AiQueueSummarySnapshot(0, "", ++queueSummaryVersion);
+            }
+            JobAnalysisTaskEntity current = taskMapper.selectOne(
+                    new QueryWrapper<JobAnalysisTaskEntity>()
+                            .select("id", "company_name", "job_name")
+                            .in("status", STATUS_ANALYZING, STATUS_COLLECTING)
+                            .orderByDesc("id").last("LIMIT 1"));
+            if (current == null) {
+                current = taskMapper.selectOne(
+                        new QueryWrapper<JobAnalysisTaskEntity>()
+                                .select("id", "company_name", "job_name")
+                                .eq("status", STATUS_QUEUED)
+                                .orderByDesc("id").last("LIMIT 1"));
+            }
+            String company = current != null && current.getCompanyName() != null ? current.getCompanyName().trim() : "";
+            String jobName = current != null && current.getJobName() != null ? current.getJobName().trim() : "";
+            String label = !company.isEmpty() && !jobName.isEmpty()
+                    ? company + "·" + jobName
+                    : (!company.isEmpty() ? company : jobName);
+            return new AiQueueSummarySnapshot(activeTotal, label, ++queueSummaryVersion);
+        }
+    }
+
+    // 调用方持有 broadcastLock，避免旧摘要晚于新摘要送达。
+    private void publishQueueSummaryChanged() {
+        if (eventPublisher == null) return;
+        try {
+            eventPublisher.publishEvent(new AiQueueSummaryChanged(getActiveSummarySnapshot()));
+        } catch (Exception e) {
+            log.debug("发布 AI 队列摘要事件失败: {}", e.getMessage());
+        }
     }
 
     public QueueSummaryDto getQueueSummary() {
@@ -725,18 +776,22 @@ public class JobAnalysisQueueService {
     }
 
     private void broadcastTaskUpdate(AnalysisTaskDto task, Double totalScore, String grade) {
-        if (sseEmitters.isEmpty() || task == null) return;
+        if (task == null) return;
         synchronized (broadcastLock) {
-            try {
-                Map<String, Object> payload = new LinkedHashMap<>();
-                payload.put("task", task);
-                payload.put("summary", getQueueSummary());
-                if (totalScore != null) payload.put("totalScore", totalScore);
-                if (grade != null) payload.put("grade", grade);
-                broadcastRawEvent("task-update", MAPPER.writeValueAsString(payload));
-            } catch (Exception e) {
-                log.debug("序列化 AI 队列 SSE 事件失败: {}", e.getMessage());
+            if (!sseEmitters.isEmpty()) {
+                try {
+                    Map<String, Object> payload = new LinkedHashMap<>();
+                    payload.put("task", task);
+                    payload.put("summary", getQueueSummary());
+                    if (totalScore != null) payload.put("totalScore", totalScore);
+                    if (grade != null) payload.put("grade", grade);
+                    broadcastRawEvent("task-update", MAPPER.writeValueAsString(payload));
+                } catch (Exception e) {
+                    log.debug("序列化 AI 队列 SSE 事件失败: {}", e.getMessage());
+                }
             }
+            // 明细消费者先收到终态，再通知总览当前队列人数。
+            publishQueueSummaryChanged();
         }
     }
 

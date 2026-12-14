@@ -1,5 +1,11 @@
 package com.zeqi.application.diagnostics;
 
+import com.zeqi.application.config.ZeQiRuntimeProperties;
+import jakarta.annotation.PreDestroy;
+import org.springframework.boot.info.BuildProperties;
+import org.springframework.scheduling.annotation.Scheduled;
+import java.io.IOException;
+import java.util.Objects;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
@@ -19,7 +25,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * 内存环形黑匣子事件流服务（上限 200 条，零 SQLite 膨胀，入队即强脱敏）。
+ * 内存最多保留 600 条事件，仅将白名单内的阶段和计数保留到下次启动。
  * <p>
  * 覆盖 6 类关键事件：
  * {@code BROWSER_LAUNCH}、{@code BROWSER_FALLBACK}、{@code BROWSER_CLOSED}、
@@ -29,7 +35,8 @@ import java.util.concurrent.atomic.AtomicLong;
 @Service
 public class BrowserDiagnosticsService {
 
-    public static final int MAX_EVENTS = 200;
+    public static final int MAX_EVENTS = 600;
+    private static final int META_STRING_MAX_LEN = 420;
 
     public static final String CAT_BROWSER_LAUNCH = "BROWSER_LAUNCH";
     public static final String CAT_BROWSER_FALLBACK = "BROWSER_FALLBACK";
@@ -38,6 +45,10 @@ public class BrowserDiagnosticsService {
     public static final String CAT_AUTH_TRANSITION = "AUTH_TRANSITION";
     public static final String CAT_PLATFORM_API_ANOMALY = "PLATFORM_API_ANOMALY";
     public static final String CAT_RISK_VERIFY_HIT = "RISK_VERIFY_HIT";
+    public static final String CAT_LOGIN_DIAG = "LOGIN_DIAG";
+    public static final String CAT_DELIVER_DIAG = "DELIVER_DIAG";
+    public static final String CAT_COMM_SYNC_DIAG = "COMM_SYNC_DIAG";
+    public static final String CAT_COLLECT_DIAG = "COLLECT_DIAG";
 
     private static final DateTimeFormatter TS_FMT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.systemDefault());
@@ -60,13 +71,80 @@ public class BrowserDiagnosticsService {
     private final AtomicLong seqGenerator = new AtomicLong(0);
     private final Object bufferLock = new Object();
 
+    private volatile DeliveryHistory history;
+    private final DiagnosticMode defaultMode;
+    private volatile DiagnosticMode startupMode;
+    private volatile DiagnosticMode mode;
+
+    public DiagnosticMode mode() { return mode; }
+    public DiagnosticMode startupMode() { return startupMode; }
+    public boolean isEnabled() { return mode != DiagnosticMode.OFF; }
+    public boolean isDetailedEnabled() { return mode == DiagnosticMode.DETAILED; }
+
+    public void setMode(DiagnosticMode next) throws IOException {
+        Objects.requireNonNull(next);
+        synchronized (bufferLock) {
+            if (mode == next) return;
+            if (next != DiagnosticMode.DETAILED || defaultMode == DiagnosticMode.DETAILED) {
+                if (history != null) history.savePreference(next);
+                startupMode = next;
+            }
+            mode = next;
+            if (next != DiagnosticMode.DETAILED) {
+                ringBuffer.clear();
+                if (history != null) history.restrictTo(next);
+            }
+        }
+        if (next != DiagnosticMode.DETAILED) flushHistory();
+    }
+
+    @Scheduled(fixedDelay = 3000)
+    @PreDestroy
+    void flushHistory() {
+        if (history != null) history.flush();
+    }
+
     @Autowired
-    public BrowserDiagnosticsService(@Autowired(required = false) DiagnosticLogSanitizer sanitizer) {
+    void restoreHistory(ZeQiRuntimeProperties runtime) {
+        var root = runtime.hasExplicitDataDir() ? runtime.resolveDataRoot() : runtime.resolveWorkDir().resolve("data");
+        synchronized (bufferLock) {
+            history = new DeliveryHistory(root);
+            startupMode = mode = history.startupMode(defaultMode);
+            if (!isEnabled()) return;
+            var restored = history.read();
+            history.restrictTo(mode);
+            for (var prior : restored) {
+                if (!isDetailedEnabled() && !DeliveryHistory.basicCode(prior.code())) continue;
+                ringBuffer.addLast(new DiagnosticEvent(seqGenerator.incrementAndGet(),
+                        TS_FMT.format(Instant.ofEpochMilli(prior.epochMillis())), prior.epochMillis(),
+                        prior.platform(), prior.category(), prior.level(), prior.code(),
+                        "上次运行记录 · " + prior.code(), prior.meta()));
+            }
+        }
+    }
+
+    @Autowired
+    public BrowserDiagnosticsService(DiagnosticLogSanitizer sanitizer, java.util.Optional<BuildProperties> build) {
+        this(sanitizer, DiagnosticMode.defaultForVersion(build.map(BuildProperties::getVersion).orElse("")));
+    }
+
+    BrowserDiagnosticsService(DiagnosticLogSanitizer sanitizer, DiagnosticMode defaultMode) {
+        this.defaultMode = this.startupMode = this.mode = defaultMode;
         this.sanitizer = sanitizer != null ? sanitizer : new DiagnosticLogSanitizer();
+    }
+
+    public BrowserDiagnosticsService(DiagnosticLogSanitizer sanitizer) {
+        this(sanitizer, DiagnosticMode.BASIC);
     }
 
     public BrowserDiagnosticsService() {
         this(new DiagnosticLogSanitizer());
+    }
+
+    public void recordBasicFailure(String platform, String category, String code) {
+        if (mode == DiagnosticMode.BASIC && DeliveryHistory.basicCode(code)) {
+            record(platform, category, "WARN", code, "操作异常 · " + code, Map.of());
+        }
     }
 
     public DiagnosticEvent record(
@@ -77,15 +155,31 @@ public class BrowserDiagnosticsService {
             String summary,
             Map<String, Object> meta
     ) {
+        DiagnosticMode current = mode;
+        if (current == DiagnosticMode.OFF) return null;
         String safePlatform = (platform == null || platform.isBlank()) ? "system" : platform.trim().toLowerCase(Locale.ROOT);
         String safeCategory = (category == null || category.isBlank()) ? "GENERAL" : category.trim().toUpperCase(Locale.ROOT);
         String safeLevel = normalizeLevel(level);
         String safeCode = (code == null || code.isBlank()) ? safeCategory : code.trim().toUpperCase(Locale.ROOT);
+        // 采集端先判断模式。写入时再次收窄，避免切换模式时仍有在途回调。
+        if (current == DiagnosticMode.BASIC) {
+            if (CAT_LOGIN_DIAG.equals(safeCategory) || CAT_COLLECT_DIAG.equals(safeCategory)) return null;
+            if (CAT_PLATFORM_API_ANOMALY.equals(safeCategory) || CAT_RISK_VERIFY_HIT.equals(safeCategory)) {
+                summary = "平台异常 · " + safeCode;
+                meta = Map.of();
+            }
+            if (CAT_DELIVER_DIAG.equals(safeCategory) || CAT_COMM_SYNC_DIAG.equals(safeCategory)) {
+                if (!DeliveryHistory.basicCode(safeCode)) return null;
+                summary = "操作记录 · " + safeCode;
+                meta = DeliveryHistory.counters(meta);
+            }
+        }
         String safeSummary = truncate(sanitizer.sanitizeText(summary == null ? "" : summary), 260);
         Map<String, Object> safeMeta = sanitizeMeta(meta);
 
         DiagnosticEvent event;
         synchronized (bufferLock) {
+            if (mode != current) return null;
             long seq = seqGenerator.incrementAndGet();
             long nowMs = System.currentTimeMillis();
             String ts = TS_FMT.format(Instant.ofEpochMilli(nowMs));
@@ -96,6 +190,7 @@ public class BrowserDiagnosticsService {
                 ringBuffer.removeFirst();
             }
             ringBuffer.addLast(event);
+            if (history != null) history.append(event);
         }
         return event;
     }
@@ -188,11 +283,11 @@ public class BrowserDiagnosticsService {
                 String cleaned = lowerKey.contains("url")
                         ? DiagnosticLogSanitizer.stripUrlQuery(s)
                         : sanitizer.sanitizeText(s);
-                out.put(key, truncate(cleaned, 200));
+                out.put(key, truncate(cleaned, META_STRING_MAX_LEN));
             } else if (val instanceof Number || val instanceof Boolean) {
                 out.put(key, val);
             } else {
-                out.put(key, truncate(sanitizer.sanitizeText(String.valueOf(val)), 200));
+                out.put(key, truncate(sanitizer.sanitizeText(String.valueOf(val)), META_STRING_MAX_LEN));
             }
         }
         return Collections.unmodifiableMap(out);

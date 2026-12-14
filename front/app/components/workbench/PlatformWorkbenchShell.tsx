@@ -35,6 +35,7 @@ import BossMissionControlBar, { type MonitorStatus } from '@/app/boss/components
 import TrackFilterBar from '@/app/components/TrackFilterBar'
 import PlatformBoundTracksCard from '@/app/components/PlatformBoundTracksCard'
 import PlatformExpectationsCard from '@/app/components/PlatformExpectationsCard'
+import { usePlatformTracks } from '@/app/components/usePlatformTracks'
 import CommercialPlatformTour from '@/app/components/workbench/CommercialPlatformTour'
 import {
   FloatingTabBar,
@@ -174,9 +175,8 @@ export default function PlatformWorkbenchShell({
     observationFilter?: 'DEFAULT' | 'ALL'
   } | null>(null)
   const [sharedFilters, setSharedFilters] = useState<BossFilterState>(DEFAULT_BOSS_FILTER)
-  const [platformTracks, setPlatformTracks] = useState<JobTrack[]>([])
-  const [boundTracks, setBoundTracks] = useState<JobTrack[]>([])
-  const [inheritedDefaultTracks, setInheritedDefaultTracks] = useState(false)
+  const { platformTracks, boundTracks, inheritedDefaultTracks, beginTrackRequest, onBindingsUpdated, onTrackQuotaWeightUpdated } =
+    usePlatformTracks(platform, dataRefreshSeq)
   const [requestedTrackId, setSelectedTrackId] = useState<number | null>(null)
   const selectedTrackId = boundTracks.find((track) => track.id === requestedTrackId)?.id ?? null
   const trackStorageKey = `zeqi:selected-track:${platform}`
@@ -297,24 +297,6 @@ export default function PlatformWorkbenchShell({
       setSharedFilters((prev) => ({ ...prev, ...filterParams }))
     }
   }, [trackStorageKey])
-
-  // 加载挂载到本平台的求职岗位列表（供顶部岗位胶囊与配置区多轨挂载卡使用）
-  useEffect(() => {
-    let cancelled = false
-    fetch(`${API_BASE}/api/tracks/platform/${platform}`, { cache: 'no-store' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (!cancelled && data?.success) {
-          setPlatformTracks(Array.isArray(data.tracks) ? data.tracks : [])
-          setBoundTracks(Array.isArray(data.boundTracks) ? data.boundTracks : [])
-          setInheritedDefaultTracks(Boolean(data.inheritedDefault))
-        }
-      })
-      .catch(() => {})
-    return () => {
-      cancelled = true
-    }
-  }, [platform, dataRefreshSeq])
 
   // 轻量同步「AI 参谋」顶栏角标计数（按平台 + 当前岗位过滤）
   useEffect(() => {
@@ -1578,10 +1560,9 @@ export default function PlatformWorkbenchShell({
                 triggerMonitorRefresh()
                 triggerDataRefresh()
               }}
-              onBindingsUpdated={(nextAll, nextBound) => {
-                setPlatformTracks(nextAll)
-                setBoundTracks(nextBound)
-              }}
+              beginTrackRequest={beginTrackRequest}
+              onBindingsUpdated={onBindingsUpdated}
+              onTrackQuotaWeightUpdated={onTrackQuotaWeightUpdated}
               onScanSingleTrack={desc.supportsMonitor ? (tid) => void handleScanNow(tid) : undefined}
               saveButtonSlot={renderConfigSaveAction?.({ triggerMonitorRefresh })}
               refreshTrigger={monitorRefreshSeq}
@@ -1598,11 +1579,8 @@ export default function PlatformWorkbenchShell({
               isRunning={isDelivering}
               sticky={Boolean(renderConfigSaveAction)}
               rightSlot={renderConfigSaveAction?.({ triggerMonitorRefresh })}
-              onBindingsUpdated={(nextAll, nextBound) => {
-                setPlatformTracks(nextAll)
-                setBoundTracks(nextBound)
-                setInheritedDefaultTracks(false)
-              }}
+              beginTrackRequest={beginTrackRequest}
+              onBindingsUpdated={onBindingsUpdated}
               onScanSingleTrack={desc.supportsMonitor ? (tid) => void handleScanNow(tid) : undefined}
             />
           )}

@@ -1,7 +1,7 @@
 'use client'
 
 import Link from 'next/link'
-import { Briefcase, Radar, Settings2, Star } from 'lucide-react'
+import { Briefcase, Radar, Star } from 'lucide-react'
 import {
   JobTrack,
   getTrackColorStyle,
@@ -242,33 +242,6 @@ export default function TrackFilterBar({
           </button>
         </>
       )}
-
-      {onOpenCollectionConfig ? (
-        <button
-          type="button"
-          onClick={onOpenCollectionConfig}
-          className="ml-auto inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-500/10 transition-colors shrink-0 cursor-pointer"
-          title={
-            boundTrackIds
-              ? '前往「平台配置」管理本平台参与采集的方向'
-              : '前往「平台配置」管理本平台采集方向'
-          }
-        >
-          <Settings2 className="h-3 w-3 shrink-0" />
-          <span className="whitespace-nowrap">
-            <span className="hidden xl:inline">采集</span>方向设置
-          </span>
-        </button>
-      ) : showManageLink ? (
-        <Link
-          href="/preferences"
-          className="ml-auto inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-500/10 transition-colors shrink-0"
-          title={`管理多方向求职方向（各方向累计有效在招 ${totalCount} 岗）`}
-        >
-          <Settings2 className="h-3 w-3" />
-          <span>管理方向</span>
-        </Link>
-      ) : null}
     </div>
   )
 }

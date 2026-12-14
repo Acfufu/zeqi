@@ -705,6 +705,8 @@ class MultiPlatformP2BAndResumeSyncTest {
         service.reconcileDetectedExpectations(platform, ExpectationDetectionResult.success(platform, "partial", List.of(api), false));
         var partial = service.getOverview(platform).expectations();
         assertEquals(2, partial.size());
+        // 关闭第一项后仍保持原 ID 稳定排序，不因 enabled 变化导致整组重排跳动
+        assertEquals(original.id(), partial.get(0).id());
         assertTrue(partial.stream().noneMatch(ExpectationBindingDto::removedOnPlatform));
         var promoted = partial.stream().filter(row -> row.expectId().equals(api.expectId())).findFirst().orElseThrow();
         assertEquals(original.id(), promoted.id());

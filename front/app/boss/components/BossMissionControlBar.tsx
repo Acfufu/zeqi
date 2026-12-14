@@ -512,7 +512,7 @@ const BossMissionControlBar = memo(function BossMissionControlBar({
               ) : (
                 <span className="inline-flex items-center gap-1.5 rounded-full bg-[#00BEBD]/15 text-[#008483] dark:text-[#2dd4bf] px-2.5 py-0.5 font-semibold shrink-0">
                   <span className="h-2 w-2 rounded-full bg-[#00BEBD] animate-ping" />
-                  {formatModeLabel(status?.currentTaskMode, status?.autoGreet)}中
+                  {status?.currentTaskMode === "SINGLE_DELIVER" && platformDesc.apiPrefix === "51job" ? "单岗申请" : formatModeLabel(status?.currentTaskMode, status?.autoGreet)}中
                   {status?.currentTriggerSource === "SCHEDULED" && "（定时）"}
                 </span>
               )}

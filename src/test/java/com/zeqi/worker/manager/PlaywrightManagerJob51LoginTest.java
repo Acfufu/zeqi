@@ -6,6 +6,11 @@ import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Playwright;
 import com.microsoft.playwright.Route;
+import com.microsoft.playwright.Request;
+import com.microsoft.playwright.Response;
+import com.microsoft.playwright.options.Cookie;
+import com.zeqi.application.diagnostics.BrowserDiagnosticsService;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.mockito.ArgumentCaptor;
@@ -13,6 +18,8 @@ import org.mockito.ArgumentCaptor;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Map;
+import java.util.List;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -100,6 +107,27 @@ class PlaywrightManagerJob51LoginTest {
         when(loc.textContent()).thenReturn(text);
         when(loc.textContent(any())).thenReturn(text);
         return loc;
+    }
+
+    @Test
+    void receiptHeaderLinkAloneCannotInvalidateTheSessionOrLogSomeoneIn() {
+        var mgr = new PlaywrightManager();
+        var page = mockLoginPage();
+        Locator empty = emptyLocator();
+        Locator login = visibleLocator("登录");
+        when(page.url()).thenReturn("https://jobs.51job.com/applysuccess.php?from=test");
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.locator(contains("span.login.loginBtnClick"))).thenReturn(login);
+        assertEquals(PlaywrightManager.Job51LoginState.UNKNOWN, mgr.observe51jobLogin(page));
+        assertFalse(mgr.isLoggedIn("51job"));
+        mgr.setLoginStatus("51job", true);
+        mgr.check51jobLoginStatus(page);
+        assertTrue(mgr.isLoggedIn("51job"));
+        when(page.locator(contains("input#loginname"))).thenReturn(login);
+        assertEquals(PlaywrightManager.Job51LoginState.SIGNED_OUT, mgr.observe51jobLogin(page));
+        when(page.url()).thenReturn("https://www.51job.com/?from=applysuccess.php");
+        mgr.check51jobLoginStatus(page);
+        assertFalse(mgr.isLoggedIn("51job"));
     }
 
     @Test
@@ -273,5 +301,255 @@ class PlaywrightManagerJob51LoginTest {
         assertTrue(pattern.matcher("we.51job.com").find());
         assertFalse(pattern.matcher("liepin.com").find());
         assertFalse(pattern.matcher("zhaopin.com").find());
+    }
+
+    @Test
+    void sessionLostRejectsStale51jobCookiesAndClearsDomainBeforeRelogin() {
+        PlaywrightManager mgr = new PlaywrightManager();
+        BrowserContext ctx = mock(BrowserContext.class);
+        mgr.setContextForTest(ctx);
+        Page page = mockLoginPage();
+        Locator empty = emptyLocator();
+        Locator loginBtn = visibleLocator("登录 / 注册");
+        mgr.setJob51PageForTest(page);
+
+        long future = (System.currentTimeMillis() / 1000L) + 3600L;
+        var staleAuth = new com.microsoft.playwright.options.Cookie("ps", "stale-51job-token");
+        staleAuth.domain = ".51job.com";
+        staleAuth.path = "/";
+        staleAuth.expires = (double) future;
+        var staleWaf = new com.microsoft.playwright.options.Cookie("acw_sc__v2", "stale-waf-token");
+        staleWaf.domain = ".51job.com";
+        staleWaf.path = "/";
+        staleWaf.expires = (double) future;
+
+        var liveCookies = new java.util.concurrent.atomic.AtomicReference<>(java.util.List.of(staleAuth, staleWaf));
+        when(ctx.cookies()).thenAnswer(inv -> liveCookies.get());
+        doAnswer(inv -> {
+            liveCookies.set(java.util.List.of());
+            return null;
+        }).when(ctx).clearCookies(any(BrowserContext.ClearCookiesOptions.class));
+
+        // 1. 初始在线
+        when(page.url()).thenReturn("https://www.51job.com/");
+        when(page.locator(anyString())).thenReturn(empty);
+        mgr.check51jobLoginStatus(page);
+        assertTrue(mgr.isLoggedIn("51job"));
+
+        // 2. 页面出现登录按钮 -> 触发掉线并登记旧凭证失效
+        when(page.locator(argThat(s -> s != null && s.contains("span.login.loginBtnClick")))).thenReturn(loginBtn);
+        mgr.check51jobLoginStatus(page);
+        assertFalse(mgr.isLoggedIn("51job"));
+
+        // 3. 页面瞬时切回无登录按钮的加载过渡态时，残留旧 ps Cookie 不得再触发假在线回弹
+        when(page.locator(anyString())).thenReturn(empty);
+        assertEquals(PlaywrightManager.Job51LoginState.SIGNED_OUT, mgr.observe51jobLogin(page));
+        mgr.check51jobLoginStatus(page);
+        assertFalse(mgr.isLoggedIn("51job"), "掉线后残留旧 51job Cookie 不应反弹回已登录");
+
+        // 4. 主动点击登录 -> 清空 51job.com 全部残留会话与 WAF Cookie，并干净重载登录页
+        when(page.url()).thenReturn("https://login.51job.com/login.php");
+        assertFalse(mgr.trigger51jobLoginOnPage(page));
+        verify(ctx).clearCookies(any(BrowserContext.ClearCookiesOptions.class));
+        verify(page).navigate(eq("https://login.51job.com/login.php"), any(Page.NavigateOptions.class));
+        assertTrue(liveCookies.get().isEmpty());
+
+        // 5. 登录成功后拿到新 Cookie -> 正常恢复在线
+        var freshAuth = new com.microsoft.playwright.options.Cookie("ps", "fresh-51job-token");
+        freshAuth.domain = ".51job.com";
+        freshAuth.path = "/";
+        freshAuth.expires = (double) future;
+        liveCookies.set(java.util.List.of(freshAuth));
+        when(page.url()).thenReturn("https://www.51job.com/");
+        mgr.check51jobLoginStatus(page);
+        assertTrue(mgr.isLoggedIn("51job"), "重新登录获得新 51job 凭证后应恢复在线");
+    }
+
+    @Test
+    void pollingLoginBeforeRedirectDoesNotRejectFreshCookie() {
+        PlaywrightManager manager = new PlaywrightManager();
+        BrowserContext ctx = mock(BrowserContext.class);
+        manager.setContextForTest(ctx);
+        Page page = mockLoginPage();
+        manager.setJob51PageForTest(page);
+        Locator empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+        when(ctx.cookies()).thenReturn(List.of(new Cookie("ps", "new-session").setDomain(".51job.com").setPath("/")));
+        when(page.url()).thenReturn("https://login.51job.com/login.php");
+        manager.check51jobLoginStatus(page);
+        assertFalse(manager.isLoggedIn("51job"));
+        when(page.url()).thenReturn("https://www.51job.com/");
+        Locator username = visibleLocator("测试用户");
+        when(page.locator(".user-info, .username")).thenReturn(username);
+        manager.check51jobLoginStatus(page);
+        assertTrue(manager.isLoggedIn("51job"));
+        verify(ctx, never()).clearCookies(any(BrowserContext.ClearCookiesOptions.class));
+
+        Locator login = visibleLocator("登录 / 注册");
+        when(page.locator("a.uname.e_icon.at")).thenReturn(login);
+        manager.check51jobLoginStatus(page);
+        assertFalse(manager.isLoggedIn("51job"));
+        when(page.locator(anyString())).thenReturn(empty);
+        assertFalse(manager.checkIf51jobLoggedIn(), "业务页已明确掉线，不能凭失效的旧会话恢复在线");
+    }
+
+    @Test
+    void loginListenersOnlyStoreCategorizedErrorsAndShortCodes() throws Exception {
+        PlaywrightManager manager = new PlaywrightManager();
+        BrowserDiagnosticsService diagnostics = new BrowserDiagnosticsService();
+        ReflectionTestUtils.setField(manager, "diagnosticsService", diagnostics);
+        Page page = mockLoginPage();
+        when(page.url()).thenReturn("https://login.51job.com/private-marker?phone=13800138000");
+        ReflectionTestUtils.invokeMethod(manager, "attachDiagnosticResponseListener", "51job", page);
+        ArgumentCaptor<Consumer<String>> script = ArgumentCaptor.captor();
+        ArgumentCaptor<Consumer<Response>> api = ArgumentCaptor.captor();
+        verify(page).onPageError(script.capture());
+        verify(page).onResponse(api.capture());
+        script.getValue().accept("短信验证码 631924 已失效 private-marker");
+        Request request = mock(Request.class);
+        when(request.resourceType()).thenReturn("fetch");
+        when(request.method()).thenReturn("POST");
+        Response response = mock(Response.class);
+        when(response.request()).thenReturn(request);
+        when(response.url()).thenReturn("https://login.51job.com/private-marker?xyz=private-marker");
+        when(response.status()).thenReturn(200);
+        when(response.headers()).thenReturn(Map.of("content-type", "application/json"));
+        when(response.text()).thenReturn("""
+                {"result":"private-marker","status":"private-marker","code":"631924","message":"网络异常","private-marker":true}
+                """, """
+                {"status":false,"code":429,"msg":"发送过于频繁"}
+                """);
+        api.getValue().accept(response);
+        verify(response, never()).text();
+        verify(response, never()).headers();
+        assertEquals(0, diagnostics.getEventCount());
+        diagnostics.setMode(com.zeqi.application.diagnostics.DiagnosticMode.DETAILED);
+        script.getValue().accept("短信验证码 631924 已失效 private-marker");
+        api.getValue().accept(response);
+        api.getValue().accept(response);
+        var events = diagnostics.getRecentEvents(5);
+        assertEquals(3, events.size());
+        String all = events.toString();
+        assertTrue(all.contains("NETWORK_ERR") && all.contains("FREQ_LIMIT") && all.contains("JOB51_PAGE_ERROR"));
+        assertEquals("429", events.getFirst().meta().get("apiCode"));
+        diagnostics.setMode(com.zeqi.application.diagnostics.DiagnosticMode.OFF);
+        clearInvocations(response);
+        api.getValue().accept(response);
+        verifyNoInteractions(response);
+        assertEquals(0, diagnostics.getEventCount());
+        assertFalse(all.contains("631924") || all.contains("private-marker") || all.contains("13800138000"));
+    }
+
+    @Test
+    void classifies51jobLoginErrorMessagesIntoSafeBucketsAndReportsObservationReason() {
+        assertEquals("NETWORK_ERR", PlaywrightManager.classify51jobLoginMsgBucket("网络异常，请稍后重试"));
+        assertEquals("CAPTCHA_OR_RISK", PlaywrightManager.classify51jobLoginMsgBucket("请先完成安全滑块验证"));
+        assertEquals("FREQ_LIMIT", PlaywrightManager.classify51jobLoginMsgBucket("发送过于频繁，请稍后再试"));
+        assertEquals("ACCOUNT_OR_INPUT", PlaywrightManager.classify51jobLoginMsgBucket("手机号 13800138000 格式不正确"));
+        assertEquals("EMPTY", PlaywrightManager.classify51jobLoginMsgBucket(""));
+
+        PlaywrightManager mgr = new PlaywrightManager();
+        Page page = mockLoginPage();
+        when(page.url()).thenReturn("https://login.51job.com/login.php?phone=13800138000");
+        var obs = mgr.observe51jobLoginDetailed(page);
+        assertEquals(PlaywrightManager.Job51LoginState.SIGNED_OUT, obs.state());
+        assertEquals("LOGIN_URL", obs.reason());
+        assertEquals("https://login.51job.com/login.php", obs.pagePath());
+    }
+
+    @Test
+    void transientLoginButtonFlashRecoversWhenUsernameRendersWhileApiExpiryStaysRejected() {
+        PlaywrightManager mgr = new PlaywrightManager();
+        BrowserContext ctx = mock(BrowserContext.class);
+        mgr.setContextForTest(ctx);
+        Page page = mockLoginPage();
+        Locator empty = emptyLocator();
+        Locator loginBtn = visibleLocator("登录 / 注册");
+        Locator username = visibleLocator("张三");
+        mgr.setJob51PageForTest(page);
+
+        long future = (System.currentTimeMillis() / 1000L) + 3600L;
+        Cookie auth = new Cookie("ps", "live-51job-token").setDomain(".51job.com").setPath("/").setExpires((double) future);
+        when(ctx.cookies()).thenReturn(List.of(auth));
+
+        // 1. 初始在线
+        when(page.url()).thenReturn("https://www.51job.com/");
+        when(page.locator(anyString())).thenReturn(empty);
+        mgr.check51jobLoginStatus(page);
+        assertTrue(mgr.isLoggedIn("51job"));
+
+        // 2. 加载瞬间短暂出现登录入口 -> 标记掉线并被动拉黑旧凭证
+        when(page.locator(argThat(s -> s != null && s.contains("span.login.loginBtnClick")))).thenReturn(loginBtn);
+        mgr.check51jobLoginStatus(page);
+        assertFalse(mgr.isLoggedIn("51job"));
+
+        // 3. 过渡空白帧（无按钮也无用户名）-> 不得仅凭被拒 Cookie 反弹在线
+        when(page.locator(anyString())).thenReturn(empty);
+        assertEquals(PlaywrightManager.Job51LoginState.SIGNED_OUT, mgr.observe51jobLogin(page));
+        mgr.check51jobLoginStatus(page);
+        assertFalse(mgr.isLoggedIn("51job"));
+
+        // 4. 随后页面渲染出真实用户名 -> 允许自愈恢复在线
+        when(page.locator("a.uname.e_icon.at")).thenReturn(username);
+        assertEquals(PlaywrightManager.Job51LoginState.SIGNED_IN, mgr.observe51jobLogin(page));
+        mgr.check51jobLoginStatus(page);
+        assertTrue(mgr.isLoggedIn("51job"), "短暂登录入口闪现后用户名恢复时应自动恢复在线");
+
+        // 5. 若是服务端 API 明确确认会话失效（markLoginExpired），即使旧标签残留用户名也不得误判在线
+        try {
+            mgr.markLoginExpired("51job");
+            assertFalse(mgr.isLoggedIn("51job"));
+            assertEquals(PlaywrightManager.Job51LoginState.SIGNED_OUT, mgr.observe51jobLogin(page));
+            mgr.check51jobLoginStatus(page);
+            assertFalse(mgr.isLoggedIn("51job"), "服务端明确失效后残留旧用户名不得覆盖失效状态");
+        } finally {
+            mgr.destroy();
+        }
+    }
+
+    @Test
+    void websiteLogoutClearingCookiesCannotResurrectOnlineFromCachedUsernamePage() {
+        PlaywrightManager mgr = new PlaywrightManager();
+        BrowserContext ctx = mock(BrowserContext.class);
+        mgr.setContextForTest(ctx);
+        Page page = mockLoginPage();
+        Locator empty = emptyLocator();
+        Locator loginBtn = visibleLocator("登录 / 注册");
+        Locator username = visibleLocator("张三");
+        mgr.setJob51PageForTest(page);
+
+        long future = (System.currentTimeMillis() / 1000L) + 3600L;
+        Cookie initialAuth = new Cookie("ps", "token-1").setDomain(".51job.com").setPath("/").setExpires((double) future);
+        var liveCookies = new java.util.concurrent.atomic.AtomicReference<>(List.of(initialAuth));
+        when(ctx.cookies()).thenAnswer(inv -> liveCookies.get());
+
+        // 1. 初始登录成功
+        when(page.url()).thenReturn("https://www.51job.com/");
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.locator("a.uname.e_icon.at")).thenReturn(username);
+        mgr.check51jobLoginStatus(page);
+        assertTrue(mgr.isLoggedIn("51job"));
+
+        // 2. 用户在站点主动退出登录：浏览器认证 Cookie 被清空，页面显示登录入口
+        liveCookies.set(List.of());
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.locator(argThat(s -> s != null && s.contains("span.login.loginBtnClick")))).thenReturn(loginBtn);
+        mgr.check51jobLoginStatus(page);
+        assertFalse(mgr.isLoggedIn("51job"));
+
+        // 3. 用户点击浏览器后退回到带缓存用户名的旧页面（但 ctx 中已经没有任何有效认证 Cookie）
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.locator("a.uname.e_icon.at")).thenReturn(username);
+        assertEquals(PlaywrightManager.Job51LoginState.SIGNED_OUT, mgr.observe51jobLogin(page),
+                "网站退出后认证 Cookie 已清空，后退到缓存用户名页面绝不能恢复假在线");
+        mgr.check51jobLoginStatus(page);
+        assertFalse(mgr.isLoggedIn("51job"));
+
+        // 4. 用户重新扫码登录后获得全新有效 Cookie，此时应恢复在线
+        Cookie freshAuth = new Cookie("ps", "token-2").setDomain(".51job.com").setPath("/").setExpires((double) future);
+        liveCookies.set(List.of(freshAuth));
+        assertEquals(PlaywrightManager.Job51LoginState.SIGNED_IN, mgr.observe51jobLogin(page));
+        mgr.check51jobLoginStatus(page);
+        assertTrue(mgr.isLoggedIn("51job"));
     }
 }

@@ -1,13 +1,14 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import Link from 'next/link'
+import { useTheme } from 'next-themes'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Tooltip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
 import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from '@/lib/platforms'
-import { createSSEWithBackoff } from '@/lib/sse'
+import { createSSEWithBackoff, readAiQueueSummary } from '@/lib/sse'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { emitJobFeedbackPrompt } from '@/app/components/FeedbackReasonToast'
@@ -42,7 +43,6 @@ import {
   AlertTriangle,
   ArrowRight,
   Briefcase,
-  ChevronRight,
   Clock,
   Compass,
   ExternalLink,
@@ -53,7 +53,6 @@ import {
   Play,
   RefreshCw,
   Send,
-  SlidersHorizontal,
   Sparkles,
   Square,
   Star,
@@ -291,8 +290,18 @@ function gradeBadgeClass(grade?: string): string {
   }
 }
 
+const emptySubscribe = () => () => {}
+
+function computeOnboardingRefreshSig(snapshot?: OnboardingTasksSnapshot | null): string {
+  const latest = snapshot?.latestResumeSync
+  const smartFill = snapshot?.smartFill
+  return `${latest?.taskId ?? ''}:${latest?.stage ?? ''}|${smartFill?.taskId ?? ''}:${smartFill?.stage ?? ''}`
+}
+
 export default function HomeOverviewPage() {
   const { privacyMode } = usePrivacy()
+  const { theme } = useTheme()
+  const mounted = useSyncExternalStore(emptySubscribe, () => true, () => false)
   const [greeting, setGreeting] = useState('你好')
   const [data, setData] = useState<OverviewSummary | null>(null)
 
@@ -324,7 +333,9 @@ export default function HomeOverviewPage() {
   const [wizardStep, setWizardStep] = useState<number>(1)
   const [wizardStepRequest, setWizardStepRequest] = useState<WizardStepRequest | null>(null)
   const [hiddenSmartFillBanner, setHiddenSmartFillBanner] = useState<string | null>(null)
-  const lastOnboardingRefreshSig = useRef<string>('')
+  const lastOnboardingRefreshSig = useRef<string | null>(null)
+  const initialOnboardingCompared = useRef(false)
+  const onboardingHydratedRef = useRef(false)
   const applyOnboardingTasks = useCallback((incoming: OnboardingTasksUpdate) => {
     setOnboardingTasks((previous) => mergeOnboardingTasksSnapshot(previous, incoming))
   }, [])
@@ -333,6 +344,8 @@ export default function HomeOverviewPage() {
   const [drawerTarget, setDrawerTarget] = useState<{ platform: PlatformId; jobId: number } | null>(null)
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('jd')
   const [aiTasks, setAiTasks] = useState<AnalysisTask[]>([])
+  const [aiQueueActiveTotal, setAiQueueActiveTotal] = useState(0)
+  const [aiStreamArmed, setAiStreamArmed] = useState(false)
   const [aiReportRefreshKey, setAiReportRefreshKey] = useState(0)
   // 总览主页内嵌 5 步上手向导：0 岗新用户默认展开，有岗后自动收起，老用户也可随时点右上角重开
   const [wizardOpenOverride, setWizardOpenOverride] = useState<boolean | null>(null)
@@ -357,16 +370,26 @@ export default function HomeOverviewPage() {
   }, [])
 
   const overviewRequest = useRef(0)
+  const overviewAbortRef = useRef<AbortController | null>(null)
   const lastMonitorStatus = useRef<string | undefined>(undefined)
-  const fetchOverview = useCallback(async (silent = false, observedStatus?: string) => {
+  const fetchOverview = useCallback(async (silent = false, observedStatus?: string, forceRefresh = false) => {
     const request = ++overviewRequest.current
+    overviewAbortRef.current?.abort()
+    const controller = new AbortController()
+    overviewAbortRef.current = controller
     try {
       if (!silent) setRefreshing(true)
-      const qs = selectedTrackId != null ? `?trackId=${selectedTrackId}` : ''
-      const res = await fetch(`${API_BASE}/api/overview/summary${qs}`, { cache: 'no-store' })
+      const params = new URLSearchParams()
+      if (selectedTrackId != null) params.set('trackId', String(selectedTrackId))
+      if (forceRefresh) params.set('refresh', 'true')
+      const qs = params.toString() ? `?${params.toString()}` : ''
+      const res = await fetch(`${API_BASE}/api/overview/summary${qs}`, {
+        cache: 'no-store',
+        signal: controller.signal,
+      })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const payload: OverviewSummary = await res.json()
-      if (request !== overviewRequest.current) return false
+      if (controller.signal.aborted || request !== overviewRequest.current) return false
       lastMonitorStatus.current = payload.platformMonitorStatuses
         ? allMonitorStatusSignature(payload.platformMonitorStatuses)
         : observedStatus ?? lastMonitorStatus.current
@@ -374,12 +397,18 @@ export default function HomeOverviewPage() {
       setError(null)
       return true
     } catch (e) {
+      if (controller.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) {
+        return false
+      }
       if (!silent && request === overviewRequest.current) {
         setError(e instanceof Error ? "无法获取总览数据（" + e.message + "），请确认后端服务已启动" : "无法连接后端服务")
       }
       return false
     } finally {
-      if (request === overviewRequest.current) {
+      if (overviewAbortRef.current === controller) {
+        overviewAbortRef.current = null
+      }
+      if (!controller.signal.aborted && request === overviewRequest.current) {
         setLoading(false)
         setRefreshing(false)
       }
@@ -390,27 +419,56 @@ export default function HomeOverviewPage() {
   fetchOverviewRef.current = fetchOverview
 
   useEffect(() => {
-    fetchOverview(false)
+    void fetchOverview(false)
+    return () => {
+      overviewAbortRef.current?.abort()
+    }
   }, [fetchOverview])
 
+  // 仅当登录态 SSE 未在 1.5s 内回传上手任务快照时兜底拉取一次，避免首屏额外占槽
   useEffect(() => {
     const controller = new AbortController()
-    fetch(`${API_BASE}/api/resumes/onboarding-tasks`, { cache: 'no-store', signal: controller.signal })
-      .then((response) => response.ok ? response.json() : null)
-      .then((body) => {
-        if (!controller.signal.aborted && body?.success && body.snapshot) {
-          applyOnboardingTasks(body.snapshot as OnboardingTasksSnapshot)
-        }
-      })
-      .catch(() => {})
-    return () => controller.abort()
+    const fallbackTimer = window.setTimeout(() => {
+      if (onboardingHydratedRef.current) return
+      fetch(`${API_BASE}/api/resumes/onboarding-tasks`, { cache: 'no-store', signal: controller.signal })
+        .then((response) => (response.ok ? response.json() : null))
+        .then((body) => {
+          if (!controller.signal.aborted && !onboardingHydratedRef.current && body?.success && body.snapshot) {
+            const snap = body.snapshot as OnboardingTasksSnapshot
+            onboardingHydratedRef.current = true
+            if (lastOnboardingRefreshSig.current === null) {
+              lastOnboardingRefreshSig.current = computeOnboardingRefreshSig(snap)
+            }
+            applyOnboardingTasks(snap)
+          }
+        })
+        .catch(() => {})
+    }, 1500)
+    return () => {
+      window.clearTimeout(fallbackTimer)
+      controller.abort()
+    }
   }, [applyOnboardingTasks])
 
   // 订阅后端登录状态 SSE 流：应用启动后浏览器完成 Cookie 校验、或用户扫码登录后实时刷新首页状态与同步方向
   useEffect(() => {
     if (typeof window === 'undefined' || typeof EventSource === 'undefined') return
     let hasConnectedOnce = false
+    let queueVersion = -1
+    let previousActiveTotal = 0
+    const applyQueueSummary = (value: unknown) => {
+      const summary = readAiQueueSummary(value)
+      if (!summary || summary.version < queueVersion) return
+      if (summary.activeTotal < previousActiveTotal) {
+        setAiReportRefreshKey((key) => key + 1)
+        void fetchOverviewRef.current(true)
+      }
+      queueVersion = summary.version
+      previousActiveTotal = summary.activeTotal
+      setAiQueueActiveTotal(summary.activeTotal)
+    }
     const client = createSSEWithBackoff(`${API_BASE}/api/jobs/login-status/stream`, {
+      onOpen: () => { queueVersion = -1 },
       listeners: [
         {
           name: 'connected',
@@ -428,8 +486,14 @@ export default function HomeOverviewPage() {
                 )
               }
               if (payload.onboardingTasks && typeof payload.onboardingTasks === 'object') {
-                applyOnboardingTasks(payload.onboardingTasks as OnboardingTasksSnapshot)
+                const snap = payload.onboardingTasks as OnboardingTasksSnapshot
+                onboardingHydratedRef.current = true
+                if (lastOnboardingRefreshSig.current === null) {
+                  lastOnboardingRefreshSig.current = computeOnboardingRefreshSig(snap)
+                }
+                applyOnboardingTasks(snap)
               }
+              applyQueueSummary(payload.aiQueue)
               setLiveLoginState({
                 boss: {
                   isLoggedIn: Boolean(payload.bossLoggedIn),
@@ -511,7 +575,16 @@ export default function HomeOverviewPage() {
             try {
               const snap = JSON.parse(event.data) as OnboardingTasksSnapshot
               if (!snap || typeof snap !== 'object') return
+              onboardingHydratedRef.current = true
               applyOnboardingTasks(snap)
+            } catch {}
+          },
+        },
+        {
+          name: 'ai-queue-summary',
+          handler: (event) => {
+            try {
+              applyQueueSummary(JSON.parse(event.data))
             } catch {}
           },
         },
@@ -523,17 +596,28 @@ export default function HomeOverviewPage() {
     }
   }, [applyOnboardingTasks])
 
+  const overviewGeneratedAt = data?.generatedAt
   useEffect(() => {
+    if (!onboardingHydratedRef.current) return
     const latest = onboardingTasks.latestResumeSync
     const smartFill = onboardingTasks.smartFill
-    const sig = `${latest?.taskId ?? ''}:${latest?.stage ?? ''}|${smartFill?.taskId ?? ''}:${smartFill?.stage ?? ''}`
-    if (sig === lastOnboardingRefreshSig.current) return
+    const sig = computeOnboardingRefreshSig(onboardingTasks)
+    const resumeSaved = latest?.stage === 'SAVED_LOCAL' || latest?.stage === 'DONE'
+    const smartFillDone = smartFill?.stage === 'DONE'
+    const previousSig = lastOnboardingRefreshSig.current
+    let needsRefresh = previousSig !== null && previousSig !== sig && (resumeSaved || smartFillDone)
+    if (!initialOnboardingCompared.current && overviewGeneratedAt) {
+      initialOnboardingCompared.current = true
+      const generatedAt = Date.parse(overviewGeneratedAt)
+      needsRefresh ||= (resumeSaved && latest.updatedAt > generatedAt) || (smartFillDone && smartFill.updatedAt > generatedAt)
+    }
     lastOnboardingRefreshSig.current = sig
-    if (latest?.stage === 'SAVED_LOCAL' || latest?.stage === 'DONE' || smartFill?.stage === 'DONE') {
+    if (needsRefresh) {
+      initialOnboardingCompared.current = true
       void fetchOverviewRef.current(true)
       setExpectationSyncSeq((n) => n + 1)
     }
-  }, [onboardingTasks])
+  }, [onboardingTasks, overviewGeneratedAt])
 
   const runningPlatforms = useMemo(
     () => (data?.platforms || []).filter((p) => p.isRunning),
@@ -541,7 +625,9 @@ export default function HomeOverviewPage() {
   )
   const anyRunning = runningPlatforms.length > 0
 
+  // 首个总览响应返回后再按节奏轮询轻量监控态，避免首屏 T=0ms 与 /api/overview/summary 抢占连接槽
   useEffect(() => {
+    if (loading) return
     let disposed = false
     let pending = false
     const readStatus = async () => {
@@ -556,7 +642,7 @@ export default function HomeOverviewPage() {
         if (lastMonitorStatus.current === undefined) {
           lastMonitorStatus.current = signature
         } else if (signature !== lastMonitorStatus.current) {
-          await fetchOverview(true, signature)
+          await fetchOverviewRef.current(true, signature)
         }
       } catch {
         // A later poll reconciles the current task state.
@@ -564,7 +650,6 @@ export default function HomeOverviewPage() {
         pending = false
       }
     }
-    void readStatus()
     const timer = setInterval(readStatus, anyRunning ? 2500 : 6000)
     document.addEventListener("visibilitychange", readStatus)
     return () => {
@@ -572,7 +657,7 @@ export default function HomeOverviewPage() {
       clearInterval(timer)
       document.removeEventListener("visibilitychange", readStatus)
     }
-  }, [anyRunning, fetchOverview])
+  }, [anyRunning, loading])
 
   const allPriorityItems = useMemo(() => data?.priorityItems ?? [], [data?.priorityItems])
 
@@ -685,8 +770,10 @@ export default function HomeOverviewPage() {
     }
   }
 
-  // 订阅 Phase 3 AI 分析队列实时状态（在首页抽屉里发起深度分析后自动更新报告与列表徽章）
+  // 按需订阅 Phase 3 AI 分析队列明细流：仅在存在运行中任务、打开岗位抽屉或本页发起分析时连接，避免闲置首屏常占 HTTP/1.1 槽位
+  const shouldSubscribeAiStream = aiQueueActiveTotal > 0 || drawerTarget != null || aiStreamArmed
   useEffect(() => {
+    if (!shouldSubscribeAiStream) return
     if (typeof window === 'undefined' || typeof EventSource === 'undefined') return
     const client = createSSEWithBackoff(`${API_BASE}/api/scoring/analysis/tasks/stream`, {
       listeners: [
@@ -709,7 +796,7 @@ export default function HomeOverviewPage() {
                 setAiTasks((prev) => mergeAnalysisTasks(prev, [updated], 0))
                 if (updated.status === 'DONE') {
                   setAiReportRefreshKey((k) => k + 1)
-                  void fetchOverview(true)
+                  void fetchOverviewRef.current(true)
                 }
               }
             } catch {}
@@ -719,7 +806,7 @@ export default function HomeOverviewPage() {
       ],
     })
     return () => client.close()
-  }, [fetchOverview])
+  }, [shouldSubscribeAiStream])
 
   const activeAiTaskByKey = useMemo(() => {
     const map = new Map<string, AnalysisTask>()
@@ -929,6 +1016,7 @@ export default function HomeOverviewPage() {
   const handleQueueAiDeep = async (jobs: BossJob[], forceRefreshCompany = false, platform: PlatformId = 'boss', explicitTrackId?: number | null) => {
     if (jobs.length === 0) return
     const norm = normalizePlatformId(platform)
+    setAiStreamArmed(true)
     try {
       const body = await enqueueAnalysisGroups(norm, jobs, explicitTrackId ?? selectedTrackId, forceRefreshCompany)
       setActionNotice({
@@ -1068,16 +1156,21 @@ export default function HomeOverviewPage() {
     <div className="space-y-4">
       {/* 1. 极简顶部欢迎条（宋瓷天青下点缀淡墨青绿远山飞燕水墨画，大肥鱼下点缀海浪小鲸鱼与大白饭彩蛋） */}
       <div className="relative rounded-2xl border border-[#d7e0ec] dark:border-white/[0.11] bg-white dark:bg-[#171d29] px-5 py-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.06),0_4px_12px_rgba(15,23,42,0.03)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)]">
-        <div className="celadon-only pointer-events-none select-none absolute inset-0 overflow-hidden rounded-2xl" aria-hidden="true">
-          <img
-            src="/celadon-banner.png"
-            alt=""
-            className="hidden md:block absolute right-40 bottom-0 h-full w-auto max-w-[280px] object-contain object-bottom opacity-90 [mask-image:linear-gradient(to_right,transparent_0%,black_14%,black_90%,transparent_100%)]"
-          />
-        </div>
-        <div className="whale-only pointer-events-none select-none absolute inset-0 overflow-hidden rounded-2xl" aria-hidden="true">
-          <WhaleBannerArt className="hidden md:block absolute right-36 bottom-0 h-full w-auto max-w-[300px] opacity-95 [mask-image:linear-gradient(to_right,transparent_0%,black_14%,black_92%,transparent_100%)]" />
-        </div>
+        {mounted && (theme || 'celadon') === 'celadon' && (
+          <div className="celadon-only pointer-events-none select-none absolute inset-0 overflow-hidden rounded-2xl" aria-hidden="true">
+            <img
+              src="/celadon-banner.png"
+              alt=""
+              loading="lazy"
+              className="hidden md:block absolute right-40 bottom-0 h-full w-auto max-w-[280px] object-contain object-bottom opacity-90 [mask-image:linear-gradient(to_right,transparent_0%,black_14%,black_90%,transparent_100%)]"
+            />
+          </div>
+        )}
+        {mounted && theme === 'whale' && (
+          <div className="whale-only pointer-events-none select-none absolute inset-0 overflow-hidden rounded-2xl" aria-hidden="true">
+            <WhaleBannerArt className="hidden md:block absolute right-36 bottom-0 h-full w-auto max-w-[300px] opacity-95 [mask-image:linear-gradient(to_right,transparent_0%,black_14%,black_92%,transparent_100%)]" />
+          </div>
+        )}
         <div className="relative z-10 flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0 flex flex-wrap items-center gap-x-3 gap-y-1.5">
             <h1 className="celadon-serif text-lg font-bold tracking-wide text-foreground">
@@ -1120,18 +1213,13 @@ export default function HomeOverviewPage() {
               <Sparkles className="mr-1.5 h-3.5 w-3.5" />
               {showOnboardingWizard ? '收起向导' : '上手向导'}
             </Button>
-            <Link href={selectedTrackId != null ? `/preferences?trackId=${selectedTrackId}` : '/preferences'}>
-              <Button type="button" size="sm" variant="outline" className="h-8 rounded-full px-3.5 text-xs">
-                <SlidersHorizontal className="mr-1.5 h-3.5 w-3.5" /> 求职意向
-              </Button>
-            </Link>
             <Tooltip content="刷新总览">
               <Button
                 type="button"
                 size="sm"
                 variant="ghost"
                 disabled={refreshing}
-                onClick={() => fetchOverview(false)}
+                onClick={() => fetchOverview(false, undefined, true)}
                 aria-label="刷新总览"
                 className="h-8 w-8 rounded-full p-0"
               >
@@ -1307,7 +1395,7 @@ export default function HomeOverviewPage() {
                   <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                   <span className="truncate">{al.text}</span>
                 </span>
-                <Link href={al.actionHref} className="font-semibold hover:underline shrink-0">
+                <Link href={al.actionHref} prefetch={false} className="font-semibold hover:underline shrink-0">
                   {al.actionLabel} →
                 </Link>
               </div>
@@ -1411,7 +1499,7 @@ export default function HomeOverviewPage() {
 
       {/* 2. 4 张极简跨平台汇总 KPI 卡（统一墨色大数，仅核心行动数用主题主色强调） */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
-        <Link href={`${primaryHref}?tab=charts`} className="group block">
+        <Link href={`${primaryHref}?tab=charts`} prefetch={false} className="group block">
           <Card className="h-full transition-all group-hover:border-primary/40 group-hover:shadow-sm">
             <CardContent className="p-4 space-y-1.5">
               <div className="text-xs font-medium text-muted-foreground">全平台有效在招</div>
@@ -1425,7 +1513,7 @@ export default function HomeOverviewPage() {
           </Card>
         </Link>
 
-        <Link href={`${primaryHref}?tab=jobs&grades=S,A&status=未投递`} className="group block">
+        <Link href={`${primaryHref}?tab=jobs&grades=S,A&status=未投递`} prefetch={false} className="group block">
           <Card className="h-full transition-all group-hover:border-primary/40 group-hover:shadow-sm">
             <CardContent className="p-4 space-y-1.5">
               <div className="text-xs font-medium text-muted-foreground">待处理 S/A 优质岗</div>
@@ -1439,7 +1527,7 @@ export default function HomeOverviewPage() {
           </Card>
         </Link>
 
-        <Link href={`${primaryHref}?tab=jobs&status=已投递`} className="group block">
+        <Link href={`${primaryHref}?tab=jobs&status=已投递`} prefetch={false} className="group block">
           <Card className="h-full transition-all group-hover:border-primary/40 group-hover:shadow-sm">
             <CardContent className="p-4 space-y-1.5">
               <div className="text-xs font-medium text-muted-foreground">今日投递 / 沟通</div>
@@ -1494,7 +1582,15 @@ export default function HomeOverviewPage() {
           <CardContent className="p-3.5 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="celadon-serif font-bold text-foreground">投后求职漏斗</span>
+                <Tooltip content="点击前往「面试与 Offer」管理全部投后跟进与情报">
+                  <Link
+                    href="/offers?tab=follow"
+                    prefetch={false}
+                    className="celadon-serif font-bold text-foreground hover:text-primary hover:underline underline-offset-2 transition-colors"
+                  >
+                    投后求职漏斗
+                  </Link>
+                </Tooltip>
                 <span className="rounded-full bg-slate-100 dark:bg-white/10 px-2 py-0.5 text-[11px] font-medium tabular-nums text-foreground">
                   跟进中 {data.applicationPipeline.activeTotal}
                 </span>
@@ -1510,9 +1606,6 @@ export default function HomeOverviewPage() {
                   </span>
                 )}
               </div>
-              <Link href={`${primaryHref}?tab=advisor`} className="text-[11.5px] font-medium text-primary hover:underline">
-                打开 AI 参谋跟进 →
-              </Link>
             </div>
 
             {data.applicationPipeline.items.length > 0 && (
@@ -1531,6 +1624,7 @@ export default function HomeOverviewPage() {
                   return (
                   <Link
                     key={`${item.platform ?? 'boss'}-${item.sourceRowId ?? idx}`}
+                    prefetch={false}
                     href={item.sourceRowId ? `${itemBaseHref}?tab=advisor&jobId=${item.sourceRowId}`
                       : item.id == null ? '/offers?tab=follow' : `/offers?tab=follow&trackerId=${item.id}`}
                     className="group rounded-xl border border-slate-200/85 dark:border-white/10 bg-slate-50/55 dark:bg-white/[0.03] px-3 py-2 flex items-center justify-between gap-2 hover:border-primary/40 transition-colors"
@@ -1585,7 +1679,15 @@ export default function HomeOverviewPage() {
               <div className="flex flex-wrap items-center gap-2">
                 <CardTitle className="text-base flex items-center gap-2">
                   <Sparkles className="h-4 w-4 text-primary" />
-                  今日优先处理
+                  <Tooltip content="点击前往岗位列表查看全部未投递高优岗位">
+                    <Link
+                      href={`${primaryHref}?tab=jobs&status=未投递`}
+                      prefetch={false}
+                      className="hover:text-primary hover:underline underline-offset-2 transition-colors"
+                    >
+                      今日优先处理
+                    </Link>
+                  </Tooltip>
                 </CardTitle>
                 {availablePriorityPlatforms.length > 1 && (
                   <div className="inline-flex items-center rounded-lg bg-slate-100 dark:bg-white/10 p-0.5 text-[11px]">
@@ -1613,13 +1715,6 @@ export default function HomeOverviewPage() {
                   </div>
                 )}
               </div>
-
-              <Link
-                href={`${primaryHref}?tab=jobs&status=未投递`}
-                className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
-              >
-                查看全部 <ArrowRight className="h-3.5 w-3.5" />
-              </Link>
             </div>
           </CardHeader>
 
@@ -1833,6 +1928,7 @@ export default function HomeOverviewPage() {
                     >
                       <Link
                         href={pf.href}
+                        prefetch={false}
                         className="flex flex-1 items-center gap-2.5 min-w-0 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
                       >
                         <PlatformBrandLogo platform={pf.code} className="h-8 w-8 shrink-0" />
@@ -1928,16 +2024,6 @@ export default function HomeOverviewPage() {
                             <ExternalLink className="mr-1 h-3 w-3 shrink-0" /> 登录
                           </Button>
                         ) : null}
-
-                        <Tooltip content={`进入 ${pf.name} 工作台`}>
-                          <Link
-                            href={pf.href}
-                            aria-label={`进入 ${pf.name} 工作台`}
-                            className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground hover:bg-slate-200/70 dark:hover:bg-white/10 hover:text-primary transition-colors"
-                          >
-                            <ChevronRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5" />
-                          </Link>
-                        </Tooltip>
                       </div>
                     </div>
                   )
@@ -1948,6 +2034,7 @@ export default function HomeOverviewPage() {
                   <Link
                     key={pf.code}
                     href={pf.href}
+                    prefetch={false}
                     className="group flex items-center justify-between gap-2 rounded-lg border border-slate-200/70 dark:border-white/10 bg-white dark:bg-blacksection px-3 py-2 text-xs hover:border-slate-300 dark:hover:border-white/20 transition-colors"
                   >
                     <div className="flex items-center gap-2 min-w-0">
@@ -1978,25 +2065,32 @@ export default function HomeOverviewPage() {
               <div className="flex items-center justify-between gap-2">
                 <CardTitle className="text-base flex items-center gap-2 min-w-0">
                   <TrendingUp className="h-4 w-4 text-primary shrink-0" />
-                  <span className="truncate">市场风向速览</span>
+                  <Tooltip content="点击前往跨平台市场行情大盘查看完整薪资分位与商圈分布">
+                    <Link
+                      href={selectedTrackId != null ? `/market?trackId=${selectedTrackId}` : '/market'}
+                      prefetch={false}
+                      className="truncate hover:text-primary hover:underline underline-offset-2 transition-colors"
+                    >
+                      市场风向速览
+                    </Link>
+                  </Tooltip>
                   {pulse?.platformCount && pulse.platformCount > 1 ? (
                     <span className="rounded-full bg-slate-100 dark:bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground shrink-0">
                       跨{pulse.platformCount}平台去重
                     </span>
                   ) : null}
                 </CardTitle>
-                <Link
-                  href={selectedTrackId != null ? `/market?trackId=${selectedTrackId}` : '/market'}
-                  className="text-[11.5px] text-primary hover:underline inline-flex items-center gap-0.5 shrink-0"
-                >
-                  跨平台行情大盘 <ArrowRight className="h-3 w-3" />
-                </Link>
               </div>
             </CardHeader>
             <CardContent className="pt-0 space-y-3 text-xs">
-              {/* 薪资中位 */}
+              {/* 薪资中位（整块可点击直达跨平台行情大盘） */}
               <div className="space-y-1.5">
-                <div className="flex items-center justify-between gap-2 rounded-lg bg-slate-50/80 dark:bg-white/[0.03] px-3 py-2">
+                <Link
+                  href={selectedTrackId != null ? `/market?trackId=${selectedTrackId}` : '/market'}
+                  prefetch={false}
+                  title="前往跨平台市场行情大盘"
+                  className="flex items-center justify-between gap-2 rounded-lg bg-slate-50/80 dark:bg-white/[0.03] hover:bg-slate-100/80 dark:hover:bg-white/[0.06] px-3 py-2 transition-colors"
+                >
                   <div className="flex items-baseline gap-2">
                     <span className="text-muted-foreground">挂牌中位</span>
                     <span className="text-base font-bold tabular-nums text-foreground">
@@ -2022,7 +2116,7 @@ export default function HomeOverviewPage() {
                       </span>
                     )}
                   </div>
-                </div>
+                </Link>
               </div>
 
               {/* 待补技能 Top 3 */}
@@ -2032,6 +2126,7 @@ export default function HomeOverviewPage() {
                   {pulse.topGapSkills.map((sk) => (
                     <Link
                       key={sk}
+                      prefetch={false}
                       href={`${primaryHref}?tab=jobs&keyword=${encodeURIComponent(sk)}`}
                       className="rounded-md border border-slate-200/90 dark:border-white/12 bg-slate-50/90 dark:bg-white/[0.04] px-2 py-0.5 text-[11px] font-medium text-foreground/85 hover:border-primary/40 hover:text-primary hover:bg-primary/[0.06] transition-colors"
                     >
@@ -2047,6 +2142,7 @@ export default function HomeOverviewPage() {
                   {pulse.topDistricts.map((d) => (
                     <Link
                       key={d.district}
+                      prefetch={false}
                       href={`${primaryHref}?tab=charts&location=${encodeURIComponent(d.district)}`}
                       className="rounded-lg border border-slate-200/80 dark:border-white/10 bg-white dark:bg-blacksection px-2.5 py-1.5 hover:border-primary/40 transition-colors"
                     >

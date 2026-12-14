@@ -221,6 +221,13 @@ public class ManualBatchDeliverService {
 
     private final ConcurrentHashMap<String, ActiveRun> runsByPlatform = new ConcurrentHashMap<>();
     private final Object startLock = new Object();
+    private final AtomicBoolean applicationInFlight = new AtomicBoolean();
+    private Job51JobService job51BatchService;
+    private ZhilianJobService zhilianBatchService;
+    private LiepinJobService liepinBatchService;
+
+    @Autowired(required = false)
+    private com.zeqi.application.diagnostics.BrowserDiagnosticsService diagnosticsService;
 
     @Autowired
     public ManualBatchDeliverService(
@@ -248,6 +255,9 @@ public class ManualBatchDeliverService {
                 adapterRegistry,
                 trackerService
         );
+        this.job51BatchService = job51JobService;
+        this.zhilianBatchService = zhilianJobService;
+        this.liepinBatchService = liepinJobService;
     }
 
     /** 测试专用构造器，支持注入假投递器、上限解析器与零等待睡眠器。 */
@@ -354,6 +364,9 @@ public class ManualBatchDeliverService {
                 }
             }
 
+            if (applicationInFlight.get()) {
+                throw new IllegalStateException("上一条申请仍在收尾，请先核对投递记录，持续无响应时请重启择栖");
+            }
             ActiveRun run = new ActiveRun(runId != null ? runId : UUID.randomUUID().toString(), platform, items);
             runsByPlatform.put(platform, run);
             run.future = executor.submit(() -> executeRun(run));
@@ -369,7 +382,9 @@ public class ManualBatchDeliverService {
                 return BatchDeliverSnapshot.idle(platform);
             }
             if ((runId == null || run.runId.equals(runId)) && "RUNNING".equals(run.state)) {
-                run.stopRequested.set(true);
+                if (run.stopRequested.compareAndSet(false, true)) {
+                    recordItemProgress(run, run.toSnapshot().processed(), "BATCH_STOP_REQUESTED", 0);
+                }
                 // 仅打断条间等待，已开始的单条投递继续收尾。
                 if (run.waitingNext && run.future != null) {
                     run.future.cancel(true);
@@ -377,6 +392,68 @@ public class ManualBatchDeliverService {
             }
             return run.toSnapshot();
         }
+    }
+
+    /** 队列停止等待后，仍由原服务持有浏览器槽位直到真正返回，避免重复提交。 */
+    private Map<String, Object> deliverOne(ActiveRun run, MutableItem item, int index, long started) throws Exception {
+        if (ScoringModels.PLATFORM_LIEPIN.equals(run.platform) && liepinBatchService != null) {
+            return liepinBatchService.deliverSingleJob(item.request.jobId(), run.stopRequested::get);
+        }
+        boolean zhilian = ScoringModels.PLATFORM_ZHILIAN.equals(run.platform);
+        if (!zhilian && !ScoringModels.PLATFORM_JOB51.equals(run.platform)) {
+            return invoker.deliver(run.platform, item.request);
+        }
+        AtomicBoolean expired = new AtomicBoolean();
+        java.util.function.BooleanSupplier cancelled = () -> expired.get() || run.stopRequested.get();
+        applicationInFlight.set(true);
+        CompletableFuture<Map<String, Object>> task = CompletableFuture.supplyAsync(() -> {
+            try {
+                if (cancelled.getAsBoolean()) return Map.of("skipped", true, "message", "已停止，未发送");
+                if (zhilian && zhilianBatchService != null) {
+                    return zhilianBatchService.deliverSingleJob(item.request.jobId(), cancelled);
+                }
+                if (!zhilian && job51BatchService != null) {
+                    return job51BatchService.deliverSingleJob(item.request.jobId(), cancelled);
+                }
+                return invoker.deliver(run.platform, item.request);
+            } finally {
+                applicationInFlight.set(false);
+            }
+        }, Thread::startVirtualThread);
+        long deadline = started + TimeUnit.SECONDS.toNanos(zhilian ? 45 : 75);
+        boolean stopping = false;
+        while (true) {
+            try {
+                return task.get(250, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException waiting) {
+                if (!stopping && run.stopRequested.get()) {
+                    stopping = true;
+                    deadline = Math.min(deadline, System.nanoTime() + TimeUnit.SECONDS.toNanos(4));
+                }
+                if (System.nanoTime() >= deadline) {
+                    expired.set(true);
+                    recordItemProgress(run, index, "BATCH_ITEM_TIMEOUT", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+                    return Map.of("unconfirmed", true, "message",
+                            (zhilian ? "智联" : "前程无忧") + "未及时返回，当前申请待核对。请查看官网投递记录，勿重复申请");
+                }
+            } catch (InterruptedException interrupted) {
+                expired.set(true);
+                Thread.currentThread().interrupt();
+                return Map.of("unconfirmed", true, "message", "已中断等待，当前申请待核对");
+            }
+        }
+    }
+
+    private void recordItemProgress(ActiveRun run, int index, String code, long elapsedMs) {
+        if (diagnosticsService == null || !diagnosticsService.isEnabled()) return;
+        if (!diagnosticsService.isDetailedEnabled() && !"BATCH_ITEM_TIMEOUT".equals(code)
+                && !"BATCH_ITEM_FAILED".equals(code) && !"BATCH_ITEM_UNCONFIRMED".equals(code)) return;
+        try {
+            String platform = ScoringModels.PLATFORM_JOB51.equals(run.platform) ? "51job" : run.platform;
+            diagnosticsService.record(platform, com.zeqi.application.diagnostics.BrowserDiagnosticsService.CAT_DELIVER_DIAG,
+                    "INFO", code, "批量投递第 " + (index + 1) + " 项",
+                    Map.of("index", Math.min(index + 1, run.items.size()), "total", run.items.size(), "elapsedMs", elapsedMs));
+        } catch (RuntimeException ignored) {}
     }
 
     private void executeRun(ActiveRun run) {
@@ -395,6 +472,7 @@ public class ManualBatchDeliverService {
                 try {
                     String skipReason = getSkipReason(run.platform, item.request.jobId());
                     if (skipReason != null) {
+                        consecutiveFailures = 0;
                         item.message = skipReason;
                         item.status = "SKIPPED";
                         continue;
@@ -415,21 +493,32 @@ public class ManualBatchDeliverService {
                     item.status = "SENDING";
 
                     sendAttempts++;
-                    Map<String, Object> res = invoker.deliver(run.platform, item.request);
+                    long started = System.nanoTime();
+                    recordItemProgress(run, i, "BATCH_ITEM_START", 0);
+                    Map<String, Object> res = deliverOne(run, item, i, started);
                     boolean unconfirmed = flag(res, "unconfirmed");
                     boolean loginExpired = flag(res, "loginExpired");
                     boolean riskPaused = flag(res, "riskPaused");
                     boolean ok = !unconfirmed && flag(res, "success");
                     boolean alreadyApplied = ok && flag(res, "alreadyApplied");
+                    boolean nonFailureSkipped = !unconfirmed && !loginExpired && !riskPaused
+                            && (alreadyApplied || flag(res, "skipped"));
                     String msg = res != null && res.get("message") != null && !String.valueOf(res.get("message")).isBlank()
                             ? String.valueOf(res.get("message")).trim()
                             : unconfirmed ? "投递结果待核对" : loginExpired ? "登录已过期" : riskPaused ? "平台要求验证或限制发送"
-                            : ok ? "已完成投递" : "投递未成功";
+                            : ok ? "已完成投递" : nonFailureSkipped ? "已跳过本次投递" : "投递未成功";
 
                     item.message = msg;
-                    item.status = alreadyApplied ? "SKIPPED" : ok ? "SUCCESS" : unconfirmed ? "UNCONFIRMED" : "FAILED";
-                    consecutiveFailures = ok ? 0 : consecutiveFailures + 1;
-                    if (unconfirmed || loginExpired || riskPaused || (!ok && CIRCUIT_BREAKER_PATTERN.matcher(msg).find())) {
+                    item.status = nonFailureSkipped ? "SKIPPED" : ok ? "SUCCESS" : unconfirmed ? "UNCONFIRMED" : "FAILED";
+                    recordItemProgress(run, i, "BATCH_ITEM_" + item.status,
+                            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+                    if (ok || nonFailureSkipped) {
+                        consecutiveFailures = 0;
+                    } else {
+                        consecutiveFailures++;
+                    }
+                    if (unconfirmed || loginExpired || riskPaused
+                            || (!ok && !nonFailureSkipped && CIRCUIT_BREAKER_PATTERN.matcher(msg).find())) {
                         breakReason = "触发安全熔断（" + msg + "），已自动暂停后续投递，请先在受控浏览器核对页面状态。";
                     } else if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
                         breakReason = "连续 " + MAX_CONSECUTIVE_FAILURES + " 个岗位投递失败，为防异常操作已自动暂停队列。";
@@ -483,7 +572,50 @@ public class ManualBatchDeliverService {
             } else {
                 run.state = "COMPLETED";
             }
+            recordBatchDeliverSummary(run, consecutiveFailures);
         }
+    }
+
+    private void recordBatchDeliverSummary(ActiveRun run, int consecutiveFailures) {
+        if (diagnosticsService == null || !diagnosticsService.isEnabled() || run == null) {
+            return;
+        }
+        try {
+            BatchDeliverSnapshot snap = run.toSnapshot();
+            String diagPlatform = ScoringModels.PLATFORM_JOB51.equals(run.platform) ? "51job"
+                    : ScoringModels.PLATFORM_ZHILIAN.equals(run.platform) ? "zhilian"
+                    : ScoringModels.PLATFORM_LIEPIN.equals(run.platform) ? "liepin"
+                    : ScoringModels.PLATFORM_WPIN.equals(run.platform) ? "wpin" : "boss";
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("state", snap.state());
+            meta.put("total", snap.total());
+            meta.put("processed", snap.processed());
+            meta.put("success", snap.successCount());
+            meta.put("skipped", snap.skippedCount());
+            meta.put("failed", snap.failedCount());
+            meta.put("consecutiveFailures", consecutiveFailures);
+            String breakCode = classifyCircuitBreakCode(snap.circuitBreakReason());
+            meta.put("circuitBreakCode", breakCode);
+            String level = "CIRCUIT_BROKEN".equals(snap.state()) ? "WARN" : "INFO";
+            diagnosticsService.record(diagPlatform,
+                    com.zeqi.application.diagnostics.BrowserDiagnosticsService.CAT_DELIVER_DIAG,
+                    level, "BATCH_DELIVER_" + snap.state(),
+                    diagPlatform + " 批量投递汇总: " + snap.state()
+                            + "（成功=" + snap.successCount() + "，跳过=" + snap.skippedCount()
+                            + "，失败=" + snap.failedCount() + "，熔断=" + breakCode + "）",
+                    meta);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static String classifyCircuitBreakCode(String reason) {
+        if (reason == null || reason.isBlank()) return "NONE";
+        if (reason.contains("连续")) return "CONSECUTIVE_FAIL";
+        if (reason.contains("待核对")) return "UNCONFIRMED";
+        if (reason.contains("登录")) return "LOGIN_EXPIRED";
+        if (reason.contains("上限") || reason.contains("次数")) return "LIMIT_OR_CEILING";
+        if (reason.contains("验证") || reason.contains("风控")) return "RISK_VERIFY";
+        return "OTHER";
     }
 
     private String getSkipReason(String platform, Long jobId) {

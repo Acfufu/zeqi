@@ -35,6 +35,8 @@ import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.io.BufferedReader;
@@ -76,6 +78,8 @@ public class DiagnosticsController {
 
     static final int LOG_TAIL_MAX_LINES = 1000;
     private static final URI BOSS_PROBE = URI.create("https://www.zhipin.com");
+    private static final URI JOB51_LOGIN_PROBE = URI.create("https://login.51job.com");
+    private static final URI ZHILIAN_PROBE = URI.create("https://www.zhaopin.com");
     private static final List<String> MONITORED_PLATFORMS = List.of("boss", "zhilian", "liepin", "51job", "wpin");
     private static final List<String> ECHO_HEADER_ALLOWLIST = List.of(
             "User-Agent",
@@ -102,6 +106,33 @@ public class DiagnosticsController {
     private final ObjectMapper prettyMapper;
 
     private volatile Map<String, Object> lastSelfCheckReport;
+    private volatile long modeRevision;
+
+    public record ModeRequest(DiagnosticMode mode) {}
+    public record ModeStatus(DiagnosticMode mode, DiagnosticMode startupMode) {}
+
+    @GetMapping("/mode")
+    public ResponseEntity<ModeStatus> diagnosticMode(HttpServletRequest request) {
+        LocalAccessGuard.requireLocalAccess(request, "仅允许本机查看诊断设置");
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(new ModeStatus(diagnosticsService.mode(), diagnosticsService.startupMode()));
+    }
+
+    @PutMapping("/mode")
+    public synchronized ResponseEntity<ModeStatus> setDiagnosticMode(HttpServletRequest request,
+            @RequestBody ModeRequest change) throws IOException {
+        LocalAccessGuard.requireLocalAccess(request, "仅允许本机修改诊断设置");
+        if (change == null || change.mode() == null) return ResponseEntity.badRequest().build();
+        diagnosticsService.setMode(change.mode());
+        modeRevision++;
+        lastSelfCheckReport = null;
+        return diagnosticMode(request);
+    }
+
+    private Map<String, Object> reportForExport(int port) {
+        var cached = lastSelfCheckReport;
+        return cached != null ? cached : buildSelfCheckReport(port, false);
+    }
 
     @Autowired
     public DiagnosticsController(
@@ -112,7 +143,7 @@ public class DiagnosticsController {
             @Autowired(required = false) ZeQiRuntimeProperties runtimeProperties,
             @Autowired(required = false) PlatformMonitorCoordinator monitorCoordinator,
             @Autowired(required = false) ObjectProvider<BuildProperties> buildPropertiesProvider,
-            @Value("${spring.info.app.version:1.1.8}") String fallbackVersion
+            @Value("${spring.info.app.version:1.1.10-beta.3}") String fallbackVersion
     ) {
         this.diagnosticsService = diagnosticsService;
         this.sanitizer = sanitizer;
@@ -153,8 +184,11 @@ public class DiagnosticsController {
     public ResponseEntity<Map<String, Object>> runSelfCheck(HttpServletRequest request) {
         LocalAccessGuard.requireLocalAccess(request, "一键体检仅允许本机运行");
         int localPort = request != null && request.getLocalPort() > 0 ? request.getLocalPort() : 9527;
+        long revision = modeRevision;
         Map<String, Object> report = buildSelfCheckReport(localPort, true);
-        lastSelfCheckReport = report;
+        synchronized (this) {
+            if (revision == modeRevision) lastSelfCheckReport = report;
+        }
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
                 .body(report);
@@ -166,9 +200,7 @@ public class DiagnosticsController {
     @GetMapping("/summary")
     public ResponseEntity<Map<String, Object>> getDiagnosticSummary(HttpServletRequest request) {
         LocalAccessGuard.requireLocalAccess(request, "诊断摘要仅允许本机读取");
-        Map<String, Object> report = lastSelfCheckReport != null
-                ? lastSelfCheckReport
-                : buildSelfCheckReport(request != null ? request.getLocalPort() : 9527, false);
+        Map<String, Object> report = reportForExport(request != null ? request.getLocalPort() : 9527);
         String markdown = sanitizer.sanitizeText(renderSummaryMarkdown(report));
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("success", true);
@@ -539,7 +571,7 @@ public class DiagnosticsController {
                                 && (b.source() == BrowserSource.SYSTEM_CHROME || b.source() == BrowserSource.SYSTEM_EDGE))
                         .toList();
                 if (!hostCommercial.isEmpty()) {
-                    suggestions.add("当前使用开源 Chromium，若 Boss 等平台频繁掉线，可点击下方按钮一键切换为「本机 Chrome / Edge 优先」做对照测试");
+                    suggestions.add("当前使用开源 Chromium，若 Boss 频繁掉线或 51job 登录提示网络异常/验证码点不动，可点击下方按钮一键切换为「本机 Chrome / Edge 优先」做对照测试");
                     quickFixOut.put("action", "SWITCH_TO_SYSTEM_FIRST");
                     quickFixOut.put("recommendedMode", BrowserEngineMode.SYSTEM_FIRST.name());
                     quickFixOut.put("label", "一键切换为本机 Chrome / Edge 优先");
@@ -608,16 +640,26 @@ public class DiagnosticsController {
             summary = "已检测到系统代理，可达性请以采集浏览器实际访问为准";
         } else if (runReachabilityProbe) {
             InetSocketAddress address = proxyMode == BrowserProxyMode.SYSTEM ? systemProxy.address() : null;
-            Map<String, Object> bossProbe = probeUrlHead(address);
+            Map<String, Object> bossProbe = probeUrlHead(BOSS_PROBE, address);
+            Map<String, Object> job51Probe = probeUrlHead(JOB51_LOGIN_PROBE, address);
+            Map<String, Object> zhilianProbe = probeUrlHead(ZHILIAN_PROBE, address);
             details.put("bossReachability", bossProbe);
-            boolean reachable = Boolean.TRUE.equals(bossProbe.get("reachable"));
-            if (!reachable) {
+            details.put("job51LoginReachability", job51Probe);
+            details.put("zhilianReachability", zhilianProbe);
+
+            boolean bossOk = Boolean.TRUE.equals(bossProbe.get("reachable"));
+            boolean job51Ok = Boolean.TRUE.equals(job51Probe.get("reachable"));
+            boolean zhilianOk = Boolean.TRUE.equals(zhilianProbe.get("reachable"));
+            List<String> parts = new ArrayList<>();
+            parts.add(formatProbePart("Boss", bossProbe));
+            parts.add(formatProbePart("51job登录页", job51Probe));
+            parts.add(formatProbePart("智联", zhilianProbe));
+            if (!bossOk || !job51Ok || !zhilianOk) {
                 status = "WARN";
-                summary = "访问 Boss 主站超时或失败（" + bossProbe.getOrDefault("error", "网络不可达") + "）";
-                suggestions.add("请检查网络连接；若处于企业/校园代理网络，可在「设置 → 外观与系统」中尝试切换「跟随系统代理」");
+                summary = String.join("；", parts) + " · 当前策略：" + proxyMode.getLabel();
+                suggestions.add("部分招聘站点探测异常，请检查网络连接；若处于企业/校园代理网络，可在「设置 → 外观与系统」中尝试切换「跟随系统代理」");
             } else {
-                summary = "Boss 主站基础可达（HTTP " + bossProbe.get("httpStatus") + "，"
-                        + bossProbe.get("latencyMs") + "ms）· 当前策略：" + proxyMode.getLabel();
+                summary = String.join("；", parts) + " · 当前策略：" + proxyMode.getLabel();
             }
         } else {
             summary = "当前浏览器代理策略：" + proxyMode.getLabel()
@@ -684,8 +726,9 @@ public class DiagnosticsController {
         details.put("totalRiskVerifyHits24h", totalRiskHits);
 
         String summary = "当前在线 " + onlineCount + " 个平台，本地已存凭证 " + savedCount
-                + " 个 · 近 24 小时（最近 " + BrowserDiagnosticsService.MAX_EVENTS + " 条事件内）掉线 "
-                + totalDisconnects + " 次 / 安全验证 " + totalRiskHits + " 次";
+                + " 个" + (diagnosticsService.isEnabled()
+                ? " · 近 24 小时（最近 " + BrowserDiagnosticsService.MAX_EVENTS + " 条事件内）掉线 "
+                + totalDisconnects + " 次 / 安全验证 " + totalRiskHits + " 次" : " · 后台诊断已关闭");
         return checkItem("sessions", "多平台会话与凭证健康度", status, summary, details, suggestions);
     }
 
@@ -699,7 +742,8 @@ public class DiagnosticsController {
         details.put("totalBuffered", diagnosticsService.getEventCount());
         details.put("recentEvents", recent);
 
-        String summary = recent.isEmpty()
+        details.put("mode", diagnosticsService.mode());
+        String summary = !diagnosticsService.isEnabled() ? "后台诊断已关闭，未记录事件" : recent.isEmpty()
                 ? "黑匣子尚无会话或浏览器事件记录（服务刚启动或尚未拉起受控浏览器）"
                 : "近 " + recent.size() + " 条事件（含 " + warnOrError + " 条告警/异常，总缓存 "
                 + diagnosticsService.getEventCount() + "/" + BrowserDiagnosticsService.MAX_EVENTS + "）";
@@ -783,9 +827,7 @@ public class DiagnosticsController {
         Map<String, Integer> totalCounts = new LinkedHashMap<>();
         List<BundleFile> files = new ArrayList<>();
 
-        Map<String, Object> report = lastSelfCheckReport != null
-                ? lastSelfCheckReport
-                : buildSelfCheckReport(localPort, false);
+        Map<String, Object> report = reportForExport(localPort);
 
         DiagnosticLogSanitizer.SanitizeResult reportSanitized = sanitizeBundleJson(report);
         mergeCounts(totalCounts, reportSanitized.categoryCounts());
@@ -793,14 +835,15 @@ public class DiagnosticsController {
 
         DiagnosticLogSanitizer.SanitizeResult eventsSanitized = sanitizeBundleJson(Map.of(
                 "exportedAt", LocalDateTime.now().format(DISPLAY_TS_FMT),
+                "mode", diagnosticsService.mode(),
                 "totalBuffered", diagnosticsService.getEventCount(),
                 "events", diagnosticsService.getRecentEvents(BrowserDiagnosticsService.MAX_EVENTS)
         ));
         mergeCounts(totalCounts, eventsSanitized.categoryCounts());
-        files.add(buildBundleFile("events.json", "黑匣子最近事件流（最多 200 条）", eventsSanitized));
+        files.add(buildBundleFile("events.json", "黑匣子最近事件流（最多 " + BrowserDiagnosticsService.MAX_EVENTS + " 条）", eventsSanitized));
 
         Path zeqiLog = runtimeProperties.resolveLogFile();
-        if (Files.isRegularFile(zeqiLog)) {
+        if (diagnosticsService.isEnabled() && Files.isRegularFile(zeqiLog)) {
             String tail = DiagnosticLogSanitizer.filterExportableLog(readTailLines(zeqiLog, LOG_TAIL_MAX_LINES), false);
             DiagnosticLogSanitizer.SanitizeResult logSanitized = sanitizer.sanitizeWithReport(tail);
             mergeCounts(totalCounts, logSanitized.categoryCounts());
@@ -809,7 +852,7 @@ public class DiagnosticsController {
 
         // launcher.log 仅桌面壳模式下存在，开发态/脚本/Docker 下静默跳过
         Path launcherLog = runtimeProperties.resolveLauncherLogFile();
-        if (Files.isRegularFile(launcherLog)) {
+        if (diagnosticsService.isEnabled() && Files.isRegularFile(launcherLog)) {
             String tail = DiagnosticLogSanitizer.filterExportableLog(readTailLines(launcherLog, LOG_TAIL_MAX_LINES), true);
             DiagnosticLogSanitizer.SanitizeResult launcherSanitized = sanitizer.sanitizeWithReport(tail);
             mergeCounts(totalCounts, launcherSanitized.categoryCounts());
@@ -932,7 +975,18 @@ public class DiagnosticsController {
         return m.find() ? m.group(1) : null;
     }
 
-    private Map<String, Object> probeUrlHead(InetSocketAddress address) {
+    private static String formatProbePart(String label, Map<String, Object> probe) {
+        if (probe == null || !Boolean.TRUE.equals(probe.get("reachable"))) {
+            Object httpStatus = probe != null ? probe.get("httpStatus") : null;
+            if (httpStatus != null) {
+                return label + " 异常（HTTP " + httpStatus + "，" + probe.getOrDefault("latencyMs", 0) + "ms）";
+            }
+            return label + " 不可达（" + (probe != null ? probe.getOrDefault("error", "连接失败") : "连接失败") + "）";
+        }
+        return label + " 可达（HTTP " + probe.get("httpStatus") + "，" + probe.get("latencyMs") + "ms）";
+    }
+
+    private Map<String, Object> probeUrlHead(URI target, InetSocketAddress address) {
         Map<String, Object> out = new LinkedHashMap<>();
         long start = System.currentTimeMillis();
         try {
@@ -941,14 +995,15 @@ public class DiagnosticsController {
                     .followRedirects(HttpClient.Redirect.NORMAL)
                     .proxy(ProxySelector.of(address))
                     .build();
-            HttpRequest req = HttpRequest.newBuilder(BOSS_PROBE)
+            HttpRequest req = HttpRequest.newBuilder(target)
                     .method("HEAD", HttpRequest.BodyPublishers.noBody())
                     .timeout(Duration.ofSeconds(3))
                     .header("User-Agent", "Mozilla/5.0")
                     .build();
             HttpResponse<Void> resp = client.send(req, HttpResponse.BodyHandlers.discarding());
-            out.put("reachable", resp.statusCode() < 500 && resp.statusCode() != 407);
-            out.put("httpStatus", resp.statusCode());
+            int code = resp.statusCode();
+            out.put("reachable", code < 500 && code != 405 && code != 407);
+            out.put("httpStatus", code);
             out.put("latencyMs", System.currentTimeMillis() - start);
         } catch (Exception e) {
             out.put("reachable", false);

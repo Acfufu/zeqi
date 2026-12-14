@@ -22,6 +22,7 @@ import com.zeqi.application.scoring.entity.PlatformCommSyncStateEntity;
 import com.zeqi.application.scoring.mapper.JobTrackMapper;
 import com.zeqi.application.scoring.mapper.PlatformCommSnapshotMapper;
 import com.zeqi.application.scoring.mapper.PlatformCommSyncStateMapper;
+import com.zeqi.application.scoring.platform.PlatformJobAdapter;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
 import com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommBatch;
 import com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommItem;
@@ -161,6 +162,9 @@ public class PlatformCommSyncService {
 
     @Autowired(required = false)
     private PlatformRiskCooldown platformRiskCooldown;
+
+    @Autowired(required = false)
+    private com.zeqi.application.diagnostics.BrowserDiagnosticsService diagnosticsService;
 
     private final Map<String, LocalDateTime> lastAutoAttemptAt = new ConcurrentHashMap<>();
     private final AtomicBoolean syncRunning = new AtomicBoolean(false);
@@ -408,6 +412,19 @@ public class PlatformCommSyncService {
         }
     }
 
+    public static final class PlatformAccessBlockedException extends IllegalStateException {
+        private final String status;
+
+        public PlatformAccessBlockedException(String status, String message) {
+            super(message);
+            this.status = status;
+        }
+
+        public String status() {
+            return status;
+        }
+    }
+
     /**
      * 手动触发跨平台只读进展同步（严格串行、单平台带冷却保护）。
      */
@@ -518,6 +535,9 @@ public class PlatformCommSyncService {
         int autoAdvanced = 0;
         int newPending = 0;
         int unreadSum = 0;
+        int matchedCount = 0;
+        int unmatchedCount = 0;
+        int deliveryBackfilledCount = 0;
 
         for (FetchedCommItem item : items) {
             if (item == null || isBlank(item.externalThreadKey())) continue;
@@ -525,14 +545,37 @@ public class PlatformCommSyncService {
                     this::primeSnapshotWriteLock, () -> ingestItem(platform, jobIndex, item, ts));
             if (result.advanced()) autoAdvanced++;
             if (result.newPending()) newPending++;
+            if (result.matched()) matchedCount++; else unmatchedCount++;
+            if (result.deliveryBackfilled()) deliveryBackfilledCount++;
             unreadSum += Math.max(0, item.unreadCount());
+        }
+
+        if (diagnosticsService != null && diagnosticsService.isEnabled()
+                && (ScoringModels.PLATFORM_ZHILIAN.equals(platform) || ScoringModels.PLATFORM_JOB51.equals(platform))) {
+            try {
+                Map<String, Object> meta = new LinkedHashMap<>();
+                meta.put("fetched", items.size());
+                meta.put("matchedLocal", matchedCount);
+                meta.put("unmatchedLocal", unmatchedCount);
+                meta.put("deliveryBackfilled", deliveryBackfilledCount);
+                meta.put("autoAdvanced", autoAdvanced);
+                meta.put("newPending", newPending);
+                String diagPlatform = ScoringModels.PLATFORM_JOB51.equals(platform) ? "51job" : "zhilian";
+                diagnosticsService.record(diagPlatform,
+                        com.zeqi.application.diagnostics.BrowserDiagnosticsService.CAT_COMM_SYNC_DIAG,
+                        "INFO", "COMM_INGEST_SUMMARY",
+                        diagPlatform + " 进展入库匹配汇总（拉取=" + items.size()
+                                + "，命中本地=" + matchedCount + "，回写已投=" + deliveryBackfilledCount + "）",
+                        meta);
+            } catch (Exception ignored) {
+            }
         }
 
         int finalUnread = batch != null ? Math.max(0, batch.unreadTotal()) : unreadSum;
         return new IngestStats(items.size(), autoAdvanced, newPending, finalUnread);
     }
 
-    private record IngestedItem(boolean advanced, boolean newPending) {}
+    private record IngestedItem(boolean advanced, boolean newPending, boolean matched, boolean deliveryBackfilled) {}
 
     private IngestedItem ingestItem(String platform, LocalJobIndex jobIndex, FetchedCommItem item, LocalDateTime now) {
         String threadKey = item.externalThreadKey().trim();
@@ -549,6 +592,16 @@ public class PlatformCommSyncService {
                 || (strongProgress && (unread > previousUnread || hasNewHrMessage(item, existing)));
 
         BossJobDataEntity matched = matchLocalJob(platform, jobIndex, threadKey, externalJobKey, item);
+        // 若此前库外已同步并核实过投递凭证（同平台且平台岗位 ID 精确一致），后来该岗位采入本地时复用已保留凭证回写已投递
+        String preservedSource = (existing != null
+                && platform.equals(ScoringModels.normalizePlatform(existing.getPlatform()))
+                && !isBlank(existing.getExternalJobKey())
+                && !isBlank(item.externalJobKey())
+                && existing.getExternalJobKey().trim().equals(item.externalJobKey().trim()))
+                ? existing.getRawSource()
+                : null;
+        boolean deliveryBackfilled = syncLocalDeliveryFromHistory(
+                platform, item, mergeSnapshotRawSource(preservedSource, item.rawSource()), matched);
         String matchedKey = matched != null ? BossService.buildBossJobKey(matched) : null;
         Long matchedRowId = matched != null ? matched.getId() : null;
         String previousKey = existing != null ? existing.getMatchedJobKey() : null;
@@ -588,7 +641,31 @@ public class PlatformCommSyncService {
                 company, title, salary, commStatus, statusLabel, unread, nextClaim, now);
         boolean advanced = outcome == ApplicationTrackerService.OneWayAdvanceOutcome.CREATED
                 || outcome == ApplicationTrackerService.OneWayAdvanceOutcome.ADVANCED;
-        return new IngestedItem(advanced, CLAIM_PENDING.equals(nextClaim) && !CLAIM_PENDING.equals(previousClaim));
+        return new IngestedItem(advanced, CLAIM_PENDING.equals(nextClaim) && !CLAIM_PENDING.equals(previousClaim),
+                matched != null, deliveryBackfilled);
+    }
+
+    private boolean syncLocalDeliveryFromHistory(
+            String platform,
+            FetchedCommItem item,
+            String effectiveRawSource,
+            BossJobDataEntity matched
+    ) {
+        // 同名岗位可用于展示待认领动态，投递状态只接受本次记录明确携带的平台岗位 ID。
+        if (matched == null || matched.getId() == null || !platform.equals(item.platform())
+                || isBlank(item.externalJobKey()) || PlatformJobAdapter.isDeliveredStatus(matched.getDeliveryStatus())) {
+            return false;
+        }
+        if (ScoringModels.PLATFORM_ZHILIAN.equals(platform) && zhilianService != null
+                && isZhilianApplicationHistory(effectiveRawSource)) {
+            zhilianService.syncAlreadyDeliveredById(matched.getId());
+            return true;
+        } else if (ScoringModels.PLATFORM_JOB51.equals(platform) && job51Service != null
+                && isJob51ApplicationHistory(effectiveRawSource)) {
+            job51Service.syncAlreadyDelivered(matched.getId());
+            return true;
+        }
+        return false;
     }
 
     private static boolean hasNewHrMessage(FetchedCommItem item, PlatformCommSnapshotEntity existing) {
@@ -780,8 +857,17 @@ public class PlatformCommSyncService {
             if (PlatformCommFetcher.STATUS_CLOSED.equals(detail.status())) {
                 throw new IllegalArgumentException(firstNonBlank(detail.message(), "该岗位在原平台已关闭或下线"));
             }
+            if (PlatformCommFetcher.STATUS_RISK_PAUSED.equals(detail.status())) {
+                throw new PlatformAccessBlockedException(
+                        detail.status(),
+                        firstNonBlank(detail.message(), "平台详情页需要安全验证，已暂停保护账号")
+                );
+            }
             if (PlatformCommFetcher.STATUS_NOT_LOGGED_IN.equals(detail.status())) {
-                throw new IllegalStateException(firstNonBlank(detail.message(), "平台登录态已失效，请重新登录后再试"));
+                throw new PlatformAccessBlockedException(
+                        detail.status(),
+                        firstNonBlank(detail.message(), "平台登录态已失效，请重新登录后再试")
+                );
             }
             if (!PlatformCommFetcher.STATUS_SUCCESS.equals(detail.status())) {
                 throw new IllegalStateException(firstNonBlank(detail.message(), "拉取原岗详情失败"));
@@ -930,7 +1016,7 @@ public class PlatformCommSyncService {
             entity.setJobDescription(detail.jobDescription());
             entity.setJobLabels(detail.jobLabels());
             entity.setJobLink(firstNonBlank(detail.jobUrl(), snap.getExternalUrl()));
-            entity.setDeliveryStatus("ZHILIAN_FEEDBACK".equals(snap.getRawSource()) ? "已投递" : "未投递");
+            entity.setDeliveryStatus(isZhilianApplicationHistory(snap.getRawSource()) ? "已投递" : "未投递");
             var res = zhilianService.upsertObservedJob(entity, null, false);
             if (res == null || res.entity() == null || res.entity().getId() == null) return null;
             String jk = !isBlank(res.entity().getJobId()) ? res.entity().getJobId().trim() : ("row:" + res.entity().getId());
@@ -1022,8 +1108,197 @@ public class PlatformCommSyncService {
         return null;
     }
 
+    public record LocalJobJdFetchResult(
+            boolean closed,
+            boolean fetched,
+            int rescoredCount,
+            String message,
+            ScoringModels.RecommendationItemDto item
+    ) {}
+
+    /**
+     * 按需只读补拉单个本地已采岗位的原页完整 JD（不污染 update_time，拉回后立即重算初筛分；若原页已暂停/下线则同步标为 CLOSED）。
+     */
+    public LocalJobJdFetchResult fetchLocalJobOriginalJd(String rawPlatform, Long rowId, Long trackId) {
+        if (rowId == null) {
+            throw new IllegalArgumentException("无效的岗位 ID");
+        }
+        String platform = ScoringModels.normalizePlatform(rawPlatform);
+        if (adapterRegistry == null) {
+            throw new IllegalStateException("未注册平台适配器");
+        }
+        var adapter = adapterRegistry.getRequired(platform);
+        var job = adapter.getJobById(rowId);
+        if (job == null) {
+            throw new IllegalArgumentException("未找到该岗位记录");
+        }
+        if (commFetcher == null) {
+            throw new IllegalStateException("未注册跨平台只读拉取器");
+        }
+        String externalKey = firstNonBlank(job.getEncryptId(), job.getJobKey(), String.valueOf(rowId));
+        if (ScoringModels.PLATFORM_WPIN.equals(platform)) {
+            externalKey = firstNonBlank(wpinExternalJobId(job.getJobKey()), externalKey);
+        }
+        if (!detailFetchRunning.compareAndSet(false, true)) {
+            throw new SyncInProgressException();
+        }
+        try {
+            FetchedJobDetail detail = commFetcher.fetchSingleJobDetail(platform, job.getJobUrl(), externalKey);
+            if (detail == null) {
+                throw new IllegalStateException("未能读取到原岗详情");
+            }
+            if (PlatformCommFetcher.STATUS_CLOSED.equals(detail.status())) {
+                if (!markExistingLocalJobClosed(platform, rowId)) {
+                    throw new IllegalStateException("原平台显示该岗位已停招，但未能保存本地停招状态，请稍后重试");
+                }
+                ScoringModels.RecommendationItemDto closedItem = bossRecommendationService != null
+                        ? bossRecommendationService.getRecommendationById(platform, rowId, trackId) : null;
+                return new LocalJobJdFetchResult(
+                        true,
+                        false,
+                        0,
+                        firstNonBlank(detail.message(), "原平台显示该岗位已暂停或下线，已为您标记为已下线"),
+                        closedItem
+                );
+            }
+            if (PlatformCommFetcher.STATUS_RISK_PAUSED.equals(detail.status())) {
+                throw new PlatformAccessBlockedException(
+                        detail.status(),
+                        firstNonBlank(detail.message(), "平台详情页需要安全验证，已暂停保护账号")
+                );
+            }
+            if (PlatformCommFetcher.STATUS_NOT_LOGGED_IN.equals(detail.status())) {
+                throw new PlatformAccessBlockedException(
+                        detail.status(),
+                        firstNonBlank(detail.message(), "平台登录态已失效，请重新登录后再试")
+                );
+            }
+            if (!PlatformCommFetcher.STATUS_SUCCESS.equals(detail.status())) {
+                throw new IllegalStateException(firstNonBlank(detail.message(), "拉取原岗详情失败"));
+            }
+            if (isBlank(detail.jobDescription())) {
+                throw new IllegalStateException("原岗页面暂未提供 JD 正文");
+            }
+            String detailKey = trimNullable(detail.externalJobKey());
+            if (detailKey != null && !isBlank(externalKey)
+                    && !PlaywrightPlatformCommFetcher.isMatchingPlatformDetailKey(platform, externalKey, detailKey)) {
+                throw new IllegalArgumentException("原岗详情与当前岗位不一致，已停止补抓");
+            }
+
+            applyDetailToExistingLocalJob(platform, rowId, externalKey, detail);
+
+            int rescoredCount = 0;
+            if (preScreenScoringService != null && preferenceProfileService != null) {
+                try {
+                    var profile = preferenceProfileService.getOrCreateActiveProfile();
+                    rescoredCount = preScreenScoringService.rescoreJob(platform, rowId, profile);
+                } catch (Exception e) {
+                    log.warn("本地岗位补拉 JD 后重算初筛失败（忽略）: platform={}, rowId={}, err={}",
+                            platform, rowId, e.getMessage());
+                }
+            }
+            ScoringModels.RecommendationItemDto refreshed = bossRecommendationService != null
+                    ? bossRecommendationService.getRecommendationById(platform, rowId, trackId) : null;
+            return new LocalJobJdFetchResult(false, true, rescoredCount, "已补拉原岗完整 JD 并更新评分", refreshed);
+        } finally {
+            detailFetchRunning.set(false);
+        }
+    }
+
+    private void applyDetailToExistingLocalJob(String platform, Long rowId, String externalKey, FetchedJobDetail detail) {
+        if (ScoringModels.PLATFORM_BOSS.equals(platform) && bossService != null) {
+            bossService.fillMissingJobDescription(rowId, detail.jobDescription());
+            return;
+        }
+        if (ScoringModels.PLATFORM_ZHILIAN.equals(platform) && zhilianService != null) {
+            zhilianService.updateDetailFields(rowId, detail.jobDescription(), detail.companyAddress(), null,
+                    detail.hrName(), detail.hrPosition(), detail.jobLabels(),
+                    detail.financingStage(), detail.industry(), detail.companyScale());
+            return;
+        }
+        if (ScoringModels.PLATFORM_LIEPIN.equals(platform) && liepinService != null) {
+            liepinService.updateDetailFields(rowId, detail.jobDescription(), detail.companyAddress(), null,
+                    detail.jobLabels(), detail.industry(), detail.companyScale(), detail.financingStage());
+            return;
+        }
+        if (ScoringModels.PLATFORM_JOB51.equals(platform) && job51Service != null) {
+            job51Service.updateDetailFields(rowId, detail.jobDescription(), detail.companyAddress(), null,
+                    detail.jobLabels());
+            return;
+        }
+        if (ScoringModels.PLATFORM_WPIN.equals(platform) && wpinService != null) {
+            String cleanExtId = wpinExternalJobId(externalKey);
+            if (cleanExtId == null) return;
+            WpinJobEntity entity = new WpinJobEntity();
+            entity.setExternalJobId(cleanExtId);
+            entity.setJobKey("wpin:" + cleanExtId);
+            entity.setJobName(detail.jobName());
+            entity.setCompanyName(detail.companyName());
+            entity.setSalary(detail.salary());
+            entity.setLocation(detail.location());
+            entity.setExperience(detail.experience());
+            entity.setDegree(detail.degree());
+            entity.setIndustry(detail.industry());
+            entity.setCompanyScale(detail.companyScale());
+            entity.setCompanyAddress(detail.companyAddress());
+            entity.setHrActiveStatus(detail.hrActiveStatus());
+            entity.setJobDescription(detail.jobDescription());
+            entity.setJobLabels(detail.jobLabels());
+            entity.setSourceUrl(detail.jobUrl());
+            wpinService.upsertJob(entity, true, List.of(), null);
+        }
+    }
+
+    private boolean markExistingLocalJobClosed(String platform, Long rowId) {
+        if (rowId == null) return false;
+        if (ScoringModels.PLATFORM_BOSS.equals(platform) && bossService != null) {
+            return bossService.markBossJobClosedWithoutTouchingUpdatedAt(rowId);
+        }
+        if (ScoringModels.PLATFORM_ZHILIAN.equals(platform) && zhilianService != null) {
+            return zhilianService.markZhilianJobClosedWithoutTouchingUpdatedAt(rowId);
+        }
+        if (ScoringModels.PLATFORM_LIEPIN.equals(platform) && liepinService != null) {
+            return liepinService.markLiepinJobClosedWithoutTouchingUpdatedAt(rowId);
+        }
+        if (ScoringModels.PLATFORM_JOB51.equals(platform) && job51Service != null) {
+            return job51Service.markJob51JobClosedWithoutTouchingUpdatedAt(rowId);
+        }
+        if (ScoringModels.PLATFORM_WPIN.equals(platform) && wpinService != null) {
+            return wpinService.markJobClosedWithoutTouchingUpdatedAt(rowId);
+        }
+        return false;
+    }
+
     private static boolean isJob51ApplicationHistory(String source) {
         return "JOB51_APPLY".equals(source) || "JOB51_INTERVIEW".equals(source);
+    }
+
+    private static boolean isZhilianApplicationHistory(String source) {
+        return "ZHILIAN_FEEDBACK".equals(source)
+                || "ZHILIAN_INTERVIEW".equals(source)
+                || "ZHILIAN_IM_DELIVERED".equals(source);
+    }
+
+    private static String mergeSnapshotRawSource(String existingSource, String incomingSource) {
+        if (isBlank(incomingSource)) return existingSource;
+        if (isBlank(existingSource)) return incomingSource;
+        if (isZhilianApplicationHistory(existingSource) && !isZhilianApplicationHistory(incomingSource)) {
+            return existingSource;
+        }
+        if (isJob51ApplicationHistory(existingSource) && !isJob51ApplicationHistory(incomingSource)) {
+            return existingSource;
+        }
+        if (isZhilianApplicationHistory(existingSource) && isZhilianApplicationHistory(incomingSource)) {
+            return zhilianSourceRank(existingSource) >= zhilianSourceRank(incomingSource) ? existingSource : incomingSource;
+        }
+        return incomingSource;
+    }
+
+    private static int zhilianSourceRank(String source) {
+        if ("ZHILIAN_INTERVIEW".equals(source)) return 3;
+        if ("ZHILIAN_FEEDBACK".equals(source)) return 2;
+        if ("ZHILIAN_IM_DELIVERED".equals(source)) return 1;
+        return 0;
     }
 
     private static BossJobDataEntity findBossExisting(LocalJobIndex index, String threadKey, String externalJobKey) {
@@ -1618,7 +1893,7 @@ public class PlatformCommSyncService {
             return;
         }
         boolean updateMessage = acceptsMessage(existing, item, preview);
-        String source = "ZHILIAN_FEEDBACK".equals(existing.getRawSource()) ? existing.getRawSource() : item.rawSource();
+        String source = mergeSnapshotRawSource(existing.getRawSource(), item.rawSource());
         String mergedCard = updateMessage ? incomingCard : normalizeCardType(existing.getCardType());
         snapshotMapper.update(null, new UpdateWrapper<PlatformCommSnapshotEntity>()
                 .eq("id", existing.getId())

@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Response;
 import com.microsoft.playwright.options.WaitUntilState;
+import com.zeqi.application.diagnostics.BrowserDiagnosticsService;
 import com.zeqi.application.scoring.dto.PlatformExpectationModels.*;
 import static com.zeqi.application.scoring.dto.PlatformExpectationModels.*;
 import com.zeqi.application.scoring.dto.ScoringModels;
@@ -58,6 +59,9 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
 
     @Autowired(required = false)
     private PlatformRiskCooldown platformRiskCooldown;
+
+    @Autowired(required = false)
+    private BrowserDiagnosticsService diagnosticsService;
 
     @Override
     public boolean supportsExpectationDetection(String platform) {
@@ -560,16 +564,8 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
     }
 
     private void logMyJobExpectationDiagnostics(Page page, List<CapturedJson> capturedPayloads) {
+        if (diagnosticsService == null || !diagnosticsService.isDetailedEnabled()) return;
         try {
-            List<String> apiShapes = new ArrayList<>();
-            for (CapturedJson cap : capturedPayloads) {
-                String path = PlatformWebReadUtils.stripQueryForLog(cap.url());
-                if (path.contains("dictionary") || path.contains("sync-search-his") || path.contains("uninterested-reason")) {
-                    continue;
-                }
-                apiShapes.add(path + "=" + PlatformWebReadUtils.summarizeJsonKeysForLog(cap.body()));
-                if (apiShapes.size() >= 15) break;
-            }
             Object domDiag = page.evaluate("""
                     () => {
                       const norm = (s) => (s || '').replace(/[^\\u4e00-\\u9fa5A-Za-z0-9]/g, '');
@@ -598,10 +594,9 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
                       };
                     }
                     """);
-            log.info("51job myjob 诊断（落地页={}，dom={}，接口结构={}）",
-                    PlatformWebReadUtils.stripQueryForLog(PlatformWebReadUtils.safePageUrl(page)),
-                    domDiag,
-                    apiShapes);
+            diagnosticsService.record("51job", BrowserDiagnosticsService.CAT_COLLECT_DIAG, "INFO",
+                    "JOB51_EXPECTATION_LAYOUT", "求职意向页未识别到意向",
+                    java.util.Map.of("layout", String.valueOf(domDiag), "responseCount", capturedPayloads.size()));
         } catch (Exception ignored) {}
     }
 

@@ -750,13 +750,13 @@ public class Job51Service {
     }
 
     /** 标记 51job 收藏/同步岗位已在平台关闭停招（绝不修改 update_time 与投递状态）。 */
-    public void markJob51JobClosedWithoutTouchingUpdatedAt(Long jobId) {
-        if (job51Mapper == null || jobId == null) return;
-        job51Mapper.update(null, new UpdateWrapper<Job51Entity>()
+    public boolean markJob51JobClosedWithoutTouchingUpdatedAt(Long jobId) {
+        if (job51Mapper == null || jobId == null) return false;
+        return job51Mapper.update(null, new UpdateWrapper<Job51Entity>()
                 .eq("job_id", jobId)
                 .set("observation_status", BossService.OBS_CLOSED_CONFIRMED)
                 .set("recruitment_status", "已关闭")
-                .setSql("closed_at = COALESCE(closed_at, {0})", LocalDateTime.now().toString()));
+                .setSql("closed_at = COALESCE(closed_at, {0})", LocalDateTime.now().toString())) > 0;
     }
 
     public void reopenJob51JobWithoutTouchingUpdatedAt(Long jobId) {

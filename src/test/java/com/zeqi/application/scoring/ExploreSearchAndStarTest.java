@@ -1,0 +1,632 @@
+package com.zeqi.application.scoring;
+
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.microsoft.playwright.Browser;
+import com.microsoft.playwright.BrowserType;
+import com.microsoft.playwright.Page;
+import com.microsoft.playwright.Playwright;
+import com.microsoft.playwright.Route;
+import com.zeqi.application.entity.BossJobDataEntity;
+import com.zeqi.application.scoring.dto.ExploreSearchModels.*;
+import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.entity.JobEvaluationEntity;
+import com.zeqi.application.scoring.mapper.JobEvaluationMapper;
+import com.zeqi.application.scoring.platform.CanonicalJob;
+import com.zeqi.application.scoring.platform.PlatformCapabilities;
+import com.zeqi.application.scoring.platform.PlatformJobAdapter;
+import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
+import com.zeqi.application.scoring.service.ExploreAiAdvisorService;
+import com.zeqi.application.scoring.service.ExploreSearchService;
+import com.zeqi.application.scoring.service.JobTrackService;
+import com.zeqi.application.scoring.service.PlatformCommFetcher;
+import com.zeqi.application.scoring.service.PlatformCommSyncService;
+import com.zeqi.application.scoring.service.ResumeResolutionService;
+import com.zeqi.application.scoring.service.StarredJobService;
+import com.zeqi.application.scoring.service.TargetedPlatformSearchClient;
+import com.zeqi.application.service.AiService;
+import com.zeqi.application.service.BossService;
+import com.zeqi.application.soe.collector.SoeCollector;
+import com.zeqi.worker.manager.PlaywrightManager;
+import com.zeqi.worker.search.PlaywrightTargetedSearchClient;
+import com.zeqi.worker.zhilian.ZhiLian;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.mockito.ArgumentCaptor;
+
+import java.nio.file.Path;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+/**
+ * T-44 / T-46 / T-47：探索寻岗解析、统计图表、水位闸隔离、外包噪音降权与 AI 脱敏探索单测。
+ */
+class ExploreSearchAndStarTest {
+
+    @Test
+    void targetedSearchSourceMustNotTriggerPendingWaterline() {
+        List<CanonicalJob> jobs = List.of(
+                CanonicalJob.builder()
+                        .platform(ScoringModels.PLATFORM_BOSS)
+                        .id(1L)
+                        .jobKey("k1")
+                        .companyName("正常公司")
+                        .jobName("产品经理")
+                        .deliveryStatus("未投递")
+                        .observationStatus("ACTIVE")
+                        .sourceType(CanonicalJob.SOURCE_KEYWORD_SEARCH)
+                        .firstSeenAt(LocalDateTime.now())
+                        .build(),
+                CanonicalJob.builder()
+                        .platform(ScoringModels.PLATFORM_BOSS)
+                        .id(2L)
+                        .jobKey("k2")
+                        .companyName("寻岗公司")
+                        .jobName("活动运营")
+                        .deliveryStatus("未投递")
+                        .observationStatus("ACTIVE")
+                        .sourceType(CanonicalJob.SOURCE_TARGETED_SEARCH)
+                        .firstSeenAt(LocalDateTime.now())
+                        .build()
+        );
+        PlatformJobAdapter stubAdapter = new PlatformJobAdapter() {
+            @Override public String platform() { return ScoringModels.PLATFORM_BOSS; }
+            @Override public PlatformCapabilities capabilities() { return PlatformCapabilities.builder().platform("boss").build(); }
+            @Override public List<CanonicalJob> listAllJobs() { return jobs; }
+            @Override public CanonicalJob getJobById(Long id) { return null; }
+            @Override public boolean updateObservationStatus(Long id, String status) { return false; }
+            @Override public int refreshObservationStaleness(int warnDays) { return 0; }
+            @Override public boolean updateGeoFields(Long id, Double lng, Double lat, String district, String geoSource) { return false; }
+            @Override public boolean markDelivered(Long id) { return false; }
+        };
+
+        assertEquals(1, stubAdapter.countPendingUndeliveredJobs(Set.of()),
+                "TARGETED_SEARCH 收录的岗位不应计入待处理水位闸");
+        assertEquals(CanonicalJob.SOURCE_TARGETED_SEARCH, CanonicalJob.normalizeSourceType("targeted_search"));
+    }
+
+    @Test
+    void parseBossSearchJsonExtractsRichCardMetadata() {
+        String sampleJson = """
+                {
+                  "code": 0,
+                  "zpData": {
+                    "jobList": [
+                      {
+                        "encryptJobId": "eid_abc123",
+                        "encryptBossId": "uid_boss9",
+                        "jobName": "内容运营专员",
+                        "brandName": "星辰科技",
+                        "salaryDesc": "12-18K·14薪",
+                        "cityName": "上海",
+                        "areaDistrict": "徐汇区",
+                        "businessDistrict": "漕河泾",
+                        "jobExperience": "1-3年",
+                        "jobDegree": "本科",
+                        "brandIndustry": "互联网",
+                        "brandScaleName": "500-999人",
+                        "brandStageName": "C轮",
+                        "bossName": "林女士",
+                        "bossTitle": "招聘经理",
+                        "bossOnline": true,
+                        "skills": ["内容运营", "数据分析", "文案策划"],
+                        "welfareList": ["五险一金", "双休"],
+                        "gps": { "longitude": 121.40, "latitude": 31.17 }
+                      }
+                    ]
+                  }
+                }
+                """;
+        List<ExploreJobItemDto> items = PlaywrightTargetedSearchClient.parseBossSearchJson(sampleJson, 20);
+        assertEquals(1, items.size());
+        ExploreJobItemDto item = items.get(0);
+        assertEquals("boss", item.getPlatform());
+        assertEquals("eid_abc123", item.getEncryptId());
+        assertEquals("uid_boss9", item.getEncryptUserId());
+        assertEquals("星辰科技", item.getCompanyName());
+        assertEquals("内容运营专员", item.getJobName());
+        assertEquals("12-18K·14薪", item.getSalary());
+        assertNotNull(item.getParsedSalaryMedianK());
+        assertEquals("上海·徐汇区·漕河泾", item.getLocation());
+        assertEquals("在线", item.getHrActiveStatus());
+        assertTrue(item.getJobLabels().contains("内容运营"));
+        assertEquals("https://www.zhipin.com/job_detail/eid_abc123.html", item.getJobUrl());
+    }
+
+    @Test
+    void computeAnalyticsCalculatesSalaryPercentilesThresholdsAndLowSampleWarning() {
+        List<ExploreJobItemDto> items = new ArrayList<>();
+        items.add(ExploreJobItemDto.builder()
+                .platform("boss").platformLabel("Boss直聘").jobKey("b1")
+                .companyName("甲公司").jobName("内容运营").salary("10-14K")
+                .parsedSalaryMedianK(12.0).location("上海·徐汇").experience("1-3年").degree("本科")
+                .jobLabels(List.of("短视频", "数据分析", "互联网新零售", "兼职/临时", "外卖平台")).localExists(true).hasFullJd(true).sourceOrigin("BOTH").build());
+        items.add(ExploreJobItemDto.builder()
+                .platform("zhilian").platformLabel("智联招聘").jobKey("z1")
+                .companyName("甲公司").jobName("新媒体运营").salary("16-24K")
+                .parsedSalaryMedianK(20.0).location("上海·静安").experience("3-5年").degree("本科")
+                .jobLabels(List.of("数据分析", "活动策划")).localExists(false).hasFullJd(false).sourceOrigin("LIVE").build());
+        items.add(ExploreJobItemDto.builder()
+                .platform("liepin").platformLabel("猎聘").jobKey("l1")
+                .companyName("乙公司").jobName("增长运营").salary("22-30K")
+                .parsedSalaryMedianK(26.0).location("北京·朝阳").experience("在校/应届").degree("硕士")
+                .jobLabels(List.of("SQL", "数据分析")).localExists(false).hasFullJd(false).sourceOrigin("LIVE").build());
+
+        ExploreSearchAnalyticsDto analytics = ExploreSearchService.computeAnalytics(items);
+        assertEquals(3, analytics.getTotalCount());
+        assertEquals(3, analytics.getPlatformCount());
+        assertEquals(1, analytics.getLocalObservedCount());
+        assertEquals(2, analytics.getLiveNewCount());
+        assertEquals(1, analytics.getJdCoverageCount());
+        assertEquals(3, analytics.getSalaryValidCount());
+        assertEquals(20.0, analytics.getSalaryMedianK());
+        assertTrue(analytics.isLowSampleWarning(), "少于 15 条有效薪资样本必须提示低样本");
+        assertFalse(analytics.getPlatformComparisons().isEmpty());
+        assertTrue(analytics.getTopSkills().stream().anyMatch(s -> "数据分析".equals(s.getLabel()) && s.getCount() == 3));
+        assertTrue(analytics.getTopSkills().stream().noneMatch(s ->
+                "互联网新零售".equals(s.getLabel()) || "兼职/临时".equals(s.getLabel()) || "外卖平台".equals(s.getLabel())),
+                "行业大类与用工性质杂词不应混入高频技能词");
+    }
+
+    @Test
+    void aiDirectionExploreSanitizesInputAndParsesStructuredDirectionCards() {
+        ExploreAiAdvisorService advisor = new ExploreAiAdvisorService(null, null);
+        AtomicReference<String> capturedPrompt = new AtomicReference<>();
+        advisor.setLlmCallerForTesting((sys, user, expectJson, timeout) -> {
+            capturedPrompt.set(user);
+            String json = """
+                    {
+                      "overallSummary": "你擅长文字创作与活动组织，适合切入内容与活动运营方向。",
+                      "directions": [
+                        {
+                          "directionName": "内容与新媒体运营",
+                          "fitSummary": "直接复用公众号排版与短视频剪辑经验。",
+                          "searchKeywords": ["内容运营", "新媒体运营", "活动策划"],
+                          "entryThreshold": "应届可投，建议准备 2-3 篇排版或视频作品链接。",
+                          "pitfallWarning": "警惕以运营名义招电销或要求自费培训的岗位。",
+                          "suggestedCoreSkills": ["文案写作", "短视频剪辑", "数据复盘"],
+                          "suggestedCity": "杭州"
+                        }
+                      ]
+                    }
+                    """;
+            return new AiService.AiChatResult(json, "mock-model", "mock://api", 100, 120, 220, 50L);
+        });
+
+        DirectionExploreResponse resp = advisor.exploreDirections(DirectionExploreRequest.builder()
+                .selfDescription("汉语言应届，手机号 13812345678，邮箱 test@example.com，会写公众号和剪辑，不想做销售")
+                .preferredCity("杭州")
+                .includeResume(false)
+                .build());
+
+        assertFalse(capturedPrompt.get().contains("13812345678"), "发往大模型前必须脱敏手机号");
+        assertFalse(capturedPrompt.get().contains("test@example.com"), "发往大模型前必须脱敏邮箱");
+        assertEquals(1, resp.getDirections().size());
+        assertEquals("内容与新媒体运营", resp.getDirections().get(0).getDirectionName());
+        assertEquals(List.of("内容运营", "新媒体运营", "活动策划"), resp.getDirections().get(0).getSearchKeywords());
+    }
+
+    @Test
+    void aiInsightReportsOverviewModeHonestDisclaimerWhenFewFullJds() {
+        ExploreAiAdvisorService advisor = new ExploreAiAdvisorService(null, null);
+        advisor.setLlmCallerForTesting((sys, user, expectJson, timeout) -> {
+            String json = """
+                    {
+                      "headline": "活动运营薪资集中在 12-18K，对 1-3 年经验最友好",
+                      "marketVerdict": "当前样本集中在上海，本科为主。",
+                      "dailyWorkPlainText": "负责活动策划、物料推进与复盘。",
+                      "coreRequirements": ["活动执行", "跨部门沟通"],
+                      "bonusSkills": ["数据分析"],
+                      "hiddenRisks": ["部分岗位含周末活动值班"],
+                      "personalGapSummary": "社团活动经验可迁移，需补强数据复盘指标。",
+                      "prepActionPlan": ["整理过往 2 场活动执行流程与结果数据"],
+                      "interviewTopics": ["如何处理活动现场突发状况"],
+                      "sampleDisclaimer": ""
+                    }
+                    """;
+            return new AiService.AiChatResult(json, "mock-model", "mock://api", 120, 140, 260, 60L);
+        });
+
+        ExploreAiInsightResponse resp = advisor.analyzeSearchResults(ExploreAiInsightRequest.builder()
+                .role("活动运营")
+                .city("上海")
+                .mode("OVERVIEW")
+                .items(List.of(ExploreJobItemDto.builder()
+                        .platform("boss").platformLabel("Boss直聘").jobKey("b1")
+                        .companyName("甲公司").jobName("活动运营").salary("12-18K")
+                        .parsedSalaryMedianK(15.0).location("上海").experience("1-3年").degree("本科")
+                        .hasFullJd(false).build()))
+                .build());
+
+        assertEquals("OVERVIEW", resp.getMode());
+        assertEquals(0, resp.getJdSampleCount());
+        assertTrue(resp.getSampleDisclaimer().contains("抽样拉取"), "缺完整 JD 时必须诚实提示抽样补拉");
+    }
+
+    @Test
+    void fromSoeItemConvertsPublicSoeJobForLiveTargetedSearch() {
+        SoeCollector.CollectedSoeItem soeItem = SoeCollector.CollectedSoeItem.builder()
+                .jobKey("iguopin:998877")
+                .companyName("中国—东盟信息港股份有限公司")
+                .jobName("2027届运营培训生")
+                .salary("10-15K·13薪")
+                .location("南宁·良庆区")
+                .experience("应届生")
+                .degree("本科")
+                .companyNature("国企")
+                .recruitmentType("CAMPUS")
+                .jobUrl("https://www.iguopin.com/job/detail?id=998877")
+                .build();
+        ExploreJobItemDto dto = PlaywrightTargetedSearchClient.fromSoeItem(soeItem);
+        assertNotNull(dto);
+        assertEquals(ScoringModels.PLATFORM_SOE, dto.getPlatform());
+        assertEquals("iguopin:998877", dto.getJobKey());
+        assertEquals("2027届运营培训生", dto.getJobName());
+        assertTrue(dto.getJobLabels().contains("国企"));
+        assertTrue(dto.getJobLabels().contains("校招"));
+    }
+
+    @Test
+    void securityVerifyAndLoginUrlDetectionIgnoresSearchQueryKeywords() {
+        assertFalse(PlaywrightTargetedSearchClient.isSecurityVerifyUrl(
+                "https://www.zhipin.com/web/geek/jobs?query=WAF&city=101010100"));
+        assertFalse(PlaywrightTargetedSearchClient.isSecurityVerifyUrl(
+                "https://we.51job.com/pc/search?keyword=Verify"));
+        assertFalse(PlaywrightTargetedSearchClient.isSecurityVerifyUrl(
+                "https://www.liepin.com/zhaopin/?key=Captcha"));
+        assertFalse(PlaywrightTargetedSearchClient.isLoginPageUrl(
+                ScoringModels.PLATFORM_LIEPIN, "https://www.liepin.com/zhaopin/?key=%2Flogin"));
+
+        assertTrue(PlaywrightTargetedSearchClient.isSecurityVerifyUrl(
+                "https://www.zhipin.com/web/user/safe/verify-slider?callbackUrl=foo"));
+        assertTrue(PlaywrightTargetedSearchClient.isSecurityVerifyUrl(
+                "https://sec.zhipin.com/captcha?token=abc"));
+        assertTrue(PlaywrightTargetedSearchClient.isLoginPageUrl(
+                ScoringModels.PLATFORM_LIEPIN, "https://passport.liepin.com/login"));
+    }
+
+    @Test
+    void zhilianNationwideCityCodeUsesZeroInsteadOfHardcoded489() {
+        PlaywrightTargetedSearchClient client = new PlaywrightTargetedSearchClient();
+        assertEquals("0", client.resolveZhilianCityCode(""));
+        assertEquals("0", client.resolveZhilianCityCode("全国"));
+        assertEquals("0", client.resolveZhilianCityCode("不限"));
+        assertEquals("0", client.resolveZhilianCityCode("未知城市"));
+        String nationwideUrl = ZhiLian.buildSearchUrl(client.resolveZhilianCityCode("全国"), "", "产品经理");
+        assertFalse(nationwideUrl.contains("jl=489"), "全国搜索不应硬编码 jl=489: " + nationwideUrl);
+        assertFalse(nationwideUrl.contains("jl="), "全国搜索应省略 jl 参数: " + nationwideUrl);
+    }
+
+    @Test
+    void sampleJdFetchStopsSamePlatformAfterVerificationWhileContinuingOtherPlatforms() {
+        ExploreSearchService service = new ExploreSearchService(null);
+        PlatformCommSyncService commSync = mock(PlatformCommSyncService.class);
+        service.setPlatformCommSyncServiceForTesting(commSync);
+
+        when(commSync.fetchLocalJobOriginalJd(eq(ScoringModels.PLATFORM_BOSS), eq(101L), any()))
+                .thenThrow(new PlatformCommSyncService.PlatformAccessBlockedException(
+                        PlatformCommFetcher.STATUS_RISK_PAUSED,
+                        "Boss直聘详情页需要安全验证，已暂停保护账号"
+                ));
+        ScoringModels.RecommendationItemDto zhilianRec = ScoringModels.RecommendationItemDto.builder()
+                .id(201L)
+                .jobDescription("负责新媒体内容策划、数据分析与跨部门活动执行，要求本科及以上学历与良好沟通能力。")
+                .build();
+        when(commSync.fetchLocalJobOriginalJd(eq(ScoringModels.PLATFORM_ZHILIAN), eq(201L), any()))
+                .thenReturn(new PlatformCommSyncService.LocalJobJdFetchResult(false, true, 1, "已补拉", zhilianRec));
+
+        SampleJdFetchResponse resp = service.fetchSampleJds(SampleJdFetchRequest.builder()
+                .maxSamples(3)
+                .candidates(List.of(
+                        ExploreJobItemDto.builder().platform("boss").jobKey("b1").localRowId(101L)
+                                .companyName("甲公司").jobName("运营A").parsedSalaryMedianK(10.0).hasFullJd(false).build(),
+                        ExploreJobItemDto.builder().platform("boss").jobKey("b2").localRowId(102L)
+                                .companyName("乙公司").jobName("运营B").parsedSalaryMedianK(15.0).hasFullJd(false).build(),
+                        ExploreJobItemDto.builder().platform("zhilian").jobKey("z1").localRowId(201L)
+                                .companyName("丙公司").jobName("运营C").parsedSalaryMedianK(20.0).hasFullJd(false).build()
+                ))
+                .build());
+
+        assertEquals(3, resp.getAttemptedCount());
+        assertEquals(1, resp.getSuccessCount());
+        verify(commSync, times(1)).fetchLocalJobOriginalJd(eq(ScoringModels.PLATFORM_BOSS), eq(101L), any());
+        verify(commSync, never()).fetchLocalJobOriginalJd(eq(ScoringModels.PLATFORM_BOSS), eq(102L), any());
+        verify(commSync, times(1)).fetchLocalJobOriginalJd(eq(ScoringModels.PLATFORM_ZHILIAN), eq(201L), any());
+
+        SampleJdFetchItemResult skippedBoss2 = resp.getResults().stream()
+                .filter(r -> "b2".equals(r.getJobKey())).findFirst().orElseThrow();
+        assertFalse(skippedBoss2.isFetched());
+        assertTrue(skippedBoss2.getMessage().contains("同平台已暂停补拉"));
+    }
+
+    @Test
+    void defaultTrackSearchFiltersEvaluationsByDefaultTrackId() {
+        ExploreSearchService service = new ExploreSearchService(null);
+        JobTrackService trackService = mock(JobTrackService.class);
+        when(trackService.resolveTrackIdOrDefault(null)).thenReturn(1L);
+        service.setJobTrackServiceForTesting(trackService);
+
+        JobEvaluationMapper evalMapper = mock(JobEvaluationMapper.class);
+        JobEvaluationEntity track1Eval = new JobEvaluationEntity();
+        track1Eval.setId(10L);
+        track1Eval.setPlatform("boss");
+        track1Eval.setJobKey("k1");
+        track1Eval.setTrackId(1L);
+        track1Eval.setTotalScore(68.0);
+        track1Eval.setGrade("B");
+        when(evalMapper.selectList(any())).thenReturn(List.of(track1Eval));
+        service.setEvaluationMapperForTesting(evalMapper);
+
+        PlatformJobAdapter bossAdapter = new PlatformJobAdapter() {
+            @Override public String platform() { return ScoringModels.PLATFORM_BOSS; }
+            @Override public PlatformCapabilities capabilities() { return PlatformCapabilities.builder().platform("boss").build(); }
+            @Override public List<CanonicalJob> listAllJobs() {
+                return List.of(CanonicalJob.builder()
+                        .platform("boss").id(1L).jobKey("k1").companyName("星辰科技")
+                        .jobName("内容运营").salary("12-16K").location("上海").build());
+            }
+            @Override public CanonicalJob getJobById(Long id) { return null; }
+            @Override public boolean updateObservationStatus(Long id, String status) { return false; }
+            @Override public int refreshObservationStaleness(int warnDays) { return 0; }
+            @Override public boolean updateGeoFields(Long id, Double lng, Double lat, String district, String geoSource) { return false; }
+            @Override public boolean markDelivered(Long id) { return false; }
+        };
+        PlatformJobAdapterRegistry registry = mock(PlatformJobAdapterRegistry.class);
+        when(registry.listAllAdapters()).thenReturn(List.of(bossAdapter));
+        service.setAdapterRegistryForTesting(registry);
+
+        TargetedSearchResponse resp = service.search(TargetedSearchRequest.builder()
+                .role("内容运营")
+                .trackId(null)
+                .liveSearch(false)
+                .build());
+
+        assertEquals(1, resp.getItems().size());
+        assertEquals(68.0, resp.getItems().get(0).getLocalScore());
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<QueryWrapper<JobEvaluationEntity>> captor = ArgumentCaptor.forClass(QueryWrapper.class);
+        verify(evalMapper).selectList(captor.capture());
+        String sql = captor.getValue().getSqlSegment();
+        assertTrue(sql.contains("track_id"), "默认方向查询评估表时必须按默认 track_id 过滤，避免混入其他方向最高分: " + sql);
+        assertTrue(captor.getValue().getParamNameValuePairs().containsValue(1L));
+    }
+
+    @Test
+    void bossStarIngestDoesNotReuseExistingRowOfDifferentRecruiter() {
+        BossService bossService = mock(BossService.class);
+        BossJobDataEntity recruiterA = new BossJobDataEntity();
+        recruiterA.setId(501L);
+        recruiterA.setEncryptId("eid_shared");
+        recruiterA.setEncryptUserId("uid_recruiter_A");
+        recruiterA.setCompanyName("甲公司");
+        recruiterA.setJobName("内容运营");
+        when(bossService.listAllBossJobs()).thenReturn(List.of(recruiterA));
+        when(bossService.insertBossJob(any(BossJobDataEntity.class))).thenAnswer(inv -> {
+            BossJobDataEntity inserted = inv.getArgument(0);
+            inserted.setId(502L);
+            return true;
+        });
+
+        StarredJobService starredJobService = new StarredJobService(null);
+        starredJobService.setBossServiceForTesting(bossService);
+
+        ExploreJobItemDto recruiterBCandidate = ExploreJobItemDto.builder()
+                .platform("boss")
+                .jobKey("eid_shared:uid_recruiter_B")
+                .encryptId("eid_shared")
+                .encryptUserId("uid_recruiter_B")
+                .companyName("甲公司")
+                .jobName("内容运营")
+                .hrName("李经理")
+                .build();
+
+        StarredJobService.IngestResult result = starredJobService.ingestCandidate(IngestAndStarRequest.builder()
+                .candidate(recruiterBCandidate)
+                .star(false)
+                .build());
+
+        assertTrue(result.insertedNew(), "同岗位不同招聘者不应复用已有招聘者行，必须插入独立记录");
+        assertEquals(502L, result.sourceRowId());
+        assertEquals("eid_shared:uid_recruiter_B", result.jobKey());
+        verify(bossService, times(1)).insertBossJob(any(BossJobDataEntity.class));
+    }
+
+    @Test
+    void aiAdvisorResolvesTrackBoundResumeViaResumeResolutionService() {
+        ExploreAiAdvisorService advisor = new ExploreAiAdvisorService(null, null);
+        ResumeResolutionService resolutionService = mock(ResumeResolutionService.class);
+        when(resolutionService.resolve(any(ResumeResolutionService.ResumeContext.class))).thenReturn(
+                new ResumeResolutionService.ResolvedResumeSnapshot(
+                        22L, "产品运营母版", ResumeResolutionService.SOURCE_TRACK_BOUND,
+                        "拥有3年社区内容策划与活动复盘经验", null, null, 2L, null, null, List.of()
+                )
+        );
+        advisor.setResumeResolutionServiceForTesting(resolutionService);
+
+        AtomicReference<String> capturedPrompt = new AtomicReference<>();
+        advisor.setLlmCallerForTesting((sys, user, expectJson, timeout) -> {
+            capturedPrompt.set(user);
+            String json = """
+                    {
+                      "headline": "内容运营分析",
+                      "marketVerdict": "薪资 12-18K",
+                      "dailyWorkPlainText": "内容策划与活动复盘",
+                      "coreRequirements": ["内容策划"],
+                      "bonusSkills": ["数据分析"],
+                      "hiddenRisks": [],
+                      "personalGapSummary": "有内容策划基础",
+                      "prepActionPlan": ["整理案例"],
+                      "interviewTopics": ["活动复盘方法"],
+                      "sampleDisclaimer": "样本说明"
+                    }
+                    """;
+            return new AiService.AiChatResult(json, "mock-model", "mock://api", 100, 100, 200, 30L);
+        });
+
+        ExploreAiInsightResponse resp = advisor.analyzeSearchResults(ExploreAiInsightRequest.builder()
+                .role("内容运营")
+                .trackId(2L)
+                .includeResume(true)
+                .mode("OVERVIEW")
+                .items(List.of(ExploreJobItemDto.builder()
+                        .platform("boss").platformLabel("Boss直聘").jobKey("b1")
+                        .companyName("甲公司").jobName("内容运营").salary("12-18K")
+                        .parsedSalaryMedianK(15.0).location("上海").hasFullJd(false).build()))
+                .build());
+
+        assertTrue(resp.isResumeIncluded());
+        assertTrue(capturedPrompt.get().contains("社区内容策划与活动复盘经验"));
+        ArgumentCaptor<ResumeResolutionService.ResumeContext> ctxCaptor =
+                ArgumentCaptor.forClass(ResumeResolutionService.ResumeContext.class);
+        verify(resolutionService).resolve(ctxCaptor.capture());
+        assertEquals("2", ctxCaptor.getValue().trackId(), "必须按当前求职方向 trackId 解析绑定简历");
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "BOSS_TEST_CHROME", matches = ".+")
+    void liveBossSearchReceivesDelayedApiResponseAndDistinguishesTrueEmptyFromTimeout() {
+        try (var driver = Playwright.create(new Playwright.CreateOptions()
+                .setEnv(Map.of("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD", "1")));
+             var browser = driver.chromium().launch(new BrowserType.LaunchOptions()
+                     .setExecutablePath(Path.of(System.getenv("BOSS_TEST_CHROME"))).setHeadless(true));
+             var context = browser.newContext(new Browser.NewContextOptions().setOffline(true))) {
+            AtomicReference<String> apiBody = new AtomicReference<>("""
+                    {
+                      "code": 0,
+                      "zpData": {
+                        "jobList": [
+                          {
+                            "encryptJobId": "eid_live_1",
+                            "encryptBossId": "uid_live_1",
+                            "jobName": "产品运营",
+                            "brandName": "离线测试科技",
+                            "salaryDesc": "15-20K",
+                            "cityName": "上海"
+                          }
+                        ]
+                      }
+                    }
+                    """);
+            context.route("**/*", route -> {
+                String url = route.request().url();
+                if (url.startsWith("https://www.zhipin.com/web/geek/jobs")) {
+                    route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody("""
+                            <!doctype html><body><div id="app">loading</div>
+                            <script>
+                              setTimeout(() => {
+                                fetch('/wapi/zpgeek/search/joblist.json?query=test').then(r => r.text());
+                              }, 200);
+                            </script></body>"""));
+                } else if (url.contains("/wapi/zpgeek/search/joblist.json")) {
+                    route.fulfill(new Route.FulfillOptions().setStatus(200)
+                            .setContentType("application/json; charset=utf-8")
+                            .setBody(apiBody.get()));
+                } else {
+                    route.abort();
+                }
+            });
+
+            Page page = context.newPage();
+            PlaywrightManager pm = mock(PlaywrightManager.class);
+            when(pm.isLoggedIn("boss")).thenReturn(true);
+            when(pm.callWithReadOnlyTab(eq("boss"), any())).thenAnswer(inv -> {
+                @SuppressWarnings("unchecked")
+                java.util.function.Function<Page, Object> fn = inv.getArgument(1);
+                return fn.apply(page);
+            });
+
+            PlaywrightTargetedSearchClient client = new PlaywrightTargetedSearchClient();
+            client.setPlaywrightManagerForTesting(pm);
+
+            // 1. 延迟 200ms 返回 1 条岗位 -> Playwright 事件泵必须收到响应并返回 1 条（不再 7.5s 超时返回 0 条）
+            TargetedPlatformSearchClient.LivePlatformSearchResult hitRes =
+                    client.searchPlatformFirstPage(ScoringModels.PLATFORM_BOSS, "产品运营", "", 10);
+            assertEquals("SUCCESS", hitRes.status());
+            assertEquals(1, hitRes.items().size(), "离线模拟接口返回 1 条岗位时探索寻岗必须收到 1 条");
+            assertEquals("产品运营", hitRes.items().get(0).getJobName());
+
+            // 2. 真实空结果（API 返回 200 且 jobList 为空数组）-> 立刻返回 SUCCESS + 0 条，不误报超时
+            apiBody.set("{\"code\":0,\"zpData\":{\"jobList\":[]}}");
+            TargetedPlatformSearchClient.LivePlatformSearchResult emptyRes =
+                    client.searchPlatformFirstPage(ScoringModels.PLATFORM_BOSS, "不存在的超冷门词", "", 10);
+            assertEquals("SUCCESS", emptyRes.status());
+            assertTrue(emptyRes.items().isEmpty());
+            assertTrue(emptyRes.message().contains("未查到"));
+
+            // 3. 51job 搜索接口返回 HTTP 200 但业务码为 401（登录失效）-> 必须识别为 NOT_LOGGED_IN，绝不误报 SUCCESS 0 条
+            context.route("https://we.51job.com/**", route -> {
+                String url = route.request().url();
+                if (url.contains("/api/job/search-pc")) {
+                    route.fulfill(new Route.FulfillOptions().setStatus(200)
+                            .setContentType("application/json; charset=utf-8")
+                            .setBody("{\"status\":\"0\",\"code\":401,\"message\":\"未登录\"}"));
+                } else {
+                    route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody("""
+                            <!doctype html><body>
+                            <script>
+                              setTimeout(() => { fetch('/api/job/search-pc?keyword=Java').then(r => r.text()); }, 100);
+                            </script></body>"""));
+                }
+            });
+            when(pm.isLoggedIn("51job")).thenReturn(true);
+            when(pm.callWithReadOnlyTab(eq("51job"), any())).thenAnswer(inv -> {
+                @SuppressWarnings("unchecked")
+                java.util.function.Function<Page, Object> fn = inv.getArgument(1);
+                return fn.apply(page);
+            });
+            TargetedPlatformSearchClient.LivePlatformSearchResult authExpiredRes =
+                    client.searchPlatformFirstPage(ScoringModels.PLATFORM_JOB51, "Java", "", 10);
+            assertEquals("NOT_LOGGED_IN", authExpiredRes.status(),
+                    "业务码 401 登录失效绝不能误判为 SUCCESS 0 条");
+            assertTrue(authExpiredRes.items().isEmpty());
+        }
+    }
+
+    @Test
+    void searchApiPayloadClassificationDistinguishesAuthErrorVerifyErrorAndTrueEmpty() {
+        // 401 / 登录失效业务码
+        assertEquals("NOT_LOGGED_IN", PlaywrightTargetedSearchClient
+                .classifySearchApiPayload("job51", 200, "{\"status\":\"0\",\"code\":401,\"message\":\"未登录\"}").kind());
+        assertEquals("NOT_LOGGED_IN", PlaywrightTargetedSearchClient
+                .classifySearchApiPayload("zhilian", 200, "{\"code\":401,\"message\":\"请先登录\"}").kind());
+        assertEquals("NOT_LOGGED_IN", PlaywrightTargetedSearchClient
+                .classifySearchApiPayload("liepin", 200, "{\"flag\":0,\"code\":\"401\",\"msg\":\"请登录\"}").kind());
+        assertEquals("NOT_LOGGED_IN", PlaywrightTargetedSearchClient
+                .classifySearchApiPayload("boss", 200, "{\"code\":401,\"message\":\"未登录\"}").kind());
+        assertEquals("NOT_LOGGED_IN", PlaywrightTargetedSearchClient
+                .classifySearchApiPayload("job51", 401, "").kind());
+
+        // 安全验证
+        assertEquals("VERIFY", PlaywrightTargetedSearchClient
+                .classifySearchApiPayload("boss", 200, "{\"code\":37,\"message\":\"请完成安全验证\"}").kind());
+        assertEquals("VERIFY", PlaywrightTargetedSearchClient
+                .classifySearchApiPayload("job51", 200, "{\"status\":\"0\",\"message\":\"触发安全滑块验证\"}").kind());
+
+        // 业务异常或缺少岗位数组（不能谎报为空列表 SUCCESS）
+        assertEquals("ERROR", PlaywrightTargetedSearchClient
+                .classifySearchApiPayload("job51", 200, "{\"status\":\"0\",\"message\":\"系统繁忙\"}").kind());
+        assertEquals("ERROR", PlaywrightTargetedSearchClient
+                .classifySearchApiPayload("job51", 200, "{\"status\":\"1\",\"resultbody\":{}}").kind());
+        assertEquals("ERROR", PlaywrightTargetedSearchClient
+                .classifySearchApiPayload("zhilian", 200, "{\"code\":200,\"data\":{}}").kind());
+        assertEquals("ERROR", PlaywrightTargetedSearchClient
+                .classifySearchApiPayload("liepin", 200, "{\"flag\":0,\"msg\":\"参数异常\"}").kind());
+
+        // 合法空列表 -> OK
+        assertEquals("OK", PlaywrightTargetedSearchClient
+                .classifySearchApiPayload("job51", 200, "{\"status\":\"1\",\"resultbody\":{\"job\":{\"items\":[]}}}").kind());
+        assertEquals("OK", PlaywrightTargetedSearchClient
+                .classifySearchApiPayload("zhilian", 200, "{\"code\":200,\"data\":{\"list\":[]}}").kind());
+        assertEquals("OK", PlaywrightTargetedSearchClient
+                .classifySearchApiPayload("liepin", 200, "{\"flag\":1,\"data\":{\"data\":{\"jobCardList\":[]}}}").kind());
+        assertEquals("OK", PlaywrightTargetedSearchClient
+                .classifySearchApiPayload("boss", 200, "{\"code\":0,\"zpData\":{\"jobList\":[]}}").kind());
+    }
+}

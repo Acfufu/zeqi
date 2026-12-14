@@ -33,6 +33,7 @@ public class CanonicalJob {
     public static final String SOURCE_PLATFORM_EXPECT_FEED = "PLATFORM_EXPECT_FEED";
     public static final String SOURCE_PLATFORM_FAVORITE = "PLATFORM_FAVORITE";
     public static final String SOURCE_SUBSCRIPTION = "SOURCE_SUBSCRIPTION";
+    public static final String SOURCE_TARGETED_SEARCH = "TARGETED_SEARCH";
 
     /** 同一岗位键保留最近观测的行，观测时间相同时按行 ID 决定。 */
     public static <T> List<T> deduplicateByJobKey(
@@ -68,6 +69,7 @@ public class CanonicalJob {
         if (SOURCE_PLATFORM_EXPECT_FEED.equals(upper)) return SOURCE_PLATFORM_EXPECT_FEED;
         if (SOURCE_PLATFORM_FAVORITE.equals(upper)) return SOURCE_PLATFORM_FAVORITE;
         if (SOURCE_SUBSCRIPTION.equals(upper)) return SOURCE_SUBSCRIPTION;
+        if (SOURCE_TARGETED_SEARCH.equals(upper)) return SOURCE_TARGETED_SEARCH;
         return SOURCE_KEYWORD_SEARCH;
     }
 

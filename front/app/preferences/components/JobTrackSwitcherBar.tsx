@@ -5,6 +5,7 @@ import { Check, Pencil, Plus, Search } from 'lucide-react'
 import { Input } from '@/components/ui/input'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { isImeSafeEnter } from '@/lib/utils'
+import DeleteTrackAction from './DeleteTrackAction'
 import {
   JobTrack,
   TRACK_COLOR_LIST,
@@ -19,6 +20,7 @@ type Props = {
   activeColorDraft?: string
   renamePopoverOpen: boolean
   busyAction?: string | null
+  onDeleteTrack: (track: JobTrack) => void
   onSelectTrack: (trackId: number) => void
   onOpenCreateModal: () => void
   onToggleRenamePopover: (open: boolean) => void
@@ -38,6 +40,7 @@ export default function JobTrackSwitcherBar({
   activeColorDraft,
   renamePopoverOpen,
   busyAction,
+  onDeleteTrack,
   onSelectTrack,
   onOpenCreateModal,
   onToggleRenamePopover,
@@ -190,6 +193,17 @@ export default function JobTrackSwitcherBar({
                       </button>
                     </div>
                   </div>
+                  {tracks.length > 1 && (
+                    <div className="border-t border-slate-200 pt-2 dark:border-white/10">
+                      <DeleteTrackAction
+                        disabled={Boolean(busyAction)}
+                        onClick={() => {
+                          onToggleRenamePopover(false)
+                          onDeleteTrack(track)
+                        }}
+                      />
+                    </div>
+                  )}
                 </div>
               )}
             </div>

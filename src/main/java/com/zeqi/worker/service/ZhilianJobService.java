@@ -505,6 +505,10 @@ public class ZhilianJobService implements JobPlatformService {
      * 对指定已入库智联岗位执行单条申请并同步投后漏斗。
      */
     public Map<String, Object> deliverSingleJob(Long jobId) {
+        return deliverSingleJob(jobId, () -> false);
+    }
+
+    Map<String, Object> deliverSingleJob(Long jobId, java.util.function.BooleanSupplier cancelled) {
         Map<String, Object> result = new LinkedHashMap<>();
         if (jobId == null) {
             result.put("success", false);
@@ -557,7 +561,7 @@ public class ZhilianJobService implements JobPlatformService {
             ZhiLian zhilian = zhilianProvider.getObject();
             zhilian.setPage(page);
             zhilian.setConfig(configService.getZhilianConfig());
-            zhilian.setShouldStopCallback(this::shouldStop);
+            zhilian.setShouldStopCallback(() -> shouldStop() || cancelled.getAsBoolean());
             zhilian.prepare();
 
             ZhiLian.SingleDeliverResult deliverRes = playwrightManager.callTrackingLoginExpiry(PLATFORM,
@@ -587,6 +591,7 @@ public class ZhilianJobService implements JobPlatformService {
 
             result.put("success", ok);
             result.put("alreadyApplied", alreadyApplied);
+            result.put("skipped", deliverRes != null && deliverRes.skipped());
             boolean loginExpired = deliverRes != null && deliverRes.block().loginExpired();
             result.put("loginExpired", loginExpired);
             result.put("riskPaused", deliverRes != null && deliverRes.block().riskPaused());

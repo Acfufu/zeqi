@@ -284,6 +284,13 @@ public class JobTrackService {
      * 列出全部求职岗位（附简历标题/配图态、岗位数与 S/A 计数，可选按平台过滤计数）。
      */
     public List<JobTrackDto> listTracks(String platformFilter) {
+        return listTracks(platformFilter, null);
+    }
+
+    /**
+     * 列出全部求职岗位，支持复用调用方已加载的平台岗位列表，避免首页总览等聚合接口重复全表扫描。
+     */
+    public List<JobTrackDto> listTracks(String platformFilter, Map<String, List<BossJobDataEntity>> preloadedJobsByPlatform) {
         List<JobTrackEntity> entities = listTrackEntities();
         String normPlat = (platformFilter != null && !platformFilter.isBlank() && !"all".equalsIgnoreCase(platformFilter.trim()))
                 ? ScoringModels.normalizePlatform(platformFilter) : null;
@@ -313,7 +320,9 @@ public class JobTrackService {
         }
 
         for (String plat : platformsToScan) {
-            List<BossJobDataEntity> jobs = loadPlatformJobsQuietly(plat);
+            List<BossJobDataEntity> jobs = (preloadedJobsByPlatform != null && preloadedJobsByPlatform.containsKey(plat))
+                    ? preloadedJobsByPlatform.getOrDefault(plat, Collections.emptyList())
+                    : loadPlatformJobsQuietly(plat);
             for (BossJobDataEntity job : jobs) {
                 if (Integer.valueOf(1).equals(job.getUserIgnored())
                         || Integer.valueOf(1).equals(job.getUserArchived())

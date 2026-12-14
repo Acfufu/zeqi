@@ -76,6 +76,36 @@ class ManualBatchDeliverServiceTest {
                 new PlatformJobAdapterRegistry(List.of(liveAdapter(platform))), mock(ApplicationTrackerService.class));
     }
 
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"job51", "zhilian"})
+    void stopTimesOutButKeepsBrowserReservedForUnfinishedJob(String key) throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var svc = service(key, (platform, item) -> {
+            entered.countDown();
+            try {
+                release.await(15, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return Map.of("success", true);
+        }, p -> 10, ms -> {}, 0, 0);
+        var jobs = List.of(zhilianItem(1), zhilianItem(2));
+        try {
+            var run = svc.startBatch(key, jobs);
+            assertTrue(entered.await(3, TimeUnit.SECONDS));
+            svc.stopBatch(key, run.runId());
+            var stopped = awaitTerminal(svc, key);
+            assertEquals("CIRCUIT_BROKEN", stopped.state());
+            assertEquals("UNCONFIRMED", stopped.items().getFirst().status());
+            assertEquals("SKIPPED", stopped.items().getLast().status());
+            assertThrows(IllegalStateException.class, () -> svc.startBatch(key, jobs));
+        } finally {
+            release.countDown();
+            svc.shutdown();
+        }
+    }
+
     @Test
     void runsSeriallyInBackgroundAndCompletesAllItems() throws Exception {
         List<Long> executed = new CopyOnWriteArrayList<>();
@@ -317,6 +347,41 @@ class ManualBatchDeliverServiceTest {
             assertEquals(1, done.successCount());
             assertEquals(1, done.skippedCount());
             assertEquals("已同步历史申请", done.items().getFirst().message());
+        } finally {
+            svc.shutdown();
+        }
+    }
+
+    @Test
+    void consecutiveNonFailureSkippedJobsDoNotTripCircuitBreaker() throws Exception {
+        List<Long> executed = new CopyOnWriteArrayList<>();
+        ManualBatchDeliverService svc = service("zhilian",
+                (platform, item) -> {
+                    executed.add(item.jobId());
+                    if (item.jobId() <= 2) {
+                        return Map.of(
+                                "success", false,
+                                "alreadyApplied", false,
+                                "skipped", true,
+                                "message", "智联详情页当前仅显示「继续沟通」（可能已投递或已与同一 HR 沟通过），已跳过本次投递"
+                        );
+                    }
+                    return Map.of("success", true, "message", "已提交申请");
+                },
+                platform -> 10, ms -> {}, 0, 0
+        );
+        try {
+            svc.startBatch("zhilian", List.of(zhilianItem(1), zhilianItem(2), zhilianItem(3)));
+            BatchDeliverSnapshot done = awaitTerminal(svc, "zhilian");
+            assertEquals("COMPLETED", done.state(), "连续两个仅显示继续沟通的非失败跳过岗绝不应触发熔断暂停");
+            assertNull(done.circuitBreakReason());
+            assertEquals(1, done.successCount());
+            assertEquals(0, done.failedCount());
+            assertEquals(2, done.skippedCount());
+            assertEquals(List.of(1L, 2L, 3L), executed);
+            assertEquals("SKIPPED", done.items().get(0).status());
+            assertEquals("SKIPPED", done.items().get(1).status());
+            assertEquals("SUCCESS", done.items().get(2).status());
         } finally {
             svc.shutdown();
         }

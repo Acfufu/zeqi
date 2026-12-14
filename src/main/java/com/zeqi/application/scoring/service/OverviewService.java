@@ -27,8 +27,10 @@ import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 首页「行动指挥台」跨平台聚合总览服务（Phase 5-C 全 4 平台打通）。
@@ -45,6 +47,12 @@ public class OverviewService {
 
     private static final int PRIORITY_JOB_LIMIT = 8;
     private static final int RECENT_RUNS_LIMIT = 8;
+    private static final long OVERVIEW_CACHE_TTL_MS = 15_000L;
+    private static final int OVERVIEW_CACHE_MAX_ENTRIES = 16;
+
+    private record CachedOverview(String stamp, Map<String, Object> payload, long expiresAtMs) {}
+
+    private final ConcurrentHashMap<Long, CachedOverview> overviewCache = new ConcurrentHashMap<>();
 
     private final PreferenceProfileService preferenceProfileService;
     private final BossRecommendationService bossRecommendationService;
@@ -222,12 +230,71 @@ public class OverviewService {
         return resp;
     }
 
+    public void invalidateCache() {
+        overviewCache.clear();
+    }
+
     public Map<String, Object> getHomeOverview() {
-        return getHomeOverview(null);
+        return getHomeOverview(null, false);
     }
 
     public Map<String, Object> getHomeOverview(Long requestedTrackId) {
+        return getHomeOverview(requestedTrackId, false);
+    }
+
+    public Map<String, Object> getHomeOverview(Long requestedTrackId, boolean forceRefresh) {
         Long trackFilter = (requestedTrackId != null && requestedTrackId > 0) ? requestedTrackId : null;
+        boolean cacheEnabled = dataSource != null;
+        Long cacheTrackKey = trackFilter != null ? trackFilter : 0L;
+        long startVersion = ScoringWriteLock.currentMutationVersion();
+        LocalDate today = LocalDate.now();
+        String startStamp = cacheEnabled ? buildOverviewCacheStamp(trackFilter, startVersion, today) : null;
+        if (cacheEnabled && !forceRefresh) {
+            CachedOverview cached = overviewCache.get(cacheTrackKey);
+            if (cached != null
+                    && cached.stamp().equals(startStamp)
+                    && System.currentTimeMillis() < cached.expiresAtMs()) {
+                return cached.payload();
+            }
+        }
+
+        Map<String, Object> computed = computeHomeOverview(trackFilter);
+        if (cacheEnabled
+                && ScoringWriteLock.currentMutationVersion() == startVersion
+                && startStamp.equals(buildOverviewCacheStamp(trackFilter, startVersion, LocalDate.now()))) {
+            synchronized (overviewCache) {
+                if (overviewCache.size() >= OVERVIEW_CACHE_MAX_ENTRIES) overviewCache.clear();
+                overviewCache.put(cacheTrackKey, new CachedOverview(
+                        startStamp, computed, System.currentTimeMillis() + OVERVIEW_CACHE_TTL_MS));
+            }
+        }
+        return computed;
+    }
+
+    private String buildOverviewCacheStamp(Long trackFilter, long mutationVersion, LocalDate today) {
+        StringBuilder sb = new StringBuilder(160);
+        sb.append(trackFilter != null ? trackFilter : 0L)
+                .append('|').append(mutationVersion)
+                .append('|').append(today)
+                .append('|').append(playwrightManager != null && playwrightManager.isInitialized());
+        for (PlatformSpec spec : PLATFORM_SPECS) {
+            Map<String, Object> snap = loadMonitorSnapshot(spec.scoringPlatform(), false);
+            sb.append('|').append(spec.cardCode()).append(':')
+                    .append(Boolean.TRUE.equals(snap.get("isRunning")) ? '1' : '0')
+                    .append(',').append(Boolean.TRUE.equals(snap.get("pausedByRisk")) ? '1' : '0')
+                    .append(',').append(Boolean.TRUE.equals(snap.get("pausedByWaterline")) ? '1' : '0')
+                    .append(',').append(snap.get("lastScanAt"))
+                    .append(',').append(snap.get("currentProgressCurrent"))
+                    .append(',').append(snap.get("lastMessage"));
+            if (!ScoringModels.PLATFORM_SOE.equals(spec.scoringPlatform())) {
+                sb.append(',').append(isPlatformLoggedIn(spec.cardCode()) ? '1' : '0')
+                        .append(',').append(isPlatformLoginChecked(spec.cardCode()) ? '1' : '0');
+            }
+        }
+        return sb.toString();
+    }
+
+    private Map<String, Object> computeHomeOverview(Long trackFilter) {
         PreferenceProfileDto profile;
         if (trackFilter != null && jobTrackService != null) {
             profile = jobTrackService.getProfileForTrack(trackFilter);
@@ -245,6 +312,8 @@ public class OverviewService {
                 : Collections.emptyList();
         LocalDateTime now = LocalDateTime.now();
         LocalDateTime cutoff7d = now.minusDays(7);
+        int demoteDays = (profile != null && profile.getUnseenDemoteDays() != null) ? profile.getUnseenDemoteDays() : 14;
+        LocalDateTime activeRecencyCutoff = now.minusDays(Math.max(1, demoteDays));
 
         List<PlatformSpec> platformSpecs = visiblePlatformSpecs();
         Map<String, Map<String, Object>> monitorSnapshots = new LinkedHashMap<>();
@@ -256,18 +325,48 @@ public class OverviewService {
         }
         Map<String, Object> bossMonitor = monitorSnapshots.getOrDefault(ScoringModels.PLATFORM_BOSS, Collections.emptyMap());
 
+        // 0. 一次性预加载全 6 平台岗位与共享元信息，避免在推荐池/行情/方向统计/投后漏斗间重复全表扫描
+        Map<String, List<BossJobDataEntity>> rawRowsByPlatform = new LinkedHashMap<>();
+        Map<String, List<BossJobDataEntity>> allCanonicalByPlatform = new LinkedHashMap<>();
+        int globalActiveTotal = 0;
+        for (PlatformSpec spec : PLATFORM_SPECS) {
+            List<BossJobDataEntity> raw = loadPlatformRows(spec.scoringPlatform());
+            List<BossJobDataEntity> canonical = MarketInsightService.deduplicateByJobKey(raw);
+            rawRowsByPlatform.put(spec.scoringPlatform(), raw);
+            allCanonicalByPlatform.put(spec.scoringPlatform(), canonical);
+            globalActiveTotal += (int) canonical.stream()
+                    .filter(job -> !BossService.isPlatformClosed(job) && !BossService.isUserIgnored(job))
+                    .count();
+        }
+
+        List<com.zeqi.application.scoring.dto.JobTrackModels.JobTrackDto> allTracks = Collections.emptyList();
+        Map<Long, List<String>> trackKeywords = Collections.emptyMap();
+        if (jobTrackService != null) {
+            List<com.zeqi.application.scoring.dto.JobTrackModels.JobTrackDto> loadedTracks =
+                    jobTrackService.listTracks(null, rawRowsByPlatform);
+            if (loadedTracks == null) {
+                loadedTracks = jobTrackService.listTracks(null);
+            }
+            allTracks = loadedTracks != null ? loadedTracks : Collections.emptyList();
+            Map<Long, List<String>> loadedKws = jobTrackService.trackKeywordsById();
+            trackKeywords = loadedKws != null ? loadedKws : Collections.emptyMap();
+        }
+        PreferenceProfileDto recProfile = (trackFilter != null && jobTrackService != null)
+                ? profile
+                : (preferenceProfileService != null ? preferenceProfileService.getOrCreateActiveProfile() : profile);
+        Map<String, GeoLocationService.GeoCacheRecord> sharedGeoCache = geoLocationService != null
+                ? geoLocationService.loadAllCache()
+                : Collections.emptyMap();
+
         // 1. 平台实时聚合（未投递高优池 + 在招/近7天新增/已投/今日额度 + 平台行动卡 + 运行动态）
         List<TaggedPriorityJob> allPriorityCandidates = new ArrayList<>();
         List<Map<String, Object>> platforms = new ArrayList<>();
         List<Map<String, Object>> alerts = new ArrayList<>();
         List<Map<String, Object>> recentRuns = new ArrayList<>();
-        List<BossJobDataEntity> mergedCanonicalJobs = new ArrayList<>();
         Map<String, List<BossJobDataEntity>> canonicalJobsByPlatform = new LinkedHashMap<>();
-        Map<String, MarketInsightResponse> insightsByPlatform = new LinkedHashMap<>();
         List<String> platformsWithJobs = new ArrayList<>();
 
         int totalAllPlatformActive = 0;
-        int globalActiveTotal = 0;
         int totalAllPlatformJobs = 0;
         int totalRecent7dNew = 0;
         int totalPendingHighGrade = 0;
@@ -281,19 +380,19 @@ public class OverviewService {
         int totalGeoCount = 0;
 
         for (PlatformSpec spec : PLATFORM_SPECS) {
-            List<BossJobDataEntity> rawRows = loadPlatformRows(spec.scoringPlatform());
-            List<BossJobDataEntity> canonicalJobs = MarketInsightService.deduplicateByJobKey(rawRows);
-            globalActiveTotal += (int) canonicalJobs.stream()
-                    .filter(job -> !BossService.isPlatformClosed(job) && !BossService.isUserIgnored(job))
-                    .count();
             if (!platformSpecs.contains(spec)) continue;
+
+            List<BossJobDataEntity> rawRows = rawRowsByPlatform.getOrDefault(spec.scoringPlatform(), Collections.emptyList());
+            List<BossJobDataEntity> canonicalJobs = allCanonicalByPlatform.getOrDefault(spec.scoringPlatform(), Collections.emptyList());
 
             Map<String, Object> monitor = monitorSnapshots.getOrDefault(spec.scoringPlatform(), Collections.emptyMap());
             boolean isBoss = ScoringModels.PLATFORM_BOSS.equals(spec.scoringPlatform());
             boolean adapterReady = isBoss || (adapterRegistry != null && adapterRegistry.find(spec.scoringPlatform()).isPresent());
 
-            // 1a. 未投递推荐池
-            RecommendationPagedResult undelivered = queryPlatformUndelivered(spec.scoringPlatform(), adapterReady, trackFilter);
+            // 1a. 未投递推荐池（复用已加载岗位与方向元数据，跳过全量跨平台匹配）
+            RecommendationPagedResult undelivered = queryPlatformUndelivered(
+                    spec.scoringPlatform(), adapterReady, trackFilter,
+                    canonicalJobs, allTracks, trackKeywords, recProfile);
             List<RecommendationItemDto> undeliveredItems = undelivered != null && undelivered.getItems() != null
                     ? undelivered.getItems() : Collections.emptyList();
 
@@ -314,7 +413,7 @@ public class OverviewService {
             totalPendingHighGradeActiveHr += pendingHighGradeActiveHr;
             totalPendingUndelivered += undelivered != null ? undelivered.getTotal() : undeliveredItems.size();
 
-            // 1b. 原始岗位行 & 市场洞察口径
+            // 1b. 原始岗位行 & 轻量在招/坐标口径（直接基于已加载集合统计，不再逐平台触发整套 MarketInsight 引擎）
             if (trackFilter != null) {
                 rawRows = rawRows.stream()
                         .filter(j -> JobTrackService.jobBelongsToTrack(j, trackFilter, defaultTrackId, trackKws))
@@ -322,40 +421,30 @@ public class OverviewService {
                 canonicalJobs = MarketInsightService.deduplicateByJobKey(rawRows);
             }
 
-            MarketInsightResponse platformInsight = null;
-            if (marketInsightService != null) {
-                if (isBoss) {
-                    platformInsight = trackFilter != null
-                            ? marketInsightService.getPlatformMarketInsights(
-                                    ScoringModels.PLATFORM_BOSS,
-                                    null, null, null, null, null, null, null,
-                                    false, 0, false, null, null, false, trackFilter)
-                            : marketInsightService.getBossMarketInsights(
-                                    null, null, null, null, null, null, null, false, 0, false);
-                } else if (adapterReady && !canonicalJobs.isEmpty()) {
-                    platformInsight = trackFilter != null
-                            ? marketInsightService.getPlatformMarketInsights(
-                                    spec.scoringPlatform(),
-                                    null, null, null, null, null, null, null,
-                                    false, 0, false, null, null, false, trackFilter)
-                            : marketInsightService.getPlatformMarketInsights(
-                                    spec.scoringPlatform(),
-                                    null, null, null, null, null, null, null,
-                                    false, 0, false, null, null, false);
-                }
-            }
-            if (platformInsight != null) {
-                insightsByPlatform.put(spec.scoringPlatform(), platformInsight);
-            }
-
-            MarketInsightModels.OverviewKpi pKpi = platformInsight != null ? platformInsight.getKpi() : null;
-            MarketInsightModels.GeoMapData pGeo = platformInsight != null ? platformInsight.getGeoMap() : null;
-
             int platformTotalJobs;
             int platformActiveJobs;
-            if (pKpi != null) {
-                platformTotalJobs = pKpi.getUniqueJobs();
-                platformActiveJobs = pKpi.getActiveJobs();
+            if (marketInsightService != null && (isBoss || adapterReady) && !canonicalJobs.isEmpty()) {
+                List<BossJobDataEntity> marketSampleJobs = canonicalJobs.stream()
+                        .filter(j -> j != null
+                                && !BossService.isPlatformClosed(j)
+                                && !BossService.isUserIgnored(j)
+                                && !"已过滤".equals(j.getDeliveryStatus() == null ? "" : j.getDeliveryStatus().trim()))
+                        .toList();
+                platformTotalJobs = marketSampleJobs.size();
+                platformActiveJobs = (int) marketSampleJobs.stream()
+                        .filter(j -> MarketInsightService.isCurrentlyActiveJob(j, activeRecencyCutoff, now))
+                        .count();
+                totalGeoCount += marketSampleJobs.size();
+                if (geoLocationService != null
+                        && !GeoLocationService.isOverseasPlatform(spec.scoringPlatform(), adapterRegistry)) {
+                    for (BossJobDataEntity job : marketSampleJobs) {
+                        if (GeoLocationService.isOverseasJobLocation(job)) continue;
+                        GeoLocationService.ResolvedGeo resolved = geoLocationService.resolveForJob(job, sharedGeoCache);
+                        if (resolved.hasCoordinate() && GeoLocationService.PRECISION_EXACT.equals(resolved.precision())) {
+                            totalGeoExact++;
+                        }
+                    }
+                }
             } else if (!canonicalJobs.isEmpty()) {
                 platformTotalJobs = canonicalJobs.size();
                 platformActiveJobs = (int) canonicalJobs.stream()
@@ -368,7 +457,6 @@ public class OverviewService {
 
             if (!canonicalJobs.isEmpty()) {
                 platformsWithJobs.add(spec.scoringPlatform());
-                mergedCanonicalJobs.addAll(canonicalJobs);
                 canonicalJobsByPlatform.put(spec.scoringPlatform(), canonicalJobs);
             } else if (platformTotalJobs > 0) {
                 platformsWithJobs.add(spec.scoringPlatform());
@@ -413,10 +501,6 @@ public class OverviewService {
             totalRecent7dNew += platformRecent7dNew;
             totalTodayDelivered += platformTodayDelivered;
             totalDeliveredAllPlatforms += platformDeliveredTotal;
-            if (pGeo != null) {
-                totalGeoExact += pGeo.getExactCount();
-                totalGeoCount += pGeo.getTotalJobCount();
-            }
             if (supportsDeliverLimit && (loggedIn || monitorEnabled || platformTodayDelivered > 0 || platformTotalJobs > 0)) {
                 activePlatformsDailyLimit += Math.max(1, platformDailyLimit);
             }
@@ -463,6 +547,18 @@ public class OverviewService {
 
         // 2. 精选跨平台优先处理队列（单平台保持 Boss 原排序；多平台采用跨平台公平排位避免缺少 HR 活跃字段被埋没）
         List<TaggedPriorityJob> selectedPriority = selectCrossPlatformPriorityJobs(allPriorityCandidates, PRIORITY_JOB_LIMIT);
+        if (bossRecommendationService != null && !selectedPriority.isEmpty()) {
+            Map<String, List<RecommendationItemDto>> selectedByPlatform = new LinkedHashMap<>();
+            for (TaggedPriorityJob tagged : selectedPriority) {
+                if (tagged.job() != null && (tagged.job().getCrossPlatformMatches() == null || tagged.job().getCrossPlatformMatches().isEmpty())) {
+                    selectedByPlatform.computeIfAbsent(tagged.platform(), k -> new ArrayList<>()).add(tagged.job());
+                }
+            }
+            for (Map.Entry<String, List<RecommendationItemDto>> entry : selectedByPlatform.entrySet()) {
+                bossRecommendationService.attachCrossPlatformMatchesFromPreloaded(
+                        entry.getKey(), entry.getValue(), allCanonicalByPlatform);
+            }
+        }
         List<Map<String, Object>> priorityItems = new ArrayList<>();
         for (TaggedPriorityJob tagged : selectedPriority) {
             Map<String, Object> wrapped = new LinkedHashMap<>();
@@ -548,9 +644,8 @@ public class OverviewService {
         funnelKpi.put("geoTotalCount", totalGeoCount);
         funnelKpi.put("amapConfigured", amapConfigured);
 
-        // 8. 跨平台市场风向速览（多平台有数据时走统一跨平台去重聚合引擎，单平台直接复用该平台洞察）
-        MarketInsightResponse pulseSource = resolveMarketPulseSource(
-                platformsWithJobs, insightsByPlatform, canonicalJobsByPlatform, profile, now);
+        // 8. 跨平台市场风向速览（走轻量纯内存速览聚合，零额外 DB 扫描与地图/异动开销）
+        MarketInsightResponse pulseSource = resolveMarketPulseSource(canonicalJobsByPlatform, profile, now);
         MarketInsightModels.OverviewKpi pulseKpi = pulseSource != null ? pulseSource.getKpi() : null;
         MarketInsightModels.SampleMeta pulseMeta = pulseSource != null ? pulseSource.getMeta() : null;
 
@@ -561,7 +656,8 @@ public class OverviewService {
         marketPulse.put("salaryValidCount", pulseKpi != null ? pulseKpi.getSalaryValidCount() : 0);
         marketPulse.put("uniqueJobCount", pulseMeta != null ? pulseMeta.getUniqueJobCount() : 0);
         marketPulse.put("crossPlatformMergedCount", pulseMeta != null ? pulseMeta.getCrossPlatformMergedCount() : 0);
-        marketPulse.put("platformCount", platformsWithJobs.size());
+        marketPulse.put("platformCount", pulseMeta != null && pulseMeta.getIncludedPlatforms() != null
+                ? pulseMeta.getIncludedPlatforms().size() : platformsWithJobs.size());
         marketPulse.put("sampleConfidence", pulseMeta != null ? pulseMeta.getConfidence() : null);
         marketPulse.put("expectedSalaryMinK", pulseKpi != null ? pulseKpi.getExpectedSalaryMinK() : null);
         marketPulse.put("expectedSalaryMaxK", pulseKpi != null ? pulseKpi.getExpectedSalaryMaxK() : null);
@@ -570,11 +666,19 @@ public class OverviewService {
         marketPulse.put("topDistricts", pulseSource != null && pulseSource.getDistrictStats() != null
                 ? pulseSource.getDistrictStats().stream().limit(3).toList() : Collections.emptyList());
 
+        Map<String, Object> applicationPipeline = null;
+        if (applicationTrackerService != null) {
+            applicationPipeline = applicationTrackerService.getPipelineSummary(null, allCanonicalByPlatform);
+            if (applicationPipeline == null) {
+                applicationPipeline = applicationTrackerService.getPipelineSummary();
+            }
+        }
+
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("success", true);
         resp.put("generatedAt", now.toString());
         resp.put("activeTrackId", trackFilter);
-        resp.put("tracks", jobTrackService != null ? jobTrackService.listTracks(null) : Collections.emptyList());
+        resp.put("tracks", allTracks);
         resp.put("profileSummary", profileSummary);
         resp.put("alerts", alerts);
         resp.put("funnelKpi", funnelKpi);
@@ -584,43 +688,52 @@ public class OverviewService {
         resp.put("recentRuns", recentRuns);
         resp.put("bossMonitorStatus", compactMonitorStatus(bossMonitor));
         resp.put("platformMonitorStatuses", platformMonitorStatuses);
-        resp.put("applicationPipeline", applicationTrackerService != null
-                ? applicationTrackerService.getPipelineSummary()
+        resp.put("applicationPipeline", applicationPipeline != null
+                ? applicationPipeline
                 : Map.of("totalTracked", 0, "activeTotal", 0, "interviewTotal", 0, "repliedCount", 0, "offerCount", 0, "items", List.of()));
         return resp;
     }
 
     private MarketInsightResponse resolveMarketPulseSource(
-            List<String> platformsWithJobs,
-            Map<String, MarketInsightResponse> insightsByPlatform,
             Map<String, List<BossJobDataEntity>> canonicalJobsByPlatform,
             PreferenceProfileDto profile,
             LocalDateTime now
     ) {
-        if (marketInsightService == null) {
+        if (marketInsightService == null || canonicalJobsByPlatform == null || canonicalJobsByPlatform.isEmpty()) {
             return null;
         }
-        if (canonicalJobsByPlatform != null && canonicalJobsByPlatform.size() > 1) {
-            try {
-                return marketInsightService.analyzeCrossPlatformJobs(
-                        canonicalJobsByPlatform, profile,
-                        null, null, null, null, null, null, null,
-                        false, 0, false, now,
-                        Collections.emptyMap(), Collections.emptyMap(),
-                        null, null, false
-                );
-            } catch (Exception e) {
-                log.debug("跨平台合并市场风向失败，回退单平台洞察: {}", e.getMessage());
+        try {
+            MarketInsightResponse fastPulse = marketInsightService.analyzeOverviewMarketPulse(
+                    canonicalJobsByPlatform, profile, now);
+            if (fastPulse != null) {
+                return fastPulse;
             }
+        } catch (Exception e) {
+            log.debug("轻量市场风向聚合失败，回退跨平台引擎: {}", e.getMessage());
         }
-        if (platformsWithJobs.size() == 1) {
-            MarketInsightResponse single = insightsByPlatform.get(platformsWithJobs.get(0));
-            if (single != null) return single;
+        try {
+            return marketInsightService.analyzeCrossPlatformJobs(
+                    canonicalJobsByPlatform, profile,
+                    null, null, null, null, null, null, null,
+                    false, 0, false, now,
+                    Collections.emptyMap(), Collections.emptyMap(),
+                    null, null, false
+            );
+        } catch (Exception e) {
+            log.debug("跨平台合并市场风向失败: {}", e.getMessage());
+            return null;
         }
-        return insightsByPlatform.get(ScoringModels.PLATFORM_BOSS);
     }
 
-    private RecommendationPagedResult queryPlatformUndelivered(String scoringPlatform, boolean adapterReady, Long trackFilter) {
+    private RecommendationPagedResult queryPlatformUndelivered(
+            String scoringPlatform,
+            boolean adapterReady,
+            Long trackFilter,
+            List<BossJobDataEntity> preloadedCanonicalJobs,
+            List<com.zeqi.application.scoring.dto.JobTrackModels.JobTrackDto> preloadedTracks,
+            Map<Long, List<String>> preloadedTrackKeywords,
+            PreferenceProfileDto preloadedProfile
+    ) {
         if (bossRecommendationService == null || !adapterReady) {
             return RecommendationPagedResult.builder()
                     .items(Collections.emptyList())
@@ -628,6 +741,13 @@ public class OverviewService {
                     .build();
         }
         try {
+            RecommendationPagedResult fast = bossRecommendationService.listPlatformUndeliveredForOverview(
+                    scoringPlatform, trackFilter, preloadedCanonicalJobs,
+                    preloadedTracks, preloadedTrackKeywords, preloadedProfile
+            );
+            if (fast != null) {
+                return fast;
+            }
             if (ScoringModels.PLATFORM_BOSS.equals(scoringPlatform) && trackFilter == null) {
                 return bossRecommendationService.listRecommendations(
                         List.of("未投递"),

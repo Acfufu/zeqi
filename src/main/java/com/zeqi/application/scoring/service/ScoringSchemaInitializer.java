@@ -71,6 +71,7 @@ public class ScoringSchemaInitializer {
             ensureSoeTables(stmt);
             ensureJobFeedbackTable(stmt);
             ensureWpinTables(stmt);
+            ensureExploreAndStarTables(stmt);
         } catch (SQLException e) {
             throw new IllegalStateException("初始化评分与观测数据库表失败", e);
         }
@@ -1576,5 +1577,48 @@ public class ScoringSchemaInitializer {
         addColumnIfMissing(stmt, wpinCfgCols, "wpin_config", "monitor_max_scan", "INTEGER NOT NULL DEFAULT 40");
         addColumnIfMissing(stmt, wpinCfgCols, "wpin_config", "full_max_scan", "INTEGER NOT NULL DEFAULT 100");
         addColumnIfMissing(stmt, wpinCfgCols, "wpin_config", "manual_batch_deliver_limit", "INTEGER NOT NULL DEFAULT 10");
+    }
+
+    /**
+     * T-44 / T-46：初始化全站跨平台星标关注表与定向寻岗最近搜索历史表（个人业务表，绝不入 BuildCleanTemplateDb 保留白名单）。
+     */
+    private void ensureExploreAndStarTables(Statement stmt) throws SQLException {
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS user_starred_job (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    platform TEXT NOT NULL,
+                    job_key TEXT NOT NULL,
+                    source_row_id INTEGER,
+                    company_name TEXT,
+                    job_name TEXT,
+                    salary TEXT,
+                    location TEXT,
+                    job_url TEXT,
+                    track_id INTEGER,
+                    origin_type TEXT NOT NULL DEFAULT 'PLATFORM_LIST',
+                    note TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE (platform, job_key)
+                )
+                """);
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_starred_created ON user_starred_job (created_at DESC)");
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_starred_platform_row ON user_starred_job (platform, source_row_id)");
+
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS targeted_search_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    company_query TEXT,
+                    role_query TEXT,
+                    city_query TEXT,
+                    track_id INTEGER,
+                    selected_platforms_json TEXT,
+                    local_hit_count INTEGER NOT NULL DEFAULT 0,
+                    live_hit_count INTEGER NOT NULL DEFAULT 0,
+                    last_searched_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """);
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_tsh_last_searched ON targeted_search_history (last_searched_at DESC)");
     }
 }

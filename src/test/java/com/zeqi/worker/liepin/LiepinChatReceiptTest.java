@@ -20,6 +20,31 @@ import static org.mockito.Mockito.*;
  * 猎聘三态「聊一聊」回执、卡片身份核验、安全尝试上限、推荐位隔离与滚动停止竞态离线回归测试。
  */
 class LiepinChatReceiptTest {
+    @Test
+    void onlyMatchingClosedDetailIsSkippedWithoutAnAttempt() {
+        var page = mock(Page.class);
+        var svc = mock(LiepinService.class);
+        var worker = new Liepin();
+        worker.setPage(page);
+        worker.setConfig(new LiepinConfig());
+        worker.setLiepinService(svc);
+        var job = new LiepinEntity();
+        job.setJobId(75743832L);
+        job.setJobLink("https://www.liepin.com/job/1975743832.shtml");
+        var empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.evaluate(anyString())).thenReturn("该职位已暂停招聘");
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            when(page.url()).thenReturn("https://www.liepin.com/job/1900000000.shtml");
+            assertFalse(worker.deliverSingleJob(job).skipped());
+            verify(svc, never()).markLiepinJobClosedWithoutTouchingUpdatedAt(anyLong());
+            when(page.url()).thenReturn(job.getJobLink());
+            var result = worker.deliverSingleJob(job);
+            assertTrue(result.skipped());
+            assertFalse(result.success());
+            verify(svc).markLiepinJobClosedWithoutTouchingUpdatedAt(75743832L);
+        }
+    }
 
     private static Locator emptyLocator() {
         Locator loc = mock(Locator.class);
@@ -35,6 +60,7 @@ class LiepinChatReceiptTest {
         when(loc.nth(0)).thenReturn(loc);
         when(loc.count()).thenReturn(1);
         when(loc.isVisible()).thenReturn(true);
+        when(loc.isEnabled()).thenReturn(true);
         when(loc.textContent()).thenReturn(text);
         when(loc.getAttribute("class")).thenReturn(cssClass);
         return loc;
@@ -215,7 +241,10 @@ class LiepinChatReceiptTest {
         when(primaryScope.locator(anyString())).thenReturn(empty);
 
         Locator primaryChatBtn = visibleLocator("聊一聊", "ant-btn ant-btn-primary");
-        when(primaryScope.locator("button:has-text('聊一聊')")).thenReturn(primaryChatBtn);
+        ElementHandle original = mock(ElementHandle.class);
+        when(primaryChatBtn.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(original);
+        when(primaryChatBtn.evaluate(anyString(), eq(original))).thenReturn(true);
+        when(primaryScope.locator(Liepin.CHAT_ACTIONS)).thenReturn(primaryChatBtn);
         when(page.locator("section.job-apply-container")).thenReturn(primaryScope);
 
         // 模拟全页推荐岗位区存在「继续聊」（若未限定作用域会被误判为已投递）
@@ -238,7 +267,8 @@ class LiepinChatReceiptTest {
 
         Liepin.SingleDeliverResult res = worker.deliverSingleJob(job);
         // 应点击主操作区的「聊一聊」（而不是直接误判已沟通并跳过点击），且点击后无回执返回「待核对」
-        verify(primaryChatBtn, times(1)).click(any());
+        verify(original).click(any(ElementHandle.ClickOptions.class));
+        verify(original).dispose();
         verify(svc, times(1)).recordDeliverAttempt();
         verify(svc, never()).markDelivered(anyLong());
         verify(svc, never()).syncAlreadyDelivered(anyLong());
@@ -311,7 +341,7 @@ class LiepinChatReceiptTest {
             stop.set(true);
             return null;
         }).when(chatBtn).scrollIntoViewIfNeeded();
-        when(page.locator("button:has-text('聊一聊')")).thenReturn(chatBtn);
+        when(page.locator(Liepin.CHAT_ACTIONS)).thenReturn(chatBtn);
 
         Liepin worker = new Liepin();
         worker.setLiepinService(svc);
@@ -334,5 +364,83 @@ class LiepinChatReceiptTest {
         verify(chatBtn, never()).click();
         verify(svc, never()).markDelivered(anyLong());
         verify(svc, never()).recordDeliverAttempt();
+    }
+
+    @Test
+    void pausedJobTextAndSafeLiepinBlockAreDetected() {
+        assertTrue(Liepin.isClosedOrPausedJobText("该职位已暂停招聘，看看其他热门岗位"));
+        assertTrue(Liepin.isClosedOrPausedJobText("提示：职位已下线"));
+        assertTrue(Liepin.isClosedOrPausedJobText("抱歉，该职位不存在"));
+        assertTrue(Liepin.isClosedOrPausedJobText("该岗位已停止招聘"));
+        assertTrue(Liepin.isClosedOrPausedJobText("职位已下线啦！"));
+        assertFalse(Liepin.isClosedOrPausedJobText("负责处理职位已下线的投诉"));
+        assertFalse(Liepin.isClosedOrPausedJobText("职位介绍：负责后端系统架构设计与核心服务研发"));
+
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.url()).thenReturn("https://safe.liepin.com/v/intercept/verifysms");
+        Liepin worker = new Liepin();
+        worker.setPage(page);
+        assertTrue(worker.isSecurityOrLoginPage(page), "safe.liepin.com 应被识别为风控拦截");
+
+        when(page.url()).thenReturn("https://www.liepin.com/job/1968004.shtml");
+        when(page.evaluate(anyString())).thenReturn("访问频率过高，请稍后再试");
+        assertTrue(worker.isSecurityOrLoginPage(page), "软限流正文提示应被识别为风控拦截");
+    }
+
+    @Test
+    void detailIdentityCheckPreventsClosingWrongRedirectedJobAndReturnsClosedIdsForSamePageSkip() {
+        assertTrue(Liepin.isDetailPageMatchingJob("https://www.liepin.com/job/1975743831.shtml", 75743831L));
+        assertTrue(Liepin.isDetailPageMatchingJob("https://www.liepin.com/job/1975743831.shtml", 1975743831L));
+        assertFalse(Liepin.isDetailPageMatchingJob("https://www.liepin.com/job/1999999999.shtml", 75743831L));
+        assertFalse(Liepin.isDetailPageMatchingJob("https://evil.example.com/job/1975743831.shtml", 75743831L));
+
+        LiepinService svc = mock(LiepinService.class);
+        when(svc.reserveDetailAttempt(anyInt())).thenReturn(true);
+        // 即使停招写库遇 SQLite 锁抛异常，本轮已确认停招的岗位也必须留在 closedIds 中供列表循环跳过
+        when(svc.markLiepinJobClosedWithoutTouchingUpdatedAt(75743832L))
+                .thenThrow(new RuntimeException("SQLITE_BUSY"));
+
+        Page mainPage = mock(Page.class);
+        com.microsoft.playwright.BrowserContext ctx = mock(com.microsoft.playwright.BrowserContext.class);
+        when(mainPage.context()).thenReturn(ctx);
+
+        Page redirectedClosedPage = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(redirectedClosedPage.locator(anyString())).thenReturn(empty);
+        when(redirectedClosedPage.url()).thenReturn("https://www.liepin.com/job/1999999999.shtml");
+        when(redirectedClosedPage.evaluate(anyString())).thenReturn("该职位已暂停招聘");
+
+        Page matchingClosedPage = mock(Page.class);
+        when(matchingClosedPage.locator(anyString())).thenReturn(empty);
+        when(matchingClosedPage.url()).thenReturn("https://www.liepin.com/job/1975743832.shtml");
+        when(matchingClosedPage.evaluate(anyString())).thenReturn("该职位已暂停招聘");
+
+        when(ctx.newPage()).thenReturn(redirectedClosedPage, matchingClosedPage);
+
+        Liepin worker = new Liepin();
+        worker.setLiepinService(svc);
+        worker.setPage(mainPage);
+        worker.setConfig(new LiepinConfig());
+
+        LiepinEntity redirectedJob = new LiepinEntity();
+        redirectedJob.setJobId(75743831L);
+        redirectedJob.setJobLink("https://www.liepin.com/job/1975743831.shtml");
+
+        LiepinEntity closedJob = new LiepinEntity();
+        closedJob.setJobId(75743832L);
+        closedJob.setJobLink("https://www.liepin.com/job/1975743832.shtml");
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            @SuppressWarnings("unchecked")
+            java.util.Set<Long> closedIds = (java.util.Set<Long>) ReflectionTestUtils.invokeMethod(
+                    worker, "fetchDetailsWithinBudget", java.util.List.of(redirectedJob, closedJob));
+            assertNotNull(closedIds);
+            assertFalse(closedIds.contains(75743831L), "落地页跳到其他岗位时绝不能把原岗位标为停招");
+            assertTrue(closedIds.contains(75743832L), "本轮确认停招的岗位 ID 必须返回给当页自动沟通循环跳过");
+        }
+        verify(svc, never()).markLiepinJobClosedWithoutTouchingUpdatedAt(75743831L);
+        verify(svc, times(1)).markLiepinJobClosedWithoutTouchingUpdatedAt(75743832L);
     }
 }

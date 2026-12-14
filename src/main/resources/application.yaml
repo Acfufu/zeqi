@@ -7,7 +7,7 @@ spring:
     app:
       name: 择栖 (ZeQi)
       slogan: 良禽择善木而栖
-      version: 1.1.8
+      version: 1.1.10
       description: 择栖 ZeQi · AI 求职决策工作台
   banner:
     charset: UTF-8
@@ -16,7 +16,7 @@ spring:
     url: ${ZEQI_DB_URL:jdbc:sqlite:./db/zeqi.db?busy_timeout=5000&journal_mode=WAL}
     driver-class-name: org.sqlite.JDBC
     hikari:
-      maximum-pool-size: 5
+      maximum-pool-size: 8
       connection-test-query: SELECT 1
       connection-init-sql: PRAGMA busy_timeout = 5000;
   sql:

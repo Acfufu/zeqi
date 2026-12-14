@@ -57,6 +57,26 @@ public class IguopinSoeCollector implements SoeCollector {
         return SoeModels.ENGINE_IGUOPIN.equalsIgnoreCase(engine);
     }
 
+    /**
+     * T-44：免登录纯 HTTP 只读定向搜索国聘网第 1 页（不占浏览器槽位，0 风控）。
+     */
+    public List<CollectedSoeItem> searchFirstPage(String query, String city, int limit) throws Exception {
+        Map<String, CollectedSoeItem> dedup = new LinkedHashMap<>();
+        List<String> districtCodes = List.of();
+        if (city != null && !city.isBlank() && !"全国".equals(city.trim()) && !"不限".equals(city.trim())) {
+            List<SoeCityCodes.CityCode> resolved = SoeCityCodes.resolveCollectionCities(List.of(city.trim()));
+            districtCodes = resolved.stream().map(SoeCityCodes.CityCode::iguopinDistrictCode).toList();
+        }
+        SourceItemView virtualSource = SourceItemView.builder()
+                .id("iguopin_cujiuye")
+                .name("国聘网 · 央国企专场")
+                .engine(SoeModels.ENGINE_IGUOPIN)
+                .build();
+        int max = Math.max(1, Math.min(PAGE_SIZE, limit > 0 ? limit : PAGE_SIZE));
+        fetchPages(virtualSource, districtCodes, query != null ? query.trim() : "", max, Set.of(), dedup, () -> false);
+        return new ArrayList<>(dedup.values());
+    }
+
     @Override
     public List<CollectedSoeItem> collect(
             SourceItemView source,

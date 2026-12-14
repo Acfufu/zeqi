@@ -54,6 +54,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.mybatis.spring.SqlSessionTemplate;
 import org.mybatis.spring.transaction.SpringManagedTransactionFactory;
 import org.springframework.boot.DefaultApplicationArguments;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -66,6 +67,7 @@ import java.sql.Statement;
 import java.time.LocalDateTime;
 import java.util.*;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -478,6 +480,64 @@ class AiDeepAnalysisPhase3Test {
         assertTrue(afterRefresh.getSummary().isStale());
         assertTrue(afterRefresh.isCompanyCacheStale());
         assertEquals(2, afterRefresh.getLatestCompanyCacheVersion());
+    }
+
+    @Test
+    void overlappingCancellationsPublishWorkbenchSummariesInVersionOrder() throws Exception {
+        TestHarness h = createHarness("queue-summary.db", WebSearchService.PROVIDER_NONE, "");
+        h.queueService.setAutoDispatchForTesting(false);
+        when(h.bossService.getBossJobById(301L))
+                .thenReturn(sampleJob(301L, "e301", "u301", "甲公司", "岗位甲", "20-30K"));
+        when(h.bossService.getBossJobById(302L))
+                .thenReturn(sampleJob(302L, "e302", "u302", "乙公司", "岗位乙", "18-25K"));
+
+        var events = new CopyOnWriteArrayList<JobAnalysisQueueService.AiQueueSummarySnapshot>();
+        var firstPublishStarted = new CountDownLatch(1);
+        var releaseFirstPublish = new CountDownLatch(1);
+        ReflectionTestUtils.setField(h.queueService, "eventPublisher", (ApplicationEventPublisher) event -> {
+            if (event instanceof JobAnalysisQueueService.AiQueueSummaryChanged change) {
+                var summary = change.snapshot();
+                if (summary.activeTotal() == 1) {
+                    firstPublishStarted.countDown();
+                    try {
+                        assertTrue(releaseFirstPublish.await(10, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                }
+                events.add(summary);
+            }
+        });
+
+        var queued = h.queueService.enqueueBossJobs(List.of(301L, 302L), false).queuedTasks();
+        Long firstId = queued.get(0).getId();
+        Long secondId = queued.get(1).getId();
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            try {
+                var first = executor.submit(() -> h.queueService.cancelTask(firstId));
+                assertTrue(firstPublishStarted.await(5, TimeUnit.SECONDS));
+                var second = executor.submit(() -> h.queueService.cancelTask(secondId));
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (!JobAnalysisQueueService.STATUS_CANCELLED.equals(h.taskMapper.selectById(secondId).getStatus())
+                        && System.nanoTime() < deadline) {
+                    Thread.sleep(10);
+                }
+                assertEquals(JobAnalysisQueueService.STATUS_CANCELLED, h.taskMapper.selectById(secondId).getStatus());
+                assertEquals(1, events.size(), "旧摘要发布完前，归零事件不能先到达");
+                releaseFirstPublish.countDown();
+                first.get(5, TimeUnit.SECONDS);
+                second.get(5, TimeUnit.SECONDS);
+            } finally {
+                releaseFirstPublish.countDown();
+            }
+        }
+        assertEquals(List.of(2L, 1L, 0L), events.stream().map(JobAnalysisQueueService.AiQueueSummarySnapshot::activeTotal).toList());
+        assertEquals("乙公司·岗位乙", events.get(1).runningLabel());
+        for (int i = 1; i < events.size(); i++) {
+            assertTrue(events.get(i).version() > events.get(i - 1).version());
+        }
+        assertTrue(h.queueService.getActiveSummarySnapshot().version() > events.getLast().version());
     }
 
     @Test

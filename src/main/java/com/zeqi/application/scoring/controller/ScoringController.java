@@ -98,6 +98,9 @@ public class ScoringController {
     @Autowired(required = false)
     private com.zeqi.application.scoring.service.OptionalPlatformVisibilityService optionalPlatformVisibilityService;
 
+    @Autowired(required = false)
+    private com.zeqi.application.scoring.service.PlatformCommSyncService platformCommSyncService;
+
     private static final String PLATFORM_REGEX = "{platform:boss|zhilian|liepin|job51|soe|wpin}";
 
     /**
@@ -765,6 +768,44 @@ public class ScoringController {
         resp.put("tracker", tracker);
         resp.put("message", ok ? "已标记为已投递并加入投后追踪" : "标记失败：未找到对应岗位");
         return ok ? ResponseEntity.ok(resp) : ResponseEntity.badRequest().body(resp);
+    }
+
+    /**
+     * 按需只读补拉单个本地已采岗位的原页完整 JD 并立即重算预筛评分（如遇停招则同步标为已下线）
+     */
+    @PostMapping("/" + PLATFORM_REGEX + "/jobs/{id}/fetch-jd")
+    public ResponseEntity<Map<String, Object>> fetchPlatformJobOriginalJd(
+            @PathVariable("platform") String platform,
+            @PathVariable Long id,
+            @RequestParam(value = "trackId", required = false) Long trackId
+    ) {
+        if (platformCommSyncService == null) {
+            return ResponseEntity.status(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("success", false, "message", "跨平台详情补拉服务未就绪"));
+        }
+        try {
+            var res = platformCommSyncService.fetchLocalJobOriginalJd(platform, id, trackId);
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("success", true);
+            resp.put("closed", res.closed());
+            resp.put("fetched", res.fetched());
+            resp.put("rescoredCount", res.rescoredCount());
+            resp.put("message", res.message());
+            if (res.item() != null) resp.put("item", res.item());
+            return ResponseEntity.ok(resp);
+        } catch (com.zeqi.application.scoring.service.PlatformCommSyncService.SyncInProgressException e) {
+            return ResponseEntity.status(org.springframework.http.HttpStatus.CONFLICT)
+                    .body(Map.of("success", false, "message", e.getMessage()));
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            return ResponseEntity.badRequest()
+                    .body(Map.of("success", false, "message", e.getMessage()));
+        } catch (Exception e) {
+            log.error("按需补拉本地岗位原页 JD 失败: platform={}, id={}", platform, id, e);
+            return ResponseEntity.internalServerError().body(Map.of(
+                    "success", false,
+                    "message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "拉取原岗 JD 失败")
+            ));
+        }
     }
 
     /**

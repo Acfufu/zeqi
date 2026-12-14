@@ -9,6 +9,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Compass,
   Eye,
   EyeOff,
   FileText,
@@ -38,8 +39,9 @@ import {
   SEEN_CHANGELOG_VERSION_KEY,
   formatVersionTag,
 } from '@/lib/brand'
-import { createSSEWithBackoff } from '@/lib/sse'
+import { createSSEWithBackoff, readAiQueueSummary } from '@/lib/sse'
 import { OFFERS_BADGE_REFRESH_EVENT, type OffersBadgeSummary } from '@/lib/offers-badge'
+import { STARS_CHANGED_EVENT } from '@/lib/explore-search'
 import {
   PLATFORM_VISIBILITY_CHANGED_EVENT,
   normalizePlatformId,
@@ -122,6 +124,8 @@ export default function Sidebar({
 
   // 面试与 Offer 双色分级气泡（纯本地 SQLite 毫秒聚合，随 30 秒心跳与前端事件即时刷新）
   const [offersBadge, setOffersBadge] = useState<OffersBadgeSummary | null>(null)
+  // 全站跨平台星标关注数量（通过事件实时同步，0 额外轮询）
+  const [starredCount, setStarredCount] = useState<number>(0)
   // 招聘平台侧栏显隐状态（默认 6 平台全显，用户可将不常用平台收纳至「已隐藏平台」折叠分组）
   const [hiddenPlatforms, setHiddenPlatforms] = useState<string[]>([])
   const [hiddenGroupExpanded, setHiddenGroupExpanded] = useState(false)
@@ -188,14 +192,47 @@ export default function Sidebar({
     }
   }, [])
 
+  const initialOffersBadgeRef = useRef(true)
   useEffect(() => {
-    void fetchOffersBadge()
+    const isInitial = initialOffersBadgeRef.current
+    initialOffersBadgeRef.current = false
+    const timer = isInitial ? window.setTimeout(() => void fetchOffersBadge(), 250) : null
+    if (!isInitial) {
+      void fetchOffersBadge()
+    }
     const onRefresh = () => {
       void fetchOffersBadge()
     }
     window.addEventListener(OFFERS_BADGE_REFRESH_EVENT, onRefresh)
-    return () => window.removeEventListener(OFFERS_BADGE_REFRESH_EVENT, onRefresh)
+    return () => {
+      if (timer != null) window.clearTimeout(timer)
+      window.removeEventListener(OFFERS_BADGE_REFRESH_EVENT, onRefresh)
+    }
   }, [fetchOffersBadge, pathname])
+
+  useEffect(() => {
+    const fetchStarCount = async () => {
+      try {
+        const res = await fetch(`${API_BASE}/api/scoring/explore/platforms`, { cache: 'no-store' })
+        if (!res.ok) return
+        const data = await res.json().catch(() => ({}))
+        if (typeof data.starredCount === 'number') {
+          setStarredCount(data.starredCount)
+        }
+      } catch {}
+    }
+    void fetchStarCount()
+    const onStarsChanged = (ev: Event) => {
+      const custom = ev as CustomEvent<number | null>
+      if (typeof custom.detail === 'number') {
+        setStarredCount(custom.detail)
+      } else {
+        void fetchStarCount()
+      }
+    }
+    window.addEventListener(STARS_CHANGED_EVENT, onStarsChanged)
+    return () => window.removeEventListener(STARS_CHANGED_EVENT, onStarsChanged)
+  }, [])
 
   useEffect(() => {
     setMounted(true)
@@ -233,11 +270,14 @@ export default function Sidebar({
     }
   }, [themeMenuOpen])
 
-  // 1. 轻量健康检查（仅每 30 秒一次）
+  // 1. 轻量健康检查（首屏错峰 600ms，之后每 30 秒一次，避免启动瞬间抢占 HTTP/1.1 连接槽）
   useEffect(() => {
+    let firstCheck = true
     const check = async () => {
       if (checkingRef.current) return
       checkingRef.current = true
+      const isInitialRun = firstCheck
+      firstCheck = false
       const baseUrl = API_BASE
       const signal = AbortSignal.timeout(3000)
       try {
@@ -265,7 +305,9 @@ export default function Sidebar({
         if (upd) {
           syncUpdateStatus(upd)
         }
-        void fetchOffersBadge()
+        if (!isInitialRun) {
+          void fetchOffersBadge()
+        }
       } catch {
         setHealth('unknown')
       } finally {
@@ -273,15 +315,28 @@ export default function Sidebar({
       }
     }
 
-    void check()
+    const startupTimer = window.setTimeout(() => {
+      void check()
+    }, 600)
     const interval = setInterval(check, 30000)
-    return () => clearInterval(interval)
-  }, [syncUpdateStatus])
+    return () => {
+      window.clearTimeout(startupTimer)
+      clearInterval(interval)
+    }
+  }, [syncUpdateStatus, fetchOffersBadge])
 
-  // 2. 订阅平台登录态 SSE
+  // 2. 订阅全局工作台 SSE（复用单条连接同步平台登录态 + AI 深度分析队列摘要，释放 1 条常驻 HTTP/1.1 槽位）
   useEffect(() => {
     if (typeof window === 'undefined' || typeof EventSource === 'undefined') return
+    let queueVersion = -1
+    const applyQueueSummary = (value: unknown) => {
+      const summary = readAiQueueSummary(value)
+      if (!summary || summary.version < queueVersion) return
+      queueVersion = summary.version
+      setAiQueue({ activeTotal: summary.activeTotal, runningLabel: summary.runningLabel })
+    }
     const client = createSSEWithBackoff(`${API_BASE}/api/jobs/login-status/stream`, {
+      onOpen: () => { queueVersion = -1 },
       listeners: [
         {
           name: 'connected',
@@ -315,6 +370,7 @@ export default function Sidebar({
                   savedSession: Boolean(p.wpinSavedSession),
                 },
               })
+              applyQueueSummary(p.aiQueue)
             } catch {}
           },
         },
@@ -337,51 +393,11 @@ export default function Sidebar({
             } catch {}
           },
         },
-        { name: 'ping', handler: () => {} },
-      ],
-    })
-    return () => client.close()
-  }, [])
-
-  // 3. 订阅 Phase 3 AI 深度分析队列 SSE
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof EventSource === 'undefined') return
-    const client = createSSEWithBackoff(`${API_BASE}/api/scoring/analysis/tasks/stream`, {
-      listeners: [
         {
-          name: 'snapshot',
+          name: 'ai-queue-summary',
           handler: (event) => {
             try {
-              const payload = JSON.parse(event.data)
-              const activeTotal = Number(payload?.summary?.activeTotal ?? 0)
-              const tasks = Array.isArray(payload?.tasks) ? payload.tasks : []
-              const cur = tasks.find(
-                (t: { status?: string }) =>
-                  t.status === 'ANALYZING' || t.status === 'COLLECTING' || t.status === 'QUEUED'
-              )
-              setAiQueue({
-                activeTotal,
-                runningLabel: cur ? `${cur.companyName || ''}${cur.jobName ? `·${cur.jobName}` : ''}` : '',
-              })
-            } catch {}
-          },
-        },
-        {
-          name: 'task-update',
-          handler: (event) => {
-            try {
-              const payload = JSON.parse(event.data)
-              const activeTotal = Number(payload?.summary?.activeTotal ?? 0)
-              const task = payload?.task
-              setAiQueue((prev) => ({
-                activeTotal,
-                runningLabel:
-                  activeTotal <= 0
-                    ? ''
-                    : task && (task.status === 'ANALYZING' || task.status === 'COLLECTING' || task.status === 'QUEUED')
-                    ? `${task.companyName || ''}${task.jobName ? `·${task.jobName}` : ''}`
-                    : prev.runningLabel,
-              }))
+              applyQueueSummary(JSON.parse(event.data))
             } catch {}
           },
         },
@@ -498,6 +514,7 @@ export default function Sidebar({
 
   const isHomeActive = pathname === '/'
   const isMarketActive = pathname === '/market' || pathname.startsWith('/market/')
+  const isExploreActive = pathname === '/explore' || pathname.startsWith('/explore/')
   const isOffersActive = pathname === '/offers' || pathname.startsWith('/offers/')
 
   return (
@@ -515,6 +532,7 @@ export default function Sidebar({
         <Tooltip content={collapsed ? `${BRAND.name} ${BRAND.englishName} · ${BRAND.slogan}` : undefined} side="right">
           <Link
             href="/"
+            prefetch={false}
             aria-label={collapsed ? `${BRAND.name}主页` : undefined}
             className="group flex items-center gap-2.5 min-w-0"
           >
@@ -562,9 +580,9 @@ export default function Sidebar({
         )}
       </div>
 
-      {/* 2. 中部主导航区：底层铺展主题专属水墨/立绘底背景，前景为导航层（重叠处以磨砂渐隐柔和过渡） */}
+      {/* 2. 中部主导航区：底层按当前皮肤按需挂载水墨/立绘底图（避免未激活主题在首屏下载多余大图） */}
       <div className="relative flex-1 min-h-0 overflow-hidden">
-        {!collapsed && (
+        {!collapsed && mounted && (theme || 'celadon') === 'celadon' && (
           <div
             aria-hidden="true"
             className="celadon-only-flex sidebar-crane-bg pointer-events-none select-none absolute inset-x-0 bottom-0 z-0 items-end justify-center overflow-hidden"
@@ -572,13 +590,14 @@ export default function Sidebar({
             <img
               src="/celadon-crane.png"
               alt=""
+              loading="lazy"
               draggable={false}
               className="w-[228px] max-w-none object-contain object-bottom pb-1 opacity-[0.9]"
             />
           </div>
         )}
 
-        {!collapsed && (
+        {!collapsed && mounted && theme === 'whale' && (
           <div
             aria-hidden="true"
             className="whale-only-flex pointer-events-none select-none absolute inset-x-0 bottom-0 z-0 items-end justify-center overflow-hidden"
@@ -586,6 +605,7 @@ export default function Sidebar({
             <img
               src="/whale-maid.webp"
               alt=""
+              loading="lazy"
               draggable={false}
               className="w-[198px] max-w-none object-contain object-bottom pb-1 opacity-[0.9]"
             />
@@ -606,6 +626,7 @@ export default function Sidebar({
           <Tooltip content={collapsed ? '总览主页' : undefined} side="right" asBlock>
             <Link
               href="/"
+              prefetch={false}
               aria-label={collapsed ? '总览主页' : undefined}
               className={`group relative flex items-center rounded-xl transition-all duration-150 ${
                 collapsed ? 'justify-center h-10 w-full' : 'gap-2.5 px-3 py-2'
@@ -630,6 +651,7 @@ export default function Sidebar({
           <Tooltip content={collapsed ? '市场行情（跨 4 平台聚合大盘）' : undefined} side="right" asBlock>
             <Link
               href="/market"
+              prefetch={false}
               aria-label={collapsed ? '市场行情' : undefined}
               className={`group relative flex items-center rounded-xl transition-all duration-150 ${
                 collapsed ? 'justify-center h-10 w-full' : 'gap-2.5 px-3 py-2'
@@ -651,6 +673,48 @@ export default function Sidebar({
             </Link>
           </Tooltip>
 
+          <Tooltip
+            content={
+              collapsed
+                ? `探索寻岗（跨平台定向搜索、AI 方向探索与我关注的岗位${starredCount > 0 ? ` · 已关注 ${starredCount}` : ''}）`
+                : undefined
+            }
+            side="right"
+            asBlock
+          >
+            <Link
+              href="/explore"
+              prefetch={false}
+              aria-label={collapsed ? '探索寻岗' : undefined}
+              className={`group relative flex items-center rounded-xl transition-all duration-150 ${
+                collapsed ? 'justify-center h-10 w-full' : 'gap-2.5 px-3 py-2'
+              } ${
+                isExploreActive
+                  ? 'bg-primary/10 text-primary font-semibold shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100/90 dark:hover:bg-white/[0.06] font-medium'
+              }`}
+            >
+              {isExploreActive && !collapsed && (
+                <span className="celadon-nav-bar absolute left-0 top-1/2 -translate-y-1/2 h-5 w-[3px] rounded-r-full bg-primary" />
+              )}
+              <Compass
+                className={`h-[18px] w-[18px] shrink-0 transition-transform group-hover:scale-105 ${
+                  isExploreActive ? 'text-primary' : 'text-slate-500 dark:text-slate-400'
+                }`}
+              />
+              {!collapsed && (
+                <>
+                  <span className="flex-1 truncate text-[13.5px]">探索寻岗</span>
+                  {starredCount > 0 && (
+                    <span className="shrink-0 rounded-full border border-amber-500/25 bg-amber-500/12 px-1.5 py-0.2 text-[10.5px] font-semibold leading-4 text-amber-800 dark:text-amber-300 tabular-nums">
+                      {starredCount > 99 ? '99+' : starredCount}
+                    </span>
+                  )}
+                </>
+              )}
+            </Link>
+          </Tooltip>
+
           {(() => {
             const badgeNum = offersBadge?.badgeNumber ?? 0
             const badgeTone = offersBadge?.badgeTone ?? 'none'
@@ -663,6 +727,7 @@ export default function Sidebar({
               <Tooltip content={collapsed || badgeNum > 0 ? badgeTip : undefined} side="right" asBlock>
                 <Link
                   href="/offers"
+                  prefetch={false}
                   aria-label={collapsed ? badgeTip : undefined}
                   className={`group relative flex items-center rounded-xl transition-all duration-150 ${
                     collapsed ? 'justify-center h-10 w-full' : 'gap-2.5 px-3 py-2'
@@ -759,6 +824,7 @@ export default function Sidebar({
                 >
                   <Link
                     href={item.href}
+                    prefetch={false}
                     aria-label={collapsed ? statusTip : undefined}
                     className={`group relative flex items-center rounded-xl transition-all duration-150 ${
                       collapsed ? 'justify-center h-10 w-full' : 'gap-2.5 px-3 py-[7px]'
@@ -864,6 +930,7 @@ export default function Sidebar({
                       <div key={item.href} className="group/hidden relative">
                         <Link
                           href={item.href}
+                          prefetch={false}
                           className={`flex items-center gap-2 rounded-xl px-2.5 py-1.5 pr-8 text-xs transition-colors ${
                             isActive
                               ? 'bg-primary/10 text-primary font-semibold'
@@ -922,6 +989,7 @@ export default function Sidebar({
               <Tooltip key={item.href} content={collapsed ? item.label : undefined} side="right" asBlock>
                 <Link
                   href={item.href}
+                  prefetch={false}
                   aria-label={collapsed ? item.label : undefined}
                   className={`group relative flex items-center rounded-xl transition-all duration-150 ${
                     collapsed ? 'justify-center h-10 w-full' : 'gap-2.5 px-3 py-2'
@@ -967,6 +1035,7 @@ export default function Sidebar({
           >
             <Link
               href="/boss?tab=jobs"
+              prefetch={false}
               aria-label={collapsed ? `AI 深度分析队列，${aiQueue.activeTotal} 项` : undefined}
               className={`flex items-center rounded-xl border border-violet-500/30 bg-violet-500/10 text-violet-700 dark:text-violet-300 hover:bg-violet-500/15 transition-colors ${
                 collapsed ? 'justify-center h-9 w-full' : 'gap-2 px-2.5 py-2'

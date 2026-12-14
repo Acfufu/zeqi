@@ -116,6 +116,9 @@ public class MarketInsightService {
     @Autowired(required = false)
     private ConfigService configService;
 
+    @Autowired(required = false)
+    private StarredJobService starredJobService;
+
     public void setEvaluationMapper(JobEvaluationMapper evaluationMapper) {
         this.evaluationMapper = evaluationMapper;
     }
@@ -558,6 +561,121 @@ public class MarketInsightService {
         );
     }
 
+    /**
+     * 首页「市场风向速览」专用轻量纯内存聚合：
+     * 仅计算薪资分位、样本置信度、TOP 缺口技能与 TOP 商圈，跳过地图全量点位、职级/行业矩阵、活跃公司与 30 天异动表扫描，
+     * 避免首页冷启动触发整套完整大盘引擎。
+     */
+    public MarketInsightResponse analyzeOverviewMarketPulse(
+            Map<String, List<BossJobDataEntity>> jobsByPlatform,
+            PreferenceProfileDto profile,
+            LocalDateTime now
+    ) {
+        LocalDateTime refNow = now != null ? now : LocalDateTime.now();
+        int demoteDays = (profile != null && profile.getUnseenDemoteDays() != null) ? profile.getUnseenDemoteDays() : 14;
+        LocalDateTime activeRecencyCutoff = refNow.minusDays(Math.max(1, demoteDays));
+
+        Map<String, List<BossJobDataEntity>> filteredUniqueByPlatform = new LinkedHashMap<>();
+        if (jobsByPlatform != null) {
+            var orderedPlatforms = jobsByPlatform.entrySet().stream()
+                    .sorted(Comparator.comparingInt(entry ->
+                            ScoringModels.ALL_PLATFORMS.indexOf(ScoringModels.normalizePlatform(entry.getKey()))))
+                    .toList();
+            for (Map.Entry<String, List<BossJobDataEntity>> entry : orderedPlatforms) {
+                String pf = ScoringModels.normalizePlatform(entry.getKey());
+                List<BossJobDataEntity> rows = entry.getValue() != null ? entry.getValue() : List.of();
+                List<BossJobDataEntity> deduped = deduplicateByJobKey(rows).stream()
+                        .filter(job -> job != null
+                                && !BossService.isPlatformClosed(job)
+                                && !BossService.isUserIgnored(job)
+                                && !"已过滤".equals(safe(job.getDeliveryStatus())))
+                        .toList();
+                if (!deduped.isEmpty()) {
+                    filteredUniqueByPlatform.put(pf, deduped);
+                }
+            }
+        }
+
+        boolean crossPlatform = filteredUniqueByPlatform.size() > 1;
+        int crossPlatformMergedCount = 0;
+        List<BossJobDataEntity> uniqueJobs;
+        if (crossPlatform) {
+            int totalBeforeCrossDedup = filteredUniqueByPlatform.values().stream().mapToInt(List::size).sum();
+            List<AggregatedJobEntry> merged = deduplicateAcrossPlatforms(filteredUniqueByPlatform);
+            crossPlatformMergedCount = Math.max(0, totalBeforeCrossDedup - merged.size());
+            uniqueJobs = new ArrayList<>(merged.size());
+            for (AggregatedJobEntry e : merged) {
+                uniqueJobs.add(e.job());
+            }
+        } else if (filteredUniqueByPlatform.size() == 1) {
+            uniqueJobs = filteredUniqueByPlatform.values().iterator().next();
+        } else {
+            uniqueJobs = Collections.emptyList();
+        }
+
+        int activeCount = 0;
+        int jdValidCount = 0;
+        List<Double> allSalaries = new ArrayList<>();
+        for (BossJobDataEntity job : uniqueJobs) {
+            if (isCurrentlyActiveJob(job, activeRecencyCutoff, refNow)) {
+                activeCount++;
+            }
+            if (!"NOTICE".equalsIgnoreCase(job.getEntryType())) {
+                BossService.SalaryInfo sal = BossService.parseSalary(job.getSalary());
+                if (sal != null && sal.medianK != null) {
+                    allSalaries.add(sal.medianK);
+                }
+            }
+            if (hasJdContent(job)) {
+                jdValidCount++;
+            }
+        }
+
+        Collections.sort(allSalaries);
+        int salaryValidCount = allSalaries.size();
+        Double p25 = percentile(allSalaries, 0.25);
+        Double median = percentile(allSalaries, 0.50);
+        Double p75 = percentile(allSalaries, 0.75);
+
+        List<SkillFrequencyItem> topSkills = computeTopSkills(uniqueJobs, jdValidCount, profile);
+        List<String> topGapSkills = topSkills.stream()
+                .filter(s -> "GAP".equals(s.getUserSkillStatus()))
+                .limit(5)
+                .map(SkillFrequencyItem::getSkill)
+                .collect(Collectors.toList());
+        // 轻量速览里，同一个平台的样本也可能来自多个城市。
+        List<DistrictStatItem> districtStats = computeDistrictStats(uniqueJobs, profile, true);
+        SampleConfidence confidence = evaluateSampleConfidence(uniqueJobs.size(), salaryValidCount);
+
+        SampleMeta meta = SampleMeta.builder()
+                .uniqueJobCount(uniqueJobs.size())
+                .activeJobCount(activeCount)
+                .salaryValidCount(salaryValidCount)
+                .jdValidCount(jdValidCount)
+                .crossPlatform(crossPlatform)
+                .includedPlatforms(List.copyOf(filteredUniqueByPlatform.keySet()))
+                .crossPlatformMergedCount(crossPlatformMergedCount)
+                .confidence(confidence)
+                .build();
+        OverviewKpi kpi = OverviewKpi.builder()
+                .uniqueJobs(uniqueJobs.size())
+                .activeJobs(activeCount)
+                .salaryP25K(p25)
+                .salaryMedianK(median)
+                .salaryP75K(p75)
+                .salaryValidCount(salaryValidCount)
+                .expectedSalaryMinK(profile != null ? profile.getExpectedSalaryMinK() : null)
+                .expectedSalaryMaxK(profile != null ? profile.getExpectedSalaryMaxK() : null)
+                .build();
+
+        return MarketInsightResponse.builder()
+                .meta(meta)
+                .kpi(kpi)
+                .topGapSkills(topGapSkills)
+                .districtStats(districtStats)
+                .build();
+    }
+
     private static final List<String> DEFAULT_MARKET_PLATFORMS = ScoringModels.ALL_PLATFORMS.stream()
             .filter(platform -> !ScoringModels.PLATFORM_WPIN.equals(platform))
             .toList();
@@ -797,11 +915,16 @@ public class MarketInsightService {
                 && (allowFiltered || !"已过滤".equals(safe(job.getDeliveryStatus())));
 
         List<BossJobDataEntity> rows = allJobs != null ? allJobs : List.of();
+        Set<String> starredKeys = starredJobService != null
+                ? starredJobService.loadStarredTimeMap(normPlatform).keySet()
+                : null;
+        java.util.function.Predicate<BossJobDataEntity> sourceMatcher = job -> matchesInsightSourceFilter(job, normSourceFilter, starredKeys);
+
         List<BossJobDataEntity> deduplicatedRows = deduplicateByJobKey(rows);
         int excludedFilteredCount = allowFiltered ? 0 : (int) deduplicatedRows.stream()
                 .filter(coreFilter)
                 .filter(job -> BossService.matchesSourceKeyword(job, sourceKeyword))
-                .filter(job -> BossRecommendationService.matchesSourceFilter(job, normSourceFilter))
+                .filter(sourceMatcher)
                 .filter(job -> "已过滤".equals(safe(job.getDeliveryStatus())))
                 .count();
         List<BossJobDataEntity> preKeywordUnique = deduplicatedRows.stream().filter(baseFilter).toList();
@@ -809,14 +932,14 @@ public class MarketInsightService {
         List<BossJobDataEntity> preSourceUnique = preKeywordUnique.stream()
                 .filter(job -> BossService.matchesSourceKeyword(job, sourceKeyword))
                 .toList();
-        int[] sourceBreakdown = countSourceBreakdown(preSourceUnique);
+        int[] sourceBreakdown = countSourceBreakdown(preSourceUnique, starredKeys);
         List<BossJobDataEntity> uniqueJobs = preSourceUnique.stream()
-                .filter(job -> BossRecommendationService.matchesSourceFilter(job, normSourceFilter))
+                .filter(sourceMatcher)
                 .toList();
         long rawMatchedRows = rows.stream()
                 .filter(baseFilter)
                 .filter(job -> BossService.matchesSourceKeyword(job, sourceKeyword))
-                .filter(job -> BossRecommendationService.matchesSourceFilter(job, normSourceFilter))
+                .filter(sourceMatcher)
                 .count();
 
         List<AggregatedJobEntry> entries = new ArrayList<>(uniqueJobs.size());
@@ -913,6 +1036,9 @@ public class MarketInsightService {
         int totalRawMatched = 0;
         int totalExcludedFiltered = 0;
 
+        int totalKeywordSourceCount = 0;
+        int totalExpectSourceCount = 0;
+        int totalFavoriteSourceCount = 0;
         if (jobsByPlatform != null) {
             var orderedPlatforms = jobsByPlatform.entrySet().stream()
                     .sorted(Comparator.comparingInt(entry ->
@@ -921,13 +1047,18 @@ public class MarketInsightService {
             for (Map.Entry<String, List<BossJobDataEntity>> entry : orderedPlatforms) {
                 String pf = ScoringModels.normalizePlatform(entry.getKey());
                 includedPlatforms.add(pf);
+                Set<String> pfStarredKeys = starredJobService != null
+                        ? starredJobService.loadStarredTimeMap(pf).keySet()
+                        : null;
+                java.util.function.Predicate<BossJobDataEntity> pfSourceMatcher =
+                        job -> matchesInsightSourceFilter(job, normSourceFilter, pfStarredKeys);
                 List<BossJobDataEntity> rows = entry.getValue() != null ? entry.getValue() : List.of();
                 List<BossJobDataEntity> dedupRows = deduplicateByJobKey(rows);
                 if (!allowFiltered) {
                     totalExcludedFiltered += (int) dedupRows.stream()
                             .filter(coreFilter)
                             .filter(job -> BossService.matchesSourceKeyword(job, sourceKeyword))
-                            .filter(job -> BossRecommendationService.matchesSourceFilter(job, normSourceFilter))
+                            .filter(pfSourceMatcher)
                             .filter(job -> "已过滤".equals(safe(job.getDeliveryStatus())))
                             .count();
                 }
@@ -937,13 +1068,17 @@ public class MarketInsightService {
                         .filter(job -> BossService.matchesSourceKeyword(job, sourceKeyword))
                         .toList();
                 allPreSourceUnique.addAll(preSrc);
+                int[] pfBreakdown = countSourceBreakdown(preSrc, pfStarredKeys);
+                totalKeywordSourceCount += pfBreakdown[0];
+                totalExpectSourceCount += pfBreakdown[1];
+                totalFavoriteSourceCount += pfBreakdown[2];
                 List<BossJobDataEntity> pfUnique = preSrc.stream()
-                        .filter(job -> BossRecommendationService.matchesSourceFilter(job, normSourceFilter))
+                        .filter(pfSourceMatcher)
                         .toList();
                 int pfRaw = (int) rows.stream()
                         .filter(baseFilter)
                         .filter(job -> BossService.matchesSourceKeyword(job, sourceKeyword))
-                        .filter(job -> BossRecommendationService.matchesSourceFilter(job, normSourceFilter))
+                        .filter(pfSourceMatcher)
                         .count();
                 filteredUniqueByPlatform.put(pf, pfUnique);
                 rawMatchedByPlatform.put(pf, pfRaw);
@@ -954,7 +1089,7 @@ public class MarketInsightService {
             includedPlatforms.addAll(DEFAULT_MARKET_PLATFORMS);
         }
 
-        int[] sourceBreakdown = countSourceBreakdown(allPreSourceUnique);
+        int[] sourceBreakdown = new int[]{totalKeywordSourceCount, totalExpectSourceCount, totalFavoriteSourceCount};
         int totalBeforeCrossDedup = filteredUniqueByPlatform.values().stream().mapToInt(List::size).sum();
         List<AggregatedJobEntry> mergedEntries = deduplicateAcrossPlatforms(filteredUniqueByPlatform);
         int crossPlatformMergedCount = Math.max(0, totalBeforeCrossDedup - mergedEntries.size());
@@ -1010,7 +1145,18 @@ public class MarketInsightService {
         );
     }
 
-    private static int[] countSourceBreakdown(List<BossJobDataEntity> jobs) {
+    private static boolean matchesInsightSourceFilter(
+            BossJobDataEntity job, String normSourceFilter, Set<String> starredKeys
+    ) {
+        if (job == null) return false;
+        if (com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_FAVORITE.equals(normSourceFilter)
+                && starredKeys != null) {
+            return starredKeys.contains(BossService.buildBossJobKey(job));
+        }
+        return BossRecommendationService.matchesSourceFilter(job, normSourceFilter);
+    }
+
+    private static int[] countSourceBreakdown(List<BossJobDataEntity> jobs, Set<String> starredKeys) {
         int kw = 0;
         int expect = 0;
         int fav = 0;
@@ -1023,7 +1169,10 @@ public class MarketInsightService {
                 } else if (com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_KEYWORD_SEARCH.equals(st)) {
                     kw++;
                 }
-                if (com.zeqi.application.scoring.platform.CanonicalJob.isPlatformFavorite(job.getIsPlatformFavorite(), st)) {
+                boolean isFav = starredKeys != null
+                        ? starredKeys.contains(BossService.buildBossJobKey(job))
+                        : com.zeqi.application.scoring.platform.CanonicalJob.isPlatformFavorite(job.getIsPlatformFavorite(), st);
+                if (isFav) {
                     fav++;
                 }
             }
@@ -2551,7 +2700,7 @@ public class MarketInsightService {
                 MarketInsightService::latestTimestamp, BossJobDataEntity::getId);
     }
 
-    private static boolean isCurrentlyActiveJob(BossJobDataEntity job, LocalDateTime activeRecencyCutoff, LocalDateTime refNow) {
+    public static boolean isCurrentlyActiveJob(BossJobDataEntity job, LocalDateTime activeRecencyCutoff, LocalDateTime refNow) {
         if (BossService.isPlatformClosed(job) || BossService.isUserIgnored(job)
                 || (job.getDeadlineAt() != null && !job.getDeadlineAt().isAfter(refNow))) {
             return false;

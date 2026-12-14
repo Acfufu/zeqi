@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::platform::fallback_logs_dir;
+use crate::platform;
 
 /// 点击桌面端主窗口关闭按钮（×）时的行为策略。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,19 +59,10 @@ impl CloseBehavior {
     }
 }
 
+/// 偏好文件与后端数据目录同源；落点判定统一由 `platform::resolve_data_root` 负责，
+/// 已签名的 `.app` 布局必须改走用户目录。
 pub(crate) fn desktop_pref_file(file_name: &str) -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            if exe_dir.join("app").join("zeqi.jar").is_file() {
-                return exe_dir.join("data").join(file_name);
-            }
-        }
-    }
-    fallback_logs_dir()
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(file_name)
+    platform::desktop_data_root().join(file_name)
 }
 
 fn close_behavior_file() -> PathBuf {
@@ -141,6 +132,56 @@ mod tests {
         assert_eq!(load_close_behavior_from(&file), CloseBehavior::Ask);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 把本测试可执行文件真正放进 `<Name>.app/Contents/MacOS` 下再跑一次子进程，
+    /// 校验由 `current_exe()` 驱动的落点，而不只是校验纯函数的入参。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn desktop_pref_file_escapes_a_bundle_at_runtime() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::env::var_os("ZEQI_PREF_PROBE").is_some() {
+            print!("{}", desktop_pref_file("window-theme.txt").display());
+            return;
+        }
+
+        let base = fs::canonicalize(std::env::temp_dir())
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join(format!("zeqi-pref-probe-{}", std::process::id()));
+        let exe_dir = base.join("ZeQi.app").join("Contents").join("MacOS");
+        let home = base.join("fakehome");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&exe_dir).expect("create bundle dirs");
+        fs::create_dir_all(&home).expect("create fake home");
+
+        let probe = exe_dir.join("pref_probe");
+        fs::copy(std::env::current_exe().expect("current exe"), &probe).expect("copy probe");
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).expect("chmod probe");
+
+        let out = std::process::Command::new(&probe)
+            .arg("--exact")
+            .arg("close_behavior::tests::desktop_pref_file_escapes_a_bundle_at_runtime")
+            .arg("--nocapture")
+            .env("ZEQI_PREF_PROBE", "1")
+            .env("HOME", &home)
+            .output()
+            .expect("spawn probe");
+        let printed = String::from_utf8_lossy(&out.stdout).to_string();
+        let _ = fs::remove_dir_all(&base);
+
+        let expected = home
+            .join("Library")
+            .join("Application Support")
+            .join("ZeQi")
+            .join("data")
+            .join("window-theme.txt");
+        assert!(out.status.success(), "探针子进程失败: {printed}");
+        assert!(printed.contains(&expected.display().to_string()), "实际落点 {printed}");
+        assert!(
+            !printed.contains(&base.join("ZeQi.app").display().to_string()),
+            "偏好文件仍在 bundle 内部: {printed}"
+        );
     }
 
     #[test]

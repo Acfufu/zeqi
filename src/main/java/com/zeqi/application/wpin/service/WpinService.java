@@ -356,15 +356,15 @@ public class WpinService {
         }
     }
 
-    public void markJobClosedWithoutTouchingUpdatedAt(Long id) {
-        if (jobMapper == null || id == null) return;
+    public boolean markJobClosedWithoutTouchingUpdatedAt(Long id) {
+        if (jobMapper == null || id == null) return false;
         ScoringWriteLock.LOCK.lock();
         try {
-            jobMapper.update(null, new UpdateWrapper<WpinJobEntity>()
+            return jobMapper.update(null, new UpdateWrapper<WpinJobEntity>()
                     .eq("id", id)
                     .set("observation_status", BossService.OBS_CLOSED_CONFIRMED)
                     .set("recruitment_status", "已关闭")
-                    .set("closed_at", LocalDateTime.now()));
+                    .set("closed_at", LocalDateTime.now())) > 0;
         } finally {
             ScoringWriteLock.LOCK.unlock();
         }

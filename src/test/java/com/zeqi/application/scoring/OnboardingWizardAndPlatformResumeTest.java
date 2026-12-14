@@ -40,6 +40,10 @@ import org.sqlite.SQLiteDataSource;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Map;
@@ -1726,6 +1730,60 @@ class OnboardingWizardAndPlatformResumeTest {
         assertEquals(HttpStatus.CONFLICT, response.getStatusCode());
         verify(parser).parse(anyString(), eq(true));
         assertEquals(newMarkdown, env.resumeMapper.selectById(id).getStructuredMarkdown());
+    }
+
+    @Test
+    void reviewedResumeRejectsStalePreviewEvenWithinSameClockTickOrBackwardClock() throws Exception {
+        ResumeParserService parser = aiReadyResumeParser();
+        Env env = createEnv("reviewed_resume_coarse_clock.db", parser);
+        Clock frozenClock = Clock.fixed(Instant.parse("2026-12-14T12:00:00.123456700Z"), ZoneOffset.UTC);
+        env.resumeService.setClockForTesting(frozenClock);
+
+        var uploaded = uploadResumeText(env, "3 年电商运营经验，熟悉数据分析与用户研究。");
+        Long id = uploaded.resume().getId();
+        LocalDateTime initialUpdatedAt = uploaded.resume().getUpdatedAt();
+        String stalePreviewVersion = initialUpdatedAt.toString();
+
+        // 模拟 Windows 粗粒度时钟（0.5–15.6ms）：连续编辑落在同一时钟刻度内，updatedAt 仍须严格递增
+        String editedMarkdown = "# 同一时钟刻度保存的新版\n补充了活动复盘经验。";
+        var updated = env.resumeService.updateResumeContent(id, ResumeModels.UpdateResumeContentRequest.builder()
+                .structuredMarkdown(editedMarkdown).build());
+        assertTrue(updated.resume().getUpdatedAt().isAfter(initialUpdatedAt));
+
+        var controller = new ResumeController(env.resumeService);
+        var staleResp = controller.reparseResume(id, Map.of(
+                "useAi", true, "sanitizedText", uploaded.sanitizedText(), "expectedUpdatedAt", stalePreviewVersion));
+        assertEquals(HttpStatus.CONFLICT, staleResp.getStatusCode());
+        assertTrue(staleResp.getBody().get("message").toString().contains("重新核对正文"));
+        verify(parser, never()).parse(anyString(), eq(true));
+        assertEquals(editedMarkdown, env.resumeMapper.selectById(id).getStructuredMarkdown());
+
+        // 同一固定时钟下模拟 AI 执行期间并发保存：写回前二次校验也必须稳定命中 409
+        String raceMarkdown = "# AI 整理期间并发保存的新版\n补充了渠道投放指标。";
+        LocalDateTime beforeRaceUpdatedAt = updated.resume().getUpdatedAt();
+        when(parser.parse(anyString(), eq(true))).thenAnswer(invocation -> {
+            env.resumeService.updateResumeContent(id, ResumeModels.UpdateResumeContentRequest.builder()
+                    .structuredMarkdown(raceMarkdown).build());
+            return structuredAiParse();
+        });
+        var raceResp = controller.reparseResume(id, Map.of(
+                "useAi", true, "sanitizedText", uploaded.sanitizedText(),
+                "expectedUpdatedAt", beforeRaceUpdatedAt.toString()));
+        assertEquals(HttpStatus.CONFLICT, raceResp.getStatusCode());
+        verify(parser, times(1)).parse(anyString(), eq(true));
+        assertEquals(raceMarkdown, env.resumeMapper.selectById(id).getStructuredMarkdown());
+
+        // 模拟 NTP 系统时钟回拨 10 秒：元数据更新仍须严格推进版本并拦截旧版预览
+        LocalDateTime afterRaceUpdatedAt = env.resumeMapper.selectById(id).getUpdatedAt();
+        env.resumeService.setClockForTesting(Clock.fixed(Instant.parse("2026-12-14T11:59:50Z"), ZoneOffset.UTC));
+        var metaUpdated = env.resumeService.updateResumeMetadata(id, "时钟回拨后重命名", null, null);
+        assertTrue(metaUpdated.getUpdatedAt().isAfter(afterRaceUpdatedAt));
+
+        var afterBackwardResp = controller.reparseResume(id, Map.of(
+                "useAi", true, "sanitizedText", uploaded.sanitizedText(),
+                "expectedUpdatedAt", afterRaceUpdatedAt.toString()));
+        assertEquals(HttpStatus.CONFLICT, afterBackwardResp.getStatusCode());
+        verify(parser, times(1)).parse(anyString(), eq(true));
     }
 
     @Test

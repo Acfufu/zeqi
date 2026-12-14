@@ -30,6 +30,7 @@ export default function PlatformSingleDeliverModal({
   unconfirmed,
   onClose,
   onConfirm,
+  onMarkDelivered,
 }: {
   platform: PlatformId
   job: SingleDeliverTargetJob | null
@@ -38,6 +39,7 @@ export default function PlatformSingleDeliverModal({
   unconfirmed?: boolean
   onClose: () => void
   onConfirm: (job: SingleDeliverTargetJob) => void
+  onMarkDelivered?: (job: SingleDeliverTargetJob) => void
 }) {
   useEffect(() => {
     if (!job) return
@@ -142,6 +144,19 @@ export default function PlatformSingleDeliverModal({
             )}
           </div>
           <div className="flex items-center gap-2">
+            {onMarkDelivered && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={submitting}
+                onClick={() => onMarkDelivered(job)}
+                title={`已在${desc.shortLabel}原页手动投递？点此同步状态并纳入投后追踪`}
+                className="h-8 px-3 text-xs border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10"
+              >
+                我已手动投递
+              </Button>
+            )}
             <Button
               type="button"
               size="sm"

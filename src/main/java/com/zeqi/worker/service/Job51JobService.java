@@ -525,6 +525,10 @@ public class Job51JobService implements JobPlatformService {
      * 对指定已入库 51job 岗位执行单条申请并同步投后漏斗。
      */
     public Map<String, Object> deliverSingleJob(Long jobId) {
+        return deliverSingleJob(jobId, () -> false);
+    }
+
+    Map<String, Object> deliverSingleJob(Long jobId, java.util.function.BooleanSupplier cancelled) {
         Map<String, Object> result = new LinkedHashMap<>();
         if (jobId == null) {
             result.put("success", false);
@@ -556,6 +560,8 @@ public class Job51JobService implements JobPlatformService {
 
         try {
             runningSince = System.currentTimeMillis();
+            currentStartedAt = LocalDateTime.now();
+            currentProgressMessage = "正在核对前程无忧岗位及申请结果";
             currentTaskMode = "SINGLE_DELIVER";
 
             playwrightManager.ensurePlatformReady(PLAYWRIGHT_PLATFORM);
@@ -577,21 +583,29 @@ public class Job51JobService implements JobPlatformService {
             Job51 job51 = job51Provider.getObject();
             job51.setPage(page);
             job51.setConfig(configService.getJob51Config());
-            job51.setShouldStopCallback(this::shouldStop);
+            job51.setShouldStopCallback(() -> shouldStop() || cancelled.getAsBoolean());
             job51.prepare();
 
             Job51.SingleDeliverResult deliverRes = playwrightManager.callTrackingLoginExpiry(PLAYWRIGHT_PLATFORM,
                     () -> job51.deliverSingleJob(entity), delivery -> delivery.block().loginExpired());
 
             boolean ok = deliverRes != null && deliverRes.success();
+            boolean alreadyApplied = ok && deliverRes.alreadyApplied();
             if (ok && applicationTrackerServiceProvider != null) {
                 try {
                     ApplicationTrackerService trackerSvc = applicationTrackerServiceProvider.getIfAvailable();
                     if (trackerSvc != null) {
                         Job51Entity refreshed = job51Service.getJob51ById(jobId);
-                        var canonical = Job51PlatformJobAdapter.toCanonical(refreshed != null ? refreshed : entity);
+                        Job51Entity current = refreshed != null ? refreshed : entity;
+                        var canonical = Job51PlatformJobAdapter.toCanonical(current);
                         if (canonical != null) {
-                            trackerSvc.ensureAppliedForJob(SCORING_PLATFORM, canonical.toScoringView());
+                            if (alreadyApplied) {
+                                LocalDateTime knownDeliveredAt = Integer.valueOf(1).equals(current.getDeliveredAtUnknown())
+                                        ? null : current.getDeliveredAt();
+                                trackerSvc.ensureAppliedForJob(SCORING_PLATFORM, canonical.toScoringView(), knownDeliveredAt);
+                            } else {
+                                trackerSvc.ensureAppliedForJob(SCORING_PLATFORM, canonical.toScoringView());
+                            }
                         }
                     }
                 } catch (Exception ex) {
@@ -600,6 +614,8 @@ public class Job51JobService implements JobPlatformService {
             }
 
             result.put("success", ok);
+            result.put("alreadyApplied", alreadyApplied);
+            result.put("skipped", deliverRes != null && deliverRes.skipped());
             boolean loginExpired = deliverRes != null && deliverRes.block().loginExpired();
             result.put("loginExpired", loginExpired);
             result.put("riskPaused", deliverRes != null && deliverRes.block().riskPaused());
@@ -614,6 +630,8 @@ public class Job51JobService implements JobPlatformService {
             return result;
         } finally {
             runningSince = 0L;
+            currentStartedAt = null;
+            currentProgressMessage = null;
             currentTaskMode = "IDLE";
             try {
                 playwrightManager.resume51jobMonitoring();
@@ -696,7 +714,8 @@ public class Job51JobService implements JobPlatformService {
     public void stopDelivery() {
         if (taskState.requestStop()) {
             log.info("收到停止 51job 任务的请求");
-            currentProgressMessage = "收到停止指令，正在安全中止当前扫描...";
+            currentProgressMessage = "SINGLE_DELIVER".equals(currentTaskMode)
+                    ? "已请求停止，正在核对本次申请" : "收到停止指令，正在安全中止当前扫描...";
             Consumer<JobProgressMessage> cb = activeProgressCallback;
             if (cb != null) {
                 try {

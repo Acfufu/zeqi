@@ -62,6 +62,28 @@ public class Ncss24365SoeCollector implements SoeCollector {
         return SoeModels.ENGINE_NCSS_24365.equalsIgnoreCase(engine);
     }
 
+    /**
+     * T-44：免登录纯 HTTP 只读定向搜索 24365 国家大学生就业服务平台第 1 页（不占浏览器槽位）。
+     */
+    public List<CollectedSoeItem> searchFirstPage(String query, String city, int limit) throws Exception {
+        Map<String, CollectedSoeItem> dedup = new LinkedHashMap<>();
+        String areaCode = "";
+        if (city != null && !city.isBlank() && !"全国".equals(city.trim()) && !"不限".equals(city.trim())) {
+            List<SoeCityCodes.CityCode> resolved = SoeCityCodes.resolveCollectionCities(List.of(city.trim()));
+            if (!resolved.isEmpty()) {
+                areaCode = resolved.get(0).cityCode();
+            }
+        }
+        SourceItemView virtualSource = SourceItemView.builder()
+                .id("ncss_24365")
+                .name("24365 国家大学生就业服务平台")
+                .engine(SoeModels.ENGINE_NCSS_24365)
+                .build();
+        int max = Math.max(1, Math.min(PAGE_SIZE, limit > 0 ? limit : PAGE_SIZE));
+        fetchCityPages(virtualSource, areaCode, query != null ? query.trim() : "", max, true, false, null, dedup, () -> false);
+        return new ArrayList<>(dedup.values());
+    }
+
     @Override
     public List<CollectedSoeItem> collect(
             SourceItemView source,
@@ -79,11 +101,11 @@ public class Ncss24365SoeCollector implements SoeCollector {
         List<String> allowedTypes = config != null ? config.getRecruitmentTypes() : null;
 
         if (cities.isEmpty()) {
-            fetchCityPages(source, "", Math.min(40, maxPerCity), includeUnclassified, includePrivate, allowedTypes, dedup, stopRequested);
+            fetchCityPages(source, "", "", Math.min(40, maxPerCity), includeUnclassified, includePrivate, allowedTypes, dedup, stopRequested);
         } else {
             for (SoeCityCodes.CityCode city : cities) {
                 if (stopRequested.getAsBoolean()) break;
-                fetchCityPages(source, city.cityCode(), maxPerCity, includeUnclassified, includePrivate, allowedTypes, dedup, stopRequested);
+                fetchCityPages(source, city.cityCode(), "", maxPerCity, includeUnclassified, includePrivate, allowedTypes, dedup, stopRequested);
             }
         }
 
@@ -93,6 +115,7 @@ public class Ncss24365SoeCollector implements SoeCollector {
     private void fetchCityPages(
             SourceItemView source,
             String areaCode,
+            String keyword,
             int maxItems,
             boolean includeUnclassified,
             boolean includePrivate,
@@ -102,12 +125,14 @@ public class Ncss24365SoeCollector implements SoeCollector {
     ) throws Exception {
         int maxPages = Math.max(1, (int) Math.ceil((double) maxItems / PAGE_SIZE));
         int added = 0;
+        String encodedJobName = keyword != null && !keyword.isBlank()
+                ? URLEncoder.encode(keyword.trim(), StandardCharsets.UTF_8) : "";
         for (int page = 1; page <= maxPages; page++) {
             if (stopRequested.getAsBoolean()) break;
             if (page > 1) Thread.sleep(850L + (long) (Math.random() * 350L));
 
             String url = BASE_API + "?jobType=&areaCode=" + URLEncoder.encode(areaCode, StandardCharsets.UTF_8)
-                    + "&jobName=&monthPay=&industrySectors=&property=&categoryCode=&memberLevel=&recruitType="
+                    + "&jobName=" + encodedJobName + "&monthPay=&industrySectors=&property=&categoryCode=&memberLevel=&recruitType="
                     + "&offset=" + page + "&limit=" + PAGE_SIZE + "&keyUnits=&degreeCode=&sourcesName=&sourcesType=";
             HttpRequest req = HttpRequest.newBuilder(URI.create(url))
                     .timeout(Duration.ofSeconds(15))

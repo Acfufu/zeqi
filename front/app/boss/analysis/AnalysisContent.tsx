@@ -10,6 +10,7 @@ import { Select } from "@/components/ui/select"
 import { Label } from "@/components/ui/label"
 import { InfoTip, Tooltip } from "@/components/ui/tooltip"
 import PageHeader from "@/app/components/PageHeader"
+import { useAiActionConfirm } from "@/app/components/useAiActionConfirm"
 import { emitJobFeedbackPrompt } from "@/app/components/FeedbackReasonToast"
 import { createTimeoutSignal, isImeSafeEnter } from "@/lib/utils"
 import BossGreetingConfirmModal, {
@@ -42,7 +43,6 @@ import {
 } from "react-icons/bi"
 import {
   AlertTriangle,
-  ArrowRight,
   Check,
   ChevronDown,
   ChevronUp,
@@ -73,6 +73,7 @@ import { useCommuteOriginStore, type CommuteOriginSummary } from "@/lib/commute-
 import { CommuteOriginQuickDialog } from "@/app/components/CommuteOriginField"
 import { handleControlledJobLinkClick, openInControlledBrowser } from "@/lib/controlled-browser"
 import { getPlatformDescriptor, type PlatformId } from "@/lib/platforms"
+import { notifyStarsChanged } from "@/lib/explore-search"
 import { createSSEWithBackoff } from "@/lib/sse"
 import { usePrivacy } from "@/app/components/PrivacyProvider"
 import { getTrackColorStyle } from "@/app/preferences/components/job-track-types"
@@ -379,6 +380,7 @@ const AnalysisContent = memo(function AnalysisContent({
   const [sourceKeywordCounts, setSourceKeywordCounts] = useState<Array<{ name: string; count: number }>>([])
   const [sourceCounts, setSourceCounts] = useState<Record<string, number>>({})
   const [syncingFavorites, setSyncingFavorites] = useState(false)
+  const [starringJobId, setStarringJobId] = useState<number | null>(null)
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false)
   const [windowDays, setWindowDays] = useState<number>(0)
   const [includeInactive, setIncludeInactive] = useState<boolean>(false)
@@ -388,6 +390,9 @@ const AnalysisContent = memo(function AnalysisContent({
   const [reloading, setReloading] = useState(false)
   const [rescoring, setRescoring] = useState(false)
   const [exporting, setExporting] = useState(false)
+  const [syncingDeliveryStatus, setSyncingDeliveryStatus] = useState(false)
+  const [fetchingOriginalJdId, setFetchingOriginalJdId] = useState<number | null>(null)
+  const [originalJdError, setOriginalJdError] = useState<{ jobId: number; platform: string; text: string } | null>(null)
   const [deliveringId, setDeliveringId] = useState<number | null>(null)
   const [blacklistingCompany, setBlacklistingCompany] = useState<string | null>(null)
   const [updatingObsId, setUpdatingObsId] = useState<number | null>(null)
@@ -454,28 +459,53 @@ const AnalysisContent = memo(function AnalysisContent({
   const [externalDrawerJob, setExternalDrawerJob] = useState<BossJob | null>(null)
 
   const detailRequestRef = useRef(0)
+  const latestTargetRef = useRef({ platform, selectedTrackId })
+  latestTargetRef.current = { platform, selectedTrackId }
   useLayoutEffect(() => {
     detailRequestRef.current += 1
   }, [platform, selectedTrackId])
 
-  const handleOpenJobDetailById = useCallback(
-    async (jobId: number) => {
+  const fetchJobDetailById = useCallback(
+    async (
+      jobId: number,
+      options?: { forceFetch?: boolean; platformOverride?: PlatformId; trackIdOverride?: number | null }
+    ) => {
       const request = ++detailRequestRef.current
-      const existing = items.find((j) => j.id === jobId)
-      if (existing) {
-        setExternalDrawerJob(null)
-        setDrawerJobId(existing.id)
-        setDrawerTab("jd")
-        return
+      setOriginalJdError(null)
+      const targetPlatform = options?.platformOverride ?? latestTargetRef.current.platform
+      const targetTrackId =
+        options && "trackIdOverride" in options ? (options.trackIdOverride ?? null) : (latestTargetRef.current.selectedTrackId ?? null)
+      if (!options?.forceFetch) {
+        const existing = items.find((j) => j.id === jobId)
+        if (existing) {
+          setExternalDrawerJob(null)
+          setDrawerJobId(existing.id)
+          setDrawerTab("jd")
+          return
+        }
       }
       try {
-        const trackQs = selectedTrackId != null && selectedTrackId > 0 ? `?trackId=${selectedTrackId}` : ""
-        const res = await fetch(`${API_BASE}/api/scoring/${platform}/recommendations/${jobId}${trackQs}`)
+        const trackQs = targetTrackId != null && targetTrackId > 0 ? `?trackId=${targetTrackId}` : ""
+        const res = await fetch(`${API_BASE}/api/scoring/${targetPlatform}/recommendations/${jobId}${trackQs}`)
         if (!res.ok) throw new Error("详情请求失败")
         const payload = await res.json()
         if (request !== detailRequestRef.current) return
+        if (
+          latestTargetRef.current.platform !== targetPlatform ||
+          (latestTargetRef.current.selectedTrackId ?? null) !== targetTrackId
+        ) {
+          return
+        }
         if (payload?.success && payload?.item) {
-          setExternalDrawerJob(payload.item as BossJob)
+          const fetchedItem = payload.item as BossJob
+          setItems((prev) =>
+            prev.map((it) => (it.id === jobId ? { ...fetchedItem, distanceKm: fetchedItem.distanceKm ?? it.distanceKm } : it))
+          )
+          setExternalDrawerJob((prev) =>
+            prev && prev.id === jobId
+              ? { ...fetchedItem, distanceKm: fetchedItem.distanceKm ?? prev.distanceKm }
+              : fetchedItem
+          )
           setDrawerJobId(jobId)
           setDrawerTab("jd")
         } else {
@@ -487,7 +517,14 @@ const AnalysisContent = memo(function AnalysisContent({
         }
       }
     },
-    [items, platform, selectedTrackId]
+    [items]
+  )
+
+  const handleOpenJobDetailById = useCallback(
+    (jobId: number) => {
+      void fetchJobDetailById(jobId)
+    },
+    [fetchJobDetailById]
   )
 
   // 支持从跨平台关联链接（?tab=jobs&jobId=...）直达打开对应岗位的详情抽屉
@@ -498,8 +535,20 @@ const AnalysisContent = memo(function AnalysisContent({
   }, [showJobs, focusJobId, handleOpenJobDetailById, onFocusJobConsumed])
 
   // 行内「⋯」Portal 菜单 & 可选补充列控制
-  const [rowMenu, setRowMenu] = useState<{ job: BossJob; top: number; right: number } | null>(null)
+  const [rowMenu, setRowMenu] = useState<{ job: BossJob; top: number; above: number; right: number } | null>(null)
   const rowMenuRef = useRef<HTMLDivElement | null>(null)
+  useLayoutEffect(() => {
+    const menu = rowMenuRef.current
+    if (!rowMenu || !menu) return
+    const reposition = () => {
+      const height = menu.offsetHeight
+      const top = rowMenu.top + height <= window.innerHeight - 8 ? rowMenu.top : rowMenu.above - height
+      menu.style.top = Math.max(8, Math.min(top, window.innerHeight - height - 8)) + "px"
+    }
+    reposition()
+    window.addEventListener("resize", reposition)
+    return () => window.removeEventListener("resize", reposition)
+  }, [rowMenu])
   const [showColMenu, setShowColMenu] = useState(false)
   const [colMenuPos, setColMenuPos] = useState<{ top: number; right: number } | null>(null)
   const colBtnRef = useRef<HTMLButtonElement | null>(null)
@@ -589,7 +638,8 @@ const AnalysisContent = memo(function AnalysisContent({
         setShowMoreQuickMenu(false)
       }
     }
-    const handleScroll = () => {
+    const handleScroll = (event: Event) => {
+      if (event.target instanceof Node && rowMenuRef.current?.contains(event.target)) return
       setRowMenu(null)
       setShowMoreQuickMenu(false)
     }
@@ -624,6 +674,9 @@ const AnalysisContent = memo(function AnalysisContent({
 
   const listReqSeqRef = useRef(0)
   const latestViewRef = useRef({
+    platform,
+    drawerJobId,
+    externalDrawerJobId: externalDrawerJob?.id ?? null,
     selectedTrackId,
     filters: activeFilters,
     page,
@@ -642,6 +695,9 @@ const AnalysisContent = memo(function AnalysisContent({
     soeUnexpiredOnly,
   })
   latestViewRef.current = {
+    platform,
+    drawerJobId,
+    externalDrawerJobId: externalDrawerJob?.id ?? null,
     selectedTrackId,
     filters: activeFilters,
     page,
@@ -840,6 +896,60 @@ const AnalysisContent = memo(function AnalysisContent({
     }
   }
 
+  const handleToggleStarJob = async (job: BossJob, nextStarred?: boolean) => {
+    if (starringJobId === job.id) return
+    const targetStarred = typeof nextStarred === "boolean" ? nextStarred : !Boolean(job.starred)
+    setStarringJobId(job.id)
+    setItems((prev) =>
+      prev.map((row) =>
+        row.id === job.id
+          ? { ...row, starred: targetStarred, starredAt: targetStarred ? new Date().toISOString() : null }
+          : row
+      )
+    )
+    setExternalDrawerJob((prev) =>
+      prev && prev.id === job.id
+        ? { ...prev, starred: targetStarred, starredAt: targetStarred ? new Date().toISOString() : null }
+        : prev
+    )
+    try {
+      const res = await fetch(`${API_BASE}/api/scoring/stars/toggle`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          platform,
+          sourceRowId: job.id,
+          jobKey: job.jobKey,
+          starred: targetStarred,
+          trackId: selectedTrackId ?? null,
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || !data.success) {
+        setItems((prev) => prev.map((row) => (row.id === job.id ? { ...row, starred: !targetStarred } : row)))
+        setExternalDrawerJob((prev) => (prev && prev.id === job.id ? { ...prev, starred: !targetStarred } : prev))
+        setActionNotice({ success: false, text: data.message || "更新星标关注状态失败" })
+      } else {
+        notifyStarsChanged(typeof data.starredCount === "number" ? data.starredCount : undefined)
+        setSourceCounts((prev) => ({
+          ...prev,
+          PLATFORM_FAVORITE: Math.max(0, (prev.PLATFORM_FAVORITE ?? 0) + (targetStarred ? 1 : -1)),
+        }))
+        onDataMutated?.()
+        setActionNotice({
+          success: true,
+          text: targetStarred ? `已将「${job.jobName || "该岗位"}」加入「我关注的岗位」` : `已取消关注「${job.jobName || "该岗位"}」`,
+        })
+      }
+    } catch {
+      setItems((prev) => prev.map((row) => (row.id === job.id ? { ...row, starred: !targetStarred } : row)))
+      setExternalDrawerJob((prev) => (prev && prev.id === job.id ? { ...prev, starred: !targetStarred } : prev))
+      setActionNotice({ success: false, text: "更新星标关注状态失败，请检查后端连接" })
+    } finally {
+      setStarringJobId((cur) => (cur === job.id ? null : cur))
+    }
+  }
+
   const handleToggleIgnoreJob = async (job: BossJob) => {
     if (updatingObsId != null) return
     if (job.platformClosed || job.observationStatus === "CLOSED_CONFIRMED") {
@@ -1029,6 +1139,23 @@ const AnalysisContent = memo(function AnalysisContent({
 
   const getActiveAiTask = (job: BossJob, trackId = selectedTrackId ?? job.bestTrackId ?? null) =>
     activeAiTasksByTrack.get(jobTrackKey(job.id, trackId)) ?? null
+
+  const { confirmAiAction, aiConfirmDialog } = useAiActionConfirm()
+
+  const requestQueueAiDeep = (jobs: BossJob[], forceRefreshCompany = false, explicitTrackId?: number | null) => {
+    if (jobs.length === 0 || queueSubmitting) return
+    const isBatch = jobs.length > 1
+    const firstJob = jobs[0]
+    confirmAiAction({
+      title: isBatch ? `确认送入 ${jobs.length} 个岗位进行 AI 深度分析？` : "确认发起 AI 深度分析？",
+      description: isBatch
+        ? `即将把已勾选的 ${jobs.length} 个岗位加入 AI 深度研判队列，逐岗生成 10 维评估、风险红旗与定制开场白。`
+        : `即将对「${firstJob.jobName || "当前岗位"}」发起 AI 深度研判，生成 10 维评估、风险红旗与定制开场白。`,
+      note: "将调用已配置的外部大模型（若开启联网背调还会触发对应联网检索；简历等个人敏感信息已先在本地脱敏）。",
+      confirmLabel: isBatch ? `确认送入 (${jobs.length})` : "确认分析",
+      onConfirm: () => void handleQueueAiDeep(jobs, forceRefreshCompany, explicitTrackId),
+    })
+  }
 
   const handleQueueAiDeep = async (jobs: BossJob[], forceRefreshCompany = false, explicitTrackId?: number | null) => {
     if (jobs.length === 0 || queueSubmitting) return
@@ -1389,6 +1516,163 @@ const AnalysisContent = memo(function AnalysisContent({
       setActionNotice({ success: false, text: "提交投递请求失败，请检查后端连接" })
     } finally {
       setDeliveringId(null)
+    }
+  }
+
+  // 用户在受控浏览器原页手动投递后，可在抽屉、确认弹窗或行菜单一键补标已投递并纳入投后追踪
+  const handleMarkDeliveredManual = async (job: { id: number }) => {
+    if (deliveringId != null) return
+    try {
+      setDeliveringId(job.id)
+      setActionNotice(null)
+      const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/${job.id}/mark-delivered`, { method: "POST" })
+      const data = await res.json().catch(() => ({}))
+      const ok = Boolean(res.ok && data.success)
+      setActionNotice({
+        success: ok,
+        text: data.message || (ok ? `已标记为「${platformDesc.deliverDoneLabel}」并加入投后追踪` : "标记已投递失败"),
+      })
+      if (ok) {
+        if (singleDeliverModalJob?.id === job.id) {
+          setSingleDeliverModalJob(null)
+          setSingleDeliverError(null)
+        }
+        if (showJobs) await loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
+        if (showCharts) triggerChartsRefresh(latestViewRef.current.filters)
+        if (externalDrawerJob && externalDrawerJob.id === job.id) {
+          void handleOpenJobDetailById(job.id)
+        }
+        onDataMutated?.()
+      }
+    } catch {
+      setActionNotice({ success: false, text: "标记已投递失败，请检查后端连接" })
+    } finally {
+      setDeliveringId(null)
+    }
+  }
+
+  // 按需只读拉取原岗完整 JD 并重算规则评分（解决猎聘等平台因配额或限流导致的空 JD）
+  const handleFetchOriginalJd = async (job: BossJob) => {
+    if (fetchingOriginalJdId != null || platform === "soe") return
+    const reqPlatform = platform
+    const reqJobId = job.id
+    const reqTrackId = latestViewRef.current.selectedTrackId ?? null
+    const isSameDrawerOpen = () => {
+      const cur = latestViewRef.current
+      return cur.platform === reqPlatform && (cur.drawerJobId === reqJobId || cur.externalDrawerJobId === reqJobId)
+    }
+    try {
+      setFetchingOriginalJdId(reqJobId)
+      setOriginalJdError(null)
+      setActionNotice(null)
+      const trackQs = reqTrackId != null && reqTrackId > 0 ? `?trackId=${reqTrackId}` : ""
+      const res = await fetch(`${API_BASE}/api/scoring/${reqPlatform}/jobs/${reqJobId}/fetch-jd${trackQs}`, { method: "POST" })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || !data.success) {
+        if (isSameDrawerOpen()) {
+          setOriginalJdError({
+            jobId: reqJobId,
+            platform: reqPlatform,
+            text: data.message || "拉取原岗 JD 失败，请确认平台登录状态后重试",
+          })
+        }
+        return
+      }
+      const curView = latestViewRef.current
+      const samePlatform = curView.platform === reqPlatform
+      const sameTrack = (curView.selectedTrackId ?? null) === reqTrackId
+      const updatedItem = data.item as BossJob | undefined
+      if (updatedItem && samePlatform && sameTrack) {
+        setItems((prev) =>
+          prev.map((it) => (it.id === reqJobId ? { ...updatedItem, distanceKm: updatedItem.distanceKm ?? it.distanceKm } : it))
+        )
+        setExternalDrawerJob((prev) =>
+          prev && prev.id === reqJobId
+            ? { ...updatedItem, distanceKm: updatedItem.distanceKm ?? prev.distanceKm }
+            : prev
+        )
+      }
+      if (samePlatform) {
+        setActionNotice({
+          success: true,
+          text: data.message || (data.closed ? "原平台显示该岗位已停招，已同步标为已下线" : "已补拉原岗完整 JD 并更新评分"),
+        })
+        if (showJobs) {
+          await loadList(curView.page, curView.size, curView.filters)
+        }
+        if (!sameTrack && isSameDrawerOpen()) {
+          const latestCur = latestViewRef.current
+          void fetchJobDetailById(reqJobId, {
+            forceFetch: true,
+            platformOverride: latestCur.platform,
+            trackIdOverride: latestCur.selectedTrackId ?? null,
+          })
+        }
+        if (showCharts) triggerChartsRefresh(curView.filters)
+      }
+      onDataMutated?.()
+    } catch {
+      if (isSameDrawerOpen()) {
+        setOriginalJdError({
+          jobId: reqJobId,
+          platform: reqPlatform,
+          text: "拉取原岗 JD 失败，请检查后端连接",
+        })
+      }
+    } finally {
+      setFetchingOriginalJdId((cur) => (cur === reqJobId ? null : cur))
+    }
+  }
+
+  // 在岗位筛选页直接触发当前平台只读进展同步，快速回写手动在原页投递的岗位状态
+  const handleSyncPlatformDeliveryStatus = async () => {
+    if (syncingDeliveryStatus || platform === "soe") return
+    const reqPlatform = platform
+    try {
+      setSyncingDeliveryStatus(true)
+      setActionNotice(null)
+      const res = await fetch(`${API_BASE}/api/scoring/offers/comm/sync`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ platforms: [reqPlatform] }),
+      })
+      const data = await res.json().catch(() => ({}))
+      const states: Array<{ platform?: string; lastStatus?: string; lastMessage?: string }> =
+        Array.isArray(data?.result?.platformStates) ? data.result.platformStates : []
+      const targetState = states.find(
+        (s) => (s?.platform || "").toLowerCase() === reqPlatform.toLowerCase()
+      )
+      const syncedCount = Number(data?.result?.syncedPlatformsCount ?? 0)
+      const targetSynced = targetState
+        ? targetState.lastStatus === "SUCCESS" && syncedCount > 0
+        : syncedCount > 0
+      const ok = Boolean(res.ok && data?.success && targetSynced)
+      if (latestViewRef.current.platform !== reqPlatform) {
+        if (ok) onDataMutated?.()
+        return
+      }
+      const noticeText = ok
+        ? data?.message || data?.result?.summaryMessage || `已完成 ${platformDesc.shortLabel} 投递与沟通状态同步`
+        : data?.message || data?.result?.summaryMessage || targetState?.lastMessage || "未完成平台已投状态同步"
+      setActionNotice({
+        success: ok,
+        text: noticeText,
+      })
+      if (ok) {
+        const curView = latestViewRef.current
+        if (showJobs) await loadList(curView.page, curView.size, curView.filters)
+        if (showCharts) triggerChartsRefresh(curView.filters)
+        if (curView.drawerJobId != null) {
+          void handleOpenJobDetailById(curView.drawerJobId)
+        }
+        onDataMutated?.()
+      }
+    } catch {
+      if (latestViewRef.current.platform === reqPlatform) {
+        setActionNotice({ success: false, text: "同步平台已投状态失败，请检查后端连接" })
+      }
+    } finally {
+      setSyncingDeliveryStatus(false)
     }
   }
 
@@ -1776,43 +2060,31 @@ const AnalysisContent = memo(function AnalysisContent({
             </Button>
 
             {showCharts && (
-              <>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => setAiSummaryTriggerSeq((n) => n + 1)}
-                  disabled={insightsMeta?.aiSummaryLoading || insightsMeta?.loading || (insightsMeta != null && insightsMeta.uniqueJobCount === 0)}
-                  className={`h-8 px-2.5 text-xs gap-1 shrink-0 ${
-                    insightsMeta?.aiSummaryOpen
-                      ? "border-teal-600/45 bg-teal-500/12 text-teal-800 dark:text-teal-200"
-                      : "hover:border-teal-500/50 hover:text-teal-700 dark:hover:text-teal-300"
-                  }`}
-                >
-                  {insightsMeta?.aiSummaryLoading ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600 dark:text-teal-400" />
-                  ) : (
-                    <Wand2 className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
-                  )}
-                  <span>
-                    {insightsMeta?.aiSummaryLoading
-                      ? "提炼中…"
-                      : insightsMeta?.aiSummaryOpen
-                      ? "收起 AI 解读"
-                      : "AI 解读"}
-                  </span>
-                </Button>
-
-                <Tooltip content="前往跨 4 平台行情大盘查看合并去重后的完整薪资分位与商圈分布">
-                  <Link
-                    href={selectedTrackId != null ? `/market?trackId=${selectedTrackId}` : "/market"}
-                    className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-500/10 transition-colors shrink-0 whitespace-nowrap"
-                  >
-                    <span>跨平台</span>
-                    <ArrowRight className="h-3 w-3" />
-                  </Link>
-                </Tooltip>
-              </>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setAiSummaryTriggerSeq((n) => n + 1)}
+                disabled={insightsMeta?.aiSummaryLoading || insightsMeta?.loading || (insightsMeta != null && insightsMeta.uniqueJobCount === 0)}
+                className={`h-8 px-2.5 text-xs gap-1 shrink-0 ${
+                  insightsMeta?.aiSummaryOpen
+                    ? "border-teal-600/45 bg-teal-500/12 text-teal-800 dark:text-teal-200"
+                    : "hover:border-teal-500/50 hover:text-teal-700 dark:hover:text-teal-300"
+                }`}
+              >
+                {insightsMeta?.aiSummaryLoading ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600 dark:text-teal-400" />
+                ) : (
+                  <Wand2 className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                )}
+                <span>
+                  {insightsMeta?.aiSummaryLoading
+                    ? "提炼中…"
+                    : insightsMeta?.aiSummaryOpen
+                    ? "收起 AI 解读"
+                    : "AI 解读"}
+                </span>
+              </Button>
             )}
 
             {hasAnyFilter && (
@@ -2304,6 +2576,20 @@ const AnalysisContent = memo(function AnalysisContent({
                     <BiSlider className="mr-1" /> 偏好权重
                   </Button>
                 </Link>
+                {platform !== "soe" && (
+                  <Tooltip content={`只读同步 ${platformDesc.shortLabel} 近期投递记录与面试进展，将已在原页手动投递的岗位自动回写为「已投递」`}>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void handleSyncPlatformDeliveryStatus()}
+                      disabled={syncingDeliveryStatus || loadingList}
+                      className="h-8 text-xs px-2.5"
+                    >
+                      <BiRefresh className={`mr-1 ${syncingDeliveryStatus ? "animate-spin" : ""}`} />
+                      {syncingDeliveryStatus ? "同步中..." : "同步已投"}
+                    </Button>
+                  </Tooltip>
+                )}
                 <Button
                   size="sm"
                   variant="outline"
@@ -2902,7 +3188,7 @@ const AnalysisContent = memo(function AnalysisContent({
                   <Button
                     type="button"
                     size="sm"
-                    onClick={() => handleQueueAiDeep(selectedJobObjects)}
+                    onClick={() => requestQueueAiDeep(selectedJobObjects)}
                     className="h-7 px-3 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
                   >
                     <Sparkles className="mr-1 h-3.5 w-3.5" />
@@ -3159,7 +3445,11 @@ const AnalysisContent = memo(function AnalysisContent({
                                 ? "bg-blue-50/95 dark:bg-blue-950/90"
                                 : "bg-white dark:bg-neutral-900 group-hover:bg-slate-50 dark:group-hover:bg-neutral-800"
                             }`}
-                            onClick={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              if (e.target === e.currentTarget) toggleSelectOne(it.id)
+                            }}
+                            style={{ cursor: "pointer" }}
                           >
                             <input
                               type="checkbox"
@@ -3941,7 +4231,7 @@ const AnalysisContent = memo(function AnalysisContent({
                                         if (hasAiReport || runningAi) {
                                           openDrawer(it, "ai")
                                         } else {
-                                          void handleQueueAiDeep([it], false)
+                                          requestQueueAiDeep([it], false)
                                         }
                                       }}
                                       className={`inline-flex h-7 w-7 items-center justify-center rounded-md border transition-colors ${
@@ -3960,6 +4250,25 @@ const AnalysisContent = memo(function AnalysisContent({
                                 )
                               })()}
 
+                              <Tooltip content={it.starred ? "已关注，点击取消星标" : "星标关注此岗位，统一汇入探索寻岗「我关注的岗位」"}>
+                                <button
+                                  type="button"
+                                  disabled={starringJobId === it.id}
+                                  aria-label={it.starred ? "取消关注岗位" : "星标关注岗位"}
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    void handleToggleStarJob(it)
+                                  }}
+                                  className={`inline-flex h-7 w-7 items-center justify-center rounded-md border transition-colors ${
+                                    it.starred
+                                      ? "border-amber-400/60 bg-amber-500/15 text-amber-600 dark:text-amber-300 hover:bg-amber-500/25"
+                                      : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:border-amber-400/60 hover:text-amber-600"
+                                  }`}
+                                >
+                                  <Star className={`h-3.5 w-3.5 ${it.starred ? "fill-amber-500 text-amber-500" : ""}`} />
+                                </button>
+                              </Tooltip>
+
                               <button
                                 type="button"
                                 aria-label="更多岗位操作"
@@ -3970,7 +4279,8 @@ const AnalysisContent = memo(function AnalysisContent({
                                       ? null
                                       : {
                                           job: it,
-                                          top: Math.min(window.innerHeight - 190, rect.bottom + 6),
+                                          top: rect.bottom + 6,
+                                          above: rect.top - 6,
                                           right: Math.max(12, window.innerWidth - rect.right),
                                         }
                                   )
@@ -4164,8 +4474,8 @@ const AnalysisContent = memo(function AnalysisContent({
         createPortal(
           <div
             ref={rowMenuRef}
-            style={{ top: `${rowMenu.top}px`, right: `${rowMenu.right}px` }}
-            className="fixed z-[9999] w-44 origin-top-right rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-neutral-900 shadow-2xl p-1.5 text-xs space-y-0.5 animate-in fade-in zoom-in-95 duration-150"
+            style={{ top: rowMenu.top, right: rowMenu.right }}
+            className="fixed z-[9999] max-h-[calc(100dvh-16px)] overflow-y-auto overscroll-contain w-44 origin-top-right rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-neutral-900 shadow-2xl p-1.5 text-xs space-y-0.5 animate-in fade-in zoom-in-95 duration-150"
           >
             <button
               type="button"
@@ -4192,9 +4502,10 @@ const AnalysisContent = memo(function AnalysisContent({
               onClick={() => {
                 const target = rowMenu.job
                 setRowMenu(null)
-                openDrawer(target, "ai")
-                if (target.aiDeep?.totalScore == null && !getActiveAiTask(target)) {
-                  void handleQueueAiDeep([target], false)
+                if (target.aiDeep?.totalScore != null || getActiveAiTask(target)) {
+                  openDrawer(target, "ai")
+                } else {
+                  requestQueueAiDeep([target], false)
                 }
               }}
               className="w-full text-left rounded-lg px-2.5 py-1.5 text-violet-700 dark:text-violet-300 hover:bg-violet-500/10"
@@ -4216,6 +4527,24 @@ const AnalysisContent = memo(function AnalysisContent({
                 <ExternalLink className="h-3 w-3" />
               </a>
             )}
+            {platformDesc.supportsSingleDeliver &&
+              !(rowMenu.job.deliveryStatus || "").includes("已投递") &&
+              !(rowMenu.job.deliveryStatus || "").includes("已发送") &&
+              !(rowMenu.job.deliveryStatus || "").includes("已沟通") &&
+              !(rowMenu.job.platformClosed || rowMenu.job.observationStatus === "CLOSED_CONFIRMED") && (
+                <button
+                  type="button"
+                  disabled={deliveringId != null}
+                  onClick={() => {
+                    const target = rowMenu.job
+                    setRowMenu(null)
+                    void handleMarkDeliveredManual(target)
+                  }}
+                  className="w-full text-left rounded-lg px-2.5 py-1.5 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10"
+                >
+                  标记已投递（手动投完同步）
+                </button>
+              )}
             <div className="my-1 border-t border-slate-100 dark:border-white/10" />
             {!(rowMenu.job.platformClosed || rowMenu.job.observationStatus === "CLOSED_CONFIRMED") && (
               <>
@@ -4282,12 +4611,22 @@ const AnalysisContent = memo(function AnalysisContent({
           detailRequestRef.current++
           setDrawerJobId(null)
           setExternalDrawerJob(null)
+          setOriginalJdError(null)
         }}
         prefHint={prefHint}
         deliveringId={deliveringId}
         updatingObsId={updatingObsId}
         blacklistingCompany={blacklistingCompany}
         onDeliver={handleDeliverSingle}
+        onMarkDelivered={(target) => void handleMarkDeliveredManual(target)}
+        fetchingOriginalJd={drawerJob != null && fetchingOriginalJdId === drawerJob.id}
+        originalJdError={
+          originalJdError && drawerJob && originalJdError.jobId === drawerJob.id && originalJdError.platform === platform
+            ? originalJdError.text
+            : null
+        }
+        onFetchOriginalJd={drawerJob && platform !== "soe" ? () => void handleFetchOriginalJd(drawerJob) : undefined}
+        onToggleStar={(target, next) => handleToggleStarJob(target, next)}
         onToggleIgnore={handleToggleIgnoreJob}
         onMarkClosed={handleMarkJobClosed}
         onBlacklistCompany={handleQuickBlacklistCompany}
@@ -4325,6 +4664,7 @@ const AnalysisContent = memo(function AnalysisContent({
           setSingleDeliverError(null)
         }}
         onConfirm={(target) => void executePlatformSingleDeliver(target)}
+        onMarkDelivered={(target) => void handleMarkDeliveredManual(target)}
       />
 
       {/* 商业 4 平台受控小批量确认投递弹窗（后端异步串行 · 每条 1-2s · 支持转入后台运行 · 自动熔断） */}
@@ -4378,6 +4718,7 @@ const AnalysisContent = memo(function AnalysisContent({
           }}
         />
       )}
+      {aiConfirmDialog}
     </div>
   )
 })

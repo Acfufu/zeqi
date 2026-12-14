@@ -13,8 +13,8 @@ import {
   Search,
   Sparkles,
   Star,
-  Trash2,
 } from 'lucide-react'
+import DeleteTrackAction from './DeleteTrackAction'
 import { Button } from '@/components/ui/button'
 import { Select } from '@/components/ui/select'
 import { InfoTip, Tooltip } from '@/components/ui/tooltip'
@@ -333,17 +333,12 @@ export default function TrackBindingBar({
               </button>
               {trackCount > 1 && (
                 <div className="pt-0.5 mt-0.5 border-t border-slate-100 dark:border-white/10">
-                  <button
-                    type="button"
+                  <DeleteTrackAction
                     onClick={() => {
                       setShowActionsMenu(false)
                       onDeleteTrack(track)
                     }}
-                    className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    <span>删除此求职岗位</span>
-                  </button>
+                  />
                 </div>
               )}
             </div>

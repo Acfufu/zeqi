@@ -14,11 +14,13 @@ import com.zeqi.application.scoring.entity.JobEvaluationEntity;
 import com.zeqi.application.scoring.mapper.JobEvaluationMapper;
 import com.zeqi.application.scoring.mapper.UserPreferenceProfileMapper;
 import com.zeqi.application.scoring.service.BossRecommendationService;
+import com.zeqi.application.scoring.service.OverviewService;
 import com.zeqi.application.scoring.service.PreScreenScoringService;
 import com.zeqi.application.scoring.service.PreferenceProfileService;
 import com.zeqi.application.scoring.service.ResumeSanitizer;
 import com.zeqi.application.scoring.service.ScoringAggregator;
 import com.zeqi.application.scoring.service.ScoringSchemaInitializer;
+import com.zeqi.application.scoring.service.ScoringWriteLock;
 import com.zeqi.application.service.BossService;
 import com.zeqi.worker.boss.Boss;
 import org.apache.ibatis.mapping.Environment;
@@ -1049,6 +1051,10 @@ class ScoringPhase1ATest {
 
         List<Runnable> queuedTasks = new ArrayList<>();
         PreScreenScoringService scoringService = new PreScreenScoringService(mockBossService, inMemoryMapper);
+        SQLiteDataSource dataSource = new SQLiteDataSource();
+        dataSource.setUrl("jdbc:sqlite:" + tempDir.resolve("background-rescore-cache.db"));
+        ReflectionTestUtils.setField(scoringService, "transactionManager", new DataSourceTransactionManager(dataSource));
+        OverviewService overview = new OverviewService(null, null, null, null, null, null, null, dataSource, null);
         scoringService.setRescoreExecutorForTesting(new AbstractExecutorService() {
             @Override public void execute(Runnable command) { queuedTasks.add(command); }
             @Override public void shutdown() {}
@@ -1090,9 +1096,13 @@ class ScoringPhase1ATest {
         assertTrue(s1.asyncInProgress());
         assertTrue(s2.asyncInProgress());
         assertEquals(2, queuedTasks.size());
+        Map<String, Object> cachedBeforeRescore = overview.getHomeOverview();
+        assertSame(cachedBeforeRescore, overview.getHomeOverview());
 
         // 刻意让新任务（revision 2）先完成，旧任务（revision 1）最后执行 -> 验证旧任务直接丢弃，绝不覆盖新版本！
         queuedTasks.get(1).run();
+        assertNotSame(cachedBeforeRescore, overview.getHomeOverview(),
+                "后台重评分提交后应立即失效旧总览缓存");
         queuedTasks.get(0).run();
 
         assertFalse(scoringService.isRescoringInProgress());
@@ -1328,12 +1338,15 @@ class ScoringPhase1ATest {
             assertEquals(latest.getScoringRevision(), evaluations.selectList(null).getFirst().getScoringRevision());
 
             jdbc.update("UPDATE boss_data SET observation_status = 'ACTIVE' WHERE id = 1");
+            long versionBeforeRollback = ScoringWriteLock.currentMutationVersion();
             tx.executeWithoutResult(status -> {
                 assertEquals(1, scoring.rescoreAllBossJobs(latest));
                 assertEquals(BossService.OBS_UNSEEN_RECENTLY, jdbc.queryForObject(
                         "SELECT observation_status FROM boss_data WHERE id = 1", String.class));
+                assertEquals(versionBeforeRollback, ScoringWriteLock.currentMutationVersion());
                 status.setRollbackOnly();
             });
+            assertEquals(versionBeforeRollback, ScoringWriteLock.currentMutationVersion());
             assertEquals(BossService.OBS_ACTIVE, jdbc.queryForObject(
                     "SELECT observation_status FROM boss_data WHERE id = 1", String.class));
 
@@ -1476,6 +1489,54 @@ class ScoringPhase1ATest {
                 .targetLevel("SENIOR")
                 .build(), false);
         assertEquals(List.of("SENIOR"), restored.profile().getTargetLevels());
+    }
+
+    @Test
+    void blankJobDescriptionIsNotPenalizedAsBriefWhileShortNonEmptyJdIsPenalized() {
+        assertEquals("pre-v3.1", PreScreenScoringService.PRE_SCREEN_VERSION);
+        PreScreenScoringService svc = new PreScreenScoringService(null, null);
+        PreferenceProfileDto profile = PreferenceProfileDto.builder()
+                .targetRoles(List.of("解决方案工程师"))
+                .coreSkills(List.of("Linux", "云计算"))
+                .expectedSalaryMinK(15)
+                .expectedSalaryMaxK(25)
+                .hardFloorSalaryK(10)
+                .homeCity("成都")
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .hardVetoRules(new HardVetoRules())
+                .build();
+        LocalDateTime now = LocalDateTime.of(2026, 12, 11, 18, 0);
+
+        BossJobDataEntity emptyJdJob = new BossJobDataEntity();
+        emptyJdJob.setId(501L);
+        emptyJdJob.setEncryptId("lp-501");
+        emptyJdJob.setCompanyName("示例云科");
+        emptyJdJob.setJobName("解决方案工程师");
+        emptyJdJob.setSalary("18-24K");
+        emptyJdJob.setLocation("成都");
+        emptyJdJob.setJobDescription("");
+
+        JobEvaluationEntity evalEmpty = svc.evaluateSingleJob(
+                ScoringModels.PLATFORM_LIEPIN, emptyJdJob, profile, Set.of(), Set.of(), Set.of(), null, List.of(), now);
+        List<String> emptyReasons = PreScreenScoringService.parseStringList(evalEmpty.getRecommendReasonsJson());
+        assertEquals(0.0, evalEmpty.getRiskPenalty(), "尚未抓到 JD（为空）属于诚实未知，不应按简略 JD 扣 6 分");
+        assertTrue(emptyReasons.stream().noneMatch(r -> r.contains("岗位描述过于简略")),
+                "空 JD 不应打上「岗位描述过于简略」风险标签");
+
+        BossJobDataEntity briefJdJob = new BossJobDataEntity();
+        briefJdJob.setId(502L);
+        briefJdJob.setEncryptId("lp-502");
+        briefJdJob.setCompanyName("示例云科");
+        briefJdJob.setJobName("解决方案工程师");
+        briefJdJob.setSalary("18-24K");
+        briefJdJob.setLocation("成都");
+        briefJdJob.setJobDescription("招开发工程师");
+
+        JobEvaluationEntity evalBrief = svc.evaluateSingleJob(
+                ScoringModels.PLATFORM_LIEPIN, briefJdJob, profile, Set.of(), Set.of(), Set.of(), null, List.of(), now);
+        List<String> briefReasons = PreScreenScoringService.parseStringList(evalBrief.getRecommendReasonsJson());
+        assertEquals(6.0, evalBrief.getRiskPenalty(), "已抓到但字数过少（<30字）的 JD 仍应扣 6 分");
+        assertTrue(briefReasons.stream().anyMatch(r -> r.contains("岗位描述过于简略")));
     }
 
     private JobEvaluationMapper createInMemoryEvaluationMapper(
