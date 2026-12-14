@@ -97,3 +97,24 @@ jobs:
 
       - name: Run Cargo Tests
         run: cargo test
+
+  desktop-test-macos:
+    name: Desktop Shell Tests (macOS Tauri 2)
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: desktop/src-tauri
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+
+      - name: Run Cargo Tests
+        run: cargo test

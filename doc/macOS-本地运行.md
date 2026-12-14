@@ -58,7 +58,7 @@ corepack pnpm install --frozen-lockfile          # 在 front/ 下
 
 **分发态仍然会硬失败**，三件事叠在一起，按发生顺序：
 
-1. **驱动缺失只 warn，不降级**。`PlaywrightManager.createPlaywright()` 找不到 patchright driver 时仅记日志（`PlaywrightManager.java:710`）、不会置 `playwright.cli.dir`，随后的 node 解析以它为前提，于是走到无参 `Playwright.create()`；
+1. **驱动缺失只 warn，不降级**。`PlaywrightManager.createPlaywright()` 找不到 patchright driver 时仅记日志（`PlaywrightManager.java:1081`）、不会置 `playwright.cli.dir`，随后的 node 解析以它为前提，于是走到无参 `Playwright.create()`；
 2. **没有兜底**。`build.gradle.kts` 在两个平台都排除了 `driver-bundle`（为了省体积），Windows 靠打包脚本内置 driver，Mac 缺这一环 → 直接抛 `Failed to create driver`；
 3. **`BrowserLauncherResolver` 里 Mac 的系统 Chrome 候选根本没轮到执行**——它在 driver 层之前就死了。
 
