@@ -1,0 +1,209 @@
+name: Package macOS Desktop (.app & .dmg)
+
+on:
+  workflow_dispatch:
+    inputs:
+      template_release_version:
+        description: '无本地 db/zeqi.db 时，用于提取基础字典模板库的已签发官方版本（强制 Ed25519 验签）'
+        required: true
+        default: '1.1.9'
+        type: string
+      build_intel:
+        description: '是否同时在 Intel (x64) 节点打包 .dmg'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package-macos:
+    name: Build & Smoke Test macOS (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.build_intel && '[{"arch":"arm64","runner":"macos-latest"},{"arch":"x64","runner":"macos-15-intel"}]' || '[{"arch":"arm64","runner":"macos-latest"}]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+
+      - name: Check Shell Scripts on macOS bash 3.2
+        run: |
+          /bin/bash -n scripts/start-local.sh
+          /bin/bash -n scripts/package-desktop-macos.sh
+
+      - name: Install Frontend Dependencies
+        working-directory: front
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile || pnpm install
+          test -d node_modules/next
+
+      - name: Build Driver, Frontend & Backend JAR
+        run: |
+          chmod +x gradlew scripts/package-desktop-macos.sh
+          ./gradlew installPatchrightDriver buildFrontend -PrebuildFrontend bootJar -x test --no-daemon --console=plain
+
+      - name: Package ZeQi.app & .dmg
+        env:
+          ZEQI_JDK_HOME: ${{ env.JAVA_HOME }}
+          ZEQI_TEMPLATE_RELEASE_VERSION: ${{ inputs.template_release_version }}
+        run: ./scripts/package-desktop-macos.sh
+
+      - name: Automated Bundle & DMG Smoke Verification
+        run: |
+          set -euo pipefail
+          DIST_APP="$PWD/build/macos-dist/ZeQi.app"
+          DIST_DMG="$(ls "$PWD"/build/macos-dist/ZeQi-v*-mac-*.dmg | head -n 1)"
+          [ -d "$DIST_APP" ] && [ -f "$DIST_DMG" ]
+
+          # 1. 校验构建产物签名完整
+          codesign --verify --deep --strict "$DIST_APP"
+
+          # 2. 复制到独立隔离目录并记录文件列表基线（验证运行后零包内写入）
+          SMOKE_ROOT="$(mktemp -d /tmp/zeqi-mac-smoke.XXXXXX)"
+          SMOKE_ROOT="$(cd "$SMOKE_ROOT" && pwd -P)"
+          cleanup_smoke() {
+            if [ -n "${JAVA_PID:-}" ]; then
+              kill "$JAVA_PID" 2>/dev/null || true
+            fi
+            if [ -n "${MOUNT_DIR:-}" ] && mount | grep -q "$MOUNT_DIR"; then
+              hdiutil detach "$MOUNT_DIR" >/dev/null 2>&1 || true
+            fi
+            rm -rf "$SMOKE_ROOT"
+          }
+          trap cleanup_smoke EXIT
+
+          SMOKE_APP="$SMOKE_ROOT/Applications/ZeQi.app"
+          SMOKE_HOME="$SMOKE_ROOT/home"
+          SMOKE_DATA="$SMOKE_HOME/Library/Application Support/ZeQi/data"
+          mkdir -p "$SMOKE_ROOT/Applications" "$SMOKE_HOME"
+          cp -R "$DIST_APP" "$SMOKE_APP"
+          find "$SMOKE_APP" | sort > "$SMOKE_ROOT/app-files-before.txt"
+
+          # 3. 验证内置 Node 与 Patchright 驱动可执行
+          RES="$SMOKE_APP/Contents/Resources"
+          NODE_BIN="$RES/runtime/node/bin/node"
+          DRIVER_CLI="$RES/runtime/patchright-driver/package/cli.js"
+          "$NODE_BIN" -v
+          "$NODE_BIN" "$DRIVER_CLI" --version
+
+          # 4. 按桌面壳 APP_BUNDLE 约定参数启动内置 JRE + JAR，验证健康检查、前端、自更新禁用、包外落库与优雅停机
+          SMOKE_PORT=19528
+          SMOKE_TOKEN="macos-smoke-token"
+          mkdir -p "$SMOKE_DATA/logs"
+          (
+            cd "$RES"
+            exec env \
+              ZEQI_RUN_MODE=desktop \
+              ZEQI_UPDATE_ENABLED=false \
+              ZEQI_RUNTIME_DIR="$RES/runtime" \
+              ZEQI_DATA_DIR="$SMOKE_DATA" \
+              ZEQI_DB_TEMPLATE="$RES/app/template/zeqi.db" \
+              SERVER_ADDRESS=127.0.0.1 \
+              SERVER_PORT="$SMOKE_PORT" \
+              ZEQI_SHUTDOWN_TOKEN="$SMOKE_TOKEN" \
+              "$RES/runtime/jre/bin/java" -Dfile.encoding=UTF-8 -Xms128m -Xmx512m -jar "$RES/app/zeqi.jar" \
+                > "$SMOKE_DATA/logs/smoke-stdout.log" 2> "$SMOKE_DATA/logs/smoke-stderr.log"
+          ) &
+          JAVA_PID=$!
+
+          HEALTH_OK=0
+          for _ in $(seq 1 50); do
+            if curl -fsS --noproxy '*' "http://127.0.0.1:${SMOKE_PORT}/api/health" | grep -q '"service":"ZeQi"'; then
+              HEALTH_OK=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$HEALTH_OK" -ne 1 ]; then
+            echo "后端未在 50 秒内就绪：" >&2
+            tail -n 80 "$SMOKE_DATA/logs/smoke-stdout.log" "$SMOKE_DATA/logs/smoke-stderr.log" >&2 || true
+            exit 1
+          fi
+
+          curl -fsS --noproxy '*' "http://127.0.0.1:${SMOKE_PORT}/" | grep -qi '<html'
+
+          UPDATE_JSON="$(curl -fsS --noproxy '*' "http://127.0.0.1:${SMOKE_PORT}/api/system/update/status")"
+          echo "update status: $UPDATE_JSON"
+          printf '%s' "$UPDATE_JSON" | grep -q '"autoApplySupported":false'
+          printf '%s' "$UPDATE_JSON" | grep -q '"autoCheckEnabled":false'
+
+          [ -f "$SMOKE_DATA/db/zeqi.db" ] || { echo "未在用户目录生成 zeqi.db: $SMOKE_DATA/db/zeqi.db" >&2; exit 1; }
+
+          curl -fsS --noproxy '*' -X POST -H "X-ZeQi-Shutdown-Token: ${SMOKE_TOKEN}" \
+            "http://127.0.0.1:${SMOKE_PORT}/api/system/shutdown" >/dev/null
+          for _ in $(seq 1 15); do
+            if ! kill -0 "$JAVA_PID" 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          if kill -0 "$JAVA_PID" 2>/dev/null; then
+            echo "后端未能在优雅停机后退出" >&2
+            exit 1
+          fi
+          unset JAVA_PID
+          if lsof -nP -iTCP:"$SMOKE_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+            echo "退出后端口 $SMOKE_PORT 仍被占用" >&2
+            exit 1
+          fi
+
+          # 5. 验证运行全过程未向 .app 写入任何文件，且签名密封仍有效
+          find "$SMOKE_APP" | sort > "$SMOKE_ROOT/app-files-after.txt"
+          diff -u "$SMOKE_ROOT/app-files-before.txt" "$SMOKE_ROOT/app-files-after.txt"
+          codesign --verify --deep --strict "$SMOKE_APP"
+
+          # 6. 挂载验证 DMG 内 ZeQi.app 签名完整
+          MOUNT_DIR="$SMOKE_ROOT/dmg-mount"
+          mkdir -p "$MOUNT_DIR"
+          hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT_DIR" "$DIST_DMG" >/dev/null
+          codesign --verify --deep --strict "$MOUNT_DIR/ZeQi.app"
+          hdiutil detach "$MOUNT_DIR" >/dev/null
+
+          echo "macOS .app 与 .dmg 全部冒烟检查通过"
+
+      - name: Generate macOS SHA256SUMS
+        run: |
+          cd build/macos-dist
+          shasum -a 256 ZeQi-v*-mac-*.dmg > "SHA256SUMS-mac-${{ matrix.arch }}.txt"
+          cat "SHA256SUMS-mac-${{ matrix.arch }}.txt"
+
+      - name: Upload macOS DMG & Checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: zeqi-macos-${{ matrix.arch }}
+          path: |
+            build/macos-dist/ZeQi-v*-mac-*.dmg
+            build/macos-dist/SHA256SUMS-mac-${{ matrix.arch }}.txt
+          retention-days: 14
