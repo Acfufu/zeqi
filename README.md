@@ -250,7 +250,8 @@
 ## <img src="doc/assets/icons/bird.svg" width="22" height="22" alt="" />&nbsp;&nbsp;90 秒快速上手
 
 1. 前往 [Releases 发布页](https://github.com/banbanzhige/zeqi/releases) 下载 Windows 全内置便携包 **`ZeQi-Portable-Full-*.zip`**（内置 Java、Node.js 与开源 Chromium）。桌面窗口依赖 Windows 10/11 的 WebView2 Runtime，精简系统缺少时可从 [微软官网下载](https://developer.microsoft.com/microsoft-edge/webview2/) 安装。
-2. 解压到不含中文与空格的路径（如 `D:\ZeQi`），双击 **`ZeQi.exe`**，跟着内置「5 步新手上手向导」点选即可：
+   > **macOS（Apple Silicon M 系列）预览版**：可同步在 Releases 页下载 `ZeQi-*-mac-arm64.dmg`（ad-hoc 签名、复用本机 Chrome / Edge，数据默认落盘于 `~/Library/Application Support/ZeQi/data`；首次打开遇系统拦截可在访达右键「打开」或按 [`doc/macOS-本地运行.md`](doc/macOS-%E6%9C%AC%E5%9C%B0%E8%BF%90%E8%A1%8C.md) 处理）。免登录央国企采集可用，四商业平台真机登录采集尚待实机验证，暂不参与应用内自动热更新。
+2. 解压到不含中文与空格的路径（如 `D:\ZeQi`），双击 **`ZeQi.exe`**（或打开 macOS `ZeQi.app`），跟着内置「5 步新手上手向导」点选即可：
 
 | 步骤 | 做什么 | 说明 |
 | :---: | :--- | :--- |
@@ -314,7 +315,7 @@
 - **后端**：JDK 21 · Spring Boot 3.5 · Gradle 9.7 · MyBatis-Plus · SQLite 3 (WAL)
 - **前端**：Next.js 16 · React 19 · Tailwind CSS · Chart.js · Leaflet（静态导出嵌入后端）
 - **浏览器自动化**：Patchright 1.62（按需懒启动，支持在设置页切换内置开源 Chromium 优先 / 本机 Chrome / 系统 Edge / 自定义路径与直连/系统代理策略，按内核独立隔离 Profile 目录并配套本地一键环境体检与白名单脱敏诊断包）；央国企招聘采用纯 HTTP 轻量抓取，不占浏览器
-- **桌面壳（Windows）**：Tauri 2 (Rust) · 系统托盘守护（受限环境自动降级防闪退） · JobObject 子进程清理 · 优雅停机 · Ed25519 验签差量热更新与事务回滚
+- **桌面壳（Windows / macOS 预览）**：Tauri 2 (Rust) · 系统托盘守护（Windows 受限环境自动降级、macOS 托盘与 Dock 重开） · JobObject / Unix 进程组子进程优雅回收 · Windows Ed25519 验签差量热更新与事务回滚（macOS `.app` 自动禁用包内自更新并隔离数据目录）
 
 ### 目录结构
 ```text
@@ -324,8 +325,8 @@ zeqi/
 │   └── worker/              # 6 平台采集与只读同步（4 商业平台 + 免登录央国企 HTTP 源 + 外聘网）、Patchright 管理、水位闸、单账号多轨串行轮转与风控熔断
 ├── src/main/resources/      # 应用配置、内置跨行业技能词库（skill-catalog-builtin.json）、Banner 与内置前端静态产物
 ├── front/                   # Next.js 16 + React 19 前端工作台
-├── desktop/                 # Tauri 2 (Rust) Windows 桌面壳与原子更新事务引擎
-├── scripts/                 # Windows 便携包打包脚本、脱敏模板库工具与 Ed25519 签发校验工具
+├── desktop/                 # Tauri 2 (Rust) 跨平台桌面壳（Windows 主力 + macOS 预览）与原子更新事务引擎
+├── scripts/                 # Windows / macOS 打包脚本、跨平台启动脚本（start-local.sh）、脱敏模板库与 Ed25519 校验工具
 ├── doc/                     # 品牌视觉素材、界面实景截图与更新日志
 ├── .github/                 # CI 工作流、Issue/PR 模板与安全反馈政策（SECURITY.md）
 ├── CONTRIBUTING.md          # 贡献指南、任务认领流程与按模块最小开发环境搭建
@@ -397,7 +398,8 @@ zeqi/
 择栖的每一次迭代，都离不开社区伙伴的真实反馈、产品建议与代码共建。衷心感谢以下为项目出力与建言的贡献者们：
 
 - **代码与文档共建**：
-  - **[@Acfufu](https://github.com/Acfufu)**：扩充跨行业 217 条内置技能词库与英文别名（[#15](https://github.com/banbanzhige/zeqi/pull/15)）、新增多方向采集「分配比重」微调面板（[#18](https://github.com/banbanzhige/zeqi/pull/18)），并推动完善贡献守则与安全披露渠道（[#7](https://github.com/banbanzhige/zeqi/issues/7) / [#8](https://github.com/banbanzhige/zeqi/pull/8)）。
+  - **[@Acfufu](https://github.com/Acfufu)**：扩充跨行业 217 条内置技能词库与英文别名（[#15](https://github.com/banbanzhige/zeqi/pull/15)）、新增多方向采集「分配比重」微调面板（[#18](https://github.com/banbanzhige/zeqi/pull/18)）、完成 macOS Tauri 2 桌面壳跨平台适配与包外数据隔离（[#19](https://github.com/banbanzhige/zeqi/pull/19)），并推动完善贡献守则与安全披露渠道（[#7](https://github.com/banbanzhige/zeqi/issues/7) / [#8](https://github.com/banbanzhige/zeqi/pull/8)）。
+  - **[@Hummin12356](https://github.com/Hummin12356)**：贡献 macOS `.app` / `.dmg` 桌面端打包与真机验签链路（[#17](https://github.com/banbanzhige/zeqi/pull/17)）。
   - **[@Sisyphus-seeker](https://github.com/Sisyphus-seeker)**：修复受限 Windows 环境下系统托盘初始化失败导致的桌面壳闪退问题（[#1](https://github.com/banbanzhige/zeqi/pull/1)）。
 - **产品建议与社区反馈**：
   - **[@SIGEER2222](https://github.com/SIGEER2222)**：连续提出沟通回复参谋、岗位池防积压水位闸、卡片消息分流、拒岗原因回流与每日跟进简报等 5 项高价值方案建议（[#2](https://github.com/banbanzhige/zeqi/issues/2)–[#6](https://github.com/banbanzhige/zeqi/issues/6)），均已落地正式版本。
