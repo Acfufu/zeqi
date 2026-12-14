@@ -98,12 +98,16 @@ function Assert-VersionSync([string]$Expected) {
     $checks = [ordered]@{
         'build.gradle.kts'                = @{ Path = 'build.gradle.kts'; Regex = '(?m)^version\s*=\s*"([^"]+)"' }
         'application.yaml'                = @{ Path = 'src\main\resources\application.yaml'; Regex = '(?m)^\s+version:\s*([^\s#]+)' }
+        'HealthController.java'           = @{ Path = 'src\main\java\com\zeqi\application\controller\HealthController.java'; Regex = 'spring\.info\.app\.version:([^}"]+)' }
+        'UpdateService.java'              = @{ Path = 'src\main\java\com\zeqi\application\update\UpdateService.java'; Regex = 'spring\.info\.app\.version:([^}"]+)' }
+        'DiagnosticsController.java'      = @{ Path = 'src\main\java\com\zeqi\application\diagnostics\DiagnosticsController.java'; Regex = 'spring\.info\.app\.version:([^}"]+)' }
         'front/package.json'              = @{ Path = 'front\package.json'; Regex = '"version"\s*:\s*"([^"]+)"' }
         'front/server.config.js'          = @{ Path = 'front\server.config.js'; Regex = "(?m)^\s*version\s*:\s*['""]([^'""]+)['""]" }
         'front/lib/brand.ts (version)'    = @{ Path = 'front\lib\brand.ts'; Regex = "APP_VERSION\s*\|\|\s*'([^']+)'" }
         'front/lib/brand.ts (CHANGELOG)'  = @{ Path = 'front\lib\brand.ts'; Regex = "CHANGELOG\s*:[^=]+=\s*\[\s*\{\s*version\s*:\s*'([^']+)'" }
         'desktop/tauri.conf.json'         = @{ Path = 'desktop\src-tauri\tauri.conf.json'; Regex = '"version"\s*:\s*"([^"]+)"' }
         'desktop/Cargo.toml'              = @{ Path = 'desktop\src-tauri\Cargo.toml'; Regex = '(?m)^version\s*=\s*"([^"]+)"' }
+        'desktop/Cargo.lock'              = @{ Path = 'desktop\src-tauri\Cargo.lock'; Regex = '(?ms)name\s*=\s*"zeqi-desktop"\r?\nversion\s*=\s*"([^"]+)"' }
     }
     $mismatches = @()
     foreach ($label in $checks.Keys) {
