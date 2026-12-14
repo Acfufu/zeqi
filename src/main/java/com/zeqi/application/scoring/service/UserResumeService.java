@@ -72,9 +72,11 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Clock;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -145,6 +147,7 @@ public class UserResumeService {
     private PreScreenScoringService preScreenScoringService;
 
     private ResumeParserService.LlmCaller llmCallerOverrideForTesting;
+    private volatile Clock clock = Clock.systemDefaultZone();
 
     public void setPlatformResumeProvidersForTesting(List<PlatformResumeProvider> providers) {
         this.platformResumeProviders = providers != null ? providers : List.of();
@@ -152,6 +155,27 @@ public class UserResumeService {
 
     public void setLlmCallerForTesting(ResumeParserService.LlmCaller caller) {
         this.llmCallerOverrideForTesting = caller;
+    }
+
+    public void setClockForTesting(Clock clock) {
+        this.clock = clock != null ? clock : Clock.systemDefaultZone();
+    }
+
+    private LocalDateTime currentTime() {
+        return LocalDateTime.now(clock);
+    }
+
+    /**
+     * 生成严格递增的简历更新时间戳：
+     * {@code updated_at} 同时承担预览确认与并发写回的乐观锁版本校验；
+     * 在 Windows 粗粒度系统时钟（0.5–15.6ms）或系统时间回拨时，连续写入可能取到相同时间导致冲突漏判。
+     */
+    private LocalDateTime nextUpdatedAt(LocalDateTime previous) {
+        LocalDateTime now = currentTime();
+        if (previous != null && !now.isAfter(previous)) {
+            return previous.plus(1, ChronoUnit.MILLIS);
+        }
+        return now;
     }
 
     private static final int DEFAULT_RENDER_MAX_PAGES = 4;
@@ -374,7 +398,7 @@ public class UserResumeService {
                     transactionManager,
                     this::primeResumeWriteLock,
                     () -> {
-                        LocalDateTime now = LocalDateTime.now();
+                        LocalDateTime now = currentTime();
                         UserResumeEntity entity = new UserResumeEntity();
                         entity.setTitle(title);
                         entity.setFileName(cleanFileName);
@@ -756,7 +780,7 @@ public class UserResumeService {
                 transactionManager,
                 this::primeResumeWriteLock,
                 () -> {
-                    LocalDateTime now = LocalDateTime.now();
+                    LocalDateTime now = currentTime();
                     UserResumeEntity entity = new UserResumeEntity();
                     entity.setTitle(cleanTitle);
                     entity.setFileName(fileName);
@@ -1106,7 +1130,7 @@ public class UserResumeService {
                     if (canReusePlatformResume(current, sha256, parsedWithAi)) {
                         return new PlatformResumeWrite(current, true, true, false);
                     }
-                    LocalDateTime now = LocalDateTime.now();
+                    LocalDateTime now = current != null ? nextUpdatedAt(current.getUpdatedAt()) : currentTime();
                     UserResumeEntity entity = new UserResumeEntity();
                     entity.setTitle(cleanTitle);
                     entity.setFileSize((long) mdBytes.length);
@@ -1808,7 +1832,7 @@ public class UserResumeService {
                 transactionManager,
                 this::primeResumeWriteLock,
                 () -> {
-                    LocalDateTime now = LocalDateTime.now();
+                    LocalDateTime now = currentTime();
                     UserResumeEntity entity = new UserResumeEntity();
                     entity.setTitle(newTitle);
                     String clonedFileName = detectPlatformSyncSource(src) != null
@@ -1964,7 +1988,7 @@ public class UserResumeService {
                     cur.setStructuredMarkdown(finalMarkdown);
                     cur.setRoleTagsJson(finalTagsJson);
                     cur.setParsedProfileJson(nextPayloadJson);
-                    cur.setUpdatedAt(LocalDateTime.now());
+                    cur.setUpdatedAt(nextUpdatedAt(cur.getUpdatedAt()));
                     userResumeMapper.updateById(cur);
                     return cur;
                 }
@@ -2057,7 +2081,6 @@ public class UserResumeService {
                 transactionManager,
                 this::primeResumeWriteLock,
                 () -> {
-                    LocalDateTime now = LocalDateTime.now();
                     if (trackId != null && (trackId <= 0 || (jobTrackMapper != null && jobTrackMapper.selectById(trackId) == null))) {
                         if (historicalImport) return null;
                         throw new IllegalArgumentException("所选求职岗位已不存在");
@@ -2102,7 +2125,7 @@ public class UserResumeService {
                             existingTailored.setSummaryText(sanitizedSummary);
                             existingTailored.setParsedProfileJson(payloadJson);
                             existingTailored.setMaskedCount(sanitizeReport.summary().getTotalMasked());
-                            existingTailored.setUpdatedAt(now);
+                            existingTailored.setUpdatedAt(nextUpdatedAt(existingTailored.getUpdatedAt()));
                             userResumeMapper.updateById(existingTailored);
                             try {
                                 Path dst = resolveSafePath(storageDir, existingTailored.getRelativePath());
@@ -2146,6 +2169,7 @@ public class UserResumeService {
                     entity.setSummaryText(sanitizedSummary);
                     entity.setParsedProfileJson(payloadJson);
                     entity.setMaskedCount(sanitizeReport.summary().getTotalMasked());
+                    LocalDateTime now = currentTime();
                     entity.setIsActive(0);
                     entity.setCreatedAt(now);
                     entity.setUpdatedAt(now);
@@ -2437,7 +2461,7 @@ public class UserResumeService {
                         }
                         throw new IllegalArgumentException("识别期间简历已更新，已保留最新编辑。请刷新后再试");
                     }
-                    LocalDateTime now = LocalDateTime.now();
+                    LocalDateTime now = nextUpdatedAt(current.getUpdatedAt());
                     current.setParseMode(parseResult.parseMode());
                     current.setModelUsed(parseResult.modelUsed());
                     if (ResumeModels.EXTRACT_SCANNED_IMAGE_ONLY.equals(current.getExtractionStatus())
@@ -2595,7 +2619,7 @@ public class UserResumeService {
                         }
                     }
                     if (cleanedTagsJson != null) entity.setRoleTagsJson(cleanedTagsJson);
-                    entity.setUpdatedAt(LocalDateTime.now());
+                    entity.setUpdatedAt(nextUpdatedAt(entity.getUpdatedAt()));
                     userResumeMapper.updateById(entity);
                     return entity;
                 }
@@ -2644,12 +2668,13 @@ public class UserResumeService {
             }
             UserResumeEntity updated = ScoringWriteLock.executeInWriteTransaction(
                     transactionManager, this::primeResumeWriteLock, () -> {
-                        LocalDateTime now = LocalDateTime.now();
+                        UserResumeEntity current = requireResume(id);
+                        LocalDateTime now = nextUpdatedAt(current.getUpdatedAt());
                         userResumeMapper.update(null, new UpdateWrapper<UserResumeEntity>()
                                 .eq("id", id).set("image_relative_path", null).set("updated_at", now));
-                        existing.setImageRelativePath(null);
-                        existing.setUpdatedAt(now);
-                        return existing;
+                        current.setImageRelativePath(null);
+                        current.setUpdatedAt(now);
+                        return current;
                     });
             deletePreviousImage(oldImage, original, null);
             return toSummaryDto(updated, getCurrentProfileActiveResumeId());
@@ -3624,7 +3649,7 @@ public class UserResumeService {
                             transactionManager, this::primeResumeWriteLock, () -> {
                                 UserResumeEntity current = requireResume(id);
                                 current.setImageRelativePath(imagePath);
-                                current.setUpdatedAt(LocalDateTime.now());
+                                current.setUpdatedAt(nextUpdatedAt(current.getUpdatedAt()));
                                 userResumeMapper.updateById(current);
                                 return current;
                             });
