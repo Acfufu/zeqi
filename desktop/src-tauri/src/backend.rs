@@ -5,6 +5,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
@@ -12,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::{AppHandle, Manager, Url};
 
-use crate::platform::{fallback_logs_dir, open_path_in_os};
+use crate::platform::{fallback_logs_dir, is_running_in_app_bundle, open_path_in_os};
 #[cfg(windows)]
 use crate::platform::{WinJobGuard, CREATE_NO_WINDOW};
 use crate::state::{
@@ -27,6 +29,9 @@ use probe::{
 
 const HEALTH_POLL_TIMEOUT_SECS: u64 = 55;
 const GRACEFUL_SHUTDOWN_TIMEOUT_MS: u64 = 5_000;
+/// 优雅停机超时后，整组 SIGTERM 留给 Node driver 清理浏览器子进程的窗口。
+#[cfg(unix)]
+const GROUP_TERMINATE_GRACE_MS: u64 = 1_500;
 
 pub(crate) fn open_logs_dir(app: AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
@@ -137,6 +142,28 @@ pub(crate) fn stop_backend_gracefully(app: &AppHandle, detach_webview: bool) {
                 let _ = Command::new("taskkill")
                     .args(["/PID", &pid, "/T", "/F"])
                     .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+            }
+            #[cfg(unix)]
+            {
+                // 先对整组发 SIGTERM：patchright 的 Node driver 与 Java 同组且自带 SIGTERM
+                // 处理器，由它去回收起在**另一个**进程组的浏览器。短暂等待后再整组 SIGKILL，
+                // 避免直接 KILL 让 driver 来不及交接。
+                let pgid = format!("-{}", child.id());
+                let _ = Command::new("/bin/kill")
+                    .args(["-TERM", "--", &pgid])
+                    .output();
+                let term_deadline =
+                    Instant::now() + Duration::from_millis(GROUP_TERMINATE_GRACE_MS);
+                while Instant::now() < term_deadline {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break,
+                        Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                        Err(_) => break,
+                    }
+                }
+                let _ = Command::new("/bin/kill")
+                    .args(["-KILL", "--", &pgid])
                     .output();
             }
             let _ = child.kill();
@@ -341,13 +368,22 @@ pub(crate) fn spawn_backend_worker(app: AppHandle) {
             .arg(&layout.jar_path)
             .env("ZEQI_RUN_MODE", "desktop")
             .env("ZEQI_SHELL_VERSION", env!("CARGO_PKG_VERSION"))
-            .env("ZEQI_UPDATER_PROTOCOL", "1")
             .env("SERVER_ADDRESS", "127.0.0.1")
             .env("SERVER_PORT", port.to_string())
             .env("ZEQI_SHUTDOWN_TOKEN", &shutdown_token)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(err_file));
+
+        // 「壳停机交接 + 原子替换」协议只在便携根布局成立。`.app` 包内的
+        // `work_dir/app/zeqi.jar` 同样存在，会让 Java 侧 `UpdateService.isPortableLayout()`
+        // 误判为便携布局，进而尝试往已签名包内原地替换组件；包内布局既不宣告协议，
+        // 也直接关掉内置自更新。开发态本就不满足 `isPortableLayout()`，行为不变。
+        if layout.mode == "PORTABLE" {
+            cmd.env("ZEQI_UPDATER_PROTOCOL", "1");
+        } else if is_running_in_app_bundle() {
+            cmd.env("ZEQI_UPDATE_ENABLED", "false");
+        }
 
         if let Some(ref rt) = layout.runtime_dir {
             cmd.env("ZEQI_RUNTIME_DIR", rt);
@@ -364,6 +400,12 @@ pub(crate) fn spawn_backend_worker(app: AppHandle) {
             if let Ok(sys_root) = std::env::var("SystemRoot") {
                 cmd.arg(format!("-Djdk.net.unixdomain.tmpdir={}\\Temp", sys_root));
             }
+        }
+        // 独立成组，使 Java 与其派生的 Node driver 能随整组一并回收。已知边界：driver 用
+        // `detached` 把浏览器起在另一个进程组，整组信号只能寄望 driver 自己的清理逻辑。
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
         }
 
         let child = match cmd.spawn() {
