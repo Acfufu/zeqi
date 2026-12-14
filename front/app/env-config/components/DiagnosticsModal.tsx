@@ -212,6 +212,8 @@ export default function DiagnosticsModal({
     if (!dialog) return
     if (open) {
       setDownloadStarted(false)
+      setBundlePreview(null)
+      setPreviewError(null)
       setActiveTab(initialTab)
       if (!dialog.open) {
         dialog.showModal()
@@ -221,8 +223,12 @@ export default function DiagnosticsModal({
       } else {
         void loadBundlePreview()
       }
-    } else if (dialog.open) {
-      dialog.close()
+    } else {
+      setBundlePreview(null)
+      setPreviewError(null)
+      if (dialog.open) {
+        dialog.close()
+      }
     }
   }, [open, initialTab, runSelfCheck, loadBundlePreview])
 
@@ -265,7 +271,7 @@ export default function DiagnosticsModal({
 
   const handleSwitchTab = (next: DiagnosticsModalTab) => {
     setActiveTab(next)
-    if (next === 'bundle' && !bundlePreview && !loadingPreview) {
+    if (next === 'bundle' && !loadingPreview) {
       void loadBundlePreview()
     }
     if (next === 'self-check' && !report && !checking) {

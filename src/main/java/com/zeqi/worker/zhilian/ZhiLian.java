@@ -312,6 +312,9 @@ public class ZhiLian {
             if (runExpectFeed) {
                 int expIdx = 0;
                 for (PlatformExpectationBindingEntity expect : validExpectations) {
+                    if (stoppedByUser) {
+                        break;
+                    }
                     expIdx++;
                     if (shouldStop()) {
                         stoppedByUser = true;
@@ -354,6 +357,9 @@ public class ZhiLian {
             if (hasKeywordWork && !stoppedByUser && !isBlocked() && !(effectiveAutoDeliver && isLimit)) {
                 int kwIdx = 0;
                 for (String keyword : keywords) {
+                    if (stoppedByUser) {
+                        break;
+                    }
                     kwIdx++;
                     if (shouldStop()) {
                         stoppedByUser = true;
@@ -2027,6 +2033,7 @@ public class ZhiLian {
                     if (applyBtn.count() == 0) {
                         continue;
                     }
+                    boolean clickStarted = false;
                     try {
                         ElementHandle clickedHandle = safeElementHandle(applyBtn);
                         ApplicationPopup popup = new ApplicationPopup();
@@ -2048,6 +2055,7 @@ public class ZhiLian {
                                 return -1;
                             }
                             page.onPopup(popup);
+                            clickStarted = true;
                             applyBtn.click();
                             pumpPlaywrightBriefly(page, 1000);
                         } finally {
@@ -2058,7 +2066,7 @@ public class ZhiLian {
                         ApplyOutcome outcome = popup.opened()
                                 ? inspectApplicationPage(popup.target, System.nanoTime() + TimeUnit.SECONDS.toNanos(4))
                                 : evaluateApplyOutcome(page, clickedHandle, receiptAbsentBeforeClick);
-                        if (popup.opened() && outcome.state() == ApplyState.UNCONFIRMED) {
+                        if (outcome.state() == ApplyState.UNCONFIRMED) {
                             stoppedByUser = true;
                             return -1;
                         }
@@ -2077,6 +2085,11 @@ public class ZhiLian {
                                     outcome.state(), pj.companyName(), pj.jobTitle(), outcome.message());
                         }
                     } catch (Exception clickEx) {
+                        if (clickStarted) {
+                            stoppedByUser = true;
+                            log.warn("智联自动投递点击后出现异常，已暂停本轮避免盲投 ({}): {}", pj.jobTitle(), clickEx.getMessage());
+                            return -1;
+                        }
                         log.warn("智联自动投递点击失败，跳过岗位 {}: {}", pj.jobTitle(), clickEx.getMessage());
                     }
                 }

@@ -106,7 +106,19 @@ class LiepinDeliveryDomTest {
             assertFalse(missing.success());
             assertEquals("未投递", missing.deliveryStatus());
             assertTrue(missing.message().contains("不可用"), missing.message());
-            verify(service, times(2)).markLiepinJobClosedWithoutTouchingUpdatedAt(job.getJobId());
+
+            html.set("<div class='job-status'><span>该职位</span><span>已暂停</span><span>招聘</span></div>"
+                    + JD + "<section class='job-apply-container'>" + CHAT + "</section>");
+            var splitStatus = worker.deliverSingleJob(job);
+            assertTrue(splitStatus.skipped(), splitStatus.message());
+            assertEquals(0, page.evaluate("window.clicks"));
+
+            html.set("<section class='job-apply-container'><span>该职位</span><span>已关闭</span>" + CHAT + "</section>" + JD);
+            var splitInAction = worker.deliverSingleJob(job);
+            assertTrue(splitInAction.skipped(), splitInAction.message());
+            assertEquals(0, page.evaluate("window.clicks"));
+
+            verify(service, times(4)).markLiepinJobClosedWithoutTouchingUpdatedAt(job.getJobId());
             verify(service, times(1)).recordDeliverAttempt();
             verify(service, times(1)).markDelivered(job.getJobId());
             verify(service, never()).syncAlreadyDelivered(anyLong());

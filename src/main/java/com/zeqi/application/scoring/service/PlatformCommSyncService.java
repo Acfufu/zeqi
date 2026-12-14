@@ -412,6 +412,19 @@ public class PlatformCommSyncService {
         }
     }
 
+    public static final class PlatformAccessBlockedException extends IllegalStateException {
+        private final String status;
+
+        public PlatformAccessBlockedException(String status, String message) {
+            super(message);
+            this.status = status;
+        }
+
+        public String status() {
+            return status;
+        }
+    }
+
     /**
      * 手动触发跨平台只读进展同步（严格串行、单平台带冷却保护）。
      */
@@ -844,8 +857,17 @@ public class PlatformCommSyncService {
             if (PlatformCommFetcher.STATUS_CLOSED.equals(detail.status())) {
                 throw new IllegalArgumentException(firstNonBlank(detail.message(), "该岗位在原平台已关闭或下线"));
             }
+            if (PlatformCommFetcher.STATUS_RISK_PAUSED.equals(detail.status())) {
+                throw new PlatformAccessBlockedException(
+                        detail.status(),
+                        firstNonBlank(detail.message(), "平台详情页需要安全验证，已暂停保护账号")
+                );
+            }
             if (PlatformCommFetcher.STATUS_NOT_LOGGED_IN.equals(detail.status())) {
-                throw new IllegalStateException(firstNonBlank(detail.message(), "平台登录态已失效，请重新登录后再试"));
+                throw new PlatformAccessBlockedException(
+                        detail.status(),
+                        firstNonBlank(detail.message(), "平台登录态已失效，请重新登录后再试")
+                );
             }
             if (!PlatformCommFetcher.STATUS_SUCCESS.equals(detail.status())) {
                 throw new IllegalStateException(firstNonBlank(detail.message(), "拉取原岗详情失败"));
@@ -1139,8 +1161,17 @@ public class PlatformCommSyncService {
                         closedItem
                 );
             }
+            if (PlatformCommFetcher.STATUS_RISK_PAUSED.equals(detail.status())) {
+                throw new PlatformAccessBlockedException(
+                        detail.status(),
+                        firstNonBlank(detail.message(), "平台详情页需要安全验证，已暂停保护账号")
+                );
+            }
             if (PlatformCommFetcher.STATUS_NOT_LOGGED_IN.equals(detail.status())) {
-                throw new IllegalStateException(firstNonBlank(detail.message(), "平台登录态已失效，请重新登录后再试"));
+                throw new PlatformAccessBlockedException(
+                        detail.status(),
+                        firstNonBlank(detail.message(), "平台登录态已失效，请重新登录后再试")
+                );
             }
             if (!PlatformCommFetcher.STATUS_SUCCESS.equals(detail.status())) {
                 throw new IllegalStateException(firstNonBlank(detail.message(), "拉取原岗详情失败"));

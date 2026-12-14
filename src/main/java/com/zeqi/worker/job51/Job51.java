@@ -360,6 +360,9 @@ public class Job51 {
             if (runExpectFeed) {
                 int expIdx = 0;
                 for (PlatformExpectationBindingEntity expect : validExpectations) {
+                    if (stoppedByUser) {
+                        break;
+                    }
                     expIdx++;
                     if (shouldStop()) {
                         stoppedByUser = true;
@@ -405,6 +408,9 @@ public class Job51 {
             if (hasKeywordWork && !stoppedByUser && !isBlocked() && !(effectiveAutoDeliver && isLimit)) {
                 int kwIdx = 0;
                 for (String keyword : keywords) {
+                    if (stoppedByUser) {
+                        break;
+                    }
                     kwIdx++;
                     if (shouldStop()) {
                         stoppedByUser = true;
@@ -598,11 +604,12 @@ public class Job51 {
             if (shouldStop()) {
                 return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消投递");
             }
-            // 点击前可绑定节点。点击后页面可能已经更换，绝不再访问旧节点。
+            // 点击前可绑定节点。点击后仅在同页同岗未跳转时检查该节点是否原位变为已投递；发生跳转或换岗后绝不再访问旧节点。
             ElementHandle button = clickedHandle;
             recordApplyPhase("JOB51_APPLY_START");
             clickStarted = true;
-            ApplyOutcome outcome = clickAndCheck(page, primaryActionScope, entity.getJobId(),
+            ApplyOutcome outcome = clickAndCheck(page, primaryActionScope, button,
+                    () -> verifyDetailPageMatchesJob(page, entity.getJobId()),
                     applyApiListener, apiOutcome, () -> {
                         if (button != null) button.click(new ElementHandle.ClickOptions().setTimeout(10_000));
                         else applyBtn.click(new Locator.ClickOptions().setTimeout(10_000));
@@ -688,6 +695,10 @@ public class Job51 {
     }
 
     ApplyOutcome evaluateApplyOutcome(Page targetPage, Locator actionScope) {
+        return evaluateApplyOutcome(targetPage, actionScope, null);
+    }
+
+    ApplyOutcome evaluateApplyOutcome(Page targetPage, Locator actionScope, ElementHandle clickedHandle) {
         DeliveryBlock block = findDeliveryBlock(targetPage);
         if (block != DeliveryBlock.NONE) {
             recordBlock(block);
@@ -704,7 +715,9 @@ public class Job51 {
                     isLimit ? DeliveryBlock.LIMIT_REACHED : DeliveryBlock.NONE);
         }
 
-        if (isAlreadyAppliedButtonVisible(actionScope) || hasScopedApplySuccessReceipt(targetPage)) {
+        if (isAlreadyAppliedButtonVisible(actionScope)
+                || hasClickedButtonMutatedToApplied(clickedHandle)
+                || hasScopedApplySuccessReceipt(targetPage)) {
             return new ApplyOutcome(ApplyState.CONFIRMED_SUCCESS, "已确认 51job 申请提交成功");
         }
 
@@ -717,13 +730,22 @@ public class Job51 {
     private static final String EXTERNAL_APPLICATION = "此岗位需要前往外部招聘平台单独申请，本次已跳过，请打开原页办理";
     private static final String CHECK_APPLICATION = "申请后页面发生变化，请先核对前程无忧投递记录，避免重复申请";
 
-    /** 同地址刷新也会使旧元素失效。跨页面只采用已核实岗位编号的接口回执。 */
-    private ApplyOutcome clickAndCheck(Page target, Locator scope, Long detailId,
-                                       Consumer<Response> listener, AtomicReference<ApplyOutcome> api,
-                                       Runnable click) {
+    /** 同地址刷新或列表局部重排都会使旧元素/旧岗位失效。跨页面或岗位变化后只采用已核实岗位编号的接口回执。 */
+    ApplyOutcome clickAndCheck(Page target, Locator scope, ElementHandle clickedHandle,
+                               java.util.function.BooleanSupplier sameJob,
+                               Consumer<Response> listener, AtomicReference<ApplyOutcome> api,
+                               Runnable click) {
+        return clickAndCheck(target, scope, clickedHandle, sameJob, null, listener, api, click);
+    }
+
+    ApplyOutcome clickAndCheck(Page target, Locator scope, ElementHandle clickedHandle,
+                               java.util.function.BooleanSupplier sameJob,
+                               java.util.function.BooleanSupplier preClickCheck,
+                               Consumer<Response> listener, AtomicReference<ApplyOutcome> api,
+                               Runnable click) {
         String original = safeUrl(target);
         // 只允许在原页面、原岗位继续处理简历选择等二次确认。
-        if (detailId != null && !verifyDetailPageMatchesJob(target, detailId)) {
+        if (sameJob != null && !sameJob.getAsBoolean()) {
             return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, "申请前岗位已变化，已取消操作");
         }
         AtomicBoolean navigated = new AtomicBoolean();
@@ -736,15 +758,19 @@ public class Job51 {
         try {
             target.onResponse(listener);
             try {
-                if (shouldStop() || changed.getAsBoolean()) {
+                if (changed.getAsBoolean()
+                        || (sameJob != null && !sameJob.getAsBoolean())
+                        || (preClickCheck != null && !preClickCheck.getAsBoolean())
+                        || shouldStop()) {
                     return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, "任务已停止或页面已变化，未点击申请");
                 }
                 click.run();
                 recordApplyPhase("JOB51_RECEIPT_WAIT");
-                ApplyOutcome result = waitForApplyOutcomeWithConfirm(target, scope, detailId, api, changed);
+                ApplyOutcome result = waitForApplyOutcomeWithConfirm(target, scope, clickedHandle, sameJob, api, changed);
                 if (result.block() == DeliveryBlock.LIMIT_REACHED) isLimit = true;
                 recordBlock(result.block());
-                if (!changed.getAsBoolean() && result.state() != ApplyState.EXTERNAL_REQUIRED
+                if (!changed.getAsBoolean() && (sameJob == null || sameJob.getAsBoolean())
+                        && result.state() != ApplyState.EXTERNAL_REQUIRED
                         && result.block() == DeliveryBlock.NONE && !shouldStop()) {
                     closeAnyModalOverlays();
                 }
@@ -757,10 +783,13 @@ public class Job51 {
         }
     }
 
-    private ApplyOutcome waitForApplyOutcomeWithConfirm(Page target, Locator scope, Long detailId,
+    private ApplyOutcome waitForApplyOutcomeWithConfirm(Page target, Locator scope, ElementHandle clickedHandle,
+            java.util.function.BooleanSupplier sameJob,
             AtomicReference<ApplyOutcome> api, java.util.function.BooleanSupplier changed) {
         AtomicBoolean confirmed = new AtomicBoolean(false);
         ApplyOutcome unknown = new ApplyOutcome(ApplyState.UNCONFIRMED, CHECK_APPLICATION);
+        java.util.function.BooleanSupplier pageOrJobChanged =
+                () -> changed.getAsBoolean() || (sameJob != null && !sameJob.getAsBoolean());
         long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
         int polls = 16;
         for (int i = 0; i < polls && System.nanoTime() < deadline; i++) {
@@ -776,21 +805,20 @@ public class Job51 {
                 return receipt;
             }
             if (shouldStop()) return new ApplyOutcome(ApplyState.UNCONFIRMED, "申请后收到停止请求，请核对投递记录");
-            if (changed.getAsBoolean() || (detailId != null && !verifyDetailPageMatchesJob(target, detailId))) {
+            if (pageOrJobChanged.getAsBoolean()) {
                 recordApplyPhase("JOB51_PAGE_CHANGED");
-                // 允许已在途的本岗响应送达，不读取新页面上的按钮或回执。
+                // 允许已在途的本岗响应送达，不读取新页面/新卡片上的按钮或回执。
                 pumpPlaywrightBriefly(target, 300);
                 return api.get() != null ? api.get() : unknown;
             }
-            ApplyOutcome outcome = evaluateApplyOutcome(target, scope);
+            ApplyOutcome outcome = evaluateApplyOutcome(target, scope, clickedHandle);
             if (outcome.block() != DeliveryBlock.NONE) return outcome;
             if (api.get() != null) return api.get();
-            if (changed.getAsBoolean() || (detailId != null && !verifyDetailPageMatchesJob(target, detailId))) return unknown;
+            if (pageOrJobChanged.getAsBoolean()) return unknown;
             if (outcome.state() != ApplyState.UNCONFIRMED) return outcome;
             unknown = outcome;
             if (!confirmed.get()) {
-                confirmPendingApplyDialogIfNeeded(target, confirmed, api,
-                        () -> changed.getAsBoolean() || (detailId != null && !verifyDetailPageMatchesJob(target, detailId)));
+                confirmPendingApplyDialogIfNeeded(target, confirmed, api, pageOrJobChanged);
                 if (confirmed.get()) polls = Math.max(polls, i + 13);
             }
         }
@@ -1037,12 +1065,55 @@ public class Job51 {
         String sel = "div.apply-btn-new:has-text('已投递'), div.apply-btn-new:has-text('已申请'), " +
                 ".apply-btn-new:has-text('已投递'), .apply-btn-new:has-text('已申请'), " +
                 "div.apply-btn:has-text('已投递'), div.apply-btn:has-text('已申请'), " +
-                "button:has-text('已申请'), a:has-text('已申请'), " +
-                "button:has-text('已投递'), a:has-text('已投递'), " +
-                "span.apply-btn:has-text('已申请'), span.apply-btn:has-text('已投递')";
+                ".apply-btn-disabled:has-text('已投递'), .apply-btn-disabled:has-text('已申请'), " +
+                ".applied-btn:has-text('已投递'), .applied-btn:has-text('已申请'), " +
+                "button:has-text('已申请'), a:has-text('已申请'), [role='button']:has-text('已申请'), " +
+                "button:has-text('已投递'), a:has-text('已投递'), [role='button']:has-text('已投递'), " +
+                "span.apply-btn:has-text('已申请'), span.apply-btn:has-text('已投递'), " +
+                "div.but_sq:has-text('已申请'), div.but_sq:has-text('已投递'), " +
+                "span.but_sq:has-text('已申请'), span.but_sq:has-text('已投递'), " +
+                "#app_ck:has-text('已申请'), #app_ck:has-text('已投递')";
         try {
-            Locator scoped = primaryActionScope.locator(sel).first();
-            return scoped.count() > 0 && isVisibleSafe(scoped);
+            Locator matches = primaryActionScope.locator(sel);
+            int limit = Math.min(matches.count(), 6);
+            for (int i = 0; i < limit; i++) {
+                Locator candidate = (i == 0) ? matches.first() : matches.nth(i);
+                if (candidate != null && isVisibleSafe(candidate)) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /** 仅在未发生页面跳转且岗位未变化时调用，捕获点击的原按钮原位变更为「已投递 / 已申请」。 */
+    private static boolean hasClickedButtonMutatedToApplied(ElementHandle clickedHandle) {
+        if (clickedHandle == null) return false;
+        try {
+            Boolean visible = (Boolean) clickedHandle.evaluate("""
+                    el => {
+                      if (!el || !el.isConnected) return false;
+                      const st = window.getComputedStyle(el);
+                      if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                      const r = el.getBoundingClientRect();
+                      return r.width > 0 && r.height > 0;
+                    }""");
+            if (!Boolean.TRUE.equals(visible)) return false;
+            String txt = clickedHandle.textContent();
+            return txt != null && (txt.contains("已投递") || txt.contains("已申请"))
+                    && !txt.contains("未投递") && !txt.contains("未申请");
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private boolean matchesTrackedCard(Locator currentCard, Long expectedJobId) {
+        if (currentCard == null || expectedJobId == null) return false;
+        try {
+            if (currentCard.count() != 1) return false;
+            return expectedJobId.equals(extractJobIdFromCard(currentCard));
         } catch (Exception ignored) {
             return false;
         }
@@ -1735,7 +1806,7 @@ public class Job51 {
                         : Job51Config.DEFAULT_DAILY_DELIVER_LIMIT;
 
                 for (PageJob pj : pageJobs) {
-                    if (shouldStop()) {
+                    if (stoppedByUser || shouldStop()) {
                         stoppedByUser = true;
                         return -1;
                     }
@@ -1753,6 +1824,7 @@ public class Job51 {
                     }
 
                     ElementHandle clickedHandle = null;
+                    AtomicBoolean clickStarted = new AtomicBoolean(false);
                     String cardToken = UUID.randomUUID().toString();
                     try {
                         card.evaluate("(element, token) => element.dataset.zeqiJob51Card = token", cardToken);
@@ -1788,8 +1860,13 @@ public class Job51 {
                             AtomicReference<ApplyOutcome> cardApiOutcome = new AtomicReference<>();
                             Consumer<Response> cardApiListener = createLightApplyApiListener(pj.jobId(), cardApiOutcome);
                             ElementHandle button = clickedHandle;
-                            ApplyOutcome outcome = clickAndCheck(page, currentCard, null, cardApiListener, cardApiOutcome,
-                                    () -> button.click(new ElementHandle.ClickOptions().setTimeout(8000)));
+                            ApplyOutcome outcome = clickAndCheck(page, currentCard, button,
+                                    () -> matchesTrackedCard(currentCard, pj.jobId()),
+                                    cardApiListener, cardApiOutcome,
+                                    () -> {
+                                        clickStarted.set(true);
+                                        button.click(new ElementHandle.ClickOptions().setTimeout(8000));
+                                    });
                             if (outcome.state() == ApplyState.UNCONFIRMED) {
                                 stoppedByUser = true;
                                 return -1;
@@ -1799,6 +1876,9 @@ public class Job51 {
                                 job51Service.markDelivered(pj.jobId());
                                 deliveredCount++;
                             } else {
+                                if (outcome.state() == ApplyState.EXTERNAL_REQUIRED && !shouldStop()) {
+                                    closeAnyModalOverlays();
+                                }
                                 log.info("51job 批量投递未确认成功（state={}，跳过标记已投但已计入当日安全尝试上限）：{} - {}，原因：{}",
                                         outcome.state(), pj.companyName(), pj.jobTitle(), outcome.message());
                             }
@@ -1809,6 +1889,11 @@ public class Job51 {
                             }
                         }
                     } catch (Exception clickEx) {
+                        if (clickStarted.get() || stoppedByUser) {
+                            stoppedByUser = true;
+                            log.warn("51job 自动投递点击后出现异常，已暂停本轮避免盲投 ({}): {}", pj.jobTitle(), clickEx.getMessage());
+                            return -1;
+                        }
                         log.warn("51job 自动投递点击失败，跳过岗位 {}: {}", pj.jobTitle(), clickEx.getMessage());
                     } finally {
                         if (clickedHandle != null) {
@@ -1881,9 +1966,25 @@ public class Job51 {
         }
         AtomicReference<ApplyOutcome> batchApiOutcome = new AtomicReference<>();
         Consumer<Response> batchApiListener = createLightApplyApiListener(pj.jobId(), batchApiOutcome);
-        ApplyOutcome outcome = clickAndCheck(page, currentCard, null, batchApiListener, batchApiOutcome,
-                () -> batchBtn.click(new Locator.ClickOptions().setTimeout(8000)));
+        AtomicBoolean batchClickStarted = new AtomicBoolean(false);
+        ApplyOutcome outcome;
+        try {
+            outcome = clickAndCheck(page, currentCard, null,
+                    () -> matchesTrackedCard(currentCard, pj.jobId()),
+                    () -> isOnlySelectedCard(currentCard, pj.jobId()),
+                    batchApiListener, batchApiOutcome,
+                    () -> {
+                        batchClickStarted.set(true);
+                        batchBtn.click(new Locator.ClickOptions().setTimeout(8000));
+                    });
+        } catch (Exception e) {
+            if (batchClickStarted.get()) stoppedByUser = true;
+            throw e;
+        }
         if (outcome.state() == ApplyState.UNCONFIRMED) stoppedByUser = true;
+        if (outcome.state() == ApplyState.EXTERNAL_REQUIRED && !shouldStop()) {
+            closeAnyModalOverlays();
+        }
         if (outcome.state() == ApplyState.CONFIRMED_SUCCESS) {
             job51Service.markDelivered(pj.jobId());
             deliveredCount++;
@@ -2085,35 +2186,62 @@ public class Job51 {
         return null;
     }
 
-    private Long extractJobIdFromCard(Locator card) {
+    /**
+     * 严格核对卡片自身的岗位属性、内部链接与子元素岗位属性：任意两处存在不一致即视为局部刷新冲突，返回 null 拒绝操作或记账。
+     */
+    Long extractJobIdFromCard(Locator card) {
         if (card == null) return null;
         try {
+            Long resolved = null;
             for (String attr : new String[]{"data-jobid", "data-analysis-jobid", "data-job-id"}) {
-                String v = card.getAttribute(attr);
-                if (v != null && !v.isBlank()) {
-                    String digits = v.replaceAll("[^0-9]", "");
-                    if (!digits.isEmpty()) return Long.parseLong(digits);
+                Long id = parseDigitsJobId(card.getAttribute(attr));
+                if (id == null) continue;
+                if (resolved != null && !resolved.equals(id)) return null;
+                resolved = id;
+            }
+            Locator anchors = card.locator(
+                    "a[href*='/pc/jobdetail'], a[href*='jobs.51job.com/'], a.jname[href], a[href*='jobId=']"
+            );
+            if (anchors != null) {
+                int anchorCount = Math.min(anchors.count(), 4);
+                for (int i = 0; i < anchorCount; i++) {
+                    Locator a = (i == 0) ? anchors.first() : anchors.nth(i);
+                    if (a == null) continue;
+                    Long id = parseJobIdFromHref(a.getAttribute("href"));
+                    if (id == null) continue;
+                    if (resolved != null && !resolved.equals(id)) return null;
+                    resolved = id;
                 }
             }
-            Locator anchor = card.locator(
-                    "a[href*='/pc/jobdetail'], a[href*='jobs.51job.com/'], a.jname[href], a[href*='jobId=']"
-            ).first();
-            if (anchor.count() > 0) {
-                Long id = parseJobIdFromHref(anchor.getAttribute("href"));
-                if (id != null) return id;
-            }
-            Locator innerIdEl = card.locator("[data-jobid], [data-analysis-jobid], [data-job-id]").first();
-            if (innerIdEl.count() > 0) {
-                for (String attr : new String[]{"data-jobid", "data-analysis-jobid", "data-job-id"}) {
-                    String v = innerIdEl.getAttribute(attr);
-                    if (v != null && !v.isBlank()) {
-                        String digits = v.replaceAll("[^0-9]", "");
-                        if (!digits.isEmpty()) return Long.parseLong(digits);
+            Locator innerIdEls = card.locator("[data-jobid], [data-analysis-jobid], [data-job-id]");
+            if (innerIdEls != null) {
+                int innerCount = Math.min(innerIdEls.count(), 4);
+                for (int i = 0; i < innerCount; i++) {
+                    Locator el = (i == 0) ? innerIdEls.first() : innerIdEls.nth(i);
+                    if (el == null) continue;
+                    for (String attr : new String[]{"data-jobid", "data-analysis-jobid", "data-job-id"}) {
+                        Long id = parseDigitsJobId(el.getAttribute(attr));
+                        if (id == null) continue;
+                        if (resolved != null && !resolved.equals(id)) return null;
+                        resolved = id;
                     }
                 }
             }
+            return resolved;
         } catch (Exception ignored) {}
         return null;
+    }
+
+    private static Long parseDigitsJobId(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String digits = raw.replaceAll("[^0-9]", "");
+        if (digits.isEmpty()) return null;
+        try {
+            long parsed = Long.parseLong(digits);
+            return parsed > 0 ? parsed : null;
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
     }
 
     private boolean jumpToPage(int pageNum) {
@@ -2320,7 +2448,7 @@ public class Job51 {
         return false;
     }
 
-    private boolean tryConfirmInDialogList(
+    boolean tryConfirmInDialogList(
             Page targetPage,
             Locator dialogs,
             AtomicBoolean attempted,
@@ -2348,10 +2476,12 @@ public class Job51 {
                 ).first();
             }
             if (confirmBtn.count() > 0 && isVisibleSafe(confirmBtn)) {
-                // 先完成浏览器侧登录/风控查询，再读取实时接口回执与停止指令，避免查询期间已收到限流/成功回执仍触发点击
+                // 先完成全部浏览器侧查询（风控/登录态与页面/岗位变化），再读取实时接口回执与停止指令，
+                // 避免在浏览器 RPC 期间已收到成功/限流回执或停止信号后仍点击确认按钮
                 if (findDeliveryBlock(targetPage) != DeliveryBlock.NONE
+                        || changed.getAsBoolean()
                         || (apiOutcome != null && apiOutcome.get() != null)
-                        || changed.getAsBoolean() || shouldStop()) {
+                        || shouldStop()) {
                     return false;
                 }
                 attempted.set(true);
@@ -2373,7 +2503,9 @@ public class Job51 {
                         "button[aria-label='Close'], .van-popup__close-icon, " +
                         ".el-dialog__footer button:has-text('取消'), .el-dialog__footer button:has-text('关闭'), " +
                         ".el-dialog__footer button:has-text('知道了'), .el-message-box__btns button:has-text('取消'), " +
-                        ".el-message-box__btns button:has-text('关闭'), .el-message-box__btns button:has-text('知道了')"
+                        ".el-message-box__btns button:has-text('关闭'), .el-message-box__btns button:has-text('知道了'), " +
+                        "[role='dialog'] button:has-text('关闭'), [role='dialog'] button:has-text('取消'), " +
+                        "[role='dialog'] button:has-text('知道了')"
                 ).first();
                 if (closeBtn.count() > 0 && isVisibleSafe(closeBtn)) {
                     try {
@@ -2413,8 +2545,9 @@ public class Job51 {
 
     private DeliveryBlock findDeliveryBlock(Page targetPage) {
         if (targetPage == null) return DeliveryBlock.NONE;
+        String liveUrl = safeUrl(targetPage);
         // 仅检查 host + path，剔除 query 参数（避免搜索关键词 verify/login 误报风控）
-        String hostAndPath = stripQueryAndFragment(safeUrl(targetPage)).toLowerCase(Locale.ROOT);
+        String hostAndPath = stripQueryAndFragment(liveUrl).toLowerCase(Locale.ROOT);
         if (hostAndPath.contains("captcha") || hostAndPath.contains("waf") || hostAndPath.contains("verify")) {
             return DeliveryBlock.VERIFICATION_REQUIRED;
         }
@@ -2422,6 +2555,7 @@ public class Job51 {
                 || hostAndPath.contains("passport.51job.com")
                 || hostAndPath.contains("/login")
                 || hostAndPath.contains("/signin");
+        boolean receiptPage = Job51ApplicationPages.isReceipt(liveUrl);
         try {
             Locator waf = targetPage.locator(
                     "p.waf-nc-title, script[name^='aliyunwaf_'], #nc_1_n1z, " +
@@ -2429,6 +2563,18 @@ public class Job51 {
             ).first();
             if (waf.count() > 0 && isVisibleSafe(waf)) {
                 return DeliveryBlock.VERIFICATION_REQUIRED;
+            }
+            // 与 PlaywrightManager.observe51jobLoginDetailed 对齐：申请结果页顶栏可能对已登录用户也渲染登录链接，仅认登录表单。
+            if (receiptPage) {
+                Locator forms = targetPage.locator(Job51ApplicationPages.LOGIN_FORM_SELECTOR);
+                int limit = Math.min(forms.count(), 6);
+                for (int i = 0; i < limit; i++) {
+                    Locator form = (i == 0) ? forms.first() : forms.nth(i);
+                    if (form != null && isVisibleSafe(form)) {
+                        return DeliveryBlock.LOGIN_REQUIRED;
+                    }
+                }
+                return DeliveryBlock.NONE;
             }
             Locator loginLink = targetPage.locator("a.uname:has-text('登录')").first();
             if (loginLink.count() > 0 && isVisibleSafe(loginLink)) {

@@ -669,4 +669,344 @@ class Job51ApplyReceiptTest {
         verify(confirmBtn, times(1)).click(any(Locator.ClickOptions.class));
         verify(svc).markDelivered(174130299L);
     }
+
+    @Test
+    void receiptHeaderLoginLinkDoesNotTriggerLoginExpiredAndInPlaceMutationConfirmsSuccess() {
+        Job51Service svc = mock(Job51Service.class);
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.url()).thenReturn("https://jobs.51job.com/applysuccess.php?from=test");
+
+        // 结果页顶栏出现 a.uname「登录」链接时，与 PlaywrightManager 保持一致：不视为掉线
+        Locator headerLogin = visibleLocator("登录", "uname");
+        when(page.locator("a.uname:has-text('登录')")).thenReturn(headerLogin);
+        Job51 worker = new Job51(svc);
+        worker.setPage(page);
+        worker.setConfig(new Job51Config());
+        assertFalse(worker.isSecurityOrLoginPage(page), "申请结果页顶栏登录链接不应误判登录失效");
+
+        // 结果页出现真正的登录表单时，仍必须判定登录失效
+        Locator loginForm = visibleLocator("", "login-box");
+        when(page.locator(Job51ApplicationPages.LOGIN_FORM_SELECTOR)).thenReturn(loginForm);
+        assertTrue(worker.isSecurityOrLoginPage(page), "申请结果页出现可见登录表单应判定登录失效");
+
+        // 主操作区未命中（scope=null）但原点击按钮仍挂载可见且文本原位变为「已投递」时，应确认成功
+        when(page.url()).thenReturn("https://we.51job.com/pc/jobdetail?jobId=174130300");
+        when(page.locator(anyString())).thenReturn(empty);
+        ElementHandle mutated = mock(ElementHandle.class);
+        when(mutated.evaluate(anyString())).thenReturn(true);
+        when(mutated.textContent()).thenReturn("已投递");
+        assertEquals(Job51.ApplyState.CONFIRMED_SUCCESS, worker.evaluateApplyOutcome(page, null, mutated).state());
+    }
+
+    @Test
+    void unconfirmedAutoDeliveryStopsRemainingKeywordsInExecute() {
+        Job51Service svc = mock(Job51Service.class);
+        when(svc.reserveDeliverAttempt(anyLong())).thenReturn(true);
+        Job51Entity saved = new Job51Entity();
+        saved.setJobId(188001L);
+        saved.setJobTitle("后端开发");
+        saved.setCompName("测试公司");
+        saved.setJobLink("https://we.51job.com/pc/jobdetail?jobId=188001");
+        saved.setDelivered(0);
+        saved.setDeliveryStatus("未投递");
+        when(svc.upsertObservedJob(any(), anyString(), anyBoolean()))
+                .thenReturn(new Job51Service.UpsertObservationResult(saved, true, false));
+
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+        java.util.concurrent.atomic.AtomicReference<String> currentUrl = new java.util.concurrent.atomic.AtomicReference<>("");
+        when(page.url()).thenAnswer(inv -> currentUrl.get());
+        when(page.navigate(anyString(), any())).thenAnswer(inv -> {
+            currentUrl.set(inv.getArgument(0, String.class));
+            return null;
+        });
+
+        Locator card = visibleLocator("后端开发", "joblist-item");
+        when(card.locator(anyString())).thenReturn(empty);
+        when(card.getAttribute("data-jobid")).thenReturn("188001");
+        ElementHandle cardHandle = mock(ElementHandle.class);
+        when(card.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(cardHandle);
+        Locator cardApplyBtn = visibleLocator("申请职位", "apply-btn");
+        ElementHandle applyHandle = mock(ElementHandle.class);
+        when(cardApplyBtn.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(applyHandle);
+        when(card.locator("button:has-text('申请职位')")).thenReturn(cardApplyBtn);
+
+        when(page.locator("div.joblist-item:visible")).thenReturn(card);
+        when(page.locator(argThat(s -> s != null && s.startsWith("[data-zeqi-job51-card='")))).thenReturn(card);
+
+        Job51Config cfg = new Job51Config();
+        cfg.setAutoDeliver(true);
+        cfg.setKeywords(java.util.List.of("Java", "Go"));
+        cfg.setFullMaxScan(1);
+        Job51 worker = new Job51(svc);
+        worker.setPage(page);
+        worker.setConfig(cfg);
+        worker.prepare();
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            Job51.RunSummary summary = worker.execute(Job51.ExecutionMode.FULL_DELIVERY, true);
+            assertTrue(summary.stoppedByUser(), "首个关键词投递待核对后应立即停止后续关键词自动投递");
+        }
+        verify(page, times(1)).navigate(anyString(), any());
+        verify(applyHandle, times(1)).click(any(ElementHandle.ClickOptions.class));
+        verify(svc, never()).markDelivered(anyLong());
+    }
+
+    @Test
+    void stopRaisedDuringSameJobCheckPreventsClickAndCardAttributeLinkConflictReturnsNull() {
+        Job51Service svc = mock(Job51Service.class);
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.url()).thenReturn("https://we.51job.com/pc/search?keyword=Java");
+
+        AtomicBoolean stop = new AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicInteger clicks = new java.util.concurrent.atomic.AtomicInteger(0);
+        Job51 worker = new Job51(svc);
+        worker.setPage(page);
+        worker.setConfig(new Job51Config());
+        worker.setShouldStopCallback(stop::get);
+
+        // 1. 点击前最后一次 sameJob 核对期间触发停止信号 -> 在真正 click 前必须最后再查一次 shouldStop() 并拦截点击
+        java.util.concurrent.atomic.AtomicInteger sameJobCalls = new java.util.concurrent.atomic.AtomicInteger(0);
+        Job51.ApplyOutcome stopOutcome = worker.clickAndCheck(
+                page,
+                null,
+                null,
+                () -> {
+                    if (sameJobCalls.incrementAndGet() >= 2) {
+                        stop.set(true);
+                    }
+                    return true;
+                },
+                resp -> {},
+                new java.util.concurrent.atomic.AtomicReference<>(),
+                clicks::incrementAndGet
+        );
+        assertEquals(0, clicks.get(), "核对岗位身份期间收到停止指令时绝不能点击申请");
+        assertEquals(Job51.ApplyState.EXPLICIT_FAILURE, stopOutcome.state());
+
+        // 2. 卡片 data-jobid 仍为 1001，但实际岗位链接已局部刷新为 2002 -> 存在冲突，extractJobIdFromCard 必须返回 null
+        Locator conflictedCard = mock(Locator.class);
+        when(conflictedCard.getAttribute("data-jobid")).thenReturn("1001");
+        when(conflictedCard.getAttribute("data-analysis-jobid")).thenReturn(null);
+        when(conflictedCard.getAttribute("data-job-id")).thenReturn(null);
+        when(conflictedCard.locator(anyString())).thenReturn(empty);
+        Locator linkB = mock(Locator.class);
+        when(linkB.count()).thenReturn(1);
+        when(linkB.first()).thenReturn(linkB);
+        when(linkB.nth(0)).thenReturn(linkB);
+        when(linkB.getAttribute("href")).thenReturn("https://jobs.51job.com/test/2002.html");
+        when(conflictedCard.locator("a[href*='/pc/jobdetail'], a[href*='jobs.51job.com/'], a.jname[href], a[href*='jobId=']"))
+                .thenReturn(linkB);
+        assertNull(worker.extractJobIdFromCard(conflictedCard),
+                "卡片属性与实际链接 jobId 不一致时必须判冲突返回 null");
+
+        // 3. 列表自动投递点击后抛出异常 -> 必须立即置 stoppedByUser=true 停止后续关键词，不能继续投递下一岗
+        Job51Service svc2 = mock(Job51Service.class);
+        when(svc2.reserveDeliverAttempt(anyLong())).thenReturn(true);
+        Job51Entity saved = new Job51Entity();
+        saved.setJobId(188009L);
+        saved.setJobTitle("后端开发");
+        saved.setCompName("测试公司");
+        saved.setJobLink("https://we.51job.com/pc/jobdetail?jobId=188009");
+        saved.setDelivered(0);
+        saved.setDeliveryStatus("未投递");
+        when(svc2.upsertObservedJob(any(), anyString(), anyBoolean()))
+                .thenReturn(new Job51Service.UpsertObservationResult(saved, true, false));
+
+        Page listPage = mock(Page.class);
+        when(listPage.locator(anyString())).thenReturn(empty);
+        java.util.concurrent.atomic.AtomicReference<String> urlRef = new java.util.concurrent.atomic.AtomicReference<>("");
+        when(listPage.url()).thenAnswer(inv -> urlRef.get());
+        when(listPage.navigate(anyString(), any())).thenAnswer(inv -> {
+            urlRef.set(inv.getArgument(0, String.class));
+            return null;
+        });
+
+        Locator card = visibleLocator("后端开发", "joblist-item");
+        when(card.locator(anyString())).thenReturn(empty);
+        when(card.getAttribute("data-jobid")).thenReturn("188009");
+        ElementHandle cardHandle = mock(ElementHandle.class);
+        when(card.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(cardHandle);
+        Locator cardApplyBtn = visibleLocator("申请职位", "apply-btn");
+        ElementHandle applyHandle = mock(ElementHandle.class);
+        doThrow(new RuntimeException("click detached after dispatch"))
+                .when(applyHandle).click(any(ElementHandle.ClickOptions.class));
+        when(cardApplyBtn.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(applyHandle);
+        when(card.locator("button:has-text('申请职位')")).thenReturn(cardApplyBtn);
+
+        when(listPage.locator("div.joblist-item:visible")).thenReturn(card);
+        when(listPage.locator(argThat(s -> s != null && s.startsWith("[data-zeqi-job51-card='")))).thenReturn(card);
+
+        Job51Config cfg = new Job51Config();
+        cfg.setAutoDeliver(true);
+        cfg.setKeywords(java.util.List.of("Java", "Go"));
+        cfg.setFullMaxScan(1);
+        Job51 listWorker = new Job51(svc2);
+        listWorker.setPage(listPage);
+        listWorker.setConfig(cfg);
+        listWorker.prepare();
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            Job51.RunSummary summary = listWorker.execute(Job51.ExecutionMode.FULL_DELIVERY, true);
+            assertTrue(summary.stoppedByUser(), "点击投递后抛出异常必须立即停止后续自动投递");
+        }
+        verify(listPage, times(1)).navigate(anyString(), any());
+        verify(svc2, never()).markDelivered(anyLong());
+    }
+
+    @Test
+    void checkboxFinalCountGuardAndTimeoutStopAndConfirmReceiptOrder() throws Exception {
+        // 1. 全局勾选提交前最后一次核验发现选中数量变为 2 -> 绝不点击全局批量提交按钮
+        Job51Service svc1 = mock(Job51Service.class);
+        when(svc1.reserveDeliverAttempt(30)).thenReturn(true);
+        Page page1 = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page1.locator(anyString())).thenReturn(empty);
+        when(page1.url()).thenReturn("https://we.51job.com/pc/search?keyword=Java");
+
+        Locator checkedBoxes = mock(Locator.class);
+        // 顺序: 清空后=0 -> 初次核验=1 -> 预留额度后=1 -> clickAndCheck 点击前最终核验变为 2!
+        when(checkedBoxes.count()).thenReturn(0, 1, 1, 2);
+        when(page1.locator("div.ick.on")).thenReturn(checkedBoxes);
+
+        Locator batchBtns = mock(Locator.class);
+        Locator batchBtn = mock(Locator.class);
+        when(batchBtns.count()).thenReturn(2);
+        when(batchBtns.nth(1)).thenReturn(batchBtn);
+        when(page1.locator("div.tabs_in button.p_but")).thenReturn(batchBtns);
+
+        Locator card1 = mock(Locator.class);
+        when(card1.count()).thenReturn(1);
+        when(card1.locator(anyString())).thenReturn(empty);
+        when(card1.getAttribute("data-jobid")).thenReturn("188020");
+        Locator cardCheckbox = visibleLocator("", "ick");
+        when(card1.locator("div.ick")).thenReturn(cardCheckbox);
+        Locator cardChecked = visibleLocator("", "ick on");
+        when(card1.locator("div.ick.on")).thenReturn(cardChecked);
+
+        Job51 worker1 = new Job51(svc1);
+        worker1.setPage(page1);
+        worker1.setConfig(new Job51Config());
+
+        Class<?> pageJobClass = Class.forName("com.zeqi.worker.job51.Job51$PageJob");
+        var ctor = pageJobClass.getDeclaredConstructor(int.class, Long.class, String.class, String.class, String.class, boolean.class, boolean.class);
+        ctor.setAccessible(true);
+        Object pj1 = ctor.newInstance(0, 188020L, "后端开发", "测试科技", "未投递", false, true);
+        var applyCheckboxMethod = Job51.class.getDeclaredMethod("applySingleVerifiedCheckboxCard", Locator.class, pageJobClass, int.class);
+        applyCheckboxMethod.setAccessible(true);
+
+        boolean ok1 = (boolean) applyCheckboxMethod.invoke(worker1, card1, pj1, 30);
+        assertFalse(ok1, "点击全局提交按钮前发现勾选变为 2 岗必须中止");
+        verify(batchBtn, never()).click(any());
+        verify(svc1, never()).markDelivered(anyLong());
+
+        // 2. 勾选式申请点击超时 -> 置 stoppedByUser=true 且外层 catch 立即中止，绝不继续点击第 2 岗
+        Job51Service svc2 = mock(Job51Service.class);
+        when(svc2.reserveDeliverAttempt(anyLong())).thenReturn(true);
+        Job51Entity jobA = new Job51Entity();
+        jobA.setJobId(188021L);
+        jobA.setJobTitle("岗位1");
+        jobA.setCompName("公司1");
+        jobA.setDelivered(0);
+        jobA.setDeliveryStatus("未投递");
+        Job51Entity jobB = new Job51Entity();
+        jobB.setJobId(188022L);
+        jobB.setJobTitle("岗位2");
+        jobB.setCompName("公司2");
+        jobB.setDelivered(0);
+        jobB.setDeliveryStatus("未投递");
+        when(svc2.upsertObservedJob(any(), anyString(), anyBoolean()))
+                .thenReturn(new Job51Service.UpsertObservationResult(jobA, true, false))
+                .thenReturn(new Job51Service.UpsertObservationResult(jobB, true, false));
+
+        Page page2 = mock(Page.class);
+        when(page2.locator(anyString())).thenReturn(empty);
+        java.util.concurrent.atomic.AtomicReference<String> url2 = new java.util.concurrent.atomic.AtomicReference<>("");
+        when(page2.url()).thenAnswer(inv -> url2.get());
+        when(page2.navigate(anyString(), any())).thenAnswer(inv -> {
+            url2.set(inv.getArgument(0, String.class));
+            return null;
+        });
+
+        Locator listCards = mock(Locator.class);
+        Locator c1 = visibleLocator("岗位1", "joblist-item");
+        Locator c2 = visibleLocator("岗位2", "joblist-item");
+        Locator cb1 = visibleLocator("", "ick");
+        Locator cb2 = visibleLocator("", "ick");
+        Locator cb1On = visibleLocator("", "ick on");
+        Locator cb2On = visibleLocator("", "ick on");
+        when(c1.locator(anyString())).thenReturn(empty);
+        when(c2.locator(anyString())).thenReturn(empty);
+        when(c1.getAttribute("data-jobid")).thenReturn("188021");
+        when(c2.getAttribute("data-jobid")).thenReturn("188022");
+        ElementHandle h1 = mock(ElementHandle.class);
+        ElementHandle h2 = mock(ElementHandle.class);
+        when(c1.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(h1);
+        when(c2.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(h2);
+        when(c1.locator("div.ick")).thenReturn(cb1);
+        when(c2.locator("div.ick")).thenReturn(cb2);
+        when(c1.locator("div.ick.on")).thenReturn(cb1On);
+        when(c2.locator("div.ick.on")).thenReturn(cb2On);
+        when(listCards.count()).thenReturn(2);
+        when(listCards.nth(0)).thenReturn(c1);
+        when(listCards.nth(1)).thenReturn(c2);
+        when(page2.locator("div.joblist-item:visible")).thenReturn(listCards);
+        when(page2.locator(argThat(s -> s != null && s.startsWith("[data-zeqi-job51-card='"))))
+                .thenReturn(c1, c2);
+
+        Locator checked2 = mock(Locator.class);
+        when(checked2.count()).thenReturn(0, 1, 1, 1, 0, 1, 1, 1);
+        when(page2.locator("div.ick.on")).thenReturn(checked2);
+
+        Locator batchBtns2 = mock(Locator.class);
+        Locator batchBtn2 = mock(Locator.class);
+        doThrow(new TimeoutError("batch submit timeout")).when(batchBtn2).click(any());
+        when(batchBtns2.count()).thenReturn(2);
+        when(batchBtns2.nth(1)).thenReturn(batchBtn2);
+        when(page2.locator("div.tabs_in button.p_but")).thenReturn(batchBtns2);
+
+        Job51Config cfg2 = new Job51Config();
+        cfg2.setAutoDeliver(true);
+        cfg2.setKeywords(java.util.List.of("Java"));
+        cfg2.setFullMaxScan(2);
+        Job51 worker2 = new Job51(svc2);
+        worker2.setPage(page2);
+        worker2.setConfig(cfg2);
+        worker2.prepare();
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            Job51.RunSummary summary2 = worker2.execute(Job51.ExecutionMode.FULL_DELIVERY, true);
+            assertTrue(summary2.stoppedByUser(), "勾选式提交超时后必须置 stoppedByUser 并中止后续岗位");
+        }
+        verify(batchBtn2, times(1)).click(any());
+        verify(svc2, never()).markDelivered(anyLong());
+
+        // 3. 二次确认弹窗：在 changed/sameJob 浏览器查询期间收到接口成功回执后，绝不能再点确认按钮
+        Page page3 = mock(Page.class);
+        when(page3.locator(anyString())).thenReturn(empty);
+        when(page3.url()).thenReturn("https://we.51job.com/pc/search?keyword=Java");
+        Locator dlg = visibleLocator("确认投递默认简历？", "el-dialog");
+        Locator confirmBtn = visibleLocator("确认投递", "el-button");
+        when(dlg.locator(anyString())).thenReturn(empty);
+        when(dlg.locator(contains("确认投递"))).thenReturn(confirmBtn);
+        Job51 worker3 = new Job51(mock(Job51Service.class));
+        worker3.setPage(page3);
+        worker3.setConfig(new Job51Config());
+
+        java.util.concurrent.atomic.AtomicReference<Job51.ApplyOutcome> apiRef = new java.util.concurrent.atomic.AtomicReference<>();
+        AtomicBoolean attempted = new AtomicBoolean(false);
+        boolean clickedConfirm = worker3.tryConfirmInDialogList(page3, dlg, attempted, apiRef, () -> {
+            // 模拟在浏览器 RPC 核验岗位身份期间，onResponse 刚好送达成功回执
+            apiRef.set(new Job51.ApplyOutcome(Job51.ApplyState.CONFIRMED_SUCCESS, "投递成功"));
+            return false;
+        });
+        assertFalse(clickedConfirm, "在核验页面期间已收到成功回执，不应再次点击确认按钮");
+        assertFalse(attempted.get());
+        verify(confirmBtn, never()).click(any());
+    }
 }

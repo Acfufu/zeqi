@@ -707,4 +707,130 @@ class ZhilianApplyReceiptTest {
         assertFalse(serialized.contains("绝密架构师岗"), serialized);
         assertFalse(serialized.contains("secretToken"), serialized);
     }
+
+    @Test
+    void unconfirmedAutoDeliveryStopsRemainingKeywordsInExecute() {
+        ZhilianService svc = mock(ZhilianService.class);
+        when(svc.reserveDeliverAttempt(anyLong())).thenReturn(true);
+        ZhilianJobDataEntity saved = new ZhilianJobDataEntity();
+        saved.setId(701L);
+        saved.setJobId("CC701");
+        saved.setJobTitle("后端开发");
+        saved.setCompanyName("测试公司");
+        saved.setDeliveryStatus("未投递");
+        when(svc.upsertObservedJob(any(), anyString(), anyBoolean()))
+                .thenReturn(new ZhilianService.UpsertObservationResult(saved, true, false, null));
+
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+        AtomicReference<String> currentUrl = new AtomicReference<>("");
+        when(page.url()).thenAnswer(inv -> currentUrl.get());
+        when(page.navigate(anyString(), any())).thenAnswer(inv -> {
+            currentUrl.set(inv.getArgument(0, String.class));
+            return null;
+        });
+
+        Locator card = visibleLocator("后端开发", "job-card");
+        when(card.locator(anyString())).thenReturn(empty);
+        when(card.getAttribute("data-job-id")).thenReturn("CC701");
+        ElementHandle cardHandle = mock(ElementHandle.class);
+        when(card.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(cardHandle);
+        when(page.locator(".job-list-panel > .job-card")).thenReturn(card);
+        when(page.locator(argThat(s -> s != null && s.contains("data-job-id='CC701'")))).thenReturn(card);
+
+        Locator panel = visibleLocator("后端开发", "job-detail-panel");
+        when(panel.locator(anyString())).thenReturn(empty);
+        when(panel.getAttribute("data-job-id")).thenReturn("CC701");
+        Locator applyBtn = visibleLocator("立即投递", "a-job-apply-button");
+        ElementHandle applyHandle = mock(ElementHandle.class);
+        when(applyBtn.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(applyHandle);
+        when(applyHandle.textContent()).thenReturn("立即投递");
+        when(applyHandle.evaluate(anyString(), eq(ZhiLian.DETAIL_ACTION_SELECTOR))).thenReturn(true);
+        when(panel.locator(ZhiLian.DETAIL_ACTION_SELECTOR)).thenReturn(applyBtn);
+        when(page.locator(".job-detail-panel:visible")).thenReturn(panel);
+
+        when(page.evaluate(anyString())).thenAnswer(inv -> {
+            String js = inv.getArgument(0, String.class);
+            if (js != null && js.contains("__INITIAL_STATE__") && js.contains("JSON.stringify")) {
+                return "{\"data\":{\"list\":[{\"number\":\"CC701\",\"name\":\"后端开发\",\"companyName\":\"测试公司\",\"positionURL\":\"https://www.zhaopin.com/jobdetail/CC701.htm\"}],\"count\":1,\"isEndPage\":1}}";
+            }
+            return "";
+        });
+
+        ZhilianConfig cfg = new ZhilianConfig();
+        cfg.setAutoDeliver(true);
+        cfg.setKeywords(java.util.List.of("Java", "Go"));
+        cfg.setFullMaxScan(1);
+        ZhiLian worker = new ZhiLian(svc);
+        worker.setPage(page);
+        worker.setConfig(cfg);
+        worker.prepare();
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            ZhiLian.RunSummary summary = worker.execute(ZhiLian.ExecutionMode.FULL_DELIVERY, true);
+            assertTrue(summary.stoppedByUser(), "首个关键词投递待核对后应立即停止整轮自动投递");
+        }
+        verify(page, times(1)).navigate(anyString(), any());
+        verify(applyHandle, times(1)).click(any(ElementHandle.ClickOptions.class));
+        verify(svc, never()).markDeliveredById(anyLong());
+    }
+
+    @Test
+    void legacyListPostClickExceptionStopsRemainingKeywords() {
+        ZhilianService svc = mock(ZhilianService.class);
+        when(svc.reserveDeliverAttempt(anyLong())).thenReturn(true);
+        ZhilianJobDataEntity saved = new ZhilianJobDataEntity();
+        saved.setId(702L);
+        saved.setJobId("CC702");
+        saved.setJobTitle("测试开发");
+        saved.setCompanyName("旧版列表公司");
+        saved.setJobDescription("已有完整岗位描述，无需补抓详情页");
+        saved.setDeliveryStatus("未投递");
+        when(svc.upsertObservedJob(any(), anyString(), anyBoolean()))
+                .thenReturn(new ZhilianService.UpsertObservationResult(saved, true, false, null));
+
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+        AtomicReference<String> currentUrl = new AtomicReference<>("");
+        when(page.url()).thenAnswer(inv -> currentUrl.get());
+        when(page.navigate(anyString(), any())).thenAnswer(inv -> {
+            String target = inv.getArgument(0, String.class);
+            // 模拟落地旧版 /sou/ 翻页布局
+            currentUrl.set(target.replace("/jobs/", "/sou/").replace("/sou/sou/", "/sou/"));
+            return null;
+        });
+
+        Locator legacyCard = visibleLocator("测试开发", "joblist-box__item");
+        when(legacyCard.locator(anyString())).thenReturn(empty);
+        Locator titleEl = visibleLocator("测试开发", "jobinfo__name");
+        when(titleEl.getAttribute("href")).thenReturn("https://www.zhaopin.com/jobdetail/CC702.htm");
+        when(legacyCard.locator("a.jobinfo__name")).thenReturn(titleEl);
+        Locator compEl = visibleLocator("旧版列表公司", "companyinfo__name");
+        when(legacyCard.locator("a.companyinfo__name, div.companyinfo__name")).thenReturn(compEl);
+        Locator applyBtn = visibleLocator("立即申请", "collect-and-apply__btn");
+        doThrow(new RuntimeException("click detached after submit")).when(applyBtn).click();
+        when(legacyCard.locator("button.collect-and-apply__btn")).thenReturn(applyBtn);
+
+        when(page.locator("div.joblist-box__item")).thenReturn(legacyCard);
+        when(page.evaluate(anyString())).thenReturn("");
+
+        ZhilianConfig cfg = new ZhilianConfig();
+        cfg.setAutoDeliver(true);
+        cfg.setKeywords(java.util.List.of("Java", "Go"));
+        cfg.setFullMaxScan(1);
+        ZhiLian worker = new ZhiLian(svc);
+        worker.setPage(page);
+        worker.setConfig(cfg);
+        worker.prepare();
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            ZhiLian.RunSummary summary = worker.execute(ZhiLian.ExecutionMode.FULL_DELIVERY, true);
+            assertTrue(summary.stoppedByUser(), "旧版列表点击申请后抛出异常必须立即停止后续自动投递");
+        }
+        verify(page, times(1)).navigate(anyString(), any());
+        verify(applyBtn, times(1)).click();
+        verify(svc, never()).markDeliveredById(anyLong());
+    }
 }

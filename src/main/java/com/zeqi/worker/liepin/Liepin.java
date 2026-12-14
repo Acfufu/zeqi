@@ -299,6 +299,9 @@ public class Liepin {
             if (runExpectFeed) {
                 int expIdx = 0;
                 for (PlatformExpectationBindingEntity expect : validExpectations) {
+                    if (stoppedByUser) {
+                        break;
+                    }
                     expIdx++;
                     if (shouldStop()) {
                         stoppedByUser = true;
@@ -344,6 +347,9 @@ public class Liepin {
             if (hasKeywordWork && !stoppedByUser && !isBlocked() && !(effectiveAutoDeliver && isLimit)) {
                 int kwIdx = 0;
                 for (String keyword : keywords) {
+                    if (stoppedByUser) {
+                        break;
+                    }
                     kwIdx++;
                     if (shouldStop()) {
                         stoppedByUser = true;
@@ -1923,17 +1929,39 @@ public class Liepin {
                   const exclude = other + ', ' + description + ", [hidden], [aria-hidden='true']";
                   const scopes = '.job-status, .job-apply-container, .job-apply-content, .job-detail-header, '
                     + '.name-box, .job-title-box, .job-header-box, .error-content, .error-box, .not-found, .empty-box';
+                  const isInlineText = (node) => {
+                    if (node.matches('button, input, select, textarea')) return false;
+                    const d = getComputedStyle(node).display || '';
+                    return d === 'inline' || d === 'contents' || d === 'inline-block' || d === 'inline-flex';
+                  };
+                  const nearestBlock = (textNode, root) => {
+                    let cur = textNode.parentElement;
+                    while (cur && cur !== root && isInlineText(cur)) cur = cur.parentElement;
+                    return cur || root;
+                  };
                   const parts = new Set();
                   for (const el of document.querySelectorAll(scopes)) {
                     if (el.closest(exclude) || !el.getClientRects().length || getComputedStyle(el).visibility !== 'visible') continue;
-                    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+                    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+                    let activeBlock = null;
+                    let buf = '';
+                    const flush = () => { if (buf) { parts.add(buf); buf = ''; } };
                     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                      if (node.nodeType === Node.ELEMENT_NODE) {
+                        if (node.tagName === 'BR' || node.matches(exclude) || !isInlineText(node)) flush();
+                        continue;
+                      }
                       const parent = node.parentElement;
                       const text = node.nodeValue.trim();
-                      if (!text || text.length > 120 || parent.closest(exclude) || !parent.getClientRects().length) continue;
+                      if (!text || text.length > 120 || !parent || parent.closest(exclude) || !parent.getClientRects().length) continue;
                       const style = getComputedStyle(parent);
-                      if (style.visibility === 'visible' && style.opacity !== '0') parts.add(text);
+                      if (style.visibility !== 'visible' || style.opacity === '0') continue;
+                      parts.add(text);
+                      const block = nearestBlock(node, el);
+                      if (block !== activeBlock) { flush(); activeBlock = block; }
+                      if (buf.length + text.length <= 120) buf += text;
                     }
+                    flush();
                   }
                   if (parts.size) return [...parts].join('\\n');
                   // 仅无描述、无推荐位的简短错误页才允许使用主区文字。

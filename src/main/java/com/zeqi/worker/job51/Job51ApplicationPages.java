@@ -8,6 +8,8 @@ public final class Job51ApplicationPages {
     private Job51ApplicationPages() {}
 
     public static final String HISTORY_URL = "https://i.51job.com/userset/my_apply.php?type=sh&lang=c";
+    public static final String LOGIN_FORM_SELECTOR =
+            "input#loginname, input[name='loginname'], form[action*='login'], .login-box, .login-container, .login_box";
 
     public static boolean isReceipt(String url) {
         if (url == null) return false;

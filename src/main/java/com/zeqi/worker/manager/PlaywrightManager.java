@@ -122,6 +122,8 @@ public class PlaywrightManager {
     static final String CONFIG_KEY_PENDING_COOKIE_CLEAR = "PENDING_COOKIE_CLEAR_PLATFORMS_JSON";
     static final String CONFIG_KEY_PENDING_PROFILE_COOKIE_CLEARS = "PENDING_OTHER_PROFILE_COOKIE_CLEARS_JSON";
     private final Map<String, Set<String>> rejectedAuthCookieIds = new ConcurrentHashMap<>();
+    // 仅因页面瞬时可见登录按钮触发的被动拒绝（非主动退出或接口确认失效），当业务页随后渲染出明确用户名时允许自愈恢复。
+    private final Set<String> domRejectedOnlyPlatforms = ConcurrentHashMap.newKeySet();
     private final Object pendingCookieClearLock = new Object();
     private volatile Set<String> pendingCookieClearPlatforms;
 
@@ -1461,6 +1463,19 @@ public class PlaywrightManager {
         }
     }
 
+    /** 检查浏览器当前是否仍持有未过期的平台鉴权 Cookie（不排除 rejectedAuthCookieIds），用于区分瞬时页头闪烁与已清空凭证的真实退出。 */
+    private boolean hasAnyNonExpiredAuthCookie(String key) {
+        if (context == null || browserClosed || loggingOutPlatforms.contains(key) || hasPendingCookieClear(key)) {
+            return false;
+        }
+        try {
+            long nowEpochSec = System.currentTimeMillis() / 1000L;
+            return readPlatformCookies(key).stream().anyMatch(cookie -> isActiveAuthCookie(key, cookie, nowEpochSec));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     void setLiepinPageForTest(Page page) {
         this.liepinPage = page;
     }
@@ -1620,6 +1635,7 @@ public class PlaywrightManager {
             Job51LoginState initialState = initialObs.state();
             record51jobAuthObservation(initialObs, isLoggedIn("51job"), "SETUP_DIRECT_LOGIN");
             if (initialState == Job51LoginState.SIGNED_IN) {
+                clearDomOnlyRejectionIfConfirmed("51job", initialObs);
                 setLoginStatus("51job", true);
                 syncAuthCookiesIfRotated("51job", "51job init sync", false);
             } else {
@@ -1641,8 +1657,10 @@ public class PlaywrightManager {
         Job51LoginObservation initialObs = observe51jobLoginDetailed(job51Page);
         Job51LoginState initialState = initialObs.state();
         long settleDeadline = System.currentTimeMillis() + 3000L;
-        // 网络空闲时，页头仍可能没挂载。给“仅有缓存凭证”与无信号页面同样的观察窗口。
-        while ((initialState == Job51LoginState.UNKNOWN || "AUTH_COOKIE".equals(initialObs.reason()))
+        // 网络空闲时，页头仍可能没挂载或正处于未登录骨架占位。存在有效本地凭证时给页头同等短观察窗口，避免加载瞬间误判掉线。
+        while ((initialState == Job51LoginState.UNKNOWN
+                || "AUTH_COOKIE".equals(initialObs.reason())
+                || ("LOGIN_BTN_VISIBLE".equals(initialObs.reason()) && hasActivePlatformAuthCookie("51job")))
                 && System.currentTimeMillis() < settleDeadline) {
             try {
                 job51Page.waitForTimeout(300);
@@ -1656,6 +1674,7 @@ public class PlaywrightManager {
         record51jobAuthObservation(initialObs, isLoggedIn("51job"), "SETUP_INIT");
         // 初始化登录状态并通知（纯只读探测，绝不在懒启动初始化阶段自动跳转/点击登录）
         if (initialState == Job51LoginState.SIGNED_IN) {
+            clearDomOnlyRejectionIfConfirmed("51job", initialObs);
             setLoginStatus("51job", true);
             syncAuthCookiesIfRotated("51job", "51job init sync", false);
         } else {
@@ -1745,8 +1764,7 @@ public class PlaywrightManager {
             }
             // 申请结果页对已登录用户也显示登录链接。只凭该页不能改变会话状态。
             if (Job51ApplicationPages.isReceipt(currentUrl)) {
-                Locator form = findFirstVisibleMatch(page.locator(
-                        "input#loginname, input[name='loginname'], form[action*='login'], .login-box, .login-container, .login_box"), 6);
+                Locator form = findFirstVisibleMatch(page.locator(Job51ApplicationPages.LOGIN_FORM_SELECTOR), 6);
                 return form != null
                         ? new Job51LoginObservation(Job51LoginState.SIGNED_OUT, "LOGIN_FORM_VISIBLE", cleanPath)
                         : new Job51LoginObservation(Job51LoginState.UNKNOWN, "APPLICATION_RECEIPT", cleanPath);
@@ -1763,11 +1781,18 @@ public class PlaywrightManager {
             } catch (Exception ignored) {}
 
             boolean hasAuthCookie = hasActivePlatformAuthCookie("51job");
-            if (needsFreshPlatformAuth("51job") && !hasAuthCookie) {
+            boolean hasRawAuthCookie = context == null || hasAnyNonExpiredAuthCookie("51job");
+            boolean domRejectedOnly = domRejectedOnlyPlatforms.contains("51job")
+                    && hasRawAuthCookie
+                    && !loggingOutPlatforms.contains("51job")
+                    && !explicitlyLoggedOutPlatforms.contains("51job")
+                    && !hasPendingCookieClear("51job");
+            if (needsFreshPlatformAuth("51job") && !hasAuthCookie && !domRejectedOnly) {
                 return new Job51LoginObservation(Job51LoginState.SIGNED_OUT, "NEEDS_FRESH_AUTH", cleanPath);
             }
 
             // 明确的登录入口优先于缓存凭证，空的用户名占位符不作为登录证据。
+            // 若此前仅因加载瞬间闪现登录入口而被被动登记失效，页面随后渲染出明确用户名时允许恢复在线。
             try {
                 Locator userAnchor = findFirstVisibleMatch(page.locator("a.uname.e_icon.at"), 4);
                 if (userAnchor != null) {
@@ -1780,15 +1805,6 @@ public class PlaywrightManager {
                     }
                 }
             } catch (Exception ignored) {}
-            if (context == null) {
-                try {
-                    Locator myJobLink = findFirstVisibleMatch(
-                            page.locator("a[href*='/pc/my/myjob'], a[href*='www.51job.com/resume/center']"), 8);
-                    if (myJobLink != null) {
-                        return new Job51LoginObservation(Job51LoginState.SIGNED_IN, "MYJOB_LINK", cleanPath);
-                    }
-                } catch (Exception ignored) {}
-            }
             try {
                 Locator userInfo = findFirstVisibleMatch(page.locator(".user-info, .username"), 8);
                 if (userInfo != null) {
@@ -1801,6 +1817,18 @@ public class PlaywrightManager {
                     }
                 }
             } catch (Exception ignored) {}
+            if (needsFreshPlatformAuth("51job") && !hasAuthCookie) {
+                return new Job51LoginObservation(Job51LoginState.SIGNED_OUT, "NEEDS_FRESH_AUTH", cleanPath);
+            }
+            if (context == null) {
+                try {
+                    Locator myJobLink = findFirstVisibleMatch(
+                            page.locator("a[href*='/pc/my/myjob'], a[href*='www.51job.com/resume/center']"), 8);
+                    if (myJobLink != null) {
+                        return new Job51LoginObservation(Job51LoginState.SIGNED_IN, "MYJOB_LINK", cleanPath);
+                    }
+                } catch (Exception ignored) {}
+            }
             String lowerUrl = cleanPath.toLowerCase(Locale.ROOT);
             if (isHostMatchingDomain(currentUrl, "i.51job.com") || lowerUrl.contains("/pc/my/") || lowerUrl.contains("/resume/center")) {
                 return new Job51LoginObservation(Job51LoginState.SIGNED_IN, "USER_CENTER_URL", cleanPath);
@@ -1847,15 +1875,46 @@ public class PlaywrightManager {
     }
 
     // 登录成功写入 Cookie 和跳转首页之间可能隔着一次轮询。登录页只能说明还没跳转，
-    // 只有业务页明确显示未登录，才允许把这次会话登记为失效。
+    // 只有业务页明确显示未登录，或已在线会话跳登录页且鉴权 Cookie 已被清空时，才登记会话失效。
     private void recordStale51jobAuthIfNeeded(Job51LoginObservation observation, boolean wasLoggedIn) {
-        if (context == null || browserClosed || !Set.of("LOGIN_BTN_VISIBLE", "UNAME_LOGIN_TEXT").contains(observation.reason())
+        if (context == null || browserClosed
                 || loginWindowUntilMs.getOrDefault("51job", 0L) > System.currentTimeMillis()) {
             return;
         }
+        if ("LOGIN_URL".equals(observation.reason())) {
+            if (wasLoggedIn && !hasAnyNonExpiredAuthCookie("51job")) {
+                domRejectedOnlyPlatforms.remove("51job");
+                rememberRejectedAuth("51job");
+                clearSavedAuthCookieHash("51job");
+            }
+            return;
+        }
+        if (!Set.of("LOGIN_BTN_VISIBLE", "UNAME_LOGIN_TEXT").contains(observation.reason())) {
+            return;
+        }
         if (wasLoggedIn || hasActivePlatformAuthCookie("51job")) {
+            boolean stillHasAuthCookie = hasAnyNonExpiredAuthCookie("51job");
+            if (stillHasAuthCookie && !rejectedAuthCookieIds.containsKey("51job")) {
+                domRejectedOnlyPlatforms.add("51job");
+            } else if (!stillHasAuthCookie) {
+                domRejectedOnlyPlatforms.remove("51job");
+            }
             rememberRejectedAuth("51job");
             clearSavedAuthCookieHash("51job");
+        }
+    }
+
+    private void clearDomOnlyRejectionIfConfirmed(String key, Job51LoginObservation obs) {
+        if (obs == null || obs.state() != Job51LoginState.SIGNED_IN) {
+            return;
+        }
+        if (!"UNAME_ANCHOR".equals(obs.reason()) && !"USER_INFO_VISIBLE".equals(obs.reason())) {
+            return;
+        }
+        synchronized (loginStatusLock) {
+            if (domRejectedOnlyPlatforms.remove(key)) {
+                rejectedAuthCookieIds.remove(key);
+            }
         }
     }
 
@@ -1880,6 +1939,7 @@ public class PlaywrightManager {
             recordStale51jobAuthIfNeeded(obs, wasLoggedIn);
             setLoginStatus("51job", false);
         } else if (observed == Job51LoginState.SIGNED_IN) {
+            clearDomOnlyRejectionIfConfirmed("51job", obs);
             if (!wasLoggedIn) {
                 record51jobAuthObservation(obs, false, "CHECK_SIGNED_IN");
                 on51jobLoginSuccess();
@@ -1925,7 +1985,9 @@ public class PlaywrightManager {
                             return;
                         }
                         try {
-                            if (checkIf51jobLoggedIn()) {
+                            Job51LoginObservation obs = observe51jobLoginDetailed(job51Page);
+                            if (obs.state() == Job51LoginState.SIGNED_IN) {
+                                clearDomOnlyRejectionIfConfirmed("51job", obs);
                                 // 交由统一回调处理登录成功逻辑（包含状态更新与保存 Cookie）
                                 on51jobLoginSuccess();
                                 log.info("后台等待检测到 51job 登录成功，用时约 {} 秒", elapsed);
@@ -1993,7 +2055,9 @@ public class PlaywrightManager {
         }
         bringPageToFront(targetPage);
 
-        if (observe51jobLogin(targetPage) == Job51LoginState.SIGNED_IN) {
+        Job51LoginObservation beforeNav = observe51jobLoginDetailed(targetPage);
+        if (beforeNav.state() == Job51LoginState.SIGNED_IN) {
+            clearDomOnlyRejectionIfConfirmed("51job", beforeNav);
             on51jobLoginSuccess();
             log.info("检测到已登录51job，跳过登录触发");
             return true;
@@ -2019,7 +2083,9 @@ public class PlaywrightManager {
                     .setTimeout(60_000)
                     .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
         } catch (Exception navEx) {
-            if (observe51jobLogin(targetPage) == Job51LoginState.SIGNED_IN) {
+            Job51LoginObservation afterErrObs = observe51jobLoginDetailed(targetPage);
+            if (afterErrObs.state() == Job51LoginState.SIGNED_IN) {
+                clearDomOnlyRejectionIfConfirmed("51job", afterErrObs);
                 on51jobLoginSuccess();
                 return true;
             }
@@ -2030,7 +2096,9 @@ public class PlaywrightManager {
             log.debug("51job 登录页导航出现非致命异常但已到达登录界面: {}", navEx.getMessage());
         }
 
-        if (observe51jobLogin(targetPage) == Job51LoginState.SIGNED_IN) {
+        Job51LoginObservation afterNavObs = observe51jobLoginDetailed(targetPage);
+        if (afterNavObs.state() == Job51LoginState.SIGNED_IN) {
+            clearDomOnlyRejectionIfConfirmed("51job", afterNavObs);
             on51jobLoginSuccess();
             return true;
         }
@@ -3752,6 +3820,7 @@ public class PlaywrightManager {
     public void markLoginExpired(String platform) {
         String key = normalizePlatform(platform);
         runOnPlaywright(() -> {
+            domRejectedOnlyPlatforms.remove(key);
             rememberRejectedAuth(key);
             clearSavedAuthCookieHash(key);
             setLoginStatus(key, false, "API_AUTH_EXPIRED", readSafeCurrentUrl(key));
@@ -3787,6 +3856,7 @@ public class PlaywrightManager {
         }
         if (getPendingCookieClearPlatforms().contains(key)) {
             completePendingCookieClear(key);
+            domRejectedOnlyPlatforms.remove(key);
             rejectedAuthCookieIds.remove(key);
             return true;
         }
@@ -3796,6 +3866,7 @@ public class PlaywrightManager {
         // 只在主动登录时清理失效会话，让平台重新授权。
         clearPlatformCookiesOnPlaywrightThread(key, platformDomain(key));
         explicitlyLoggedOutPlatforms.add(key);
+        domRejectedOnlyPlatforms.remove(key);
         rejectedAuthCookieIds.remove(key);
         return true;
     }
@@ -3910,6 +3981,7 @@ public class PlaywrightManager {
             throw new IllegalStateException("浏览器尚未就绪，请重试");
         }
         explicitlyLoggedOutPlatforms.add(key);
+        domRejectedOnlyPlatforms.remove(key);
         rememberRejectedAuth(key);
         clearPlatformCookiesOnPlaywrightThread(key, platformDomain(key));
         clearSavedPlatformCookies(key);
@@ -3998,6 +4070,7 @@ public class PlaywrightManager {
                     log.info("跨内核切换后已补清 {} 的历史退出凭证", key);
                 } catch (RuntimeException e) {
                     explicitlyLoggedOutPlatforms.add(key);
+                    domRejectedOnlyPlatforms.remove(key);
                     rememberRejectedAuth(key);
                     log.warn("跨内核退出清理失败，已阻止使用 {} 的旧会话", key);
                 }
@@ -4372,6 +4445,7 @@ public class PlaywrightManager {
                 if (loggingOutPlatforms.contains(key)) {
                     return;
                 }
+                domRejectedOnlyPlatforms.remove(key);
                 rejectedAuthCookieIds.remove(key);
                 explicitlyLoggedOutPlatforms.remove(key);
                 loginWindowUntilMs.remove(key);

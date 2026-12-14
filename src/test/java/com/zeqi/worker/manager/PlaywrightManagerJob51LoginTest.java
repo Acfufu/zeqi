@@ -456,4 +456,100 @@ class PlaywrightManagerJob51LoginTest {
         assertEquals("LOGIN_URL", obs.reason());
         assertEquals("https://login.51job.com/login.php", obs.pagePath());
     }
+
+    @Test
+    void transientLoginButtonFlashRecoversWhenUsernameRendersWhileApiExpiryStaysRejected() {
+        PlaywrightManager mgr = new PlaywrightManager();
+        BrowserContext ctx = mock(BrowserContext.class);
+        mgr.setContextForTest(ctx);
+        Page page = mockLoginPage();
+        Locator empty = emptyLocator();
+        Locator loginBtn = visibleLocator("登录 / 注册");
+        Locator username = visibleLocator("张三");
+        mgr.setJob51PageForTest(page);
+
+        long future = (System.currentTimeMillis() / 1000L) + 3600L;
+        Cookie auth = new Cookie("ps", "live-51job-token").setDomain(".51job.com").setPath("/").setExpires((double) future);
+        when(ctx.cookies()).thenReturn(List.of(auth));
+
+        // 1. 初始在线
+        when(page.url()).thenReturn("https://www.51job.com/");
+        when(page.locator(anyString())).thenReturn(empty);
+        mgr.check51jobLoginStatus(page);
+        assertTrue(mgr.isLoggedIn("51job"));
+
+        // 2. 加载瞬间短暂出现登录入口 -> 标记掉线并被动拉黑旧凭证
+        when(page.locator(argThat(s -> s != null && s.contains("span.login.loginBtnClick")))).thenReturn(loginBtn);
+        mgr.check51jobLoginStatus(page);
+        assertFalse(mgr.isLoggedIn("51job"));
+
+        // 3. 过渡空白帧（无按钮也无用户名）-> 不得仅凭被拒 Cookie 反弹在线
+        when(page.locator(anyString())).thenReturn(empty);
+        assertEquals(PlaywrightManager.Job51LoginState.SIGNED_OUT, mgr.observe51jobLogin(page));
+        mgr.check51jobLoginStatus(page);
+        assertFalse(mgr.isLoggedIn("51job"));
+
+        // 4. 随后页面渲染出真实用户名 -> 允许自愈恢复在线
+        when(page.locator("a.uname.e_icon.at")).thenReturn(username);
+        assertEquals(PlaywrightManager.Job51LoginState.SIGNED_IN, mgr.observe51jobLogin(page));
+        mgr.check51jobLoginStatus(page);
+        assertTrue(mgr.isLoggedIn("51job"), "短暂登录入口闪现后用户名恢复时应自动恢复在线");
+
+        // 5. 若是服务端 API 明确确认会话失效（markLoginExpired），即使旧标签残留用户名也不得误判在线
+        try {
+            mgr.markLoginExpired("51job");
+            assertFalse(mgr.isLoggedIn("51job"));
+            assertEquals(PlaywrightManager.Job51LoginState.SIGNED_OUT, mgr.observe51jobLogin(page));
+            mgr.check51jobLoginStatus(page);
+            assertFalse(mgr.isLoggedIn("51job"), "服务端明确失效后残留旧用户名不得覆盖失效状态");
+        } finally {
+            mgr.destroy();
+        }
+    }
+
+    @Test
+    void websiteLogoutClearingCookiesCannotResurrectOnlineFromCachedUsernamePage() {
+        PlaywrightManager mgr = new PlaywrightManager();
+        BrowserContext ctx = mock(BrowserContext.class);
+        mgr.setContextForTest(ctx);
+        Page page = mockLoginPage();
+        Locator empty = emptyLocator();
+        Locator loginBtn = visibleLocator("登录 / 注册");
+        Locator username = visibleLocator("张三");
+        mgr.setJob51PageForTest(page);
+
+        long future = (System.currentTimeMillis() / 1000L) + 3600L;
+        Cookie initialAuth = new Cookie("ps", "token-1").setDomain(".51job.com").setPath("/").setExpires((double) future);
+        var liveCookies = new java.util.concurrent.atomic.AtomicReference<>(List.of(initialAuth));
+        when(ctx.cookies()).thenAnswer(inv -> liveCookies.get());
+
+        // 1. 初始登录成功
+        when(page.url()).thenReturn("https://www.51job.com/");
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.locator("a.uname.e_icon.at")).thenReturn(username);
+        mgr.check51jobLoginStatus(page);
+        assertTrue(mgr.isLoggedIn("51job"));
+
+        // 2. 用户在站点主动退出登录：浏览器认证 Cookie 被清空，页面显示登录入口
+        liveCookies.set(List.of());
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.locator(argThat(s -> s != null && s.contains("span.login.loginBtnClick")))).thenReturn(loginBtn);
+        mgr.check51jobLoginStatus(page);
+        assertFalse(mgr.isLoggedIn("51job"));
+
+        // 3. 用户点击浏览器后退回到带缓存用户名的旧页面（但 ctx 中已经没有任何有效认证 Cookie）
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.locator("a.uname.e_icon.at")).thenReturn(username);
+        assertEquals(PlaywrightManager.Job51LoginState.SIGNED_OUT, mgr.observe51jobLogin(page),
+                "网站退出后认证 Cookie 已清空，后退到缓存用户名页面绝不能恢复假在线");
+        mgr.check51jobLoginStatus(page);
+        assertFalse(mgr.isLoggedIn("51job"));
+
+        // 4. 用户重新扫码登录后获得全新有效 Cookie，此时应恢复在线
+        Cookie freshAuth = new Cookie("ps", "token-2").setDomain(".51job.com").setPath("/").setExpires((double) future);
+        liveCookies.set(List.of(freshAuth));
+        assertEquals(PlaywrightManager.Job51LoginState.SIGNED_IN, mgr.observe51jobLogin(page));
+        mgr.check51jobLoginStatus(page);
+        assertTrue(mgr.isLoggedIn("51job"));
+    }
 }
