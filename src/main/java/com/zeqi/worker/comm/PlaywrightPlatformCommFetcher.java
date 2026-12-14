@@ -13,6 +13,7 @@ import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.service.PlatformCommFetcher;
 import com.zeqi.application.scoring.service.PlatformCommSyncService;
 import com.zeqi.application.util.UserFriendlyErrorTranslator;
+import com.zeqi.worker.job51.Job51ApplicationPages;
 import com.zeqi.worker.manager.PlaywrightManager;
 import com.zeqi.worker.wpin.WpinCollector;
 import com.zeqi.worker.wpin.WpinReadPage;
@@ -48,6 +49,7 @@ import java.util.regex.Pattern;
 public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final Pattern ZHILIAN_FULL_NUMBER = Pattern.compile("CC(?:[0-9]{9}|L[0-9]{10})J([0-9]{11})");
     private static final Pattern JOB51_ID_HTML = Pattern.compile("/(\\d+)\\.html");
     private static final Pattern JOB51_ID_PARAM = Pattern.compile("[?&]jobId=(\\d+)");
     private static final Pattern LIEPIN_JOB_ID = Pattern.compile("/job/(\\d+)\\.shtml");
@@ -940,11 +942,46 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                     feedbackItemsCount, talkDeliveredCount, talkChatOnlyCount, interviewPayloads.size(), 0);
             return missingList(ScoringModels.PLATFORM_ZHILIAN);
         }
+        reconcileZhilianFeedback(merged);
         recordZhilianCommSyncDiag(STATUS_SUCCESS, initialFeedbackBatches, String.join(",", tabTrace),
                 feedbackItemsCount, talkDeliveredCount, talkChatOnlyCount, interviewPayloads.size(), merged.size());
         int unreadSum = merged.values().stream().mapToInt(FetchedCommItem::unreadCount).sum();
         return new FetchedCommBatch(ScoringModels.PLATFORM_ZHILIAN, STATUS_SUCCESS,
                 "智联招聘同步成功", reportedUnread.get() >= 0 ? reportedUnread.get() : unreadSum, new ArrayList<>(merged.values()));
+    }
+
+    /**
+     * 同一职位在投递反馈中可能只有数字 jobId，在会话中则为 CC…J + jobId。
+     * 仅用本批唯一且职位信息一致的完整编号补齐反馈。投递证据始终来自反馈。
+     */
+    private static void reconcileZhilianFeedback(Map<String, FetchedCommItem> items) {
+        Map<String, List<FetchedCommItem>> byNumber = new HashMap<>();
+        for (FetchedCommItem item : items.values()) {
+            if (isBlank(item.externalJobKey())) continue;
+            Matcher match = ZHILIAN_FULL_NUMBER.matcher(item.externalJobKey());
+            if (match.matches()) {
+                byNumber.computeIfAbsent(match.group(1), ignored -> new ArrayList<>()).add(item);
+            }
+        }
+        byNumber.forEach((number, candidates) -> {
+            if (candidates.size() != 1) return;
+            FetchedCommItem feedback = items.get(number);
+            if (feedback == null || !"ZHILIAN_FEEDBACK".equals(feedback.rawSource())
+                    || !number.equals(feedback.externalJobKey()) || isBlank(feedback.jobName())) return;
+            FetchedCommItem full = candidates.getFirst();
+            if (!feedback.jobName().equals(full.jobName())
+                    || (!isBlank(feedback.companyName()) && !isBlank(full.companyName())
+                    && !feedback.companyName().equals(full.companyName()))) return;
+            String key = full.externalJobKey();
+            if (!key.equals(full.externalThreadKey())) return;
+            items.remove(number);
+            mergeItem(items, new FetchedCommItem(
+                    feedback.platform(), key, key, feedback.companyName(), feedback.jobName(), feedback.salaryText(),
+                    feedback.hrName(), feedback.hrTitle(), feedback.commStatus(), feedback.commStatusLabel(),
+                    feedback.unreadCount(), feedback.lastMessagePreview(), feedback.lastMessageFromHr(),
+                    feedback.lastActivityAt(), feedback.lastActivityLabel(),
+                    "https://www.zhaopin.com/jobdetail/" + key + ".htm", feedback.rawSource(), feedback.cardType()));
+        });
     }
 
     // 每个分栏最多三页。仅在进展区操作明确的下一页，重复页、未收到列表和验证页立即停止。
@@ -1233,7 +1270,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
     // ==================== 3. 51job 只读同步 ====================
 
     private FetchedCommBatch fetchJob51Comm(Page page) {
-        page.navigate("https://i.51job.com/userset/my_apply.php?type=sh&lang=c", new Page.NavigateOptions()
+        page.navigate(Job51ApplicationPages.HISTORY_URL, new Page.NavigateOptions()
                 .setTimeout(25_000)
                 .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
         page.waitForTimeout(2000);

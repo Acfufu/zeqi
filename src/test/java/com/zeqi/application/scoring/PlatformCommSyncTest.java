@@ -1081,6 +1081,64 @@ class PlatformCommSyncTest {
     }
 
     @Test
+    void zhilianNumericFeedbackRequiresOneCorroboratingFullJobNumber(@TempDir Path tempDir) {
+        Page page = mock(Page.class);
+        AtomicReference<Consumer<Response>> listener = new AtomicReference<>();
+        AtomicReference<String> url = new AtomicReference<>();
+        when(page.url()).thenAnswer(inv -> url.get());
+        doAnswer(inv -> { listener.set(inv.getArgument(0)); return null; }).when(page).onResponse(any());
+        when(page.navigate(anyString(), any(Page.NavigateOptions.class))).thenAnswer(inv -> {
+            String target = inv.getArgument(0);
+            url.set(target);
+            if (target.endsWith("/schedule")) {
+                listener.get().accept(response("https://i.zhaopin.com/schedule/feedback", """
+                        {"code":200,"data":[
+                          {"jobId":12345678901,"jobName":"数据分析师"},
+                          {"jobId":12345678902,"jobName":"项目经理"},
+                          {"jobId":12345678903,"jobName":"财务专员"},
+                          {"jobId":12345678904,"jobName":"销售代表","companyName":"甲公司"}]}
+                        """));
+            } else if (target.endsWith("/im")) {
+                listener.get().accept(response("https://i.zhaopin.com/imV2/getTalkList", """
+                        {"code":200,"data":[
+                          {"jobNumber":"CCL1111111111J12345678901","jobName":"数据分析师","companyName":"示例公司","unreadCount":2},
+                          {"jobNumber":"CC222222222J12345678909","jobName":"数据分析师","companyName":"另一公司"},
+                          {"jobNumber":"CCL1111111111J12345678902","jobName":"项目经理"},
+                          {"jobNumber":"CC222222222J12345678902","jobName":"项目经理"},
+                          {"jobNumber":"CC111111111J12345678903","jobName":"文员"},
+                          {"jobNumber":"CC111111111J12345678904","jobName":"销售代表","companyName":"乙公司"}]}
+                        """));
+            } else if (target.endsWith("component=interview")) {
+                listener.get().accept(response("https://cgate.zhaopin.com/feedback/interview/listInterview",
+                        "{\"code\":200,\"data\":[]}"));
+            }
+            return null;
+        });
+        var batch = fetcherOnPage("zhilian", page).fetchPlatformComm("zhilian");
+        assertEquals(PlatformCommFetcher.STATUS_SUCCESS, batch.status());
+        assertEquals(9, batch.items().size(), "只合并一对有唯一编号和一致岗位名的反馈与会话");
+        var local = sampleJob(901L, "zhilian", "CCL1111111111J12345678901", "示例公司", "数据分析师", "面议");
+        local.setDeliveryStatus("未投递");
+        var other = sampleJob(902L, "zhilian", "CC222222222J12345678909", "另一公司", "数据分析师", "面议");
+        other.setDeliveryStatus("未投递");
+        var merged = batch.items().stream().filter(i -> local.getEncryptId().equals(i.externalJobKey()))
+                .findFirst().orElseThrow();
+        assertEquals("ZHILIAN_FEEDBACK", merged.rawSource());
+        assertEquals(local.getEncryptId(), merged.externalThreadKey());
+        assertEquals("https://www.zhaopin.com/jobdetail/" + local.getEncryptId() + ".htm", merged.externalUrl());
+        assertEquals("示例公司", merged.companyName());
+        assertEquals(2, merged.unreadCount());
+        assertEquals(5, batch.items().stream().filter(i -> "ZHILIAN_IM".equals(i.rawSource())).count());
+        TestHarness h = createHarness(tempDir);
+        h.registerPlatformJobs("zhilian", local, other);
+        var jobs = mock(ZhilianService.class);
+        ReflectionTestUtils.setField(h.syncService, "zhilianService", jobs);
+        h.syncService.ingestPlatformBatch("zhilian", batch, LocalDateTime.now());
+        verify(jobs).syncAlreadyDeliveredById(901L);
+        verify(jobs, never()).syncAlreadyDeliveredById(902L);
+    }
+
+    @Test
     void zhilianInterviewUrlLiveTalkListSchemaAndConservativeDeliveryBackfill(@TempDir Path tempDir) {
         // 1. 无 jobNumber 的智联面邀回退链接必须指向 /schedule?component=interview（不再是 404 的 /interview）
         String noJobInterview = """

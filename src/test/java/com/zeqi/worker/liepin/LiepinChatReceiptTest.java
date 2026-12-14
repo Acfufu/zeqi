@@ -60,6 +60,7 @@ class LiepinChatReceiptTest {
         when(loc.nth(0)).thenReturn(loc);
         when(loc.count()).thenReturn(1);
         when(loc.isVisible()).thenReturn(true);
+        when(loc.isEnabled()).thenReturn(true);
         when(loc.textContent()).thenReturn(text);
         when(loc.getAttribute("class")).thenReturn(cssClass);
         return loc;
@@ -240,7 +241,10 @@ class LiepinChatReceiptTest {
         when(primaryScope.locator(anyString())).thenReturn(empty);
 
         Locator primaryChatBtn = visibleLocator("聊一聊", "ant-btn ant-btn-primary");
-        when(primaryScope.locator("button:has-text('聊一聊')")).thenReturn(primaryChatBtn);
+        ElementHandle original = mock(ElementHandle.class);
+        when(primaryChatBtn.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(original);
+        when(primaryChatBtn.evaluate(anyString(), eq(original))).thenReturn(true);
+        when(primaryScope.locator(Liepin.CHAT_ACTIONS)).thenReturn(primaryChatBtn);
         when(page.locator("section.job-apply-container")).thenReturn(primaryScope);
 
         // 模拟全页推荐岗位区存在「继续聊」（若未限定作用域会被误判为已投递）
@@ -263,7 +267,8 @@ class LiepinChatReceiptTest {
 
         Liepin.SingleDeliverResult res = worker.deliverSingleJob(job);
         // 应点击主操作区的「聊一聊」（而不是直接误判已沟通并跳过点击），且点击后无回执返回「待核对」
-        verify(primaryChatBtn, times(1)).click(any());
+        verify(original).click(any(ElementHandle.ClickOptions.class));
+        verify(original).dispose();
         verify(svc, times(1)).recordDeliverAttempt();
         verify(svc, never()).markDelivered(anyLong());
         verify(svc, never()).syncAlreadyDelivered(anyLong());
@@ -336,7 +341,7 @@ class LiepinChatReceiptTest {
             stop.set(true);
             return null;
         }).when(chatBtn).scrollIntoViewIfNeeded();
-        when(page.locator("button:has-text('聊一聊')")).thenReturn(chatBtn);
+        when(page.locator(Liepin.CHAT_ACTIONS)).thenReturn(chatBtn);
 
         Liepin worker = new Liepin();
         worker.setLiepinService(svc);
@@ -366,6 +371,9 @@ class LiepinChatReceiptTest {
         assertTrue(Liepin.isClosedOrPausedJobText("该职位已暂停招聘，看看其他热门岗位"));
         assertTrue(Liepin.isClosedOrPausedJobText("提示：职位已下线"));
         assertTrue(Liepin.isClosedOrPausedJobText("抱歉，该职位不存在"));
+        assertTrue(Liepin.isClosedOrPausedJobText("该岗位已停止招聘"));
+        assertTrue(Liepin.isClosedOrPausedJobText("职位已下线啦！"));
+        assertFalse(Liepin.isClosedOrPausedJobText("负责处理职位已下线的投诉"));
         assertFalse(Liepin.isClosedOrPausedJobText("职位介绍：负责后端系统架构设计与核心服务研发"));
 
         Page page = mock(Page.class);

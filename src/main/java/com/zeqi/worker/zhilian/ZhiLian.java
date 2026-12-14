@@ -14,6 +14,7 @@ import com.microsoft.playwright.ElementHandle;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Response;
+import com.microsoft.playwright.TimeoutError;
 import com.microsoft.playwright.options.WaitUntilState;
 import lombok.RequiredArgsConstructor;
 import lombok.Setter;
@@ -30,8 +31,8 @@ import java.time.LocalDateTime;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
@@ -111,6 +112,7 @@ public class ZhiLian {
     public enum ApplyState {
         CONFIRMED_SUCCESS,
         EXPLICIT_FAILURE,
+        REGISTRATION_CLOSED,
         UNCONFIRMED
     }
 
@@ -462,21 +464,11 @@ public class ZhiLian {
             page.navigate(url, new Page.NavigateOptions()
                     .setTimeout(30_000)
                     .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-            try {
-                // 收藏、占位按钮和隐藏的吸顶栏都可能先于真正可用的申请按钮挂载。
-                page.waitForSelector(
-                        DETAIL_ACTION_SELECTOR + ":visible:not(:disabled, [disabled], [aria-disabled='true'])"
-                                + ":is(:has-text('投递'), :has-text('申请')), "
-                                + CONTINUE_CHAT_SELECTOR + ":visible, " + APPLIED_SELECTOR,
-                        new Page.WaitForSelectorOptions().setTimeout(5_000)
-                );
-            } catch (Exception ignored) {}
-            PlaywrightUtil.sleep(1);
+            DeliveryBlock block = awaitDetailActions(entity);
 
             if (shouldStop()) {
                 return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消投递");
             }
-            DeliveryBlock block = findDeliveryBlock(page);
             if (block != DeliveryBlock.NONE) {
                 recordZhilianApplyDiag(page, entity, "BLOCKED", block);
                 return new SingleDeliverResult(false, "未投递", "检测到智联登录跳转或安全验证，请在浏览器核对后重试", block);
@@ -524,15 +516,12 @@ public class ZhiLian {
                 return new SingleDeliverResult(false, safeDeliveryStatus(entity), "申请按钮已变化，请刷新岗位后重试");
             }
 
-            AtomicBoolean popupSawSuccess = new AtomicBoolean(false);
-            AtomicReference<ApplyOutcome> popupFailure = new AtomicReference<>();
-            Consumer<Page> popupHandler = createApplyPopupHandler(popupSawSuccess, popupFailure);
+            ApplicationPopup popup = new ApplicationPopup();
             AtomicBoolean navigated = new AtomicBoolean();
             Consumer<com.microsoft.playwright.Frame> onNavigation = frame -> {
                 if (frame == page.mainFrame()) navigated.set(true);
             };
             page.onFrameNavigated(onNavigation);
-            page.context().onPage(popupHandler);
             boolean receiptAbsentBeforeClick;
             ApplyOutcome outcome;
             try {
@@ -566,13 +555,14 @@ public class ZhiLian {
                 if (shouldStop()) {
                     return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消投递");
                 }
+                page.onPopup(popup);
                 clickStarted = true;
                 clickedHandle.click(new ElementHandle.ClickOptions().setTimeout(10_000));
-                outcome = awaitApplyReceipt(applyBtn, clickedHandle, popupSawSuccess, popupFailure,
+                outcome = awaitApplyReceipt(clickedHandle, popup,
                         receiptAbsentBeforeClick, () -> !navigated.get() && matchesRequestedJob(page, entity));
             } finally {
                 page.offFrameNavigated(onNavigation);
-                try { page.context().offPage(popupHandler); } catch (Exception ignored) {}
+                try { page.offPopup(popup); } catch (Exception ignored) {}
             }
             if (outcome.state() == ApplyState.CONFIRMED_SUCCESS) {
                 if (navigated.get() || !matchesRequestedJob(page, entity)) {
@@ -583,6 +573,11 @@ public class ZhiLian {
                 recordZhilianApplyDiag(page, entity, "CONFIRMED_SUCCESS", DeliveryBlock.NONE);
                 return new SingleDeliverResult(true, "已投递",
                         "已向智联岗位【" + safeStr(entity.getCompanyName()) + " - " + safeStr(entity.getJobTitle()) + "】提交申请");
+            }
+            if (outcome.state() == ApplyState.REGISTRATION_CLOSED) {
+                recordZhilianApplyDiag(page, entity, "REGISTRATION_CLOSED", DeliveryBlock.NONE);
+                return new SingleDeliverResult(false, safeDeliveryStatus(entity), outcome.message(),
+                        DeliveryBlock.NONE, false, true);
             }
             if (outcome.state() == ApplyState.EXPLICIT_FAILURE) {
                 recordZhilianApplyDiag(page, entity, "EXPLICIT_FAILURE", outcome.block());
@@ -604,6 +599,29 @@ public class ZhiLian {
                 try { clickedHandle.dispose(); } catch (Exception ignored) {}
             }
         }
+    }
+
+    /** 慢页面只等当前岗位加载，不刷新或再次请求。等待期间仍响应停止和登录、验证提示。 */
+    private DeliveryBlock awaitDetailActions(ZhilianJobDataEntity job) {
+        String selector = DETAIL_ACTION_SELECTOR + ":visible:not(:disabled, [disabled], [aria-disabled='true'])"
+                + ":is(:has-text('投递'), :has-text('申请')), "
+                + CONTINUE_CHAT_SELECTOR + ":visible, " + APPLIED_SELECTOR;
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(12);
+        while (!shouldStop()) {
+            long remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+            if (remaining <= 0) break;
+            try {
+                page.waitForSelector(selector, new Page.WaitForSelectorOptions().setTimeout(Math.min(800, remaining)));
+                // 等待按钮完成初始化，再按原有流程核对岗位和实际可点击的控件。
+                if (!shouldStop()) pumpPlaywrightBriefly(page, 1_000);
+                break;
+            } catch (TimeoutError pending) {
+                DeliveryBlock block = findDeliveryBlock(page);
+                if (block != DeliveryBlock.NONE) return block;
+                if (!matchesRequestedJob(page, job) || isDetailJobClosedOnPage(page) || hasResumePicker(page)) break;
+            }
+        }
+        return findDeliveryBlock(page);
     }
 
     private boolean matchesRequestedJob(Page target, ZhilianJobDataEntity job) {
@@ -811,36 +829,38 @@ public class ZhiLian {
     }
 
     /** 独立详情页与推荐列表右侧面板共用。只处理本次点击后出现的简历弹窗，绝不改选简历或默认设置。 */
-    private ApplyOutcome awaitApplyReceipt(Locator button, ElementHandle clicked, AtomicBoolean popupSuccess,
-                                           AtomicReference<ApplyOutcome> popupFailure, boolean noPriorReceipt,
+    private ApplyOutcome awaitApplyReceipt(ElementHandle clicked, ApplicationPopup popup, boolean noPriorReceipt,
                                            BooleanSupplier sameJob) {
         AtomicBoolean attempted = new AtomicBoolean();
         int maxPolls = 32;
+        // 每轮页面检查本身也会耗时。
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(12);
         for (int i = 0; ; i++) {
             pumpPlaywrightBriefly(page, 250);
             if (!sameJob.getAsBoolean()) {
+                if (isRegistrationPage(page)) return inspectApplicationPage(page, deadline);
                 DeliveryBlock block = findDeliveryBlock(page);
                 if (recordBlock(block)) {
                     return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, "智联要求登录或安全验证，请先核对投递记录", block);
                 }
                 return new ApplyOutcome(ApplyState.UNCONFIRMED, "点击申请后页面或岗位已变化，请到智联核对本次投递");
             }
-            ApplyOutcome result = evaluateApplyOutcome(page, button, clicked, popupSuccess.get(),
-                    popupFailure.get(), noPriorReceipt);
+            if (popup.opened()) return inspectApplicationPage(popup.target, deadline);
+            ApplyOutcome result = evaluateApplyOutcome(page, clicked, noPriorReceipt);
             if (result.state() == ApplyState.EXPLICIT_FAILURE) return result;
             if (result.state() == ApplyState.CONFIRMED_SUCCESS) {
                 // 遮罩下主按钮即使更新，仍不能把等待选简历的中间态当作已发送。
                 if (!hasResumePicker(page)) return result;
                 result = new ApplyOutcome(ApplyState.UNCONFIRMED, "智联仍在等待选择简历，请先核对投递记录");
             }
-            if (shouldStop()) return result;
+            if (shouldStop() || System.nanoTime() >= deadline) return result;
             if (!attempted.get()) {
                 confirmZhilianResumeSelectionIfNeeded(page, attempted,
-                        () -> popupSuccess.get() || popupFailure.get() != null || !sameJob.getAsBoolean());
+                        () -> popup.opened() || !sameJob.getAsBoolean() || System.nanoTime() >= deadline);
                 // 点击超时也只核对回执，不再提交。
                 if (attempted.get()) maxPolls = Math.max(maxPolls, i + 13);
             }
-            if (i + 1 >= maxPolls) {
+            if (i + 1 >= maxPolls || System.nanoTime() >= deadline) {
                 if (!attempted.get() && hasResumePicker(page)) {
                     return new ApplyOutcome(ApplyState.UNCONFIRMED, "智联需要选择简历，请在原页核对后手动确认，勿重复投递");
                 }
@@ -914,56 +934,70 @@ public class ZhiLian {
         } catch (Exception ignored) {}
     }
 
-    private Consumer<Page> createApplyPopupHandler(AtomicBoolean popupSawSuccess, AtomicReference<ApplyOutcome> popupFailure) {
-        return (Page newPage) -> {
-            try {
-                if (newPage.opener() == page) {
-                    PlaywrightUtil.sleep(1);
-                    try {
-                        DeliveryBlock block = findDeliveryBlock(newPage);
-                        String popText = "";
-                        try {
-                            String bodyTxt = newPage.locator("body").textContent();
-                            if (bodyTxt != null) popText = bodyTxt;
-                        } catch (Exception ignored) {}
-                        if (block != DeliveryBlock.NONE) {
-                            recordBlock(block);
-                            popupFailure.set(new ApplyOutcome(ApplyState.EXPLICIT_FAILURE,
-                                    block.loginExpired() ? "智联弹出页要求重新登录" : "智联弹出页要求安全验证", block));
-                        } else if (popText.contains("达到上限")) {
-                            isLimit = true;
-                            popupFailure.set(new ApplyOutcome(ApplyState.EXPLICIT_FAILURE,
-                                    "智联今日投递次数已达上限", DeliveryBlock.LIMIT_REACHED));
-                        } else if (popText.contains("完善简历") || popText.contains("简历不完整") || popText.contains("无法申请")) {
-                            popupFailure.set(new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, "智联弹出页提示简历不完整或无法申请"));
-                        } else if (popText.contains("申请成功") || popText.contains("投递成功")) {
-                            popupSawSuccess.set(true);
-                        }
-                    } catch (Exception ignored) {}
-                    try { newPage.close(); } catch (Exception ignored) {}
-                }
-            } catch (Exception ignored) {}
-        };
+    // 回调和点击共用浏览器线程。这里只记下本页打开的窗口，不阻塞加载或自动关页。
+    private static final class ApplicationPopup implements Consumer<Page> {
+        private Page target;
+
+        @Override
+        public void accept(Page opened) {
+            if (target == null) target = opened;
+        }
+
+        boolean opened() {
+            return target != null;
+        }
     }
 
-    /**
-     * 单岗与批量共用的精确三态回执判定：
-     * 1. 先检查弹出页失败、登录/风控跳转、每日上限；
-     * 2. 再检查本次申请按钮自身变为「已申请/已投递」或明确的投递成功回执弹窗（不扫无关「收藏成功」）；
-     * 3. 再仅在弹窗/toast/错误容器中检查失败提示（绝不扫整页普通 div 避开侧栏常驻「完善简历」引导）；
-     * 4. 其余归为 UNCONFIRMED，绝不盲判已投。
-     */
-    ApplyOutcome evaluateApplyOutcome(
-            Page targetPage,
-            Locator clickedBtn,
-            ElementHandle clickedHandle,
-            boolean popupSawSuccess,
-            ApplyOutcome popupFailure,
-            boolean receiptAbsentBeforeClick
-    ) {
-        if (popupFailure != null) {
-            return popupFailure;
+    private boolean isRegistrationPage(Page target) {
+        try {
+            URI uri = URI.create(safeUrl(target));
+            return "https".equalsIgnoreCase(uri.getScheme()) && uri.getHost() != null
+                    && uri.getHost().toLowerCase(Locale.ROOT).endsWith(".zhaopin.com")
+                    && uri.getPath().startsWith("/zk/");
+        } catch (IllegalArgumentException ignored) {
+            return false;
         }
+    }
+
+    // 只认报名页开头的结束提示，避免将历史记录或其他场次的状态算到当前岗位。
+    private static final Pattern REGISTRATION_ENDED = Pattern.compile(
+            "\\A\\s*(?:(?:招聘|报名)(?:已经|已)结束(?:啦|了)?[！!。~～]*|站点已经禁用)\\h*(?:\\R|$)");
+
+    private ApplyOutcome inspectApplicationPage(Page target, long deadline) {
+        // 报名提示可能延迟渲染。只读核对，不填表、不继续点击、不把说明文字当成回执。
+        long until = Math.min(deadline, System.nanoTime() + TimeUnit.SECONDS.toNanos(4));
+        do {
+            if (target.isClosed() || shouldStop()) break;
+            try {
+                DeliveryBlock block = findDeliveryBlock(target);
+                if (recordBlock(block)) {
+                    return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE,
+                            block.loginExpired() ? "智联新页面要求登录" : "智联新页面要求安全验证", block);
+                }
+                String failure = detectScopedApplyFailure(target);
+                if (failure != null) {
+                    return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, failure,
+                            isLimit ? DeliveryBlock.LIMIT_REACHED : DeliveryBlock.NONE);
+                }
+                if (isRegistrationPage(target)) {
+                    Object visible = target.evaluate("() => (document.body?.innerText || '').slice(0, 500)");
+                    if (visible instanceof String text && REGISTRATION_ENDED.matcher(text).find()) {
+                        return new ApplyOutcome(ApplyState.REGISTRATION_CLOSED,
+                                "智联报名页显示报名已结束或站点已停用，本次已跳过，保留原投递状态");
+                    }
+                }
+            } catch (RuntimeException ignored) {
+                // 页面导航中，留到下一轮检查。
+            }
+            pumpPlaywrightBriefly(page, 200);
+        } while (System.nanoTime() < until);
+        return new ApplyOutcome(ApplyState.UNCONFIRMED, isRegistrationPage(target)
+                ? "智联已打开单独的报名页，请核对报名要求和投递记录，勿重复申请"
+                : "智联打开了新页面，暂时无法确认投递结果，请到官网核对，勿重复申请");
+    }
+
+    /** 只认当前岗位的明确回执，其他页面的说明文字不能认定本岗已投。 */
+    ApplyOutcome evaluateApplyOutcome(Page targetPage, ElementHandle clickedHandle, boolean receiptAbsentBeforeClick) {
         DeliveryBlock block = findDeliveryBlock(targetPage);
         if (block != DeliveryBlock.NONE) {
             recordBlock(block);
@@ -975,7 +1009,7 @@ public class ZhiLian {
         }
 
         // 先判目标按钮自身状态变化（支持稳定 DOM 句柄跨文案变化捕获）+ 明确的投递成功回执
-        if (popupSawSuccess || (receiptAbsentBeforeClick && resumeSentReceiptMatches(targetPage, true))
+        if ((receiptAbsentBeforeClick && resumeSentReceiptMatches(targetPage, true))
                 || hasScopedApplySuccessReceipt(targetPage, clickedHandle)) {
             return new ApplyOutcome(ApplyState.CONFIRMED_SUCCESS, "已确认智联申请成功");
         }
@@ -1540,16 +1574,13 @@ public class ZhiLian {
 
             clickedHandle = safeElementHandle(applyBtn);
             if (clickedHandle == null) return;
-            AtomicBoolean popupSawSuccess = new AtomicBoolean(false);
-            AtomicReference<ApplyOutcome> popupFailure = new AtomicReference<>();
-            Consumer<Page> closer = createApplyPopupHandler(popupSawSuccess, popupFailure);
+            ApplicationPopup popup = new ApplicationPopup();
             AtomicBoolean navigated = new AtomicBoolean();
             Consumer<com.microsoft.playwright.Frame> onNavigation = frame -> {
                 if (frame == page.mainFrame()) navigated.set(true);
             };
             BooleanSupplier sameJob = () -> !navigated.get() && matchesModernDetail(panel, saved);
             page.onFrameNavigated(onNavigation);
-            page.context().onPage(closer);
             ApplyOutcome outcome;
             try {
                 clickedHandle.scrollIntoViewIfNeeded(new ElementHandle.ScrollIntoViewIfNeededOptions().setTimeout(8_000));
@@ -1564,13 +1595,14 @@ public class ZhiLian {
                 }
                 if (shouldStop()) { stoppedByUser = true; return; }
                 if (!sameJob.getAsBoolean()) return;
+                page.onPopup(popup);
                 clickStarted = true;
                 clickedHandle.click(new ElementHandle.ClickOptions().setTimeout(10_000));
-                outcome = awaitApplyReceipt(applyBtn, clickedHandle, popupSawSuccess, popupFailure,
+                outcome = awaitApplyReceipt(clickedHandle, popup,
                         receiptAbsentBeforeClick, sameJob);
             } finally {
                 page.offFrameNavigated(onNavigation);
-                try { page.context().offPage(closer); } catch (Exception ignored) {}
+                try { page.offPopup(popup); } catch (Exception ignored) {}
             }
 
             if (isBlocked() || isLimit) return;
@@ -1997,10 +2029,7 @@ public class ZhiLian {
                     }
                     try {
                         ElementHandle clickedHandle = safeElementHandle(applyBtn);
-                        AtomicBoolean popupSawSuccess = new AtomicBoolean(false);
-                        AtomicReference<ApplyOutcome> popupFailure = new AtomicReference<>();
-                        Consumer<Page> closer = createApplyPopupHandler(popupSawSuccess, popupFailure);
-                        page.context().onPage(closer);
+                        ApplicationPopup popup = new ApplicationPopup();
                         boolean receiptAbsentBeforeClick;
                         try {
                             applyBtn.scrollIntoViewIfNeeded();
@@ -2018,15 +2047,21 @@ public class ZhiLian {
                                 stoppedByUser = true;
                                 return -1;
                             }
+                            page.onPopup(popup);
                             applyBtn.click();
-                            PlaywrightUtil.sleep(1);
+                            pumpPlaywrightBriefly(page, 1000);
                         } finally {
-                            try { page.context().offPage(closer); } catch (Exception ignored) {}
+                            try { page.offPopup(popup); } catch (Exception ignored) {}
                         }
 
                         // 与单岗共用同一三态回执判定：仅在明确确认成功时写入已投并进入漏斗
-                        ApplyOutcome outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle,
-                                popupSawSuccess.get(), popupFailure.get(), receiptAbsentBeforeClick);
+                        ApplyOutcome outcome = popup.opened()
+                                ? inspectApplicationPage(popup.target, System.nanoTime() + TimeUnit.SECONDS.toNanos(4))
+                                : evaluateApplyOutcome(page, clickedHandle, receiptAbsentBeforeClick);
+                        if (popup.opened() && outcome.state() == ApplyState.UNCONFIRMED) {
+                            stoppedByUser = true;
+                            return -1;
+                        }
                         if (isBlocked() || isLimit) {
                             return -1;
                         }

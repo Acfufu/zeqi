@@ -2,6 +2,7 @@ package com.zeqi.worker.liepin;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.zeqi.application.diagnostics.BrowserDiagnosticsService;
 import com.zeqi.application.entity.LiepinEntity;
 import com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity;
 import com.zeqi.application.scoring.platform.CanonicalJob;
@@ -30,6 +31,7 @@ import java.time.LocalDateTime;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
@@ -166,6 +168,9 @@ public class Liepin {
     @Setter
     @Autowired
     private LiepinService liepinService;
+
+    @Autowired(required = false)
+    private BrowserDiagnosticsService diagnosticsService;
 
     public interface ProgressCallback {
         void onProgress(String message, Integer current, Integer total);
@@ -438,32 +443,39 @@ public class Liepin {
             return new SingleDeliverResult(true, "已投递", "该岗位已标记为已沟通/已投递");
         }
 
+        ElementHandle clickedHandle = null;
+        boolean clickStarted = false;
         try {
             page.bringToFront();
             page.navigate(url, new Page.NavigateOptions()
                     .setTimeout(30_000)
                     .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-            PlaywrightUtil.sleep(2);
-
-            if (shouldStop()) {
-                return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消沟通");
-            }
-            DeliveryBlock block = findDeliveryBlock(page);
-            if (block != DeliveryBlock.NONE) {
-                return new SingleDeliverResult(false, "未投递", "检测到猎聘登录跳转或安全验证，请在浏览器核对后重试", block);
-            }
-
-            if (!isDetailPageMatchingJob(safeUrl(page), entity.getJobId())) {
-                return new SingleDeliverResult(false, safeDeliveryStatus(entity), "猎聘打开的岗位与所选岗位不符，已取消沟通");
-            }
-            boolean closed = isClosedOrPausedJobPage(page);
-            if (!isDetailPageMatchingJob(safeUrl(page), entity.getJobId())) {
-                return new SingleDeliverResult(false, safeDeliveryStatus(entity), "猎聘页面已切换，已取消沟通");
-            }
-            if (closed) {
-                if (liepinService != null) liepinService.markLiepinJobClosedWithoutTouchingUpdatedAt(entity.getJobId());
-                return new SingleDeliverResult(false, safeDeliveryStatus(entity),
-                        "猎聘显示该职位已下线或暂停招聘，本次已跳过", DeliveryBlock.NONE, true);
+            // 详情和操作区可能分批加载。只等当前页面，不刷新或重复发送。
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            page.waitForTimeout(1_000);
+            Locator primaryActionScope;
+            Locator chatBtn;
+            while (true) {
+                SingleDeliverResult interrupted = checkDetailBeforeChat(entity);
+                if (interrupted != null) return interrupted;
+                primaryActionScope = resolveDetailPrimaryActionScope(page);
+                if (isAlreadyChattedButtonVisible(primaryActionScope)) {
+                    if (!isDetailPageMatchingJob(safeUrl(page), entity.getJobId())) return changedDetail(entity);
+                    if (liepinService != null) liepinService.syncAlreadyDelivered(entity.getJobId());
+                    return new SingleDeliverResult(true, "已投递", "猎聘详情页沟通按钮显示「继续聊/已沟通」，已同步为已投递");
+                }
+                chatBtn = findDetailChatButton(page, primaryActionScope);
+                if (chatBtn != null) break;
+                if (System.nanoTime() >= deadline) {
+                    SingleDeliverResult lastCheck = checkDetailBeforeChat(entity);
+                    if (lastCheck != null) return lastCheck;
+                    boolean hasActions = primaryActionScope != null;
+                    recordDetailResult(hasActions ? "LIEPIN_CHAT_UNAVAILABLE" : "LIEPIN_ACTIONS_MISSING", false);
+                    return new SingleDeliverResult(false, safeDeliveryStatus(entity), hasActions
+                            ? "猎聘「聊一聊」按钮暂不可用，未发起沟通，请打开原页查看"
+                            : "未找到猎聘岗位操作区，未发起沟通，请打开原页查看");
+                }
+                page.waitForTimeout(400);
             }
 
             // 顺手补抓一次详情 JD
@@ -475,54 +487,38 @@ public class Liepin {
                 return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消沟通");
             }
 
-            // 1. 点击前仅检查主岗位操作区按钮状态（避开相似岗位推荐区的「继续聊」），且仅同步历史状态不写入今日 delivered_at
-            Locator primaryActionScope = resolveDetailPrimaryActionScope(page);
-            if (isAlreadyChattedButtonVisible(primaryActionScope)) {
-                if (liepinService != null) {
-                    liepinService.syncAlreadyDelivered(entity.getJobId());
-                }
-                return new SingleDeliverResult(true, "已投递", "猎聘详情页沟通按钮显示「继续聊/已沟通」，已同步为已投递");
-            }
-
-            // 2. 查找可点击的「聊一聊」按钮（优先主岗位操作区，排除推荐岗位区域）
-            Locator chatBtn = findDetailChatButton(page, primaryActionScope);
-            if (chatBtn == null) {
-                return new SingleDeliverResult(false, "未投递",
-                        "未在猎聘详情页找到可点击的「聊一聊」按钮（岗位可能已下线或页面结构变化），建议打开原页手动沟通");
-            }
-
-            if (shouldStop()) {
-                return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消沟通");
-            }
-
             // 点击前先清理遗留聊天窗并记录旧窗状态 + 绑定稳定 DOM 句柄（按钮文案变「继续聊」后原 Locator 会失效）
             closeChatOverlayIfPresent(page);
             boolean chatOverlayPreExisting = isChatOverlayVisible(page);
-            ElementHandle clickedHandle = safeElementHandle(chatBtn);
+            clickedHandle = safeElementHandle(chatBtn);
 
             chatBtn.scrollIntoViewIfNeeded();
             // 滚动定位后、点击前再次检查停止标志，堵住滚动期间停止仍触发点击的竞态窗口
             if (shouldStop()) {
                 return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在滚动后取消点击");
             }
-            block = findDeliveryBlock(page);
-            if (block != DeliveryBlock.NONE) {
-                return new SingleDeliverResult(false, "未投递", "猎聘要求登录或安全验证，本次未沟通", block);
-            }
-
-            if (!isDetailPageMatchingJob(safeUrl(page), entity.getJobId())) {
-                return new SingleDeliverResult(false, safeDeliveryStatus(entity), "猎聘页面已切换，已取消沟通");
-            }
+            SingleDeliverResult interrupted = checkDetailBeforeChat(entity);
+            if (interrupted != null) return interrupted;
+            if (clickedHandle == null || !isUsableDetailChat(chatBtn)
+                    || !Boolean.TRUE.equals(chatBtn.evaluate("(el, original) => el === original", clickedHandle))
+                    || !isDetailPageMatchingJob(safeUrl(page), entity.getJobId())) return changedDetail(entity);
+            if (shouldStop()) return new SingleDeliverResult(false, safeDeliveryStatus(entity),
+                    "已停止，未发起沟通", DeliveryBlock.NONE, true);
             if (liepinService != null) {
                 liepinService.recordDeliverAttempt();
             }
             if (shouldStop()) {
                 return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消沟通");
             }
-            chatBtn.click(new Locator.ClickOptions().setTimeout(10_000));
+            clickStarted = true;
+            clickedHandle.click(new ElementHandle.ClickOptions().setTimeout(10_000));
             waitForChatOverlayBriefly(page);
 
-            // 3. 单岗与批量共用精确三态回执核验
+            // 原按钮可能已被替换，不能让同一位置的新按钮或推荐位充当本次回执。
+            if (!isDetailPageMatchingJob(safeUrl(page), entity.getJobId())) {
+                return new SingleDeliverResult(false, "待核对", "沟通后页面已切换，请在猎聘核对沟通记录，勿重复发送",
+                        findDeliveryBlock(page));
+            }
             ChatOutcome outcome = evaluateChatOutcome(page, chatBtn, clickedHandle, primaryActionScope, chatOverlayPreExisting);
             if (outcome.state() == ChatState.CONFIRMED_SUCCESS) {
                 closeChatOverlayIfPresent(page);
@@ -538,15 +534,47 @@ public class Liepin {
             return new SingleDeliverResult(false, "待核对", outcome.message());
         } catch (Exception e) {
             log.error("猎聘单岗聊一聊失败 (jobId={}): {}", entity.getJobId(), e.getMessage());
+            if (clickStarted) return new SingleDeliverResult(false, "待核对",
+                    "沟通过程中断，请在猎聘核对沟通记录，勿重复发送", findDeliveryBlock(page));
             return new SingleDeliverResult(false, "投递失败",
                     com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "猎聘单岗沟通失败"),
                     findDeliveryBlock(page));
+        } finally {
+            if (clickedHandle != null) {
+                try { clickedHandle.dispose(); } catch (RuntimeException ignored) {}
+            }
         }
     }
 
-    /**
-     * 兼容 2 参调用（默认无预存聊天窗、无独立句柄）。
-     */
+    private SingleDeliverResult checkDetailBeforeChat(LiepinEntity entity) {
+        if (shouldStop()) {
+            return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已停止，未发起沟通", DeliveryBlock.NONE, true);
+        }
+        DeliveryBlock block = findDeliveryBlock(page);
+        if (block != DeliveryBlock.NONE) {
+            return new SingleDeliverResult(false, safeDeliveryStatus(entity), "猎聘要求登录或安全验证，本次未沟通", block);
+        }
+        if (!isDetailPageMatchingJob(safeUrl(page), entity.getJobId())) return changedDetail(entity);
+        boolean closed = isClosedOrPausedJobPage(page);
+        if (!isDetailPageMatchingJob(safeUrl(page), entity.getJobId())) return changedDetail(entity);
+        if (!closed) return null;
+        if (liepinService != null) liepinService.markLiepinJobClosedWithoutTouchingUpdatedAt(entity.getJobId());
+        recordDetailResult("LIEPIN_CLOSED_SKIP", true);
+        return new SingleDeliverResult(false, safeDeliveryStatus(entity),
+                "猎聘显示该职位已下线或暂停招聘，本次已跳过", DeliveryBlock.NONE, true);
+    }
+
+    private SingleDeliverResult changedDetail(LiepinEntity entity) {
+        return new SingleDeliverResult(false, safeDeliveryStatus(entity), "猎聘岗位或操作按钮已变化，已取消沟通");
+    }
+
+    private void recordDetailResult(String code, boolean skipped) {
+        if (diagnosticsService == null || !diagnosticsService.isDetailedEnabled()) return;
+        diagnosticsService.record("liepin", BrowserDiagnosticsService.CAT_DELIVER_DIAG,
+                skipped ? "INFO" : "WARN", code, "猎聘岗位沟通检查", Map.of());
+    }
+
+    /** 兼容 2 参调用（默认无预存聊天窗、无独立句柄）。 */
     ChatOutcome evaluateChatOutcome(Page targetPage, Locator clickedBtn) {
         return evaluateChatOutcome(targetPage, clickedBtn, null, null, false);
     }
@@ -621,8 +649,13 @@ public class Liepin {
                 "button:has-text('已沟通'), a:has-text('已沟通'), " +
                 "button:has-text('已投递'), a:has-text('已投递')";
         try {
-            Locator scoped = primaryActionScope.locator(sel).first();
-            return scoped.count() > 0 && isVisibleSafe(scoped);
+            Locator matches = primaryActionScope.locator(sel);
+            int count = Math.min(matches.count(), 12);
+            for (int i = 0; i < count; i++) {
+                Locator button = matches.nth(i);
+                if (isVisibleSafe(button) && !isInsideRecommendationSection(button)) return true;
+            }
+            return false;
         } catch (Exception ignored) {
             return false;
         }
@@ -640,47 +673,31 @@ public class Liepin {
         }
     }
 
+    static final String CHAT_ACTIONS = "button:has-text('聊一聊'), a:has-text('聊一聊'), "
+            + "button:has-text('立即沟通'), a:has-text('立即沟通'), "
+            + "[class*='chat-btn']:has-text('聊'), [class*='apply-btn']:has-text('聊'), button.ant-btn-primary:has-text('聊')";
+
+    private boolean isUsableDetailChat(Locator button) {
+        if (!isVisibleSafe(button) || isInsideRecommendationSection(button) || !button.isEnabled()
+                || "true".equalsIgnoreCase(button.getAttribute("aria-disabled"))) return false;
+        String text = safeStr(button.textContent()).replaceAll("\\s+", "");
+        return "聊一聊".equals(text) || "立即沟通".equals(text) || "立即聊".equals(text)
+                || "立即聊一聊".equals(text) || "在线聊".equals(text);
+    }
+
     private Locator findDetailChatButton(Page targetPage, Locator primaryActionScope) {
-        String[] selectors = {
-                "button:has-text('聊一聊')",
-                "a:has-text('聊一聊')",
-                "button:has-text('立即沟通')",
-                "a:has-text('立即沟通')",
-                "[class*='chat-btn']:has-text('聊')",
-                "[class*='apply-btn']:has-text('聊')",
-                "button.ant-btn-primary:has-text('聊')"
-        };
-        // 1. 优先在主岗位操作区内查找
         if (primaryActionScope != null) {
-            for (String sel : selectors) {
-                try {
-                    Locator btn = primaryActionScope.locator(sel).first();
-                    if (btn.count() > 0 && isVisibleSafe(btn)) {
-                        String txt = btn.textContent();
-                        if (txt != null && (txt.contains("继续聊") || txt.contains("已沟通") || txt.contains("已投递"))) {
-                            continue;
-                        }
-                        return btn;
-                    }
-                } catch (Exception ignored) {}
-            }
+            Locator button = firstUsableChat(primaryActionScope.locator(CHAT_ACTIONS));
+            if (button != null) return button;
         }
-        // 2. 退回全页查找，但排除相似岗位/推荐岗位区域
-        for (String sel : selectors) {
-            try {
-                Locator btns = targetPage.locator(sel);
-                int n = Math.min(btns.count(), 10);
-                for (int i = 0; i < n; i++) {
-                    Locator btn = btns.nth(i);
-                    if (isVisibleSafe(btn) && !isInsideRecommendationSection(btn)) {
-                        String txt = btn.textContent();
-                        if (txt != null && (txt.contains("继续聊") || txt.contains("已沟通") || txt.contains("已投递"))) {
-                            continue;
-                        }
-                        return btn;
-                    }
-                }
-            } catch (Exception ignored) {}
+        return firstUsableChat(targetPage.locator(CHAT_ACTIONS));
+    }
+
+    private Locator firstUsableChat(Locator matches) {
+        int count = Math.min(matches.count(), 12);
+        for (int i = 0; i < count; i++) {
+            Locator button = matches.nth(i);
+            if (isUsableDetailChat(button)) return button;
         }
         return null;
     }
@@ -700,7 +717,7 @@ public class Liepin {
             } catch (Exception ignored) {}
         }
         // 2. 兼容原 Locator 检查（单测 Mock 或稳定选择器场景）
-        if (clickedBtn != null) {
+        if (clickedHandle == null && clickedBtn != null) {
             try {
                 if (clickedBtn.count() > 0) {
                     String txt = clickedBtn.textContent();
@@ -715,17 +732,7 @@ public class Liepin {
             } catch (Exception ignored) {}
         }
         // 3. 若按钮节点被框架重渲染替换，在当前主操作区或当前卡片作用域内核验「继续聊/已沟通」
-        if (actionScope != null) {
-            try {
-                Locator scopedChatted = actionScope.locator(
-                        "button:has-text('继续聊'), a:has-text('继续聊'), button:has-text('已沟通'), a:has-text('已沟通')"
-                ).first();
-                if (scopedChatted.count() > 0 && isVisibleSafe(scopedChatted)) {
-                    return true;
-                }
-            } catch (Exception ignored) {}
-        }
-        return false;
+        return isAlreadyChattedButtonVisible(actionScope);
     }
 
     private boolean isChatOverlayVisible(Page targetPage) {
@@ -1894,48 +1901,46 @@ public class Liepin {
         }
     }
 
+    private static final Pattern JOB_CLOSED_TEXT = Pattern.compile(
+            "^(?:(?:提示|很抱歉|抱歉)[，,:：！!]?)?(?:(?:该|本)?(?:岗位|职位)(?:已经|已)?(?:暂停招聘|停止招聘|下线|关闭|不存在|结束招聘)"
+                    + "|已暂停招聘|已停止招聘|停止招聘|暂停招聘|已下线|招聘已结束)(?:了|啦)?(?:[，,。！!：:、~～].*)?$");
+
     static boolean isClosedOrPausedJobText(String bodyText) {
         if (bodyText == null || bodyText.isBlank()) return false;
-        return bodyText.contains("该职位已暂停招聘")
-                || bodyText.contains("职位已下线")
-                || bodyText.contains("职位已关闭")
-                || bodyText.contains("抱歉，该职位不存在");
+        return bodyText.lines().map(line -> line.replaceAll("\\s+", ""))
+                .anyMatch(line -> JOB_CLOSED_TEXT.matcher(line).matches());
     }
 
     private boolean isClosedOrPausedJobPage(Page targetPage) {
         if (targetPage == null) return false;
         try {
-            // 仅从主详情状态区/错误区提取停招证据，且若存在有效 JD 正文绝不误判为停招
+            // 主岗位的明确状态优先于保留的职位描述。推荐区、正文和隐藏模板不能提供停招证据。
             Object scoped = targetPage.evaluate("""
                 () => {
-                  const jdEl = document.querySelector("dd[data-selector='job-intro-content'], .job-intro-container dd");
-                  const jdText = jdEl ? (jdEl.innerText || jdEl.textContent || '').trim() : '';
-                  if (jdText.length >= 20 && !/^职位描述[：:\\s]*$/.test(jdText)) return '';
-                  const selectors = [
-                    'section.job-apply-container',
-                    '.job-apply-content',
-                    '.job-detail-header',
-                    '.name-box',
-                    '.job-title-box',
-                    '.job-status',
-                    '.error-content',
-                    '.error-box',
-                    '.not-found',
-                    '.empty-box'
-                  ];
-                  const parts = [];
-                  for (const sel of selectors) {
-                    const el = document.querySelector(sel);
-                    if (el && el.getClientRects().length && !el.closest("aside, [class*='recommend' i], [class*='similar' i]")) {
-                      const t = (el.innerText || '').trim();
-                      if (t) parts.push(t.slice(0, 300));
+                  const description = "dd[data-selector='job-intro-content'], .job-intro-container, .job-description";
+                  const other = "aside, [role='complementary'], [class*='recommend' i], [class*='similar' i], "
+                    + "[class*='related' i], [class*='other-job' i], [class*='job-card' i], [class*='jobCard' i]";
+                  const exclude = other + ', ' + description + ", [hidden], [aria-hidden='true']";
+                  const scopes = '.job-status, .job-apply-container, .job-apply-content, .job-detail-header, '
+                    + '.name-box, .job-title-box, .job-header-box, .error-content, .error-box, .not-found, .empty-box';
+                  const parts = new Set();
+                  for (const el of document.querySelectorAll(scopes)) {
+                    if (el.closest(exclude) || !el.getClientRects().length || getComputedStyle(el).visibility !== 'visible') continue;
+                    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+                    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                      const parent = node.parentElement;
+                      const text = node.nodeValue.trim();
+                      if (!text || text.length > 120 || parent.closest(exclude) || !parent.getClientRects().length) continue;
+                      const style = getComputedStyle(parent);
+                      if (style.visibility === 'visible' && style.opacity !== '0') parts.add(text);
                     }
                   }
-                  if (parts.length > 0) return parts.join(' ');
-                  const mainEl = document.querySelector('main, #root, #app');
-                  if (!mainEl || mainEl.querySelector("aside, [class*='recommend' i], [class*='similar' i]")) return '';
-                  const mainText = (mainEl.innerText || '').trim();
-                  return mainText.length <= 400 ? mainText : '';
+                  if (parts.size) return [...parts].join('\\n');
+                  // 仅无描述、无推荐位的简短错误页才允许使用主区文字。
+                  const main = document.querySelector('main, #root, #app');
+                  if (!main || main.querySelector(exclude)) return '';
+                  const text = (main.innerText || '').trim();
+                  return text.length <= 240 ? text : '';
                 }
                 """);
             return scoped != null && isClosedOrPausedJobText(String.valueOf(scoped));

@@ -607,6 +607,11 @@ public class Job51 {
                         if (button != null) button.click(new ElementHandle.ClickOptions().setTimeout(10_000));
                         else applyBtn.click(new Locator.ClickOptions().setTimeout(10_000));
                     });
+            if (outcome.state() == ApplyState.UNCONFIRMED && !shouldStop()
+                    && Job51ApplicationPages.isReceipt(safeUrl(page))) {
+                SingleDeliverResult history = checkApplicationHistory(entity.getJobId());
+                if (history != null) return history;
+            }
             if (outcome.state() == ApplyState.EXTERNAL_REQUIRED) {
                 record51jobApplyDiag(page, "EXTERNAL_APPLY", DeliveryBlock.NONE, apiOutcome.get());
                 return new SingleDeliverResult(false, safeDeliveryStatus(entity), outcome.message(),
@@ -641,6 +646,38 @@ public class Job51 {
                 try { clickedHandle.dispose(); } catch (Exception ignored) {}
             }
         }
+    }
+
+    /** 结果页可能先于接口正文到达。只查一次投递记录首页，未命中仍待核对，绝不再次申请。 */
+    private SingleDeliverResult checkApplicationHistory(Long jobId) {
+        if (jobId == null || jobId <= 0 || shouldStop()) return null;
+        try (Page history = page.context().newPage()) {
+            if (shouldStop()) return null;
+            Response response = history.navigate(Job51ApplicationPages.HISTORY_URL, new Page.NavigateOptions()
+                    .setWaitUntil(WaitUntilState.DOMCONTENTLOADED).setTimeout(8_000));
+            for (int poll = 0; poll < 12 && !shouldStop(); poll++) {
+                DeliveryBlock block = findDeliveryBlock(history);
+                if (block != DeliveryBlock.NONE) {
+                    recordBlock(block);
+                    record51jobApplyDiag(page, "UNCONFIRMED", block, null);
+                    return new SingleDeliverResult(false, "待核对", block.loginExpired()
+                            ? "查看前程无忧投递记录需要登录，请登录后核对，勿重复申请"
+                            : "查看前程无忧投递记录需要验证，请先核对，勿重复申请", block);
+                }
+                if (response == null || !response.ok() || !Job51ApplicationPages.isReceipt(safeUrl(page))) return null;
+                if (Job51ApplicationPages.containsApplication(history, jobId)) {
+                    // 历史里有本岗不代表一定是刚投的，保留原时间，不重复计入当日新增。
+                    if (job51Service != null) job51Service.syncAlreadyDelivered(jobId);
+                    record51jobApplyDiag(page, "HISTORY_CONFIRMED", DeliveryBlock.NONE, null);
+                    return new SingleDeliverResult(true, "已投递",
+                            "已在前程无忧「我的投递」查到该岗位，已同步为已投递", DeliveryBlock.NONE, true);
+                }
+                pumpPlaywrightBriefly(history, 250);
+            }
+        } catch (RuntimeException unavailable) {
+            log.debug("未能只读核对前程无忧投递记录，保留待核对状态");
+        }
+        return null;
     }
 
     private void recordApplyPhase(String code) {
@@ -1303,7 +1340,8 @@ public class Job51 {
                 } catch (Exception ignored) {
                 }
             }
-            String level = ("CONFIRMED_SUCCESS".equals(outcomeCode) || "ALREADY_APPLIED".equals(outcomeCode)) ? "INFO" : "WARN";
+            String level = ("CONFIRMED_SUCCESS".equals(outcomeCode) || "ALREADY_APPLIED".equals(outcomeCode)
+                    || "HISTORY_CONFIRMED".equals(outcomeCode)) ? "INFO" : "WARN";
             diagnosticsService.record("51job", BrowserDiagnosticsService.CAT_DELIVER_DIAG, level,
                     "JOB51_APPLY_" + outcomeCode,
                     "51job 单岗投递诊断: " + outcomeCode, meta);

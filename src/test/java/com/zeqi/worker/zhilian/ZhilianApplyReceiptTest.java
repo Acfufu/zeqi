@@ -167,13 +167,12 @@ class ZhilianApplyReceiptTest {
         Locator favToast = visibleLocator("收藏成功", "zp-toast");
         when(page.locator(argThat(s -> s != null && s.contains("[class*='toast']") && !s.contains("申请成功"))))
                 .thenReturn(favToast);
-        Locator applyBtn = visibleLocator("申请职位", "summary-plane__action");
 
         ZhiLian worker = new ZhiLian(svc);
         worker.setPage(page);
         worker.setConfig(new ZhilianConfig());
 
-        ZhiLian.ApplyOutcome outcome = worker.evaluateApplyOutcome(page, applyBtn, null, false, null, true);
+        ZhiLian.ApplyOutcome outcome = worker.evaluateApplyOutcome(page, null, true);
         assertEquals(ZhiLian.ApplyState.UNCONFIRMED, outcome.state(),
                 "无关的「收藏成功」提示绝不能误判为已投递，应返回待核对状态");
     }
@@ -187,7 +186,6 @@ class ZhilianApplyReceiptTest {
         when(page.locator(anyString())).thenReturn(empty);
 
         // 申请按钮自身已切换为「已申请」（模拟文本型 Locator 失效 count=0，但稳定 ElementHandle 读到「已申请」）
-        Locator staleBtnLocator = emptyLocator();
         ElementHandle appliedHandle = mock(ElementHandle.class);
         when(appliedHandle.textContent()).thenReturn("已申请");
 
@@ -195,7 +193,7 @@ class ZhilianApplyReceiptTest {
         worker.setPage(page);
         worker.setConfig(new ZhilianConfig());
 
-        ZhiLian.ApplyOutcome outcome = worker.evaluateApplyOutcome(page, staleBtnLocator, appliedHandle, false, null, true);
+        ZhiLian.ApplyOutcome outcome = worker.evaluateApplyOutcome(page, appliedHandle, true);
         assertEquals(ZhiLian.ApplyState.CONFIRMED_SUCCESS, outcome.state(),
                 "申请按钮文案从「申请职位」变为「已申请」后，应通过稳定 DOM 句柄准确判为 CONFIRMED_SUCCESS");
     }
@@ -211,13 +209,12 @@ class ZhilianApplyReceiptTest {
         Locator dialogErr = visibleLocator("简历不完整，无法申请该职位", "el-dialog");
         when(page.locator(argThat(s -> s != null && s.contains("[role='dialog']") && s.contains("a-job-apply-workflow"))))
                 .thenReturn(dialogErr);
-        Locator applyBtn = visibleLocator("申请职位", "summary-plane__action");
 
         ZhiLian worker = new ZhiLian(svc);
         worker.setPage(page);
         worker.setConfig(new ZhilianConfig());
 
-        ZhiLian.ApplyOutcome outcome = worker.evaluateApplyOutcome(page, applyBtn, null, false, null, true);
+        ZhiLian.ApplyOutcome outcome = worker.evaluateApplyOutcome(page, null, true);
         assertEquals(ZhiLian.ApplyState.EXPLICIT_FAILURE, outcome.state(),
                 "弹窗明确提示「简历不完整，无法申请」必须判定为明确失败");
         assertTrue(outcome.message().contains("简历不完整"));

@@ -221,8 +221,10 @@ public class ManualBatchDeliverService {
 
     private final ConcurrentHashMap<String, ActiveRun> runsByPlatform = new ConcurrentHashMap<>();
     private final Object startLock = new Object();
-    private final AtomicBoolean job51InFlight = new AtomicBoolean();
+    private final AtomicBoolean applicationInFlight = new AtomicBoolean();
     private Job51JobService job51BatchService;
+    private ZhilianJobService zhilianBatchService;
+    private LiepinJobService liepinBatchService;
 
     @Autowired(required = false)
     private com.zeqi.application.diagnostics.BrowserDiagnosticsService diagnosticsService;
@@ -254,6 +256,8 @@ public class ManualBatchDeliverService {
                 trackerService
         );
         this.job51BatchService = job51JobService;
+        this.zhilianBatchService = zhilianJobService;
+        this.liepinBatchService = liepinJobService;
     }
 
     /** 测试专用构造器，支持注入假投递器、上限解析器与零等待睡眠器。 */
@@ -360,8 +364,8 @@ public class ManualBatchDeliverService {
                 }
             }
 
-            if (job51InFlight.get()) {
-                throw new IllegalStateException("前程无忧的上一条申请仍在收尾，请先核对投递记录，持续无响应时请重启择栖");
+            if (applicationInFlight.get()) {
+                throw new IllegalStateException("上一条申请仍在收尾，请先核对投递记录，持续无响应时请重启择栖");
             }
             ActiveRun run = new ActiveRun(runId != null ? runId : UUID.randomUUID().toString(), platform, items);
             runsByPlatform.put(platform, run);
@@ -392,23 +396,31 @@ public class ManualBatchDeliverService {
 
     /** 队列停止等待后，仍由原服务持有浏览器槽位直到真正返回，避免重复提交。 */
     private Map<String, Object> deliverOne(ActiveRun run, MutableItem item, int index, long started) throws Exception {
-        if (!ScoringModels.PLATFORM_JOB51.equals(run.platform)) {
+        if (ScoringModels.PLATFORM_LIEPIN.equals(run.platform) && liepinBatchService != null) {
+            return liepinBatchService.deliverSingleJob(item.request.jobId(), run.stopRequested::get);
+        }
+        boolean zhilian = ScoringModels.PLATFORM_ZHILIAN.equals(run.platform);
+        if (!zhilian && !ScoringModels.PLATFORM_JOB51.equals(run.platform)) {
             return invoker.deliver(run.platform, item.request);
         }
         AtomicBoolean expired = new AtomicBoolean();
         java.util.function.BooleanSupplier cancelled = () -> expired.get() || run.stopRequested.get();
-        job51InFlight.set(true);
+        applicationInFlight.set(true);
         CompletableFuture<Map<String, Object>> task = CompletableFuture.supplyAsync(() -> {
             try {
                 if (cancelled.getAsBoolean()) return Map.of("skipped", true, "message", "已停止，未发送");
-                return job51BatchService != null
-                        ? job51BatchService.deliverSingleJob(item.request.jobId(), cancelled)
-                        : invoker.deliver(run.platform, item.request);
+                if (zhilian && zhilianBatchService != null) {
+                    return zhilianBatchService.deliverSingleJob(item.request.jobId(), cancelled);
+                }
+                if (!zhilian && job51BatchService != null) {
+                    return job51BatchService.deliverSingleJob(item.request.jobId(), cancelled);
+                }
+                return invoker.deliver(run.platform, item.request);
             } finally {
-                job51InFlight.set(false);
+                applicationInFlight.set(false);
             }
         }, Thread::startVirtualThread);
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(75);
+        long deadline = started + TimeUnit.SECONDS.toNanos(zhilian ? 45 : 75);
         boolean stopping = false;
         while (true) {
             try {
@@ -422,7 +434,7 @@ public class ManualBatchDeliverService {
                     expired.set(true);
                     recordItemProgress(run, index, "BATCH_ITEM_TIMEOUT", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
                     return Map.of("unconfirmed", true, "message",
-                            "前程无忧未及时返回，当前申请待核对。请查看官网投递记录，勿重复申请");
+                            (zhilian ? "智联" : "前程无忧") + "未及时返回，当前申请待核对。请查看官网投递记录，勿重复申请");
                 }
             } catch (InterruptedException interrupted) {
                 expired.set(true);

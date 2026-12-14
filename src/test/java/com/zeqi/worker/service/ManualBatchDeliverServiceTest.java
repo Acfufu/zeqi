@@ -76,11 +76,12 @@ class ManualBatchDeliverServiceTest {
                 new PlatformJobAdapterRegistry(List.of(liveAdapter(platform))), mock(ApplicationTrackerService.class));
     }
 
-    @Test
-    void stopTimesOutButKeepsBrowserReservedForUnfinishedJob() throws Exception {
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"job51", "zhilian"})
+    void stopTimesOutButKeepsBrowserReservedForUnfinishedJob(String key) throws Exception {
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);
-        var svc = service("job51", (platform, item) -> {
+        var svc = service(key, (platform, item) -> {
             entered.countDown();
             try {
                 release.await(15, TimeUnit.SECONDS);
@@ -91,14 +92,14 @@ class ManualBatchDeliverServiceTest {
         }, p -> 10, ms -> {}, 0, 0);
         var jobs = List.of(zhilianItem(1), zhilianItem(2));
         try {
-            var run = svc.startBatch("job51", jobs);
+            var run = svc.startBatch(key, jobs);
             assertTrue(entered.await(3, TimeUnit.SECONDS));
-            svc.stopBatch("job51", run.runId());
-            var stopped = awaitTerminal(svc, "job51");
+            svc.stopBatch(key, run.runId());
+            var stopped = awaitTerminal(svc, key);
             assertEquals("CIRCUIT_BROKEN", stopped.state());
             assertEquals("UNCONFIRMED", stopped.items().getFirst().status());
             assertEquals("SKIPPED", stopped.items().getLast().status());
-            assertThrows(IllegalStateException.class, () -> svc.startBatch("job51", jobs));
+            assertThrows(IllegalStateException.class, () -> svc.startBatch(key, jobs));
         } finally {
             release.countDown();
             svc.shutdown();

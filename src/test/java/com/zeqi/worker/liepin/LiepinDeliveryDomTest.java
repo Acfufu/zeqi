@@ -1,0 +1,115 @@
+package com.zeqi.worker.liepin;
+
+import com.microsoft.playwright.BrowserType;
+import com.microsoft.playwright.Playwright;
+import com.microsoft.playwright.Route;
+import com.zeqi.application.entity.LiepinEntity;
+import com.zeqi.application.service.LiepinService;
+import com.zeqi.worker.utils.DeliveryBlock;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+
+import java.nio.file.Path;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+/** 用真实浏览器处理本地模拟详情页。整个上下文离线，任何未匹配的请求均拦截。 */
+@EnabledIfEnvironmentVariable(named = "BOSS_TEST_CHROME", matches = ".+")
+class LiepinDeliveryDomTest {
+    private static final String JD = """
+            <dl class="job-intro-container"><dd>协助开展日常运营工作，完成数据整理、活动策划、客户回访等工作。</dd></dl>
+            """;
+    private static final String CLOSED = "<div class='job-status'>该职位已暂停招聘</div>";
+    private static final String CHAT = """
+            <button onclick="window.clicks++;this.innerText='继续聊';document.querySelector('#receipt').className='__im_basic__header-wrap'">聊一聊</button>
+            <div id="receipt">测试窗口</div>
+            """;
+
+    @Test
+    void statusBelongsToCurrentJobEvenWithDescriptionAndLateControls() {
+        try (var driver = Playwright.create(new Playwright.CreateOptions()
+                .setEnv(Map.of("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD", "1")));
+             var browser = driver.chromium().launch(new BrowserType.LaunchOptions()
+                     .setExecutablePath(Path.of(System.getenv("BOSS_TEST_CHROME"))).setHeadless(true));
+             var context = browser.newContext(new com.microsoft.playwright.Browser.NewContextOptions().setOffline(true))) {
+            var job = new LiepinEntity();
+            job.setJobId(75743832L);
+            job.setJobLink("https://www.liepin.com/job/1975743832.shtml");
+            job.setDeliveryStatus("未投递");
+            var html = new AtomicReference<String>();
+            context.route("**/*", route -> {
+                if (!route.request().url().equals(job.getJobLink())) {
+                    route.abort();
+                    return;
+                }
+                route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8")
+                        .setBody("<!doctype html><script>window.clicks=0</script><main>" + html.get() + "</main>"));
+            });
+            var page = context.newPage();
+            var service = mock(LiepinService.class);
+            var worker = new Liepin();
+            worker.setPage(page);
+            worker.setConfig(new LiepinConfig());
+            worker.setLiepinService(service);
+
+            html.set("<aside class='recommend'><div class='job-status'>正在招聘</div></aside>"
+                    + CLOSED + JD + "<section class='job-apply-container'>" + CHAT + "</section>");
+            var closed = worker.deliverSingleJob(job);
+            assertTrue(closed.skipped(), closed.message());
+            assertFalse(closed.success());
+            assertEquals(0, page.evaluate("window.clicks"));
+            verify(service).markLiepinJobClosedWithoutTouchingUpdatedAt(job.getJobId());
+            verify(service, never()).recordDeliverAttempt();
+
+            html.set("<section class='job-apply-container'><div class='recommend'>" + CLOSED
+                    + "<button onclick='window.clicks+=100'>聊一聊</button></div>"
+                    + "<div class='job-status' hidden>职位已下线</div><div id='slot'></div></section>"
+                    + JD + "<template id='late'>" + CHAT + "</template>"
+                    + "<script>setTimeout(()=>slot.append(late.content.cloneNode(true)),3500)</script>");
+            var active = worker.deliverSingleJob(job);
+            assertTrue(active.success(), active.message());
+            assertEquals(1, page.evaluate("window.clicks"));
+            verify(service).recordDeliverAttempt();
+            verify(service).markDelivered(job.getJobId());
+
+            html.set(JD + "<script>setTimeout(()=>document.querySelector('main').insertAdjacentHTML('afterbegin',"
+                    + "\"<div class='job-status'>职位已下线</div>\"),3400)</script>");
+            assertTrue(worker.deliverSingleJob(job).skipped());
+            html.set("<div class='captcha-modal'>请完成安全验证</div>" + CLOSED + JD);
+            assertEquals(DeliveryBlock.VERIFICATION_REQUIRED, worker.deliverSingleJob(job).block());
+            html.set("<div class='login-dialog'>请登录</div>" + CLOSED + JD);
+            assertEquals(DeliveryBlock.LOGIN_REQUIRED, worker.deliverSingleJob(job).block());
+
+            html.set("""
+                    <section class="job-apply-container" style="padding-top:3000px">
+                      <button id="original" onclick="window.clicks++">聊一聊</button>
+                    </section>
+                    <script>
+                      window.addEventListener('scroll', () => {
+                        document.querySelector('#original').outerHTML =
+                          '<button onclick="window.clicks+=100">聊一聊</button>';
+                      }, {once:true});
+                    </script>
+                    """);
+            var replaced = worker.deliverSingleJob(job);
+            assertFalse(replaced.success());
+            assertEquals(0, page.locator("#original").count());
+            assertEquals(0, page.evaluate("window.clicks"));
+
+            html.set("<section class='job-apply-container'><button disabled>聊一聊</button></section>"
+                    + "<div class='job-description'>负责处理职位已下线的投诉，维护招聘信息</div>");
+            var missing = worker.deliverSingleJob(job);
+            assertFalse(missing.skipped());
+            assertFalse(missing.success());
+            assertEquals("未投递", missing.deliveryStatus());
+            assertTrue(missing.message().contains("不可用"), missing.message());
+            verify(service, times(2)).markLiepinJobClosedWithoutTouchingUpdatedAt(job.getJobId());
+            verify(service, times(1)).recordDeliverAttempt();
+            verify(service, times(1)).markDelivered(job.getJobId());
+            verify(service, never()).syncAlreadyDelivered(anyLong());
+        }
+    }
+}

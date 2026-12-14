@@ -110,6 +110,27 @@ class PlaywrightManagerJob51LoginTest {
     }
 
     @Test
+    void receiptHeaderLinkAloneCannotInvalidateTheSessionOrLogSomeoneIn() {
+        var mgr = new PlaywrightManager();
+        var page = mockLoginPage();
+        Locator empty = emptyLocator();
+        Locator login = visibleLocator("登录");
+        when(page.url()).thenReturn("https://jobs.51job.com/applysuccess.php?from=test");
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.locator(contains("span.login.loginBtnClick"))).thenReturn(login);
+        assertEquals(PlaywrightManager.Job51LoginState.UNKNOWN, mgr.observe51jobLogin(page));
+        assertFalse(mgr.isLoggedIn("51job"));
+        mgr.setLoginStatus("51job", true);
+        mgr.check51jobLoginStatus(page);
+        assertTrue(mgr.isLoggedIn("51job"));
+        when(page.locator(contains("input#loginname"))).thenReturn(login);
+        assertEquals(PlaywrightManager.Job51LoginState.SIGNED_OUT, mgr.observe51jobLogin(page));
+        when(page.url()).thenReturn("https://www.51job.com/?from=applysuccess.php");
+        mgr.check51jobLoginStatus(page);
+        assertFalse(mgr.isLoggedIn("51job"));
+    }
+
+    @Test
     void loginPageBlankAndUnknownPagesAreNeverReportedAsLoggedIn() {
         PlaywrightManager mgr = new PlaywrightManager();
         Page page = mockLoginPage();

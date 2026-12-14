@@ -11,6 +11,7 @@ import com.zeqi.application.entity.CookieEntity;
 import com.zeqi.application.service.ConfigService;
 import com.zeqi.application.service.ConfigService.BrowserSettingsSnapshot;
 import com.zeqi.application.service.CookieService;
+import com.zeqi.worker.job51.Job51ApplicationPages;
 import com.zeqi.worker.scheduler.PlatformMonitorCoordinator;
 import com.zeqi.worker.manager.BrowserLauncherResolver.BrowserEngineMode;
 import com.zeqi.worker.manager.BrowserLauncherResolver.BrowserProxyMode;
@@ -1741,6 +1742,14 @@ public class PlaywrightManager {
             }
             if (is51jobLoginUrl(currentUrl)) {
                 return new Job51LoginObservation(Job51LoginState.SIGNED_OUT, "LOGIN_URL", cleanPath);
+            }
+            // 申请结果页对已登录用户也显示登录链接。只凭该页不能改变会话状态。
+            if (Job51ApplicationPages.isReceipt(currentUrl)) {
+                Locator form = findFirstVisibleMatch(page.locator(
+                        "input#loginname, input[name='loginname'], form[action*='login'], .login-box, .login-container, .login_box"), 6);
+                return form != null
+                        ? new Job51LoginObservation(Job51LoginState.SIGNED_OUT, "LOGIN_FORM_VISIBLE", cleanPath)
+                        : new Job51LoginObservation(Job51LoginState.UNKNOWN, "APPLICATION_RECEIPT", cleanPath);
             }
 
             // 明确未登录特征：顶部「登录/注册」按钮或登录入口可见（跳过隐藏的 IE 兼容占位节点）

@@ -5,6 +5,7 @@ import com.microsoft.playwright.Playwright;
 import com.microsoft.playwright.Route;
 import com.zeqi.application.entity.ZhilianJobDataEntity;
 import com.zeqi.application.service.ZhilianService;
+import com.zeqi.worker.utils.DeliveryBlock;
 import com.zeqi.worker.utils.PlaywrightUtil;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -19,6 +20,101 @@ import static org.mockito.Mockito.*;
 /** 在隔离上下文中拦截全部请求，校验浏览器实际命中的按钮和回执。 */
 @EnabledIfEnvironmentVariable(named = "BOSS_TEST_CHROME", matches = ".+")
 class ZhilianDeliveryDomTest {
+    @Test
+    void singleButtonRecruitmentPortalDoesNotDisappearOrCountAsDelivered() {
+        try (var driver = Playwright.create(new Playwright.CreateOptions()
+                .setEnv(Map.of("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD", "1")));
+             var browser = driver.chromium().launch(new BrowserType.LaunchOptions()
+                     .setExecutablePath(Path.of(System.getenv("BOSS_TEST_CHROME"))).setHeadless(true));
+             var context = browser.newContext()) {
+            String url = "https://www.zhaopin.com/jobdetail/CC123.htm";
+            String portal = "https://example.zhaopin.com/zk/";
+            var portalHtml = new AtomicReference<String>();
+            var openAction = new AtomicReference<>("window.open('" + portal + "')");
+            context.route("**/*", route -> {
+                String target = route.request().url();
+                String body = target.equals(url) ? """
+                        <div class="summary-planes__right"><div class="summary-planes__action">
+                          <button type="button" class="a-button a--bordered a--filled"
+                            onclick="window.clicks++;%s">立即投递</button>
+                        </div></div>
+                        <script>window.clicks=0</script>
+                        """.formatted(openAction.get()) : target.equals(portal) ? portalHtml.get() : null;
+                if (body == null) route.abort();
+                else route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8")
+                        .setBody("<!DOCTYPE html><body>" + body));
+            });
+            var page = context.newPage();
+            var service = mock(ZhilianService.class);
+            var worker = new ZhiLian(service);
+            worker.setPage(page);
+            worker.setConfig(new ZhilianConfig());
+            var job = new ZhilianJobDataEntity();
+            job.setId(123L);
+            job.setJobLink(url);
+            job.setJobId("CC123");
+            job.setDeliveryStatus("未投递");
+            String ended = "<script>setTimeout(()=>document.body.innerText='招聘已经结束啦~\\n查看历史报名记录', 750)</script>";
+            // 登录后首次查看详情的消息引导可能罩住主按钮。只关闭引导，不能点击「消息」入口。
+            var guide = """
+                    <div class="im-message-entry-guide" style="position:fixed;inset:0;z-index:500">
+                      <div class="im-message-entry-guide__mask" style="position:absolute;inset:0;background:#0008"></div>
+                      <div style="position:relative;float:right">
+                        <button onclick="window.clicks+=100">消息</button>点击消息，可以直接跟招聘方聊天啦~
+                        <button onclick="this.closest('.im-message-entry-guide').remove()">我知道了</button>
+                      </div>
+                    </div>
+                    """;
+            openAction.set("window.open('" + portal + "#/pages/position-detail/index')");
+            var withGuide = "<!doctype html><body>" + guide + """
+                    <div class="summary-planes__action"><button class="a-button a--bordered a--filled"
+                      onclick="window.clicks++;%s">立即投递</button></div>
+                    <script>window.clicks=0</script>
+                    """.formatted(openAction.get());
+            page.route(url, route -> route.fulfill(new Route.FulfillOptions()
+                    .setContentType("text/html; charset=utf-8").setBody(withGuide)));
+            portalHtml.set(ended);
+            var guided = worker.deliverSingleJob(job);
+            assertTrue(guided.skipped(), guided.message());
+            assertEquals(1, page.evaluate("window.clicks"));
+            assertEquals("未投递", guided.deliveryStatus());
+            context.pages().getLast().close();
+            page.unroute(url);
+            for (String content : new String[]{ended, "请填写报名表<div>历史场次</div><div>报名已结束</div>",
+                    "如何查看投递成功的历史记录？"}) {
+                portalHtml.set(content);
+                var result = worker.deliverSingleJob(job);
+                assertEquals(1, page.evaluate("window.clicks"));
+                assertFalse(result.success());
+                assertEquals(ended.equals(content), result.skipped());
+                assertEquals(ended.equals(content) ? "未投递" : "待核对", result.deliveryStatus());
+                if (result.skipped()) assertTrue(result.message().contains("报名已结束"));
+                assertEquals(2, context.pages().size(), "不能自动关闭需要用户查看的报名页，当前结果为 " + result.message());
+                assertTrue(result.message().contains("报名") || result.message().contains("新页面"));
+                context.pages().getLast().close();
+            }
+            openAction.set("location.href='" + portal + "'");
+            portalHtml.set("站点已经禁用");
+            var sameTab = worker.deliverSingleJob(job);
+            assertTrue(sameTab.skipped(), sameTab.message());
+            assertEquals("未投递", sameTab.deliveryStatus());
+            assertEquals(portal, page.url());
+
+            openAction.set("window.open('" + portal + "')");
+            portalHtml.set("报名已结束<div role='alert'>今日投递次数达到上限</div>");
+            var limited = worker.deliverSingleJob(job);
+            assertEquals(DeliveryBlock.LIMIT_REACHED, limited.block());
+            assertFalse(limited.skipped());
+            context.pages().getLast().close();
+
+            portalHtml.set("<title>Security Verification</title>报名已结束");
+            var blocked = worker.deliverSingleJob(job);
+            assertEquals(DeliveryBlock.VERIFICATION_REQUIRED, blocked.block());
+            assertFalse(blocked.skipped());
+            verify(service, never()).markDeliveredById(anyLong());
+        }
+    }
+
     @Test
     void resumeChoiceAndGreetingReceiptStayWithTheOriginalJob() {
         try (var driver = Playwright.create(new Playwright.CreateOptions()
@@ -156,6 +252,19 @@ class ZhilianDeliveryDomTest {
                                 + "<script>setTimeout(()=>document.querySelector('#submit').disabled=false,1800)</script>");
                         assertTrue(worker.deliverSingleJob(job).success(), "收藏先出现时仍需等申请按钮可用");
                         assertEquals(1, page.evaluate("window.clicks"));
+                    },
+                    () -> {
+                        body.set("<div id='loading'>正在加载</div><template id='actions'>" + success
+                                + "</template><script>setTimeout(()=>loading.replaceWith(actions.content.cloneNode(true)),8000)</script>");
+                        var slow = worker.deliverSingleJob(job);
+                        assertTrue(slow.success(), slow.message());
+                        assertEquals(1, page.evaluate("window.clicks"), "第 8 秒才出现的主按钮只能点击一次");
+                    },
+                    () -> {
+                        body.set("<script>setTimeout(()=>document.title='Security Verification',1200)</script>");
+                        var blocked = worker.deliverSingleJob(job);
+                        assertEquals(DeliveryBlock.VERIFICATION_REQUIRED, blocked.block());
+                        assertEquals(0, page.evaluate("window.clicks"));
                     },
                     () -> {
                         body.set(action.formatted("setTimeout(()=>document.querySelector('[role=status]').innerText='投递成功',5200)")
