@@ -82,7 +82,9 @@ mkdir -p "$DIST_DIR" "$WORK_DIR"
 
 STAGE_DIR="$(mktemp -d "$WORK_DIR/stage.XXXXXX")"
 cleanup() {
-  rm -rf "$STAGE_DIR"
+  local rc=$?
+  rm -rf "${STAGE_DIR:-}"
+  exit "$rc"
 }
 trap cleanup EXIT
 
@@ -139,7 +141,7 @@ fetch_verified_update_bundle() {
   local zip_path="$cache_dir/zeqi-update-v$rel_ver.zip"
   local base_url="https://github.com/$RELEASE_REPO/releases/download/v$rel_ver"
 
-  echo "-- 拉取并验证官方更新清单 v$rel_ver（强制 Ed25519 验签）"
+  echo "-- 拉取并验证官方更新清单 v${rel_ver}（强制 Ed25519 验签）"
   download_atomic "$base_url/update-manifest.json" "$manifest" 30 \
     || { echo "无法下载官方清单 $base_url/update-manifest.json，已中止打包（禁止跳过校验）" >&2; exit 1; }
   download_atomic "$base_url/update-manifest.json.sig" "$manifest_sig" 30 \
@@ -187,7 +189,7 @@ fetch_verified_update_bundle() {
     || { echo "更新包大小不符: 期望 $expected_size 字节，实际 $actual_size 字节" >&2; exit 1; }
   actual_sha="$(shasum -a 256 "$zip_path" | awk '{print $1}')"
   [ "$actual_sha" = "$expected_sha" ] \
-    || { echo "更新包 sha256 不符: 期望 $expected_sha，实际 $actual_sha" >&2; exit 1; }
+    || { echo "更新包 sha256 不符: 期望 ${expected_sha}，实际 ${actual_sha}" >&2; exit 1; }
 
   if unzip -l "$zip_path" | grep -Ei '\.(exe|dll|pdb)$' >/dev/null; then
     echo "更新包包含 Windows 二进制（.exe/.dll/.pdb），装配中止" >&2
@@ -329,7 +331,7 @@ else
     [ -n "$expected_sha" ] || { echo "无法从 SHASUMS256.txt 取得 Node 压缩包校验和" >&2; exit 1; }
     actual_sha="$(shasum -a 256 "$NODE_TGZ" | awk '{print $1}')"
     [ "$expected_sha" = "$actual_sha" ] \
-      || { echo "Node 压缩包 sha256 校验失败（期望 $expected_sha，实际 $actual_sha）" >&2; rm -f "$NODE_TGZ"; exit 1; }
+      || { echo "Node 压缩包 sha256 校验失败（期望 ${expected_sha}，实际 ${actual_sha}）" >&2; rm -f "$NODE_TGZ"; exit 1; }
 
     NODE_STAGE="$STAGE_DIR/node-extract"
     mkdir -p "$NODE_STAGE"

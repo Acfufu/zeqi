@@ -94,6 +94,7 @@ jobs:
           SMOKE_ROOT="$(mktemp -d /tmp/zeqi-mac-smoke.XXXXXX)"
           SMOKE_ROOT="$(cd "$SMOKE_ROOT" && pwd -P)"
           cleanup_smoke() {
+            local rc=$?
             if [ -n "${JAVA_PID:-}" ]; then
               kill "$JAVA_PID" 2>/dev/null || true
             fi
@@ -101,6 +102,7 @@ jobs:
               hdiutil detach "$MOUNT_DIR" >/dev/null 2>&1 || true
             fi
             rm -rf "$SMOKE_ROOT"
+            exit "$rc"
           }
           trap cleanup_smoke EXIT
 
