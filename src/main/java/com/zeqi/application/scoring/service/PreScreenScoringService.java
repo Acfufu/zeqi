@@ -1412,10 +1412,15 @@ public class PreScreenScoringService {
 
         double score;
         List<String> notes = new ArrayList<>();
+        boolean nationwide = PreferenceProfileService.isNationwideCity(homeCity);
 
         if (homeCity.isBlank()) {
             score = 72.0;
             if (!fullLoc.isBlank()) notes.add("地点：" + (loc.isBlank() ? addr : loc));
+        } else if (nationwide) {
+            score = 74.0;
+            String displayLoc = loc.isBlank() ? addr : loc;
+            notes.add(displayLoc.isBlank() ? "全国不限城市" : "全国不限城市(" + displayLoc + ")");
         } else if (fullLoc.contains(homeCity.toLowerCase(Locale.ROOT))) {
             score = 74.0;
             notes.add("同城(" + homeCity + ")");
@@ -1431,10 +1436,12 @@ public class PreScreenScoringService {
         }
 
         String matchedDistrict = null;
-        for (String d : districts) {
-            if (!d.isBlank() && fullLoc.contains(d.toLowerCase(Locale.ROOT))) {
-                matchedDistrict = d;
-                break;
+        if (!nationwide) {
+            for (String d : districts) {
+                if (!d.isBlank() && fullLoc.contains(d.toLowerCase(Locale.ROOT))) {
+                    matchedDistrict = d;
+                    break;
+                }
             }
         }
         if (matchedDistrict != null) {

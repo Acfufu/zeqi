@@ -250,7 +250,11 @@ public class BossService {
      */
     public String getCodeByTypeAndName(String type, String name) {
         BossOptionEntity entity = findOptionByTypeAndName(type, name);
-        return entity != null ? entity.getCode() : "0";
+        if (entity != null) return entity.getCode();
+        if ("city".equals(type) && "全国".equals(name != null ? name.trim() : "")) {
+            return NATIONWIDE_CITY_CODE;
+        }
+        return "0";
     }
 
     // ==================== City相关方法 ====================
@@ -264,7 +268,11 @@ public class BossService {
         wrapper.eq("type", "city");
         wrapper.eq("name", name);
         BossOptionEntity entity = bossOptionMapper.selectOne(wrapper);
-        return entity != null ? entity.getCode() : "0";
+        if (entity != null) return entity.getCode();
+        if ("全国".equals(name != null ? name.trim() : "")) {
+            return NATIONWIDE_CITY_CODE;
+        }
+        return "0";
     }
 
     // ==================== Industry相关方法 ====================

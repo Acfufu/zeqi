@@ -4477,10 +4477,11 @@ const AnalysisContent = memo(function AnalysisContent({
                               <div className="inline-flex flex-col items-center">
                                 {(() => {
                                   const jobCity = (it.location || "").split(/[·•・/|\s,，-]+/)[0]?.trim() || ""
+                                  const isNationwideHome = prefHint.homeCity === "全国" || prefHint.homeCity === "不限"
                                   const isCrossCity =
-                                    Boolean(jobCity && prefHint.homeCity && !jobCity.includes(prefHint.homeCity) && !prefHint.homeCity.includes(jobCity))
+                                    Boolean(!isNationwideHome && jobCity && prefHint.homeCity && !jobCity.includes(prefHint.homeCity) && !prefHint.homeCity.includes(jobCity))
                                   const showCitySub =
-                                    Boolean(it.location && it.location !== districtDisplay && (hasMultipleCitiesOnPage || isCrossCity))
+                                    Boolean(it.location && it.location !== districtDisplay && (hasMultipleCitiesOnPage || isNationwideHome || isCrossCity))
                                   return (
                                     <>
                                       {locationMeta.isHigh ? (

@@ -78,9 +78,9 @@ public class ZhilianService {
         // 关键词解析：支持逗号或括号列表
         config.setKeywords(parseListString(entity.getKeywords()));
 
-        // 城市：中文名映射到代码；缺省或“不限”映射为 0
+        // 城市：中文名映射到代码；缺省、“不限”或“全国”映射为 0
         String city = safeTrim(entity.getCityCode());
-        if (city == null || city.isEmpty() || "不限".equals(city)) {
+        if (city == null || city.isEmpty() || "不限".equals(city) || "全国".equals(city)) {
             config.setCityCode("0");
         } else if (city.chars().allMatch(Character::isDigit)) {
             config.setCityCode(city);
