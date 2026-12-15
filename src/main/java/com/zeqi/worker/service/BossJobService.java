@@ -106,6 +106,9 @@ public class BossJobService implements JobPlatformService {
     private ObjectProvider<com.zeqi.application.scoring.mapper.JobEvaluationMapper> jobEvaluationMapperProvider;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ObjectProvider<com.zeqi.application.scoring.service.StarredJobService> starredJobServiceProvider;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
     private ObjectProvider<com.zeqi.application.scoring.service.ApplicationTrackerService> applicationTrackerServiceProvider;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -1005,32 +1008,54 @@ public class BossJobService implements JobPlatformService {
         return com.zeqi.worker.utils.CollectionLimitPolicy.resolveEffectivePerRunDetailLimit(configuredLimit, inRiskCooldown);
     }
 
-    private java.util.Set<String> loadRescanBossJobKeys(List<String> grades, Long trackId) {
-        if (grades == null || grades.isEmpty()) {
-            return java.util.Collections.emptySet();
-        }
-        com.zeqi.application.scoring.mapper.JobEvaluationMapper mapper =
-                jobEvaluationMapperProvider != null ? jobEvaluationMapperProvider.getIfAvailable() : null;
-        if (mapper == null) return java.util.Collections.emptySet();
-        try {
-            com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<com.zeqi.application.scoring.entity.JobEvaluationEntity> qw =
-                    new com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<>();
-            qw.eq("platform", ScoringModels.PLATFORM_BOSS)
-                    .eq("eval_stage", ScoringModels.STAGE_PRE_SCREEN)
-                    .in("grade", grades);
-            if (trackId != null && trackId > 0) {
-                qw.eq("track_id", trackId);
-            }
-            java.util.Set<String> keys = new java.util.HashSet<>();
-            for (var row : mapper.selectList(qw)) {
-                if (row != null && row.getJobKey() != null && !row.getJobKey().isBlank()) {
-                    keys.add(row.getJobKey());
+    java.util.Set<String> loadRescanBossJobKeys(List<String> grades, Long trackId) {
+        java.util.Set<String> keys = new java.util.HashSet<>();
+        // 1. 按配置的冷却抽检评级（如 S/A）纳入高优老岗
+        if (grades != null && !grades.isEmpty()) {
+            com.zeqi.application.scoring.mapper.JobEvaluationMapper mapper =
+                    jobEvaluationMapperProvider != null ? jobEvaluationMapperProvider.getIfAvailable() : null;
+            if (mapper != null) {
+                try {
+                    com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<com.zeqi.application.scoring.entity.JobEvaluationEntity> qw =
+                            new com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<>();
+                    qw.eq("platform", ScoringModels.PLATFORM_BOSS)
+                            .eq("eval_stage", ScoringModels.STAGE_PRE_SCREEN)
+                            .in("grade", grades);
+                    if (trackId != null && trackId > 0) {
+                        qw.eq("track_id", trackId);
+                    }
+                    for (var row : mapper.selectList(qw)) {
+                        if (row != null && row.getJobKey() != null && !row.getJobKey().isBlank()) {
+                            keys.add(row.getJobKey());
+                        }
+                    }
+                } catch (Exception ignored) {
                 }
             }
-            return keys;
-        } catch (Exception e) {
-            return java.util.Collections.emptySet();
         }
+        // 2. 星标关注 / 平台收藏岗位享 VIP 优先盯防：即使非 S/A 评级或关闭了评级抽检，冷却期满后仍在日配额内抽检薪资/JD/停招变化
+        try {
+            com.zeqi.application.scoring.service.StarredJobService starSvc =
+                    starredJobServiceProvider != null ? starredJobServiceProvider.getIfAvailable() : null;
+            if (starSvc != null) {
+                keys.addAll(starSvc.loadStarredTimeMap(ScoringModels.PLATFORM_BOSS).keySet());
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            if (bossService != null) {
+                for (var job : bossService.listAllBossJobs()) {
+                    if (job == null || BossService.isHardManualArchived(job) || BossService.isUserIgnored(job)) continue;
+                    if (com.zeqi.application.scoring.platform.CanonicalJob.isPlatformFavorite(
+                            job.getIsPlatformFavorite(), job.getSourceType())) {
+                        String jk = BossService.buildBossJobKey(job);
+                        if (!jk.isBlank()) keys.add(jk);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return keys;
     }
 
     public boolean shouldStop() {

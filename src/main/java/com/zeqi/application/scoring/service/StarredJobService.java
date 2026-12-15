@@ -72,6 +72,10 @@ public class StarredJobService {
         this.evaluationMapper = evaluationMapper;
     }
 
+    public void setJobChangeLogServiceForTesting(JobChangeLogService jobChangeLogService) {
+        this.jobChangeLogService = jobChangeLogService;
+    }
+
     @Autowired(required = false)
     private ZhilianService zhilianService;
 
@@ -95,6 +99,9 @@ public class StarredJobService {
 
     @Autowired(required = false)
     private JobEvaluationMapper evaluationMapper;
+
+    @Autowired(required = false)
+    private JobChangeLogService jobChangeLogService;
 
     @Autowired(required = false)
     private PlatformTransactionManager transactionManager;
@@ -502,6 +509,14 @@ public class StarredJobService {
             }
         }
 
+        // 批量加载近 30 天跨平台复扫异动（按平台一次查询，避免 N+1）
+        Map<String, Map<String, List<ScoringModels.JobChangeItemDto>>> changesByPlatform = new HashMap<>();
+        if (jobChangeLogService != null && !neededPlatforms.isEmpty()) {
+            for (String p : neededPlatforms) {
+                changesByPlatform.put(p, jobChangeLogService.loadRecentChangesByJobKey(p, 30));
+            }
+        }
+
         String kw = keyword != null ? keyword.trim().toLowerCase(Locale.ROOT) : "";
         List<StarredJobItemDto> out = new ArrayList<>(rows.size());
         for (UserStarredJobEntity row : rows) {
@@ -519,14 +534,23 @@ public class StarredJobService {
             String ck = compositeKey(p, row.getJobKey());
             ResolvedTrackScores resolved = resolveConsistentTrackScores(
                     row, job, explicitTrackId, preScreenByJobTrack.get(ck), aiDeepByJobTrack.get(ck));
-            StarredJobItemDto dto = buildStarItem(row, job, resolved.preScreen(), resolved.aiDeep(), resolved.trackId());
+            String resolvedKey = job != null && isNonBlank(job.getJobKey()) ? job.getJobKey().trim() : safeTrim(row.getJobKey());
+            List<ScoringModels.JobChangeItemDto> itemChanges = changesByPlatform
+                    .getOrDefault(p, Collections.emptyMap())
+                    .getOrDefault(resolvedKey, Collections.emptyList());
+            StarredJobItemDto dto = buildStarItem(row, job, resolved.preScreen(), resolved.aiDeep(), resolved.trackId(), itemChanges);
             if (!kw.isEmpty() && !matchesKeyword(dto, kw)) {
                 continue;
             }
             out.add(dto);
         }
 
-        if ("score".equalsIgnoreCase(sortBy)) {
+        if ("changes".equalsIgnoreCase(sortBy)) {
+            out.sort(Comparator
+                    .comparing((StarredJobItemDto i) -> !i.isHasRecentChanges())
+                    .thenComparing(StarredJobService::latestChangeTime, Comparator.nullsLast(Comparator.reverseOrder()))
+                    .thenComparing(StarredJobItemDto::getStarredAt, Comparator.nullsLast(Comparator.reverseOrder())));
+        } else if ("score".equalsIgnoreCase(sortBy)) {
             out.sort(Comparator
                     .comparing((StarredJobItemDto i) -> i.getScore() != null ? i.getScore() : -1.0).reversed()
                     .thenComparing(StarredJobItemDto::getStarredAt, Comparator.nullsLast(Comparator.reverseOrder())));
@@ -967,7 +991,12 @@ public class StarredJobService {
             }
         }
         ResolvedTrackScores resolved = resolveConsistentTrackScores(row, job, explicitTrackId, preByTrack, aiByTrack);
-        return buildStarItem(row, job, resolved.preScreen(), resolved.aiDeep(), resolved.trackId());
+        List<ScoringModels.JobChangeItemDto> itemChanges = Collections.emptyList();
+        if (jobChangeLogService != null && row != null && isNonBlank(row.getPlatform()) && isNonBlank(row.getJobKey())) {
+            itemChanges = jobChangeLogService.loadChangesForJob(
+                    ScoringModels.normalizePlatform(row.getPlatform()), row.getJobKey().trim(), 5);
+        }
+        return buildStarItem(row, job, resolved.preScreen(), resolved.aiDeep(), resolved.trackId(), itemChanges);
     }
 
     private ResolvedTrackScores resolveConsistentTrackScores(
@@ -1047,21 +1076,33 @@ public class StarredJobService {
                 : com.zeqi.application.scoring.dto.JobTrackModels.DEFAULT_TRACK_ID;
     }
 
+    private static LocalDateTime latestChangeTime(StarredJobItemDto item) {
+        if (item == null || item.getRecentChanges() == null || item.getRecentChanges().isEmpty()) return null;
+        return item.getRecentChanges().getFirst().getDetectedAt();
+    }
+
     private StarredJobItemDto buildStarItem(
             UserStarredJobEntity row,
             CanonicalJob job,
             JobEvaluationEntity pre,
             JobEvaluationEntity deep,
-            Long resolvedTrackId
+            Long resolvedTrackId,
+            List<ScoringModels.JobChangeItemDto> recentChanges
     ) {
         String p = ScoringModels.normalizePlatform(row.getPlatform());
         String salary = job != null && isNonBlank(job.getSalary()) ? job.getSalary() : row.getSalary();
         BossService.SalaryInfo salaryInfo = BossService.parseSalary(salary);
-        boolean closed = job != null && (BossService.OBS_CLOSED_CONFIRMED.equals(job.getObservationStatus())
+        boolean userArchived = job != null && job.getUserArchived() != null && job.getUserArchived() > BossService.ARCHIVE_NONE;
+        boolean staleArchived = job != null && Integer.valueOf(BossService.ARCHIVE_STALE_FOLDED).equals(job.getUserArchived());
+        boolean objectiveClosed = job != null && (BossService.OBS_CLOSED_CONFIRMED.equals(job.getObservationStatus())
                 || BossService.isClosedRecruitmentStatus(job.getRecruitmentStatus()));
+        boolean closed = objectiveClosed || userArchived;
         boolean ignored = job != null && (Integer.valueOf(1).equals(job.getUserIgnored())
                 || BossService.OBS_IGNORED.equals(job.getObservationStatus()));
         boolean hasJd = job != null && isNonBlank(job.getJobDescription()) && job.getJobDescription().trim().length() >= 50;
+        List<ScoringModels.JobChangeItemDto> limitedChanges = recentChanges == null || recentChanges.isEmpty()
+                ? Collections.emptyList()
+                : (recentChanges.size() > 5 ? new ArrayList<>(recentChanges.subList(0, 5)) : recentChanges);
 
         return StarredJobItemDto.builder()
                 .starId(row.getId())
@@ -1081,7 +1122,11 @@ public class StarredJobService {
                 .observationStatus(job != null ? job.getObservationStatus() : null)
                 .platformClosed(closed)
                 .userIgnored(ignored)
+                .userArchived(userArchived)
+                .staleArchived(staleArchived && !objectiveClosed)
                 .hasFullJd(hasJd)
+                .hasRecentChanges(!limitedChanges.isEmpty())
+                .recentChanges(limitedChanges)
                 .score(pre != null ? pre.getTotalScore() : null)
                 .grade(pre != null ? pre.getGrade() : null)
                 .aiScore(deep != null ? deep.getTotalScore() : null)

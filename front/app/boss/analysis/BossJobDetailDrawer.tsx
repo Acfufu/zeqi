@@ -147,6 +147,7 @@ export type BossJob = {
   platformClosed?: boolean
   userIgnored?: boolean
   userArchived?: boolean
+  staleArchived?: boolean
   baseline?: boolean
   observedDays?: number | null
   demotedByUnseen?: boolean
@@ -708,7 +709,11 @@ export default function BossJobDetailDrawer({
                 )}
                 <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 text-[11px] shrink-0">
                   <Clock className="h-3 w-3" />
-                  {isClosed
+                  {job.staleArchived && !(job.platformClosed && !job.userArchived)
+                    ? "久未见已收起"
+                    : job.userArchived
+                    ? "已归档停招"
+                    : isClosed
                     ? "平台已关闭"
                     : isIgnored
                     ? "已忽略"
@@ -1233,7 +1238,13 @@ export default function BossJobDetailDrawer({
                         className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-2 py-1 text-[11px] font-medium text-muted-foreground hover:text-rose-600 hover:border-rose-400/50 transition-colors disabled:opacity-45"
                       >
                         <Archive className="h-3 w-3" />
-                        {updatingObsId === job.id ? "更新中..." : job.userArchived ? "取消手动归档" : "标记已停招"}
+                        {updatingObsId === job.id
+                          ? "更新中..."
+                          : job.staleArchived
+                          ? "恢复到推荐池"
+                          : job.userArchived
+                          ? "取消手动归档"
+                          : "标记已停招"}
                       </button>
                     </Tooltip>
                   )}
@@ -1315,6 +1326,24 @@ export default function BossJobDetailDrawer({
                         <div className="text-foreground/90 leading-5">
                           {ch.summary || `${ch.oldValue || "-"} → ${ch.newValue || "-"}`}
                         </div>
+                        {ch.changeType === "JD_UPDATED" &&
+                          ((ch.newValue && ch.newValue.startsWith("新增：")) ||
+                            (ch.oldValue && ch.oldValue.startsWith("移除："))) && (
+                            <div className="mt-1.5 space-y-1 text-[11px] leading-4">
+                              {ch.newValue && ch.newValue.startsWith("新增：") && (
+                                <div className="rounded-md border border-emerald-500/25 bg-emerald-500/[0.08] px-2 py-1 text-emerald-800 dark:text-emerald-300">
+                                  <span className="font-semibold mr-1">+</span>
+                                  {ch.newValue}
+                                </div>
+                              )}
+                              {ch.oldValue && ch.oldValue.startsWith("移除：") && (
+                                <div className="rounded-md border border-rose-500/25 bg-rose-500/[0.08] px-2 py-1 text-rose-700 dark:text-rose-300">
+                                  <span className="font-semibold mr-1">-</span>
+                                  {ch.oldValue}
+                                </div>
+                              )}
+                            </div>
+                          )}
                       </div>
                     ))}
                   </div>

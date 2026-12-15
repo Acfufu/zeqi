@@ -383,10 +383,14 @@ public class LiepinService {
             update.setSourceExpectLabel(incoming.getSourceExpectLabel().trim());
         }
         String curObs = existing.getObservationStatus() != null ? existing.getObservationStatus().trim() : "";
+        boolean staleFolded = Integer.valueOf(BossService.ARCHIVE_STALE_FOLDED).equals(existing.getUserArchived());
         if (!Integer.valueOf(1).equals(existing.getUserIgnored())
-                && !Integer.valueOf(1).equals(existing.getUserArchived())
+                && !Integer.valueOf(BossService.ARCHIVE_MANUAL_CLOSED).equals(existing.getUserArchived())
                 && !"CLOSED_CONFIRMED".equalsIgnoreCase(curObs)) {
             update.setObservationStatus("ACTIVE");
+            if (staleFolded) {
+                update.setUserArchived(BossService.ARCHIVE_NONE);
+            }
         }
 
         if (nonBlank(incoming.getJobTitle())) update.setJobTitle(incoming.getJobTitle().trim());
@@ -488,6 +492,19 @@ public class LiepinService {
         upd.setLastDetailFetchedAt(now);
         // 详情补抓仅更新内容与观测时间，不修改 update_time
         liepinMapper.updateById(upd);
+
+        if (jobChangeLogService != null && existing != null && nonBlank(existing.getJobDescription()) && nonBlank(jobDescription)) {
+            try {
+                LiepinEntity after = liepinMapper.selectById(jobId);
+                if (after != null) {
+                    var beforeView = LiepinPlatformJobAdapter.toCanonical(existing).toScoringView();
+                    var afterView = LiepinPlatformJobAdapter.toCanonical(after).toScoringView();
+                    jobChangeLogService.detectAndRecordChanges(ScoringModels.PLATFORM_LIEPIN, beforeView, afterView, now);
+                }
+            } catch (Exception ex) {
+                log.debug("记录猎聘详情复扫 JD 异动失败: {}", ex.getMessage());
+            }
+        }
     }
 
     public void touchDetailAttempted(Long jobId) {
@@ -544,6 +561,7 @@ public class LiepinService {
                 .eq("job_id", jobId)
                 .set("observation_status", BossService.OBS_CLOSED_CONFIRMED)
                 .set("recruitment_status", "已关闭")
+                .setSql("user_archived = CASE WHEN COALESCE(user_archived, 0) = 2 THEN 0 ELSE COALESCE(user_archived, 0) END")
                 .setSql("closed_at = COALESCE(closed_at, {0})", LocalDateTime.now().toString())) > 0;
     }
 

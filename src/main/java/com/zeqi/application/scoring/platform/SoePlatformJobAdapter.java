@@ -85,6 +85,11 @@ public class SoePlatformJobAdapter implements PlatformJobAdapter {
     }
 
     @Override
+    public List<Long> batchUpdateObservationStatus(List<Long> ids, String status) {
+        return SqlPlatformTableHelper.batchUpdateObservationStatus(dataSource, "soe_data", "id", ids, status);
+    }
+
+    @Override
     public int refreshObservationStaleness(int warnDays) {
         return SqlPlatformTableHelper.refreshObservationStaleness(dataSource, "soe_data", warnDays);
     }

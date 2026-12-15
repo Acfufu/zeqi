@@ -43,6 +43,7 @@ import {
 } from "react-icons/bi"
 import {
   AlertTriangle,
+  Archive,
   Check,
   ChevronDown,
   ChevronUp,
@@ -51,6 +52,7 @@ import {
   EyeOff,
   Loader2,
   MoreHorizontal,
+  Radar,
   RotateCcw,
   Send,
   ShieldAlert,
@@ -59,6 +61,11 @@ import {
   Wand2,
   XCircle,
 } from "lucide-react"
+import {
+  StaleJobCleanupModal,
+  fetchVerifyAvailabilityStatus,
+  type VerifyAvailabilitySnapshot,
+} from "./StaleJobCleanupModal"
 import MarketInsightsPanel, { type InsightTrackOption, type MarketInsightsMetaSnapshot } from "./MarketInsightsPanel"
 import BossJobDetailDrawer, {
   type BossJob,
@@ -228,11 +235,25 @@ function resolveRecruitmentBadge(status?: string): { label: string; cls: string 
 }
 
 function resolveFreshness(job: BossJob): { label: string; cls: string; tip: string } {
+  if (job.staleArchived && !(job.platformClosed && !job.userArchived)) {
+    return {
+      label: "久未见已收起",
+      cls: "bg-amber-100/90 text-amber-800 dark:bg-amber-900/35 dark:text-amber-300",
+      tip: "已本地软收起出推荐池（未实测停招）；后续扫描若再次翻出将自动恢复在招并标记变动，也可随时撤销恢复",
+    }
+  }
+  if (job.userArchived) {
+    return {
+      label: "已归档停招",
+      cls: "bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200",
+      tip: "你已手动标记停招归档（可随时取消归档恢复，后续扫描识别为老岗不重复打扰）",
+    }
+  }
   if (job.platformClosed || job.observationStatus === "CLOSED_CONFIRMED") {
     return {
-      label: "已关闭",
+      label: "平台已停招",
       cls: "bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300",
-      tip: "平台已确认该岗位停止招聘",
+      tip: "原招聘平台已确认该岗位停止招聘",
     }
   }
   if (job.userIgnored || job.observationStatus === "IGNORED") {
@@ -397,7 +418,14 @@ const AnalysisContent = memo(function AnalysisContent({
   const [blacklistingCompany, setBlacklistingCompany] = useState<string | null>(null)
   const [updatingObsId, setUpdatingObsId] = useState<number | null>(null)
   const [batchProcessing, setBatchProcessing] = useState(false)
-  const [actionNotice, setActionNotice] = useState<{ success: boolean; text: string; privacyText?: string } | null>(null)
+  const [actionNotice, setActionNotice] = useState<{
+    success: boolean
+    text: string
+    privacyText?: string
+    undoIds?: number[]
+    undoLabel?: string
+  } | null>(null)
+  const [undoingBatch, setUndoingBatch] = useState(false)
 
   // 推荐清单专属视图筛选
   const [localJobSort, setLocalJobSort] = useState<JobListSort>("score")
@@ -1033,46 +1061,122 @@ const AnalysisContent = memo(function AnalysisContent({
     }
   }
 
+  const executeBatchObservationStatus = async (
+    targetIds: number[],
+    targetStatus: "IGNORED" | "CLOSED_CONFIRMED" | "ACTIVE",
+    options?: { allowUndo?: boolean; undoLabel?: string }
+  ) => {
+    if (batchProcessing || targetIds.length === 0) return
+    setBatchProcessing(true)
+    setActionNotice(null)
+    try {
+      const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/observation-status/batch`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "IDS",
+          status: targetStatus,
+          ids: targetIds,
+        }),
+      })
+      const data = await res.json().catch(() => null)
+      if (!res.ok || !data?.success) {
+        setActionNotice({ success: false, text: data?.message || "批量更新岗位状态失败，请稍后重试" })
+        return
+      }
+      const affectedIds: number[] = Array.isArray(data.affectedIds) ? data.affectedIds : []
+      const affectedSet = new Set(affectedIds)
+      if (affectedIds.length > 0) {
+        setSelectedIds((ids) => ids.filter((id) => !affectedSet.has(id)))
+        if (showJobs) await loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
+        if (showCharts) triggerChartsRefresh(latestViewRef.current.filters)
+        if (externalDrawerJob && affectedSet.has(externalDrawerJob.id)) {
+          handleOpenJobDetailById(externalDrawerJob.id)
+        }
+        onDataMutated?.()
+      }
+      setActionNotice({
+        success: affectedIds.length > 0,
+        text: data.message || `已更新 ${affectedIds.length} 个岗位状态`,
+        undoIds: options?.allowUndo && affectedIds.length > 0 ? affectedIds : undefined,
+        undoLabel: options?.undoLabel,
+      })
+    } catch {
+      setActionNotice({ success: false, text: "批量更新岗位状态失败，请检查后端连接" })
+    } finally {
+      setBatchProcessing(false)
+    }
+  }
+
   const handleBatchIgnore = async () => {
     if (batchProcessing || selectedIds.length === 0) return
     const targetIds = selectedIds.filter((id) =>
       !items.some((job) => job.id === id && (job.platformClosed || job.observationStatus === "CLOSED_CONFIRMED"))
     )
     if (targetIds.length === 0) {
-      setActionNotice({ success: false, text: "所选岗位均已被平台关闭，无需忽略" })
+      setActionNotice({ success: false, text: "所选岗位均已被平台关闭或归档，无需忽略" })
       return
     }
-    setBatchProcessing(true)
-    setActionNotice(null)
-    const succeeded = new Set<number>()
+    await executeBatchObservationStatus(targetIds, "IGNORED", { allowUndo: true, undoLabel: "撤销本次忽略" })
+  }
+
+  const handleBatchMarkClosed = async () => {
+    if (batchProcessing || selectedIds.length === 0) return
+    const targetIds = selectedIds.filter((id) =>
+      !items.some(
+        (job) =>
+          job.id === id &&
+          ((job.platformClosed && !job.staleArchived) || (job.observationStatus === "CLOSED_CONFIRMED" && !job.staleArchived))
+      )
+    )
+    if (targetIds.length === 0) {
+      setActionNotice({ success: false, text: "所选岗位均已处于停招或手动归档状态" })
+      return
+    }
+    await executeBatchObservationStatus(targetIds, "CLOSED_CONFIRMED", { allowUndo: true, undoLabel: "撤销本次归档" })
+  }
+
+  const handleBatchRestore = async () => {
+    if (batchProcessing || selectedIds.length === 0) return
+    const targetIds = selectedIds.filter((id) =>
+      items.some(
+        (job) =>
+          job.id === id &&
+          (Boolean(job.userArchived) || Boolean(job.staleArchived) || Boolean(job.userIgnored) || job.observationStatus === "IGNORED")
+      )
+    )
+    if (targetIds.length === 0) {
+      setActionNotice({ success: false, text: "所选岗位中没有可恢复的手动归档、收起或忽略岗位" })
+      return
+    }
+    await executeBatchObservationStatus(targetIds, "ACTIVE")
+  }
+
+  const handleUndoBatchStatus = async (ids: number[]) => {
+    if (undoingBatch || !ids.length) return
+    setUndoingBatch(true)
     try {
-      for (const id of targetIds) {
-        try {
-          const res = await fetch(API_BASE + `/api/scoring/${platform}/jobs/` + id + "/observation-status", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ status: "IGNORED" }),
-          })
-          const result = await res.json()
-          if (res.ok && result.success) succeeded.add(id)
-        } catch {
-          // Keep the failed selection for retry.
-        }
-      }
-      const failedIds = targetIds.filter((id) => !succeeded.has(id))
-      const failed = failedIds.length
-      setSelectedIds((ids) => ids.filter((id) => !succeeded.has(id)))
-      setActionNotice({
-        success: failed === 0,
-        text: "成功忽略 " + succeeded.size + " 条，失败 " + failed + " 条" + (failed ? "。已保留失败项供重试。" : ""),
+      const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/observation-status/batch`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "IDS", status: "ACTIVE", ids }),
       })
-      if (succeeded.size) {
-        await loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
-        setSelectedIds((ids) => [...new Set([...ids, ...failedIds])])
-        onDataMutated?.()
+      const data = await res.json().catch(() => null)
+      if (!res.ok || !data?.success) {
+        setActionNotice({ success: false, text: data?.message || "撤销失败，请到「已忽略/关闭」手动恢复" })
+        return
       }
+      setActionNotice({
+        success: true,
+        text: data.message || `已撤销并恢复 ${data.affectedCount ?? ids.length} 个岗位`,
+      })
+      if (showJobs) await loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
+      if (showCharts) triggerChartsRefresh(latestViewRef.current.filters)
+      onDataMutated?.()
+    } catch {
+      setActionNotice({ success: false, text: "撤销请求失败，请检查后端连接" })
     } finally {
-      setBatchProcessing(false)
+      setUndoingBatch(false)
     }
   }
 
@@ -1373,6 +1477,89 @@ const AnalysisContent = memo(function AnalysisContent({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [platform, platformDesc.supportsSingleDeliver, batchRunSnapshot?.runId, batchRunSnapshot?.state])
+
+  // 模式 A（实测原页核验下架）与模式 B（本地快速收起）弹窗及后台串行进度轮询
+  const [cleanupModal, setCleanupModal] = useState<{
+    tab: "verify" | "fold" | "monitor"
+    selectedJobs?: BossJob[]
+  } | null>(null)
+  const [verifyRunSnapshot, setVerifyRunSnapshot] = useState<VerifyAvailabilitySnapshot | null>(null)
+  const [verifyStatusDelayed, setVerifyStatusDelayed] = useState(false)
+  const [dismissedVerifyRunId, setDismissedVerifyRunId] = useState<string | null>(null)
+  const prevVerifyProgressRef = useRef<{ runId: string | null; processed: number; state: string | null }>({
+    runId: null,
+    processed: 0,
+    state: null,
+  })
+
+  useEffect(() => {
+    if (!showJobs) return
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let consecutiveErrors = 0
+
+    const poll = async () => {
+      const timeout = createTimeoutSignal(controller.signal, 4000)
+      try {
+        const snap = await fetchVerifyAvailabilityStatus(platform, timeout.signal)
+        if (controller.signal.aborted) return
+        consecutiveErrors = 0
+        setVerifyStatusDelayed(false)
+        if (snap.state !== "IDLE") {
+          setVerifyRunSnapshot(snap)
+          const prev = prevVerifyProgressRef.current
+          const sameRun = prev.runId === snap.runId
+          const advanced = sameRun && snap.processed > prev.processed
+          const justFinished = sameRun && prev.state === "RUNNING" && snap.state !== "RUNNING"
+          prevVerifyProgressRef.current = { runId: snap.runId, processed: snap.processed, state: snap.state }
+
+          if (advanced || justFinished) {
+            if (showJobs) void loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
+            if (showCharts) triggerChartsRefresh(latestViewRef.current.filters)
+            onDataMutated?.()
+          }
+          if (snap.state === "RUNNING") {
+            timer = setTimeout(poll, 1200)
+          }
+        } else {
+          setVerifyRunSnapshot(null)
+        }
+      } catch {
+        if (controller.signal.aborted) return
+        consecutiveErrors = Math.min(consecutiveErrors + 1, 3)
+        setVerifyStatusDelayed(true)
+        if (verifyRunSnapshot?.state === "RUNNING") {
+          timer = setTimeout(poll, 1200 * 2 ** consecutiveErrors)
+        }
+      } finally {
+        timeout.cleanup()
+      }
+    }
+
+    void poll()
+    return () => {
+      controller.abort()
+      if (timer) clearTimeout(timer)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [platform, showJobs, verifyRunSnapshot?.runId, verifyRunSnapshot?.state])
+
+  const handleStopVerifyStatus = async (runId: string) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/verify-status/stop`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ runId }),
+      })
+      const data = res.ok ? await res.json().catch(() => null) : null
+      if (data?.snapshot) {
+        const snap = data.snapshot as VerifyAvailabilitySnapshot
+        setVerifyRunSnapshot(snap.state === "IDLE" ? null : snap)
+      }
+    } catch {
+      setActionNotice({ success: false, text: "发送停止核验指令失败，请检查后端连接" })
+    }
+  }
 
   const handleStopBackgroundBatch = async (runId: string) => {
     try {
@@ -1853,6 +2040,36 @@ const AnalysisContent = memo(function AnalysisContent({
   const eligibleSelectedCount = useMemo(
     () => selectedJobObjects.filter(isEligibleForQuickSelect).length,
     [selectedJobObjects]
+  )
+  const selectedRestorableCount = useMemo(
+    () =>
+      selectedJobObjects.filter(
+        (job) =>
+          Boolean(job.userArchived) ||
+          Boolean(job.staleArchived) ||
+          Boolean(job.userIgnored) ||
+          job.observationStatus === "IGNORED"
+      ).length,
+    [selectedJobObjects]
+  )
+  const selectedClosableCount = useMemo(
+    () =>
+      selectedJobObjects.filter(
+        (job) =>
+          !((job.platformClosed && !job.staleArchived) || (job.observationStatus === "CLOSED_CONFIRMED" && !job.staleArchived))
+      ).length,
+    [selectedJobObjects]
+  )
+  const selectedVerifiableJobs = useMemo(
+    () =>
+      selectedJobObjects.filter(
+        (job) => !(job.platformClosed && !job.userArchived) && job.observationStatus !== "CLOSED_CONFIRMED"
+      ),
+    [selectedJobObjects]
+  )
+  const activeTrackName = useMemo(
+    () => availableTracks?.find((t) => t.id === selectedTrackId)?.name ?? null,
+    [availableTracks, selectedTrackId]
   )
 
   const allOnPageSelected = items.length > 0 && selectedJobObjects.length === items.length
@@ -2436,20 +2653,33 @@ const AnalysisContent = memo(function AnalysisContent({
 
       {actionNotice && (
         <div
-          className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
             actionNotice.success
               ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300"
               : "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300"
           }`}
         >
           <span>{privacyMode ? actionNotice.privacyText ?? actionNotice.text : actionNotice.text}</span>
-          <button
-            type="button"
-            onClick={() => setActionNotice(null)}
-            className="text-current opacity-60 hover:opacity-100 shrink-0"
-          >
-            ×
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {actionNotice.undoIds && actionNotice.undoIds.length > 0 && (
+              <button
+                type="button"
+                disabled={undoingBatch}
+                onClick={() => void handleUndoBatchStatus(actionNotice.undoIds!)}
+                className="inline-flex items-center gap-1 rounded-md border border-current/30 bg-white/70 dark:bg-black/25 px-2 py-0.5 text-[11px] font-semibold hover:bg-white dark:hover:bg-black/40 cursor-pointer disabled:opacity-50"
+              >
+                <RotateCcw className="h-3 w-3" />
+                {undoingBatch ? "撤销中…" : actionNotice.undoLabel || "撤销本次操作"}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setActionNotice(null)}
+              className="text-current opacity-60 hover:opacity-100 shrink-0"
+            >
+              ×
+            </button>
+          </div>
         </div>
       )}
       {/* Phase 2：市场与行业决策分析大盘 */}
@@ -2643,27 +2873,55 @@ const AnalysisContent = memo(function AnalysisContent({
             <div className="rounded-xl border border-slate-200/90 dark:border-white/10 bg-slate-50/75 dark:bg-white/5 px-3 py-2 space-y-1.5">
               {/* 子行 1：时效视角 + 排序下拉 + 高频状态开关 + 更多状态浮层 */}
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-slate-200/90 dark:border-white/15 bg-white dark:bg-blacksection p-0.5">
-                  {([
-                    { value: "DEFAULT", label: "推荐池" },
-                    { value: "ACTIVE_ONLY", label: "仅在招" },
-                    { value: "UNSEEN_ONLY", label: unseenCount > 0 ? `近期未见 (${unseenCount})` : "近期未见" },
-                    { value: "IGNORED_ONLY", label: ignoredCount > 0 ? `已忽略/关闭 (${ignoredCount})` : "已忽略/关闭" },
-                    { value: "ALL", label: "全部" },
-                  ] as const).map((tab) => (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-slate-200/90 dark:border-white/15 bg-white dark:bg-blacksection p-0.5">
+                    {([
+                      { value: "DEFAULT", label: "推荐池" },
+                      { value: "ACTIVE_ONLY", label: "仅在招" },
+                      { value: "UNSEEN_ONLY", label: unseenCount > 0 ? `近期未见 (${unseenCount})` : "近期未见" },
+                      { value: "IGNORED_ONLY", label: ignoredCount > 0 ? `已忽略/关闭 (${ignoredCount})` : "已忽略/关闭" },
+                      { value: "ALL", label: "全部" },
+                    ] as const).map((tab) => (
+                      <button
+                        key={tab.value}
+                        type="button"
+                        onClick={() => setObservationFilter(tab.value)}
+                        className={`rounded-md px-2 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                          observationFilter === tab.value
+                            ? "bg-blue-600 text-white shadow-sm"
+                            : "text-muted-foreground hover:text-foreground hover:bg-slate-100/80 dark:hover:bg-white/10"
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+                  <Tooltip content="区分「实测原页确认是否下架」与「本地软收起久未见岗位」，不删历史记录、可随时撤销">
                     <button
-                      key={tab.value}
                       type="button"
-                      onClick={() => setObservationFilter(tab.value)}
-                      className={`rounded-md px-2 py-1 text-xs font-medium transition-colors cursor-pointer ${
-                        observationFilter === tab.value
-                          ? "bg-blue-600 text-white shadow-sm"
-                          : "text-muted-foreground hover:text-foreground hover:bg-slate-100/80 dark:hover:bg-white/10"
+                      onClick={() =>
+                        setCleanupModal({
+                          tab: verifyRunSnapshot?.state === "RUNNING" ? "monitor" : "verify",
+                        })
+                      }
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                        verifyRunSnapshot?.state === "RUNNING"
+                          ? "border-teal-500/50 bg-teal-500/12 text-teal-800 dark:text-teal-200"
+                          : "border-slate-200/90 dark:border-white/15 bg-white dark:bg-blacksection text-slate-700 dark:text-slate-200 hover:border-primary/45 hover:text-primary"
                       }`}
                     >
-                      {tab.label}
+                      {verifyRunSnapshot?.state === "RUNNING" ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600 dark:text-teal-300" />
+                      ) : (
+                        <Radar className="h-3.5 w-3.5 text-primary" />
+                      )}
+                      <span>
+                        {verifyRunSnapshot?.state === "RUNNING"
+                          ? `核验中 (${verifyRunSnapshot.processed}/${verifyRunSnapshot.total})`
+                          : "清理/核验下架岗"}
+                      </span>
                     </button>
-                  ))}
+                  </Tooltip>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -3168,6 +3426,113 @@ const AnalysisContent = memo(function AnalysisContent({
                 </div>
               )}
 
+            {/* 「近期未见」视角顶部快捷处理横条 */}
+            {observationFilter === "UNSEEN_ONLY" && unseenCount > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/[0.08] px-3.5 py-2 text-xs text-amber-950 dark:text-amber-100">
+                <span>
+                  当前有 <strong className="tabular-nums">{unseenCount}</strong> 个岗位近期未在扫描中再次出现（可能已下架、掉出前几页或已换词）。可选择实测原页确认是否停招，或本地软收起出推荐池。
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setCleanupModal({ tab: verifyRunSnapshot?.state === "RUNNING" ? "monitor" : "verify" })}
+                    className="h-7 px-2.5 text-xs border-teal-500/40 bg-white/85 dark:bg-blacksection text-teal-700 dark:text-teal-300"
+                  >
+                    <Radar className="mr-1 h-3.5 w-3.5" />
+                    实测核验是否下架
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setCleanupModal({ tab: "fold" })}
+                    className="h-7 px-2.5 text-xs bg-white/85 dark:bg-blacksection"
+                  >
+                    <Archive className="mr-1 h-3.5 w-3.5" />
+                    本地快速收起
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {/* 后台「模式 A：实测核验原页是否下架」实时进度条 */}
+            {verifyRunSnapshot &&
+              verifyRunSnapshot.state !== "IDLE" &&
+              (verifyRunSnapshot.state === "RUNNING" || verifyRunSnapshot.runId !== dismissedVerifyRunId) && (
+                <div
+                  className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs ${
+                    verifyRunSnapshot.state === "RUNNING"
+                      ? "border-teal-500/45 bg-teal-500/10 text-teal-950 dark:text-teal-100"
+                      : verifyRunSnapshot.state === "CIRCUIT_BROKEN"
+                      ? "border-amber-500/45 bg-amber-500/10 text-amber-950 dark:text-amber-100"
+                      : "border-emerald-500/35 bg-emerald-500/10 text-emerald-950 dark:text-emerald-100"
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    {verifyRunSnapshot.state === "RUNNING" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0 text-teal-600 dark:text-teal-300" />
+                    ) : verifyRunSnapshot.state === "CIRCUIT_BROKEN" ? (
+                      <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                    ) : (
+                      <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    )}
+                    <span className="font-semibold">
+                      {verifyRunSnapshot.state === "RUNNING"
+                        ? `原页在招核验运行中（${verifyRunSnapshot.processed}/${verifyRunSnapshot.total}）`
+                        : verifyRunSnapshot.state === "CIRCUIT_BROKEN"
+                        ? "在招核验已触发熔断暂停"
+                        : verifyRunSnapshot.state === "STOPPED"
+                        ? "在招核验已停止"
+                        : "在招状态核验已完成"}
+                    </span>
+                    <span className="tabular-nums opacity-85">
+                      确认停招 {verifyRunSnapshot.closedCount} · 仍在招 {verifyRunSnapshot.activeCount}
+                      {verifyRunSnapshot.unconfirmedCount > 0 ? ` · 未确认 ${verifyRunSnapshot.unconfirmedCount}` : ""}
+                    </span>
+                    {verifyRunSnapshot.state === "RUNNING" && verifyRunSnapshot.currentJobName && (
+                      <span className="truncate max-w-[220px] opacity-80">
+                        · 正在核验：{verifyRunSnapshot.currentJobName}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setCleanupModal({ tab: "monitor" })}
+                      className="h-7 px-2.5 text-xs bg-white/85 dark:bg-blacksection/70"
+                    >
+                      查看明细
+                    </Button>
+                    {verifyRunSnapshot.state === "RUNNING" ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="destructive"
+                        disabled={verifyRunSnapshot.stopRequested || !verifyRunSnapshot.runId}
+                        onClick={() => {
+                          if (verifyRunSnapshot.runId) void handleStopVerifyStatus(verifyRunSnapshot.runId)
+                        }}
+                        className="h-7 px-2.5 text-xs"
+                      >
+                        {verifyRunSnapshot.stopRequested ? "停止中…" : "立即停止"}
+                      </Button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setDismissedVerifyRunId(verifyRunSnapshot.runId)}
+                        className="rounded-lg px-2 py-1 text-[11px] opacity-75 hover:opacity-100 underline cursor-pointer"
+                      >
+                        知道了
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
             {/* 批量操作浮条（仅勾选 ≥1 岗时浮现，手动送入 AI 深度分析的核心入口） */}
             {selectedIds.length > 0 && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-500/40 bg-blue-500/10 px-3.5 py-2 text-xs animate-in fade-in duration-150">
@@ -3244,6 +3609,52 @@ const AnalysisContent = memo(function AnalysisContent({
                       </Button>
                     )
                   })()}
+                  {selectedVerifiableJobs.length > 0 && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={batchProcessing || verifyRunSnapshot?.state === "RUNNING"}
+                      onClick={() =>
+                        setCleanupModal({
+                          tab: "verify",
+                          selectedJobs: selectedVerifiableJobs,
+                        })
+                      }
+                      className="h-7 px-2.5 text-xs border-primary/40 bg-white/85 dark:bg-blacksection/70 text-primary hover:bg-primary/10"
+                    >
+                      <Radar className="mr-1 h-3.5 w-3.5" />
+                      {platform === "soe"
+                        ? `核验截止日 (${selectedVerifiableJobs.length})`
+                        : `核验是否下架 (${selectedVerifiableJobs.length})`}
+                    </Button>
+                  )}
+                  {selectedClosableCount > 0 && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={batchProcessing}
+                      onClick={() => void handleBatchMarkClosed()}
+                      className="h-7 px-2.5 text-xs bg-white/80 dark:bg-blacksection/70 text-slate-700 dark:text-slate-200"
+                    >
+                      <Archive className="mr-1 h-3.5 w-3.5" />
+                      {batchProcessing ? "处理中..." : `批量标停招 (${selectedClosableCount})`}
+                    </Button>
+                  )}
+                  {selectedRestorableCount > 0 && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={batchProcessing}
+                      onClick={() => void handleBatchRestore()}
+                      className="h-7 px-2.5 text-xs border-emerald-500/40 bg-white/85 dark:bg-blacksection/70 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10"
+                    >
+                      <RotateCcw className="mr-1 h-3.5 w-3.5" />
+                      {batchProcessing ? "处理中..." : `批量恢复 (${selectedRestorableCount})`}
+                    </Button>
+                  )}
                   <Button
                     type="button"
                     size="sm"
@@ -4546,7 +4957,20 @@ const AnalysisContent = memo(function AnalysisContent({
                 </button>
               )}
             <div className="my-1 border-t border-slate-100 dark:border-white/10" />
-            {!(rowMenu.job.platformClosed || rowMenu.job.observationStatus === "CLOSED_CONFIRMED") && (
+            {rowMenu.job.userArchived ? (
+              <button
+                type="button"
+                disabled={updatingObsId === rowMenu.job.id}
+                onClick={() => {
+                  const target = rowMenu.job
+                  setRowMenu(null)
+                  handleMarkJobClosed(target)
+                }}
+                className="w-full text-left rounded-lg px-2.5 py-1.5 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10"
+              >
+                {rowMenu.job.staleArchived ? "恢复到推荐池（取消收起）" : "取消手动归档（恢复在招）"}
+              </button>
+            ) : !(rowMenu.job.platformClosed || rowMenu.job.observationStatus === "CLOSED_CONFIRMED") ? (
               <>
                 <button
                   type="button"
@@ -4573,7 +4997,7 @@ const AnalysisContent = memo(function AnalysisContent({
                   标记已停招归档
                 </button>
               </>
-            )}
+            ) : null}
             {rowMenu.job.companyName && (
               <button
                 type="button"
@@ -4667,6 +5091,48 @@ const AnalysisContent = memo(function AnalysisContent({
         onMarkDelivered={(target) => void handleMarkDeliveredManual(target)}
       />
 
+      {/* 清理与核验下架岗位弹窗（模式 A 实测原页核验 + 模式 B 本地软收起，全 6 平台共享） */}
+      <StaleJobCleanupModal
+        open={cleanupModal != null}
+        platform={platform}
+        initialTab={cleanupModal?.tab ?? "verify"}
+        selectedTrackId={selectedTrackId}
+        selectedTrackName={activeTrackName}
+        currentObservationFilter={observationFilter}
+        selectedJobsForVerify={cleanupModal?.selectedJobs ?? []}
+        activeVerifySnapshot={verifyRunSnapshot}
+        verifyStatusDelayed={verifyStatusDelayed}
+        onSwitchToDefaultPool={() => setObservationFilter("DEFAULT")}
+        onVerifyStarted={(snap) => {
+          prevVerifyProgressRef.current = {
+            runId: snap.runId,
+            processed: snap.processed,
+            state: snap.state,
+          }
+          setDismissedVerifyRunId(null)
+          setVerifyRunSnapshot(snap)
+          if (snap.state !== "RUNNING") {
+            if (showJobs) void loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
+            if (showCharts) triggerChartsRefresh(latestViewRef.current.filters)
+            onDataMutated?.()
+          }
+        }}
+        onVerifyStopRequested={handleStopVerifyStatus}
+        onFoldCompleted={({ affectedCount, affectedIds, message }) => {
+          setActionNotice({
+            success: affectedCount > 0,
+            text: message,
+            undoIds: affectedIds.length > 0 ? affectedIds : undefined,
+            undoLabel: "撤销本次收起",
+          })
+          if (affectedCount > 0) {
+            if (showJobs) void loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
+            if (showCharts) triggerChartsRefresh(latestViewRef.current.filters)
+            onDataMutated?.()
+          }
+        }}
+        onClose={() => setCleanupModal(null)}
+      />
       {/* 商业 4 平台受控小批量确认投递弹窗（后端异步串行 · 每条 1-2s · 支持转入后台运行 · 自动熔断） */}
       {platformDesc.supportsSingleDeliver && (
         <BatchDeliverModal

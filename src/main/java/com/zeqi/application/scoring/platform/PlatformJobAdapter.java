@@ -2,6 +2,9 @@ package com.zeqi.application.scoring.platform;
 
 import com.zeqi.application.service.BossService;
 
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -39,6 +42,44 @@ public interface PlatformJobAdapter {
 
     /** 更新岗位观测/忽略/手动归档状态 */
     boolean updateObservationStatus(Long id, String status);
+
+    /**
+     * 批量更新岗位观测/忽略/手动归档状态，返回本次实际发生状态变更的岗位主键 ID 列表（绝不修改 updated_at）。
+     */
+    default List<Long> batchUpdateObservationStatus(List<Long> ids, String status) {
+        if (ids == null || ids.isEmpty() || status == null) return List.of();
+        List<Long> updated = new ArrayList<>();
+        Set<Long> seen = new LinkedHashSet<>();
+        for (Long id : ids) {
+            if (id == null || !seen.add(id)) continue;
+            if (updateObservationStatus(id, status)) {
+                updated.add(id);
+            }
+        }
+        return updated;
+    }
+
+    /**
+     * 实测原岗详情页确认「已下线/停止招聘」后写入客观停招状态（绝不修改 updated_at / update_time）。
+     */
+    default boolean markObjectivePlatformClosed(Long id) {
+        return false;
+    }
+
+    /**
+     * 实测原岗详情页确认「仍在招」后刷新观测时间与最新字段（绝不修改 updated_at / update_time）。
+     */
+    default boolean recordVerifiedActiveObservation(
+            Long id,
+            String salary,
+            String experience,
+            String degree,
+            String hrActiveStatus,
+            String jobDescription,
+            LocalDateTime observedAt
+    ) {
+        return false;
+    }
 
     /** 将超过 warnDays 天未在增量扫描中命中的活跃岗位标记为 UNSEEN_RECENTLY */
     int refreshObservationStaleness(int warnDays);
@@ -89,7 +130,8 @@ public interface PlatformJobAdapter {
                 CanonicalJob::getId);
         int count = 0;
         for (CanonicalJob job : latest) {
-            if (Integer.valueOf(1).equals(job.getUserIgnored()) || Integer.valueOf(1).equals(job.getUserArchived())) {
+            if (Integer.valueOf(1).equals(job.getUserIgnored())
+                    || (job.getUserArchived() != null && job.getUserArchived() > BossService.ARCHIVE_NONE)) {
                 continue;
             }
             if (CanonicalJob.SOURCE_TARGETED_SEARCH.equals(CanonicalJob.normalizeSourceType(job.getSourceType()))) {

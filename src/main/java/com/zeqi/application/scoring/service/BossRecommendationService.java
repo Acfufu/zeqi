@@ -815,6 +815,7 @@ public class BossRecommendationService {
                     .platformClosed(platformClosed)
                     .userIgnored(userIgnored)
                     .userArchived(BossService.isManuallyArchived(job))
+                    .staleArchived(BossService.isStaleArchived(job))
                     .baseline(BossService.isBaselineJob(job))
                     .observedDays(observedDays)
                     .demotedByUnseen(demotedByUnseen)
@@ -1081,6 +1082,7 @@ public class BossRecommendationService {
                 .platformClosed(platformClosed)
                 .userIgnored(userIgnored)
                 .userArchived(BossService.isManuallyArchived(job))
+                .staleArchived(BossService.isStaleArchived(job))
                 .baseline(BossService.isBaselineJob(job))
                 .observedDays(observedDays)
                 .demotedByUnseen(demotedByUnseen)
@@ -1917,6 +1919,9 @@ public class BossRecommendationService {
      */
     public static VacancyStage evaluateVacancyStage(BossJobDataEntity job, Long observedDays, LocalDateTime now) {
         if (job == null) return new VacancyStage("STEADY", "常规在招");
+        if (BossService.isStaleArchived(job) && !BossService.isObjectivePlatformClosed(job)) {
+            return new VacancyStage("STALE_ARCHIVED", "久未见已收起");
+        }
         if (BossService.isPlatformClosed(job)) {
             return new VacancyStage("CLOSED", "已停招");
         }

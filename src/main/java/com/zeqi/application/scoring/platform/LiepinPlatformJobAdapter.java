@@ -75,6 +75,27 @@ public class LiepinPlatformJobAdapter implements PlatformJobAdapter {
     }
 
     @Override
+    public List<Long> batchUpdateObservationStatus(List<Long> ids, String status) {
+        return SqlPlatformTableHelper.batchUpdateObservationStatus(dataSource, "liepin_data", "job_id", ids, status);
+    }
+
+    @Override
+    public boolean markObjectivePlatformClosed(Long id) {
+        return SqlPlatformTableHelper.markObjectivePlatformClosed(dataSource, "liepin_data", "job_id", id);
+    }
+
+    @Override
+    public boolean recordVerifiedActiveObservation(
+            Long id, String salary, String experience, String degree,
+            String hrActiveStatus, String jobDescription, java.time.LocalDateTime observedAt
+    ) {
+        return SqlPlatformTableHelper.recordVerifiedActiveObservation(
+                dataSource, "liepin_data", "job_id", "job_salary_text", "job_exp_req", "job_edu_req",
+                id, salary, experience, degree, hrActiveStatus, jobDescription, observedAt
+        );
+    }
+
+    @Override
     public int refreshObservationStaleness(int warnDays) {
         return SqlPlatformTableHelper.refreshObservationStaleness(dataSource, "liepin_data", warnDays);
     }

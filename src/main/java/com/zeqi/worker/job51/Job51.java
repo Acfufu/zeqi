@@ -241,6 +241,9 @@ public class Job51 {
     @Autowired(required = false)
     private BrowserDiagnosticsService diagnosticsService;
 
+    @Autowired(required = false)
+    private com.zeqi.application.scoring.service.StarredJobService starredJobService;
+
     void setDiagnosticsServiceForTest(BrowserDiagnosticsService diagnosticsService) {
         this.diagnosticsService = diagnosticsService;
     }
@@ -1692,6 +1695,7 @@ public class Job51 {
             int cooldownHours = config.getMonitorDetailCooldownHours() != null
                     ? config.getMonitorDetailCooldownHours() : Job51Config.DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS;
             LocalDateTime cooldownCutoff = LocalDateTime.now().minusHours(Math.max(1, cooldownHours));
+            Set<String> starredWatchKeys = loadStarredWatchKeys();
 
             List<PageJob> pageJobs = new ArrayList<>();
             List<Job51Entity> detailCandidates = new ArrayList<>();
@@ -1747,9 +1751,7 @@ public class Job51 {
                         if (res.changed()) changeDetectedCount++;
                     }
 
-                    boolean missingJd = isBlank(saved.getJobDescription()) && !isBlank(saved.getJobLink());
-                    if (missingJd && !ignoredOrClosed
-                            && (res.isNew() || saved.getLastDetailFetchedAt() == null || saved.getLastDetailFetchedAt().isBefore(cooldownCutoff))) {
+                    if (isEligibleForJob51Detail(saved, res.isNew(), ignoredOrClosed, cooldownCutoff, starredWatchKeys)) {
                         detailCandidates.add(saved);
                     }
 
@@ -1789,9 +1791,7 @@ public class Job51 {
                         listRefreshedCount++;
                         if (res.changed()) changeDetectedCount++;
                     }
-                    boolean missingJd = isBlank(saved.getJobDescription()) && !isBlank(saved.getJobLink());
-                    if (missingJd && !ignoredOrClosed
-                            && (res.isNew() || saved.getLastDetailFetchedAt() == null || saved.getLastDetailFetchedAt().isBefore(cooldownCutoff))) {
+                    if (isEligibleForJob51Detail(saved, res.isNew(), ignoredOrClosed, cooldownCutoff, starredWatchKeys)) {
                         detailCandidates.add(saved);
                     }
                 }
@@ -2913,6 +2913,41 @@ public class Job51 {
             } catch (Exception ignored) {}
         }
         return null;
+    }
+
+    private Set<String> loadStarredWatchKeys() {
+        if (starredJobService == null) return Collections.emptySet();
+        try {
+            return starredJobService.loadStarredTimeMap(com.zeqi.application.scoring.dto.ScoringModels.PLATFORM_JOB51).keySet();
+        } catch (Exception ignored) {
+            return Collections.emptySet();
+        }
+    }
+
+    public static boolean isEligibleForJob51Detail(
+            Job51Entity saved,
+            boolean isNew,
+            boolean ignoredOrClosed,
+            LocalDateTime cooldownCutoff,
+            Set<String> starredWatchKeys
+    ) {
+        if (saved == null || ignoredOrClosed || isBlank(saved.getJobLink())) return false;
+        boolean cooldownReady = saved.getLastDetailFetchedAt() == null
+                || (cooldownCutoff != null && saved.getLastDetailFetchedAt().isBefore(cooldownCutoff));
+        boolean missingJd = isBlank(saved.getJobDescription());
+        if (missingJd) {
+            return isNew || cooldownReady;
+        }
+        boolean delivered = Integer.valueOf(1).equals(saved.getDelivered()) || "已投递".equals(saved.getDeliveryStatus());
+        if (isNew || delivered || !cooldownReady) {
+            return false;
+        }
+        boolean isFavorite = com.zeqi.application.scoring.platform.CanonicalJob.isPlatformFavorite(
+                saved.getIsPlatformFavorite(), saved.getSourceType());
+        if (isFavorite) return true;
+        if (starredWatchKeys == null || starredWatchKeys.isEmpty()) return false;
+        String jk = com.zeqi.application.scoring.platform.Job51PlatformJobAdapter.buildJob51JobKey(saved);
+        return !jk.isBlank() && starredWatchKeys.contains(jk);
     }
 
     private static String formatDuration(long millis) {

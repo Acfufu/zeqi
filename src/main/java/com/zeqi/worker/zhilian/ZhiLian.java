@@ -214,6 +214,9 @@ public class ZhiLian {
     @Autowired(required = false)
     private BrowserDiagnosticsService diagnosticsService;
 
+    @Autowired(required = false)
+    private com.zeqi.application.scoring.service.StarredJobService starredJobService;
+
     void setDiagnosticsServiceForTest(BrowserDiagnosticsService diagnosticsService) {
         this.diagnosticsService = diagnosticsService;
     }
@@ -1390,6 +1393,7 @@ public class ZhiLian {
         int cooldownHours = config.getMonitorDetailCooldownHours() != null
                 ? config.getMonitorDetailCooldownHours() : ZhilianConfig.DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS;
         LocalDateTime cooldownCutoff = LocalDateTime.now().minusHours(Math.max(1, cooldownHours));
+        Set<String> starredWatchKeys = loadStarredWatchKeys();
 
         // 1. 提取第 1 页 SSR 完整岗位列表（内嵌 jobDetailData）
         List<ZhilianJobDataEntity> ssrBatch = extractSsrPositionList(page);
@@ -1483,11 +1487,8 @@ public class ZhiLian {
                     }
                 }
 
-                // 仅当内嵌 jobDetailData 未提供 JD 时才加入独立详情页回补队列
-                boolean missingJd = isBlank(saved.getJobDescription()) && !isBlank(saved.getJobLink());
-                boolean eligibleForDetail = missingJd && !ignoredOrClosed
-                        && (res.isNew() || saved.getLastDetailFetchedAt() == null || saved.getLastDetailFetchedAt().isBefore(cooldownCutoff));
-                if (eligibleForDetail) {
+                // 缺 JD 岗位，或已星标/收藏且冷却到期的未投递老岗，加入详情复扫队列（受单轮与日配额严格保护）
+                if (isEligibleForZhilianDetail(saved, res.isNew(), ignoredOrClosed, cooldownCutoff, starredWatchKeys)) {
                     detailCandidates.add(saved);
                 }
 
@@ -2035,6 +2036,7 @@ public class ZhiLian {
             int cooldownHours = config.getMonitorDetailCooldownHours() != null
                     ? config.getMonitorDetailCooldownHours() : ZhilianConfig.DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS;
             LocalDateTime cooldownCutoff = LocalDateTime.now().minusHours(Math.max(1, cooldownHours));
+            Set<String> starredWatchKeys = loadStarredWatchKeys();
 
             List<PageJob> pageJobs = new ArrayList<>();
             List<ZhilianJobDataEntity> detailCandidates = new ArrayList<>();
@@ -2083,11 +2085,8 @@ public class ZhiLian {
                     }
                 }
 
-                // 新岗以及冷却期外仍缺 JD 的活跃老岗，在预算内统一轻量回补详情
-                boolean missingJd = isBlank(saved.getJobDescription()) && !isBlank(saved.getJobLink());
-                boolean eligibleForDetail = missingJd && !ignoredOrClosed
-                        && (res.isNew() || saved.getLastDetailFetchedAt() == null || saved.getLastDetailFetchedAt().isBefore(cooldownCutoff));
-                if (eligibleForDetail) {
+                // 新岗以及冷却期外缺 JD / 星标收藏优先盯防的活跃老岗，在预算内统一轻量回补详情
+                if (isEligibleForZhilianDetail(saved, res.isNew(), ignoredOrClosed, cooldownCutoff, starredWatchKeys)) {
                     detailCandidates.add(saved);
                 }
 
@@ -3204,6 +3203,40 @@ public class ZhiLian {
         if (progressCallback != null) {
             progressCallback.accept(message, current, total);
         }
+    }
+
+    private Set<String> loadStarredWatchKeys() {
+        if (starredJobService == null) return Collections.emptySet();
+        try {
+            return starredJobService.loadStarredTimeMap(com.zeqi.application.scoring.dto.ScoringModels.PLATFORM_ZHILIAN).keySet();
+        } catch (Exception ignored) {
+            return Collections.emptySet();
+        }
+    }
+
+    public static boolean isEligibleForZhilianDetail(
+            ZhilianJobDataEntity saved,
+            boolean isNew,
+            boolean ignoredOrClosed,
+            LocalDateTime cooldownCutoff,
+            Set<String> starredWatchKeys
+    ) {
+        if (saved == null || ignoredOrClosed || isBlank(saved.getJobLink())) return false;
+        boolean cooldownReady = saved.getLastDetailFetchedAt() == null
+                || (cooldownCutoff != null && saved.getLastDetailFetchedAt().isBefore(cooldownCutoff));
+        boolean missingJd = isBlank(saved.getJobDescription());
+        if (missingJd) {
+            return isNew || cooldownReady;
+        }
+        if (isNew || "已投递".equals(saved.getDeliveryStatus()) || !cooldownReady) {
+            return false;
+        }
+        boolean isFavorite = com.zeqi.application.scoring.platform.CanonicalJob.isPlatformFavorite(
+                saved.getIsPlatformFavorite(), saved.getSourceType());
+        if (isFavorite) return true;
+        if (starredWatchKeys == null || starredWatchKeys.isEmpty()) return false;
+        String jk = com.zeqi.application.scoring.platform.ZhilianPlatformJobAdapter.buildZhilianJobKey(saved);
+        return !jk.isBlank() && starredWatchKeys.contains(jk);
     }
 
     private boolean shouldStop() {

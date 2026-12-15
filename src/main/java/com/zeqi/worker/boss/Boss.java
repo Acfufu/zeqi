@@ -1536,7 +1536,7 @@ public class Boss {
         if (existing == null) {
             return exhausted ? CardScanAction.DEFER_DETAIL : CardScanAction.FETCH_DETAIL_NEW;
         }
-        if (BossService.isManuallyArchived(existing) || BossService.isUserIgnored(existing)) {
+        if (BossService.isHardManualArchived(existing) || BossService.isUserIgnored(existing)) {
             return CardScanAction.LIST_ONLY_REFRESH;
         }
 

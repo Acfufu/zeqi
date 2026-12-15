@@ -145,7 +145,7 @@ public class JobChangeLogService {
             }
         }
 
-        // 4. JD 正文实质改写（归一化空白，避免仅排版空格触发噪声）
+        // 4. JD 正文实质改写（归一化空白，提取可读增删要点摘要，避免仅排版空格触发噪声）
         String oldJd = normalizeJd(before.getJobDescription());
         String newJd = normalizeJd(after.getJobDescription());
         if (oldJd.length() >= 20 && newJd.length() >= 20 && !oldJd.equals(newJd)) {
@@ -154,9 +154,9 @@ public class JobChangeLogService {
             if (Math.abs(lenDiff) >= 15 || sim < 0.88) {
                 String deltaLabel = lenDiff > 0 ? ("+" + lenDiff + "字")
                         : (lenDiff < 0 ? (lenDiff + "字") : "措辞调整");
-                String summary = "JD 内容更新（" + deltaLabel + "）";
+                JdReadableDiff jdDiff = buildJdReadableDiff(before.getJobDescription(), after.getJobDescription(), deltaLabel, oldJd, newJd);
                 list.add(buildChange(rowId, jobKey, company, jobName, "job_description",
-                        TYPE_JD_UPDATED, truncate(oldJd, 120), truncate(newJd, 120), summary, ts));
+                        TYPE_JD_UPDATED, jdDiff.oldValue(), jdDiff.newValue(), jdDiff.summary(), ts));
             }
         }
 
@@ -187,7 +187,9 @@ public class JobChangeLogService {
                     TYPE_CLOSED, nonBlank(before.getRecruitmentStatus(), "招聘中"),
                     nonBlank(rec, "已停招"), summary, ts));
         } else if ((wasClosed || wasUnseen) && !nowClosed && nowActive) {
-            String summary = wasClosed ? "停招岗位重新开放招聘" : "近期未见岗位重新出现并恢复在招";
+            String summary = BossService.isStaleArchived(before)
+                    ? "久未见已收起岗位重新出现并恢复在招"
+                    : (wasClosed ? "停招岗位重新开放招聘" : "近期未见岗位重新出现并恢复在招");
             list.add(buildChange(rowId, jobKey, company, jobName, "observation_status",
                     TYPE_REOPENED, before.getObservationStatus(), BossService.OBS_ACTIVE, summary, ts));
         }
@@ -217,14 +219,38 @@ public class JobChangeLogService {
             String summary
     ) {
         if (dataSource == null || job == null) return;
-        String jobKey = BossService.buildBossJobKey(job);
-        if (jobKey.isBlank()) return;
-        JobChangeItemDto item = buildChange(
-                job.getId(), jobKey, job.getCompanyName(), job.getJobName(),
-                "observation_status", changeType, oldVal, newVal, summary, LocalDateTime.now()
-        );
-        item.setPlatform(ScoringModels.normalizePlatform(platform));
-        insertChanges(List.of(item));
+        recordManualLifecycleChangesBatch(platform, List.of(job), changeType, oldVal, newVal, summary);
+    }
+
+    /**
+     * 批量记录手动生命周期事件（如批量标记停招归档 / 一键清理久未出现岗位）。
+     */
+    public void recordManualLifecycleChangesBatch(
+            String platform,
+            List<BossJobDataEntity> jobs,
+            String changeType,
+            String oldVal,
+            String newVal,
+            String summary
+    ) {
+        if (dataSource == null || jobs == null || jobs.isEmpty()) return;
+        String normPlatform = ScoringModels.normalizePlatform(platform);
+        LocalDateTime now = LocalDateTime.now();
+        List<JobChangeItemDto> items = new ArrayList<>(jobs.size());
+        for (BossJobDataEntity job : jobs) {
+            if (job == null) continue;
+            String jobKey = BossService.buildBossJobKey(job);
+            if (jobKey.isBlank()) continue;
+            JobChangeItemDto item = buildChange(
+                    job.getId(), jobKey, job.getCompanyName(), job.getJobName(),
+                    "observation_status", changeType, oldVal, newVal, summary, now
+            );
+            item.setPlatform(normPlatform);
+            items.add(item);
+        }
+        if (!items.isEmpty()) {
+            insertChanges(items);
+        }
     }
 
     /**
@@ -489,6 +515,128 @@ public class JobChangeLogService {
             if (pct >= 30) return 2;
         }
         return -1;
+    }
+
+    private static final java.util.regex.Pattern JD_CLAUSE_SPLIT_PATTERN =
+            java.util.regex.Pattern.compile("[\\r\\n]+|[。；;！!]+");
+    private static final java.util.regex.Pattern JD_INLINE_BULLET_SPLIT_PATTERN =
+            java.util.regex.Pattern.compile("(?<=\\S)\\s+(?=(?:\\d{1,2}[\\.、\\)）]|[（(]\\d{1,2}[）)]|[•·▪■●]))");
+    private static final java.util.regex.Pattern JD_LEADING_BULLET_PATTERN =
+            java.util.regex.Pattern.compile("^(?:\\d{1,2}[\\.、\\)）\\s]+|[（(]\\d{1,2}[）)]\\s*|[•·▪■●\\-*—]+\\s*)");
+    private static final java.util.regex.Pattern JD_DIGITS_PATTERN =
+            java.util.regex.Pattern.compile("\\d+(?:\\.\\d+)?");
+
+    public record JdReadableDiff(String summary, String oldValue, String newValue, List<String> addedClauses, List<String> removedClauses) {}
+
+    /**
+     * 按语义要点/短句提取 JD 改写的新增与移除内容，生成 0-Key 可读摘要（不存全量历史文本）。
+     */
+    public static JdReadableDiff buildJdReadableDiff(
+            String oldRawJd, String newRawJd, String deltaLabel, String oldNorm, String newNorm
+    ) {
+        List<String> oldClauses = splitJdClauses(oldRawJd);
+        List<String> newClauses = splitJdClauses(newRawJd);
+
+        List<String> added = new ArrayList<>();
+        for (String clause : newClauses) {
+            if (!hasMatchingClause(clause, oldClauses)) {
+                added.add(clause);
+                if (added.size() >= 2) break;
+            }
+        }
+
+        List<String> removed = new ArrayList<>();
+        for (String clause : oldClauses) {
+            if (!hasMatchingClause(clause, newClauses)) {
+                removed.add(clause);
+                if (removed.size() >= 2) break;
+            }
+        }
+
+        StringBuilder summary = new StringBuilder();
+        if (!added.isEmpty() || !removed.isEmpty()) {
+            summary.append("JD 改写（").append(deltaLabel).append("）：");
+            if (!added.isEmpty()) {
+                summary.append("新增");
+                for (String a : added) {
+                    summary.append("「").append(truncate(a, 34)).append("」");
+                }
+            }
+            if (!added.isEmpty() && !removed.isEmpty()) {
+                summary.append("；");
+            }
+            if (!removed.isEmpty()) {
+                summary.append("移除");
+                for (String r : removed) {
+                    summary.append("「").append(truncate(r, 34)).append("」");
+                }
+            }
+        } else {
+            summary.append("JD 内容更新（").append(deltaLabel).append("）");
+        }
+
+        String oldVal = !removed.isEmpty()
+                ? "移除：" + removed.stream().map(r -> truncate(r, 75)).collect(java.util.stream.Collectors.joining("；"))
+                : truncate(oldNorm, 120);
+        String newVal = !added.isEmpty()
+                ? "新增：" + added.stream().map(a -> truncate(a, 75)).collect(java.util.stream.Collectors.joining("；"))
+                : truncate(newNorm, 120);
+
+        return new JdReadableDiff(summary.toString(), oldVal, newVal, added, removed);
+    }
+
+    private static List<String> splitJdClauses(String raw) {
+        if (raw == null || raw.isBlank()) return List.of();
+        List<String> out = new ArrayList<>();
+        Set<String> seenCompact = new HashSet<>();
+        for (String block : JD_CLAUSE_SPLIT_PATTERN.split(raw)) {
+            if (block == null || block.isBlank()) continue;
+            for (String sub : JD_INLINE_BULLET_SPLIT_PATTERN.split(block.trim())) {
+                String cleaned = JD_LEADING_BULLET_PATTERN.matcher(sub.trim()).replaceFirst("").trim();
+                cleaned = cleaned.replaceAll("[\\s\\p{Z}\\u00A0]+", " ");
+                if (cleaned.length() < 5) continue;
+                if (cleaned.endsWith("：") || cleaned.endsWith(":")) continue;
+                String compact = compactClause(cleaned);
+                if (compact.length() < 4 || !seenCompact.add(compact)) continue;
+                out.add(cleaned);
+            }
+        }
+        return out;
+    }
+
+    private static boolean hasMatchingClause(String target, List<String> pool) {
+        String targetCompact = compactClause(target);
+        List<String> targetDigits = extractDigits(target);
+        for (String candidate : pool) {
+            String candCompact = compactClause(candidate);
+            if (targetCompact.equals(candCompact)) return true;
+            if (!targetDigits.equals(extractDigits(candidate))) {
+                // 数字门槛/年限/薪资比例发生变化时，按实质改动保留，不当作相同句跳过
+                continue;
+            }
+            int minLen = Math.min(targetCompact.length(), candCompact.length());
+            if (minLen >= 8 && (targetCompact.contains(candCompact) || candCompact.contains(targetCompact))) {
+                return true;
+            }
+            if (tokenOverlapSimilarity(target, candidate) >= 0.78) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String compactClause(String s) {
+        return s.toLowerCase(Locale.ROOT)
+                .replaceAll("[\\s\\p{Punct}，。；：、（）()【】《》“”‘’·•]+", "");
+    }
+
+    private static List<String> extractDigits(String s) {
+        List<String> digits = new ArrayList<>();
+        var m = JD_DIGITS_PATTERN.matcher(s);
+        while (m.find()) {
+            digits.add(m.group());
+        }
+        return digits;
     }
 
     private static String normalizeJd(String raw) {

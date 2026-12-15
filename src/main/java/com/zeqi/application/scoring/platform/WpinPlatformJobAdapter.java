@@ -84,6 +84,27 @@ public class WpinPlatformJobAdapter implements PlatformJobAdapter {
     }
 
     @Override
+    public List<Long> batchUpdateObservationStatus(List<Long> ids, String status) {
+        return SqlPlatformTableHelper.batchUpdateObservationStatus(dataSource, "wpin_data", "id", ids, status);
+    }
+
+    @Override
+    public boolean markObjectivePlatformClosed(Long id) {
+        return SqlPlatformTableHelper.markObjectivePlatformClosed(dataSource, "wpin_data", "id", id);
+    }
+
+    @Override
+    public boolean recordVerifiedActiveObservation(
+            Long id, String salary, String experience, String degree,
+            String hrActiveStatus, String jobDescription, java.time.LocalDateTime observedAt
+    ) {
+        return SqlPlatformTableHelper.recordVerifiedActiveObservation(
+                dataSource, "wpin_data", "id", "salary", "experience", "degree",
+                id, salary, experience, degree, hrActiveStatus, jobDescription, observedAt
+        );
+    }
+
+    @Override
     public int refreshObservationStaleness(int warnDays) {
         return SqlPlatformTableHelper.refreshObservationStaleness(dataSource, "wpin_data", warnDays);
     }

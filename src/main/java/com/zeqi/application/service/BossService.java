@@ -59,7 +59,13 @@ public class BossService {
     public static final String OBS_ACTIVE = "ACTIVE";
     public static final String OBS_UNSEEN_RECENTLY = "UNSEEN_RECENTLY";
     public static final String OBS_CLOSED_CONFIRMED = "CLOSED_CONFIRMED";
+    public static final String OBS_STALE_ARCHIVED = "STALE_ARCHIVED";
     public static final String OBS_IGNORED = "IGNORED";
+
+    /** user_archived 语义：0=正常在招，1=用户手动确认停招（锁定不自动复活），2=久未见本地软收起（复现自动恢复在招） */
+    public static final int ARCHIVE_NONE = 0;
+    public static final int ARCHIVE_MANUAL_CLOSED = 1;
+    public static final int ARCHIVE_STALE_FOLDED = 2;
 
     private final BossOptionMapper bossOptionMapper;
     private final BossIndustryMapper bossIndustryMapper;
@@ -941,7 +947,21 @@ public class BossService {
     }
 
     public static boolean isManuallyArchived(BossJobDataEntity job) {
-        return job != null && Integer.valueOf(1).equals(job.getUserArchived());
+        return job != null && job.getUserArchived() != null && job.getUserArchived() > ARCHIVE_NONE;
+    }
+
+    public static boolean isHardManualArchived(BossJobDataEntity job) {
+        return job != null && Integer.valueOf(ARCHIVE_MANUAL_CLOSED).equals(job.getUserArchived());
+    }
+
+    public static boolean isStaleArchived(BossJobDataEntity job) {
+        return job != null && Integer.valueOf(ARCHIVE_STALE_FOLDED).equals(job.getUserArchived());
+    }
+
+    public static boolean isObjectivePlatformClosed(BossJobDataEntity job) {
+        if (job == null) return false;
+        return OBS_CLOSED_CONFIRMED.equals(job.getObservationStatus())
+                || isClosedRecruitmentStatus(job.getRecruitmentStatus());
     }
 
     public static String recentHrStatus(BossJobDataEntity job, LocalDateTime now) {
@@ -991,8 +1011,7 @@ public class BossService {
 
     public static boolean isPlatformClosed(BossJobDataEntity job) {
         if (job == null) return false;
-        return isManuallyArchived(job) || OBS_CLOSED_CONFIRMED.equals(job.getObservationStatus())
-                || isClosedRecruitmentStatus(job.getRecruitmentStatus());
+        return isManuallyArchived(job) || isObjectivePlatformClosed(job);
     }
 
     public static boolean isUserIgnored(BossJobDataEntity job) {
@@ -1084,6 +1103,9 @@ public class BossService {
                 "user_ignored = CASE " +
                 "  WHEN observation_status = '" + OBS_IGNORED + "' THEN 1 " +
                 "  ELSE COALESCE(user_ignored, 0) END, " +
+                "user_archived = CASE " +
+                "  WHEN COALESCE(user_archived, 0) = " + ARCHIVE_STALE_FOLDED + " THEN " + ARCHIVE_NONE + " " +
+                "  ELSE COALESCE(user_archived, 0) END, " +
                 "hr_status_observed_at = CASE WHEN NULLIF(?, '') IS NOT NULL THEN ? ELSE hr_status_observed_at END, " +
                 "hr_active_status = COALESCE(NULLIF(?, ''), hr_active_status), " +
                 "recruitment_status = COALESCE(NULLIF(?, ''), recruitment_status), " +
@@ -1498,6 +1520,7 @@ public class BossService {
                 UPDATE boss_data SET
                     observation_status = ?,
                     recruitment_status = '已关闭',
+                    user_archived = CASE WHEN COALESCE(user_archived, 0) = 2 THEN 0 ELSE COALESCE(user_archived, 0) END,
                     closed_at = COALESCE(closed_at, ?)
                 WHERE id = ?
                 """, OBS_CLOSED_CONFIRMED, LocalDateTime.now(), rowId) > 0;
@@ -1630,6 +1653,9 @@ public class BossService {
                         "  WHEN observation_status = '" + OBS_IGNORED + "' THEN '" + OBS_IGNORED + "' " +
                         "  WHEN ? = 0 AND observation_status = '" + OBS_CLOSED_CONFIRMED + "' THEN '" + OBS_CLOSED_CONFIRMED + "' " +
                         "  ELSE '" + OBS_ACTIVE + "' END, " +
+                        "user_archived = CASE " +
+                        "  WHEN COALESCE(user_archived, 0) = " + ARCHIVE_STALE_FOLDED + " THEN " + ARCHIVE_NONE + " " +
+                        "  ELSE COALESCE(user_archived, 0) END, " +
                         "closed_at = CASE " +
                         "  WHEN ? = 1 THEN COALESCE(closed_at, ?) " +
                         "  WHEN ? = 1 AND observation_status = '" + OBS_CLOSED_CONFIRMED + "' THEN NULL " +
@@ -1809,7 +1835,8 @@ public class BossService {
     public boolean updateObservationStatus(Long id, String status) {
         if (dataSource == null || id == null || status == null) return false;
         if (!OBS_ACTIVE.equals(status) && !OBS_UNSEEN_RECENTLY.equals(status)
-                && !OBS_CLOSED_CONFIRMED.equals(status) && !OBS_IGNORED.equals(status)) {
+                && !OBS_CLOSED_CONFIRMED.equals(status) && !OBS_STALE_ARCHIVED.equals(status)
+                && !OBS_IGNORED.equals(status)) {
             return false;
         }
         try (Connection conn = dataSource.getConnection()) {
@@ -1851,6 +1878,14 @@ public class BossService {
                     return ps.executeUpdate() > 0;
                 }
             }
+            if (OBS_STALE_ARCHIVED.equals(status)) {
+                if (platformClosed) return false;
+                try (java.sql.PreparedStatement ps = conn.prepareStatement(
+                        "UPDATE boss_data SET user_archived = 2 WHERE id = ?")) {
+                    ps.setLong(1, id);
+                    return ps.executeUpdate() > 0;
+                }
+            }
             try (java.sql.PreparedStatement ps = conn.prepareStatement(
                     "UPDATE boss_data SET observation_status = ? WHERE id = ?")) {
                 ps.setString(1, status);
@@ -1861,6 +1896,33 @@ public class BossService {
             log.warn("更新岗位观测状态失败 (id={}, status={}): {}", id, status, e.getMessage());
             return false;
         }
+    }
+
+    /**
+     * 批量更新 Boss 岗位观测/忽略/手动归档状态（单事务执行，绝不修改 updated_at）。
+     */
+    public List<Long> batchUpdateObservationStatus(List<Long> ids, String status) {
+        return com.zeqi.application.scoring.platform.SqlPlatformTableHelper.batchUpdateObservationStatus(
+                dataSource, "boss_data", "id", ids, status
+        );
+    }
+
+    /**
+     * 实测原岗详情页确认「仍在招」后刷新观测时间与最新详情字段（绝不修改 updated_at 与投递状态）。
+     */
+    public boolean recordVerifiedActiveObservation(
+            Long id,
+            String salary,
+            String experience,
+            String degree,
+            String hrActiveStatus,
+            String jobDescription,
+            LocalDateTime observedAt
+    ) {
+        return com.zeqi.application.scoring.platform.SqlPlatformTableHelper.recordVerifiedActiveObservation(
+                dataSource, "boss_data", "id", "salary", "experience", "degree",
+                id, salary, experience, degree, hrActiveStatus, jobDescription, observedAt
+        );
     }
 
     /**

@@ -65,6 +65,26 @@ public class BossPlatformJobAdapter implements PlatformJobAdapter {
     }
 
     @Override
+    public List<Long> batchUpdateObservationStatus(List<Long> ids, String status) {
+        return bossService.batchUpdateObservationStatus(ids, status);
+    }
+
+    @Override
+    public boolean markObjectivePlatformClosed(Long id) {
+        return bossService.markBossJobClosedWithoutTouchingUpdatedAt(id);
+    }
+
+    @Override
+    public boolean recordVerifiedActiveObservation(
+            Long id, String salary, String experience, String degree,
+            String hrActiveStatus, String jobDescription, java.time.LocalDateTime observedAt
+    ) {
+        return bossService.recordVerifiedActiveObservation(
+                id, salary, experience, degree, hrActiveStatus, jobDescription, observedAt
+        );
+    }
+
+    @Override
     public int refreshObservationStaleness(int warnDays) {
         return bossService.refreshObservationStaleness(warnDays);
     }

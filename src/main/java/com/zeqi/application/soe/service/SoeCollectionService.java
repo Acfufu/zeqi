@@ -290,11 +290,15 @@ public class SoeCollectionService {
                 .setSql("seen_count = COALESCE(seen_count, 1) + 1");
         LocalDateTime deadline = item.getDeadlineAt();
         boolean futureDeadline = deadline != null && deadline.isAfter(now);
+        boolean staleFolded = Integer.valueOf(BossService.ARCHIVE_STALE_FOLDED).equals(existing.getUserArchived());
         boolean reopen = futureDeadline && SoeService.RECRUITMENT_EXPIRED.equals(existing.getRecruitmentStatus())
-                && !Integer.valueOf(1).equals(existing.getUserArchived())
+                && !Integer.valueOf(BossService.ARCHIVE_MANUAL_CLOSED).equals(existing.getUserArchived())
                 && !Integer.valueOf(1).equals(existing.getUserIgnored());
         if (reopen || !BossService.OBS_CLOSED_CONFIRMED.equals(existing.getObservationStatus())) {
             update.set("observation_status", BossService.OBS_ACTIVE);
+            if (staleFolded && !Integer.valueOf(1).equals(existing.getUserIgnored())) {
+                update.set("user_archived", BossService.ARCHIVE_NONE);
+            }
         }
         if (reopen) {
             update.set("recruitment_status", "在招").set("closed_at", null);

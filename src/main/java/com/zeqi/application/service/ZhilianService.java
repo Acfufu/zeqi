@@ -671,12 +671,16 @@ public class ZhilianService {
             update.setSourceExpectLabel(incoming.getSourceExpectLabel().trim());
         }
 
-        // 仅在未被用户忽略或人工归档且非已确认停招时自动恢复为 ACTIVE
+        // 仅在未被用户忽略或手动确认停招且非平台已确认停招时自动恢复为 ACTIVE；若原为「久未见收起(user_archived=2)」，重新扫到自动复位恢复在招
         String curObs = safeTrim(existing.getObservationStatus());
+        boolean staleFolded = Integer.valueOf(BossService.ARCHIVE_STALE_FOLDED).equals(existing.getUserArchived());
         if (!Integer.valueOf(1).equals(existing.getUserIgnored())
-                && !Integer.valueOf(1).equals(existing.getUserArchived())
+                && !Integer.valueOf(BossService.ARCHIVE_MANUAL_CLOSED).equals(existing.getUserArchived())
                 && !"CLOSED_CONFIRMED".equalsIgnoreCase(curObs)) {
             update.setObservationStatus("ACTIVE");
+            if (staleFolded) {
+                update.setUserArchived(BossService.ARCHIVE_NONE);
+            }
         }
 
         // 刷新变动字段并尽量用新采集到的丰富信息补齐空字段
@@ -764,8 +768,9 @@ public class ZhilianService {
     private void updateDetailFieldsLocked(Long id, String jobDescription, String companyAddress, String introduce, String hrName,
                                           String hrTitle, String jobLabels, String financingStage, String industry, String companyScale) {
         LocalDateTime now = LocalDateTime.now();
-        ZhilianJobDataEntity existing = (nonBlank(jobLabels) || nonBlank(financingStage) || nonBlank(industry) || nonBlank(companyScale))
-                ? zhilianJobDataMapper.selectById(id) : null;
+        boolean needExisting = nonBlank(jobDescription) || nonBlank(jobLabels)
+                || nonBlank(financingStage) || nonBlank(industry) || nonBlank(companyScale);
+        ZhilianJobDataEntity existing = needExisting ? zhilianJobDataMapper.selectById(id) : null;
         ZhilianJobDataEntity upd = new ZhilianJobDataEntity();
         upd.setId(id);
         if (nonBlank(jobDescription)) upd.setJobDescription(jobDescription.trim());
@@ -788,6 +793,19 @@ public class ZhilianService {
         }
         upd.setLastDetailFetchedAt(now);
         zhilianJobDataMapper.updateById(upd);
+
+        if (jobChangeLogService != null && existing != null && nonBlank(existing.getJobDescription()) && nonBlank(jobDescription)) {
+            try {
+                ZhilianJobDataEntity after = zhilianJobDataMapper.selectById(id);
+                if (after != null) {
+                    var beforeView = com.zeqi.application.scoring.platform.ZhilianPlatformJobAdapter.toCanonical(existing).toScoringView();
+                    var afterView = com.zeqi.application.scoring.platform.ZhilianPlatformJobAdapter.toCanonical(after).toScoringView();
+                    jobChangeLogService.detectAndRecordChanges(ScoringModels.PLATFORM_ZHILIAN, beforeView, afterView, now);
+                }
+            } catch (Exception ex) {
+                log.debug("记录智联详情复扫 JD 异动失败: {}", ex.getMessage());
+            }
+        }
     }
 
     public void touchDetailAttempted(Long id) {
@@ -841,6 +859,7 @@ public class ZhilianService {
                 .eq("id", rowId)
                 .set("observation_status", BossService.OBS_CLOSED_CONFIRMED)
                 .set("recruitment_status", "已关闭")
+                .setSql("user_archived = CASE WHEN COALESCE(user_archived, 0) = 2 THEN 0 ELSE COALESCE(user_archived, 0) END")
                 .setSql("closed_at = COALESCE(closed_at, {0})", LocalDateTime.now().toString())) > 0;
     }
 

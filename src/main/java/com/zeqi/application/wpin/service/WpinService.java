@@ -364,6 +364,7 @@ public class WpinService {
                     .eq("id", id)
                     .set("observation_status", BossService.OBS_CLOSED_CONFIRMED)
                     .set("recruitment_status", "已关闭")
+                    .setSql("user_archived = CASE WHEN COALESCE(user_archived, 0) = 2 THEN 0 ELSE COALESCE(user_archived, 0) END")
                     .set("closed_at", LocalDateTime.now())) > 0;
         } finally {
             ScoringWriteLock.LOCK.unlock();
@@ -545,11 +546,13 @@ public class WpinService {
                             || existing.getClosedAt() != null
             );
 
+            boolean staleFolded = Integer.valueOf(BossService.ARCHIVE_STALE_FOLDED).equals(existing.getUserArchived());
             UpdateWrapper<WpinJobEntity> uw = new UpdateWrapper<WpinJobEntity>()
                     .eq("id", existing.getId())
                     .set("last_seen_at", now)
                     .set("seen_count", nextSeen)
                     .set("observation_status", incomingClosed ? BossService.OBS_CLOSED_CONFIRMED : BossService.OBS_ACTIVE)
+                    .set(staleFolded, "user_archived", BossService.ARCHIVE_NONE)
                     .set(reopenFromClosed, "recruitment_status", null)
                     .set(reopenFromClosed, "closed_at", null)
                     .set("risk_flags_json", writeJson(updatedRisks))

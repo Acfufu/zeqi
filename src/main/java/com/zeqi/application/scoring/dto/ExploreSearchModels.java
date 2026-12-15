@@ -284,7 +284,12 @@ public final class ExploreSearchModels {
         private String observationStatus;
         private boolean platformClosed;
         private boolean userIgnored;
+        private boolean userArchived;
+        private boolean staleArchived;
         private boolean hasFullJd;
+        private boolean hasRecentChanges;
+        @Builder.Default
+        private List<ScoringModels.JobChangeItemDto> recentChanges = new ArrayList<>();
         private Double score;
         private String grade;
         private Double aiScore;
