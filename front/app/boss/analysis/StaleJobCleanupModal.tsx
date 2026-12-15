@@ -601,9 +601,9 @@ export function StaleJobCleanupModal({
         }
         pressedOutsideRef.current = false
       }}
-      className="celadon-corners m-auto w-[min(580px,calc(100vw-2rem))] max-h-[86vh] rounded-2xl border border-[#d7e0ec] dark:border-white/[0.14] bg-white dark:bg-[#171d29] p-0 text-foreground shadow-2xl overflow-hidden backdrop:bg-slate-950/45 dark:backdrop:bg-black/65"
+      className="fixed inset-0 m-auto w-[min(580px,calc(100vw-2rem))] max-h-[86vh] rounded-2xl border border-[#d7e0ec] dark:border-white/[0.14] bg-white dark:bg-[#171d29] p-0 text-foreground shadow-2xl overflow-hidden backdrop:bg-slate-950/45 dark:backdrop:bg-black/65"
     >
-      <div className="flex max-h-[86vh] flex-col">
+      <div className="celadon-corners relative flex max-h-[86vh] flex-col">
         {/* 极简顶栏 */}
         <div className="flex items-center justify-between gap-3 border-b border-[#d7e0ec]/75 dark:border-white/10 px-5 py-3.5 shrink-0">
           <div className="flex items-center gap-2 min-w-0">

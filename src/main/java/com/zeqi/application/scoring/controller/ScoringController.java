@@ -607,6 +607,7 @@ public class ScoringController {
             @RequestParam(value = "activeHrOnly", required = false, defaultValue = "false") Boolean activeHrOnly,
             @RequestParam(value = "changedOnly", required = false, defaultValue = "false") Boolean changedOnly,
             @RequestParam(value = "freshOnly", required = false, defaultValue = "false") Boolean freshOnly,
+            @RequestParam(value = "aiAnalyzedOnly", required = false, defaultValue = "false") Boolean aiAnalyzedOnly,
             @RequestParam(value = "trackerFilter", required = false) String trackerFilter,
             @RequestParam(value = "sortBy", required = false, defaultValue = "score") String sortBy,
             @RequestParam(value = "page", required = false, defaultValue = "1") Integer page,
@@ -641,10 +642,54 @@ public class ScoringController {
                 Boolean.TRUE.equals(activeHrOnly),
                 Boolean.TRUE.equals(changedOnly),
                 Boolean.TRUE.equals(freshOnly),
+                Boolean.TRUE.equals(aiAnalyzedOnly),
                 effectiveSortBy,
                 exportAll ? 1 : page,
                 exportAll ? Integer.MAX_VALUE : size, industry, sourceKeyword, trackerFilter, trackId, sourceFilter,
                 recruitmentType, entryType, major, Boolean.TRUE.equals(unexpiredOnly), distanceOrigin
+        );
+    }
+
+    /**
+     * 兼容既有 30 参 Java 直调签名（供单元测试沿用，默认 aiAnalyzedOnly=false）。
+     */
+    public RecommendationPagedResult listPlatformRecommendations(
+            String platform,
+            String statuses,
+            String location,
+            String experience,
+            String degree,
+            Double minK,
+            Double maxK,
+            String keyword,
+            String sourceKeyword,
+            String industry,
+            Boolean filterHeadhunter,
+            String grades,
+            String observationFilter,
+            Boolean hideVetoed,
+            Boolean activeHrOnly,
+            Boolean changedOnly,
+            Boolean freshOnly,
+            String trackerFilter,
+            String sortBy,
+            Integer page,
+            Integer size,
+            boolean exportAll,
+            Long trackId,
+            String sourceFilter,
+            String recruitmentType,
+            String entryType,
+            String major,
+            Boolean unexpiredOnly,
+            Double originLng,
+            Double originLat
+    ) {
+        return listPlatformRecommendations(
+                platform, statuses, location, experience, degree, minK, maxK, keyword, sourceKeyword, industry,
+                filterHeadhunter, grades, observationFilter, hideVetoed, activeHrOnly, changedOnly, freshOnly, false,
+                trackerFilter, sortBy, page, size, exportAll, trackId, sourceFilter, recruitmentType, entryType, major,
+                unexpiredOnly, originLng, originLat
         );
     }
 

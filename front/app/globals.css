@@ -233,8 +233,8 @@
     font-family: "Songti SC", "Noto Serif SC", "STSong", "FangSong", Georgia, serif;
   }
 
-  /* 宋瓷天青：极细对角青瓷折线（用于总览漏斗、页头、版本弹窗等视觉锚点） */
-  .celadon .celadon-corners {
+  /* 宋瓷天青：极细对角青瓷折线（用于总览漏斗、页头、版本弹窗等视觉锚点；排除原生 <dialog> 避免覆盖其 position: fixed 顶层居中） */
+  .celadon .celadon-corners:not(dialog) {
     position: relative;
   }
   .celadon .celadon-corners::before,
@@ -668,8 +668,8 @@ html.whale .sidebar-whale-backdrop {
   );
 }
 
-/* 大肥鱼版「鎏金对角折线」（呼应深蓝女仆裙摆的金线刺绣） */
-html.whale .celadon-corners {
+/* 大肥鱼版「鎏金对角折线」（呼应深蓝女仆裙摆的金线刺绣；排除原生 <dialog> 避免破坏顶层居中） */
+html.whale .celadon-corners:not(dialog) {
   position: relative;
 }
 html.whale .celadon-corners::before,
@@ -1000,9 +1000,12 @@ html.privacy-mode .privacy-mask-strong {
 }
 
 /* ============================================================================
-   原生 <dialog> 模态弹窗滚轮隔离与背景遮罩（遵循 Modern Web Guidance）
+   原生 <dialog> 模态弹窗视口居中、滚轮隔离与背景遮罩（遵循 Modern Web Guidance）
    ============================================================================ */
 dialog:modal {
+  position: fixed;
+  inset: 0;
+  margin: auto;
   overscroll-behavior: contain;
 }
 
@@ -1067,14 +1070,4 @@ dialog::backdrop {
 html[data-reduce-chart-motion="true"] .zeqi-bar-fill,
 html[data-reduce-chart-motion="true"] .zeqi-row-reveal {
   transition: none !important;
-}
-
-/* 原生顶层弹窗滚动隔离（遵循现代 Web 模态层约束） */
-dialog:modal {
-  overscroll-behavior: contain;
-}
-
-dialog::backdrop {
-  overflow: hidden;
-  overscroll-behavior: contain;
 }

@@ -561,9 +561,9 @@ function BatchDeliverDialogContent({
         }
         pressedOutsideRef.current = false
       }}
-      className="celadon-corners m-auto w-[min(700px,calc(100vw-2rem))] max-h-[88vh] rounded-2xl border border-[#d7e0ec] dark:border-white/[0.14] bg-white dark:bg-[#171d29] p-0 text-foreground shadow-2xl overflow-hidden backdrop:bg-slate-950/45 dark:backdrop:bg-black/65"
+      className="fixed inset-0 m-auto w-[min(700px,calc(100vw-2rem))] max-h-[88vh] rounded-2xl border border-[#d7e0ec] dark:border-white/[0.14] bg-white dark:bg-[#171d29] p-0 text-foreground shadow-2xl overflow-hidden backdrop:bg-slate-950/45 dark:backdrop:bg-black/65"
     >
-      <div className="flex max-h-[88vh] flex-col">
+      <div className="celadon-corners relative flex max-h-[88vh] flex-col">
         {/* 顶栏 */}
         <div className="flex items-start justify-between gap-3 border-b border-[#d7e0ec]/80 dark:border-white/10 px-5 py-4 shrink-0">
           <div className="min-w-0">
