@@ -44,6 +44,9 @@ import java.util.regex.Pattern;
 /**
  * 51job（前程无忧）采集与投递执行器（Phase 5-B3 加固版）。
  * <p>
+ * 现网 DOM 实测基线：2026-12-15（登录前/登录后 20 张列表卡 + 3 类独立详情页交叉核验：
+ * https://we.51job.com/pc/search 与 https://jobs.51job.com/all/*.html）。
+ * <p>
  * 默认采用安全纯采集模式（autoDeliver = false，不自动点击申请按钮）：
  * - 拦截 /api/job/search-pc JSON 提取富元数据（JSON 数组标签、公司性质/融资、商圈、经纬度与 HR 信息）；
  * - 接入观测生命周期 Upsert、复扫异动日志与 PlatformAttemptBudget 持久化日预算；
@@ -1583,9 +1586,9 @@ public class Job51 {
                 return;
             }
 
-            // 兼容 51job 默认排序触发一次接口刷新
+            // 兼容 51job 默认排序触发一次接口刷新（2026-12-15 实测排序控件为非 div 的 .ss 元素）
             try {
-                Locator sortOptions = page.locator("div.ss");
+                Locator sortOptions = page.locator(".ss");
                 if (sortOptions.count() > 0 && isVisibleSafe(sortOptions.first())) {
                     sortOptions.first().click();
                     PlaywrightUtil.sleep(1);
@@ -1815,13 +1818,19 @@ public class Job51 {
                     if (isBlocked() || checkAndRecordBlock(page)) {
                         return -1;
                     }
-                    if ("已投递".equals(pj.deliveryStatus()) || pj.skipAutoDeliver() || !pj.cardIdVerified()) {
+                    if ("已投递".equals(pj.deliveryStatus()) || pj.skipAutoDeliver()) {
+                        continue;
+                    }
+                    if (!pj.cardIdVerified()) {
+                        log.info("51job 自动投递跳过（卡片未核验到与接口一致的 jobId）：{} - {} (jobId={})",
+                                pj.companyName(), pj.jobTitle(), pj.jobId());
                         continue;
                     }
 
                     ElementHandle card = safeElementHandle(resolveVerifiedCardForJob(pj.index(), pj.jobId()));
                     if (card == null) {
-                        log.debug("51job 自动投递前未核对到与 jobId={} 一致的卡片，安全跳过", pj.jobId());
+                        log.info("51job 自动投递跳过（投递前未核对到与 jobId={} 一致的卡片）：{} - {}",
+                                pj.jobId(), pj.companyName(), pj.jobTitle());
                         continue;
                     }
 
@@ -1838,6 +1847,12 @@ public class Job51 {
                             String txt = safeStr(cardApplyBtn.textContent()).trim();
                             if (txt.contains("已申请") || txt.contains("已投递")) {
                                 job51Service.syncAlreadyDelivered(pj.jobId());
+                                continue;
+                            }
+                            if (cardApplyBtn.getAttribute("disabled") != null
+                                    || "true".equalsIgnoreCase(cardApplyBtn.getAttribute("aria-disabled"))) {
+                                log.info("51job 自动投递跳过（卡片申请按钮不可用）：{} - {} (jobId={})",
+                                        pj.companyName(), pj.jobTitle(), pj.jobId());
                                 continue;
                             }
                             clickedHandle = safeElementHandle(cardApplyBtn);
@@ -1921,6 +1936,8 @@ public class Job51 {
         Locator checkbox = currentCard.locator("div.ick").first();
         Locator batchBtn = page.locator("div.tabs_in button.p_but").nth(1);
         if (checkbox.count() == 0 || page.locator("div.tabs_in button.p_but").count() <= 1) {
+            log.info("51job 自动投递跳过（卡片未匹配到投递按钮且页面无旧版勾选批量条）：{} - {} (jobId={})",
+                    pj.companyName(), pj.jobTitle(), pj.jobId());
             return false;
         }
         try {
@@ -2018,9 +2035,19 @@ public class Job51 {
         }
     }
 
-    private Locator findCardApplyButton(Locator card) {
+    /**
+     * 2026-12-15 实测基线：we.51job.com/pc/search 20/20 卡片投递按钮为
+     * {@code <button class="btn apply" trace-name="申请职位-职位下">投递</button>}（同卡另有 {@code .chat}「去聊聊」需排除），
+     * 同时兼容历史版本「申请职位 / 申请 / 已申请」按钮。
+     */
+    Locator findCardApplyButton(Locator card) {
+        if (card == null) return null;
         String[] selectors = {
+                "button.btn.apply",
+                "button[trace-name*='申请职位']",
                 "button:has-text('申请职位')",
+                "button:has-text('投递')",
+                "button:has-text('已投递')",
                 "button:has-text('申请')",
                 "button:has-text('已申请')",
                 "a:has-text('申请职位')",
@@ -2030,6 +2057,10 @@ public class Job51 {
             try {
                 Locator btn = card.locator(sel).first();
                 if (btn.count() > 0 && isVisibleSafe(btn)) {
+                    String txt = safeStr(btn.textContent()).trim();
+                    if (txt.contains("聊聊") || txt.contains("沟通") || txt.contains("收藏")) {
+                        continue;
+                    }
                     return btn;
                 }
             } catch (Exception ignored) {}
@@ -2189,7 +2220,11 @@ public class Job51 {
     }
 
     /**
-     * 严格核对卡片自身的岗位属性、内部链接与子元素岗位属性：任意两处存在不一致即视为局部刷新冲突，返回 null 拒绝操作或记账。
+     * 严格核对卡片自身的岗位属性、sensorsdata 埋点 JSON、内部链接与子元素岗位属性：
+     * 任意两处存在不一致即视为局部刷新冲突，返回 null 拒绝操作或记账。
+     * <p>
+     * 2026-12-15 实测基线：we.51job.com/pc/search 20/20 登录态卡片仅在子元素
+     * {@code div.joblist-item-job.sensors_exposure[sensorsdata]} JSON 中携带 {@code jobId}。
      */
     Long extractJobIdFromCard(Locator card) {
         if (card == null) return null;
@@ -2200,6 +2235,11 @@ public class Job51 {
                 if (id == null) continue;
                 if (resolved != null && !resolved.equals(id)) return null;
                 resolved = id;
+            }
+            Long cardSensorsId = parseJobIdFromSensorsData(card.getAttribute("sensorsdata"));
+            if (cardSensorsId != null) {
+                if (resolved != null && !resolved.equals(cardSensorsId)) return null;
+                resolved = cardSensorsId;
             }
             Locator anchors = card.locator(
                     "a[href*='/pc/jobdetail'], a[href*='jobs.51job.com/'], a.jname[href], a[href*='jobId=']"
@@ -2229,9 +2269,39 @@ public class Job51 {
                     }
                 }
             }
+            Locator sensorsEls = card.locator("[sensorsdata]");
+            if (sensorsEls != null) {
+                int sensorsCount = Math.min(sensorsEls.count(), 4);
+                for (int i = 0; i < sensorsCount; i++) {
+                    Locator el = (i == 0) ? sensorsEls.first() : sensorsEls.nth(i);
+                    if (el == null) continue;
+                    Long id = parseJobIdFromSensorsData(el.getAttribute("sensorsdata"));
+                    if (id == null) continue;
+                    if (resolved != null && !resolved.equals(id)) return null;
+                    resolved = id;
+                }
+            }
             return resolved;
         } catch (Exception ignored) {}
         return null;
+    }
+
+    static Long parseJobIdFromSensorsData(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        try {
+            JsonNode node = OBJECT_MAPPER.readTree(raw.trim());
+            if (node == null || !node.isObject()) return null;
+            JsonNode jobIdNode = node.get("jobId");
+            if (jobIdNode == null || jobIdNode.isNull()) jobIdNode = node.get("jobid");
+            if (jobIdNode == null || jobIdNode.isNull()) jobIdNode = node.get("job_id");
+            if (jobIdNode == null || jobIdNode.isNull()) return null;
+            String text = jobIdNode.isNumber() ? String.valueOf(jobIdNode.asLong()) : jobIdNode.asText();
+            if (text == null || !text.trim().matches("\\d+")) return null;
+            long parsed = Long.parseLong(text.trim());
+            return parsed > 0 ? parsed : null;
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     private static Long parseDigitsJobId(String raw) {

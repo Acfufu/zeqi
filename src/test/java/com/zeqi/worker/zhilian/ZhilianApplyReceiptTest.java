@@ -889,4 +889,101 @@ class ZhilianApplyReceiptTest {
                 "旧版卡片属性与标题链接 jobId 冲突时必须判冲突返回 null");
         assertNull(worker.resolveVerifiedLegacyCardForJob(2, "CC703"));
     }
+
+    @Test
+    void live2026SplitPaneMatchesViewMoreOutsideSummaryAndTextFallbackPrefersInnerNodes() {
+        ZhilianService svc = mock(ZhilianService.class);
+        when(svc.reserveDeliverAttempt(anyLong())).thenReturn(true);
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.url()).thenReturn("https://www.zhaopin.com/jobs/?jl=530&kw=Java");
+        when(page.locator(anyString())).thenReturn(empty);
+
+        // 1. 2026-12-15 现网分栏（含代招场景）：卡片/面板/summary 均无 data-job-id，唯一 jobId 在 summary 外的 a.job-detail-view-more
+        Locator cardTitle = visibleLocator("Java开发", "job-card__title-clamp");
+        Locator cardCompany = visibleLocator("某人力外包公司", "job-card__company-name");
+        Locator card = visibleLocator("Java开发 某人力外包公司", "job-card");
+        when(card.locator(anyString())).thenReturn(empty);
+        when(card.locator(".job-card__title-clamp")).thenReturn(cardTitle);
+        when(card.locator("a.job-card__company-name")).thenReturn(cardCompany);
+        ElementHandle cardHandle = mock(ElementHandle.class);
+        when(card.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(cardHandle);
+        when(page.locator(".job-list-panel > .job-card")).thenReturn(card);
+
+        Locator panelTitle = visibleLocator("Java开发 1.2-1.9万", "job-detail-summary__title");
+        Locator panelTitleText = visibleLocator("Java开发", "job-detail-summary__title-text");
+        Locator panelCompany = visibleLocator("客户公司：真实雇主 / 20-99人", "job-detail-summary__company");
+        Locator panelCompanyName = visibleLocator("客户公司：真实雇主", "job-detail-summary__company-name");
+        Locator panel = visibleLocator("Java开发 1.2-1.9万 客户公司：真实雇主", "job-detail-panel");
+        when(panel.locator(anyString())).thenReturn(empty);
+        Locator summary = visibleLocator("Java开发 1.2-1.9万", "job-detail-summary");
+        when(summary.locator(anyString())).thenReturn(empty);
+        when(panel.locator(".job-detail-summary")).thenReturn(summary);
+        when(panel.locator(".job-detail-summary__title")).thenReturn(panelTitle);
+        when(panel.locator(".job-detail-summary__title-text")).thenReturn(panelTitleText);
+        when(panel.locator(".job-detail-summary__company")).thenReturn(panelCompany);
+        when(panel.locator(".job-detail-summary__company-name")).thenReturn(panelCompanyName);
+
+        AtomicReference<String> viewMoreHref = new AtomicReference<>("https://www.zhaopin.com/jobdetail/CC_PREV_JOB.htm");
+        Locator viewMore = visibleLocator("查看更多职位信息", "job-detail-view-more");
+        when(viewMore.getAttribute("href")).thenAnswer(inv -> viewMoreHref.get());
+        when(panel.locator(ZhiLian.MODERN_DETAIL_LINK_SELECTOR)).thenReturn(viewMore);
+
+        // 模拟点击左卡后右栏异步延迟切换为目标 jobId，点击立即投递后原位变为「继续沟通」
+        java.util.concurrent.atomic.AtomicInteger polls = new java.util.concurrent.atomic.AtomicInteger(0);
+        doAnswer(inv -> {
+            if (polls.incrementAndGet() >= 1) {
+                viewMoreHref.set("https://www.zhaopin.com/jobdetail/CCL20261215J01.htm?refcode=4019");
+            }
+            return null;
+        }).when(page).waitForTimeout(250);
+
+        AtomicBoolean applied = new AtomicBoolean(false);
+        Locator applyBtn = visibleLocator("立即投递", "a-button job-detail-summary__apply a--bordered a--filled");
+        ElementHandle applyHandle = mock(ElementHandle.class);
+        when(applyBtn.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(applyHandle);
+        when(applyHandle.textContent()).thenAnswer(inv -> applied.get() ? "继续沟通" : "立即投递");
+        when(applyHandle.evaluate(anyString(), eq(ZhiLian.DETAIL_ACTION_SELECTOR))).thenReturn(true);
+        doAnswer(inv -> {
+            applied.set(true);
+            return null;
+        }).when(applyHandle).click(any(ElementHandle.ClickOptions.class));
+        when(panel.locator(ZhiLian.DETAIL_ACTION_SELECTOR)).thenReturn(applyBtn);
+        when(page.locator(".job-detail-panel:visible")).thenReturn(panel);
+
+        ZhilianJobDataEntity agencyJob = new ZhilianJobDataEntity();
+        agencyJob.setId(2026L);
+        agencyJob.setJobId("CCL20261215J01");
+        agencyJob.setJobTitle("Java开发");
+        agencyJob.setCompanyName("某人力外包公司");
+        agencyJob.setDeliveryStatus("未投递");
+
+        ZhiLian worker = new ZhiLian(svc);
+        worker.setPage(page);
+        worker.setConfig(new ZhilianConfig());
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            ReflectionTestUtils.invokeMethod(worker, "tryDeliverOnModernSplitPane", agencyJob);
+        }
+        verify(cardHandle).click(any(ElementHandle.ClickOptions.class));
+        verify(applyHandle).click(any(ElementHandle.ClickOptions.class));
+        verify(svc).markDeliveredById(2026L);
+
+        // 2. summary 与 panel 外链 ID 冲突时必须 fail-closed 返回 false
+        Locator conflictingSummaryLink = visibleLocator("旧摘要链", "");
+        when(conflictingSummaryLink.getAttribute("href")).thenReturn("https://www.zhaopin.com/jobdetail/CC_CONFLICT.htm");
+        when(summary.locator(anyString())).thenReturn(conflictingSummaryLink);
+        assertFalse(worker.matchesModernDetail(panel, agencyJob), "摘要链接与右栏 view-more 链接冲突时必须拒绝匹配");
+        when(summary.locator(anyString())).thenReturn(empty);
+
+        // 3. 无 jobId 链接时文本兜底必须优先读 .job-detail-summary__title-text 与 .job-detail-summary__company-name（避免被薪资与 meta 污染）
+        Locator matchingCompanyName = visibleLocator("某人力外包公司", "job-detail-summary__company-name");
+        when(panel.locator(ZhiLian.MODERN_DETAIL_LINK_SELECTOR)).thenReturn(empty);
+        when(panel.locator(".job-detail-summary__company-name")).thenReturn(matchingCompanyName);
+        ZhilianJobDataEntity unkeyedJob = new ZhilianJobDataEntity();
+        unkeyedJob.setJobTitle("Java开发");
+        unkeyedJob.setCompanyName("某人力外包公司");
+        assertTrue(worker.matchesModernDetail(panel, unkeyedJob),
+                "无 jobId 时应通过纯标题子节点与纯公司名子节点匹配，而非被父容器薪资/meta 破坏");
+    }
 }

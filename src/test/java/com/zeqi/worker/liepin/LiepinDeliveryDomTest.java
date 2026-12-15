@@ -124,4 +124,70 @@ class LiepinDeliveryDomTest {
             verify(service, never()).syncAlreadyDelivered(anyLong());
         }
     }
+
+    @Test
+    void live2026SplitPaneDomSwitchesDetailAndChatsOnRightCard() {
+        try (var driver = Playwright.create(new Playwright.CreateOptions()
+                .setEnv(Map.of("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD", "1")));
+             var browser = driver.chromium().launch(new BrowserType.LaunchOptions()
+                     .setExecutablePath(Path.of(System.getenv("BOSS_TEST_CHROME"))).setHeadless(true));
+             var context = browser.newContext(new com.microsoft.playwright.Browser.NewContextOptions().setOffline(true))) {
+            String listUrl = "https://www.liepin.com/zhaopin/?city=010&dq=010&key=Java&currentPage=0";
+            String html = """
+                    <!doctype html><body>
+                    <div class="job-card-pc-container" style="display:none"></div>
+                    <div class="job-card-pc-container search-job-card"
+                         data-tlg-ext="%7B%22jobId%22%3A%2287302475%22%7D"
+                         onclick="switchDetail('87302475', '2')">直招Java</div>
+                    <div class="job-card-pc-container search-job-card"
+                         data-tlg-ext="%7B%22jobId%22%3A%2282499581%22%7D"
+                         onclick="switchDetail('82499581', '1')">猎头Java</div>
+                    <div class="search-job-detail-card" data-status="ready" data-job-id="87302475"
+                         data-job-kind="2" data-tlg-scm="cid=2_87302475&scene=search">
+                      <button type="button" data-tlg-elem-id="c_pc_search_job_detail_card_chat_btn"
+                              data-tlg-scm="cid=2_87302475&scene=search"
+                              onclick="window.chatClicks++;this.innerText='继续聊'">聊一聊</button>
+                    </div>
+                    <script>
+                      window.chatClicks = 0;
+                      function switchDetail(id, kind) {
+                        const pane = document.querySelector('.search-job-detail-card');
+                        pane.setAttribute('data-status', 'loading');
+                        setTimeout(() => {
+                          pane.setAttribute('data-job-id', id);
+                          pane.setAttribute('data-job-kind', kind);
+                          pane.setAttribute('data-tlg-scm', 'cid=' + kind + '_' + id + '&scene=search');
+                          const btn = pane.querySelector('[data-tlg-elem-id="c_pc_search_job_detail_card_chat_btn"]');
+                          btn.setAttribute('data-tlg-scm', 'cid=' + kind + '_' + id + '&scene=search');
+                          btn.innerText = '聊一聊';
+                          pane.setAttribute('data-status', 'ready');
+                        }, 150);
+                      }
+                    </script>
+                    """;
+            context.route("**/*", route -> {
+                if (listUrl.equals(route.request().url())) {
+                    route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody(html));
+                } else route.abort();
+            });
+            var page = context.newPage();
+            page.navigate(listUrl);
+            var worker = new Liepin();
+            worker.setPage(page);
+
+            var detailPane = page.locator(Locators.DETAIL_SPLIT_CARD + ":visible");
+            assertTrue(worker.matchesSplitDetailCard(detailPane, 87302475L));
+            assertNotNull(worker.findSplitDetailChatButton(detailPane, 87302475L));
+            assertNull(worker.findSplitDetailChatButton(detailPane, 82499581L));
+
+            var headhunterCard = worker.resolveVerifiedCardForJob(0, 82499581L);
+            assertNotNull(headhunterCard);
+            headhunterCard.click();
+            page.waitForTimeout(300);
+            assertTrue(worker.matchesSplitDetailCard(detailPane, 82499581L));
+            var hhBtn = worker.findSplitDetailChatButton(detailPane, 82499581L);
+            assertNotNull(hhBtn);
+            assertEquals("聊一聊", hhBtn.textContent().trim());
+        }
+    }
 }

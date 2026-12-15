@@ -1112,4 +1112,97 @@ class Job51ApplyReceiptTest {
         verify(svc2, never()).recordDeliverAttempt();
         verify(svc2, never()).markDelivered(anyLong());
     }
+
+    @Test
+    void live2026SensorsDataJobIdAndBtnApplyAutoDelivery() {
+        Job51Service svc = mock(Job51Service.class);
+        when(svc.reserveDeliverAttempt(anyLong())).thenReturn(true);
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+        java.util.concurrent.atomic.AtomicReference<String> currentUrl = new java.util.concurrent.atomic.AtomicReference<>("");
+        when(page.url()).thenAnswer(inv -> currentUrl.get());
+        when(page.navigate(anyString(), any())).thenAnswer(inv -> {
+            currentUrl.set(inv.getArgument(0, String.class));
+            return null;
+        });
+
+        // 1. 2026-12-15 现网 51job 卡片：无 data-jobid/a[href]，仅子元素 [sensorsdata] 含 jobId，按钮为 button.btn.apply「投递」
+        Locator sensorsEl = mock(Locator.class);
+        when(sensorsEl.count()).thenReturn(1);
+        when(sensorsEl.first()).thenReturn(sensorsEl);
+        when(sensorsEl.nth(0)).thenReturn(sensorsEl);
+        when(sensorsEl.getAttribute("sensorsdata"))
+                .thenReturn("{\"jobId\":\"172189266\",\"jobTitle\":\"Java高级开发\"}");
+
+        Locator card = visibleLocator("Java高级开发", "joblist-item");
+        when(card.locator(anyString())).thenReturn(empty);
+        when(card.locator("[sensorsdata]")).thenReturn(sensorsEl);
+        ElementHandle cardHandle = mock(ElementHandle.class);
+        when(card.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(cardHandle);
+
+        AtomicBoolean applied = new AtomicBoolean(false);
+        Locator btnApply = visibleLocator(" 投递 ", "btn apply");
+        when(btnApply.textContent()).thenAnswer(inv -> applied.get() ? "已投递" : " 投递 ");
+        ElementHandle applyHandle = mock(ElementHandle.class);
+        when(applyHandle.evaluate(anyString())).thenReturn(true);
+        when(applyHandle.textContent()).thenAnswer(inv -> applied.get() ? "已投递" : " 投递 ");
+        doAnswer(inv -> {
+            applied.set(true);
+            return null;
+        }).when(applyHandle).click(any(ElementHandle.ClickOptions.class));
+        when(btnApply.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(applyHandle);
+        when(card.locator("button.btn.apply")).thenReturn(btnApply);
+
+        // 确保「去聊聊」按钮不会被误识别为投递按钮
+        Locator chatBtn = visibleLocator("去聊聊", "chat");
+        Locator chatOnlyCard = visibleLocator("某岗位", "joblist-item");
+        when(chatOnlyCard.locator(anyString())).thenReturn(empty);
+        when(chatOnlyCard.locator("button.btn.apply")).thenReturn(chatBtn);
+
+        Job51 worker = new Job51(svc);
+        worker.setPage(page);
+        Job51Config cfg = new Job51Config();
+        cfg.setAutoDeliver(true);
+        cfg.setKeywords(java.util.List.of("Java"));
+        cfg.setFullMaxScan(1);
+        worker.setConfig(cfg);
+
+        assertEquals(172189266L, worker.extractJobIdFromCard(card),
+                "应从子元素 [sensorsdata] JSON 提取现网 51job 卡片 jobId");
+        assertSame(btnApply, worker.findCardApplyButton(card),
+                "应匹配现网 51job 卡片 button.btn.apply「投递」按钮");
+        assertNull(worker.findCardApplyButton(chatOnlyCard),
+                "包含「聊聊」文案的按钮绝不能误命中投递按钮");
+
+        // 2. 多源冲突（data-jobid 与 sensorsdata 不一致）必须 fail-closed 返回 null
+        Locator conflictedCard = mock(Locator.class);
+        when(conflictedCard.locator(anyString())).thenReturn(empty);
+        when(conflictedCard.getAttribute("data-jobid")).thenReturn("172189999");
+        when(conflictedCard.locator("[sensorsdata]")).thenReturn(sensorsEl);
+        assertNull(worker.extractJobIdFromCard(conflictedCard),
+                "data-jobid 与 sensorsdata jobId 冲突时必须返回 null");
+
+        // 3. 完整执行自动投递：经 sensorsdata 核验 -> 点击 button.btn.apply「投递」-> 按钮变「已投递」-> 标记已投
+        Job51Entity saved = new Job51Entity();
+        saved.setJobId(172189266L);
+        saved.setJobTitle("Java高级开发");
+        saved.setCompName("示例科技");
+        saved.setJobDescription("已有完整描述");
+        saved.setDelivered(0);
+        saved.setDeliveryStatus("未投递");
+        when(svc.upsertObservedJob(any(), anyString(), anyBoolean()))
+                .thenReturn(new Job51Service.UpsertObservationResult(saved, true, false));
+        when(page.locator("div.joblist-item:visible")).thenReturn(card);
+        when(page.locator(argThat(s -> s != null && s.startsWith("[data-zeqi-job51-card='")))).thenReturn(card);
+
+        worker.prepare();
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            Job51.RunSummary summary = worker.execute(Job51.ExecutionMode.FULL_DELIVERY, true);
+            assertEquals(1, summary.deliveredCount(), "2026 现网 sensorsdata + button.btn.apply 应顺利完成自动投递");
+            assertFalse(summary.stoppedByUser());
+        }
+        verify(applyHandle, times(1)).click(any(ElementHandle.ClickOptions.class));
+        verify(svc, times(1)).markDelivered(172189266L);
+    }
 }

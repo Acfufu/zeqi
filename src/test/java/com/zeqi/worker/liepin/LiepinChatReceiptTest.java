@@ -592,4 +592,125 @@ class LiepinChatReceiptTest {
         verify(page3, times(1)).navigate(anyString(), any());
         verify(svc3, never()).markDelivered(anyLong());
     }
+
+    @Test
+    void live2026SplitPaneAutoChatAndCompanyIntroInnerParsing() {
+        // 1. 校验 2026-12-15 登录态右侧详情面板 matchesSplitDetailCard 与按钮埋点冲突拒绝（覆盖直招 jobKind=2 与猎头 jobKind=1）
+        LiepinService svc = mock(LiepinService.class);
+        when(svc.reserveDeliverAttempt(anyLong())).thenReturn(true);
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.url()).thenReturn("https://www.liepin.com/zhaopin/?city=010&dq=010&key=Java&currentPage=0");
+
+        Liepin worker = new Liepin();
+        worker.setLiepinService(svc);
+        worker.setPage(page);
+
+        Locator readyDirectPane = visibleLocator("直招详情", "search-job-detail-card");
+        when(readyDirectPane.locator(anyString())).thenReturn(empty);
+        when(readyDirectPane.getAttribute("data-status")).thenReturn("ready");
+        when(readyDirectPane.getAttribute("data-job-id")).thenReturn("87302475");
+        when(readyDirectPane.getAttribute("data-tlg-scm")).thenReturn("cid=2_87302475&scene=search");
+        assertTrue(worker.matchesSplitDetailCard(readyDirectPane, 87302475L));
+        assertTrue(worker.matchesSplitDetailCard(readyDirectPane, 1987302475L), "应兼容 19 前缀与短号互认");
+        assertFalse(worker.matchesSplitDetailCard(readyDirectPane, 99999999L));
+
+        Locator readyHeadhunterPane = visibleLocator("猎头详情", "search-job-detail-card");
+        when(readyHeadhunterPane.locator(anyString())).thenReturn(empty);
+        when(readyHeadhunterPane.getAttribute("data-status")).thenReturn("ready");
+        when(readyHeadhunterPane.getAttribute("data-job-id")).thenReturn("82499581");
+        when(readyHeadhunterPane.getAttribute("data-tlg-scm")).thenReturn("cid=1_82499581&scene=search");
+        assertTrue(worker.matchesSplitDetailCard(readyHeadhunterPane, 82499581L));
+
+        Locator loadingPane = visibleLocator("加载中", "search-job-detail-card");
+        when(loadingPane.getAttribute("data-status")).thenReturn("loading");
+        when(loadingPane.getAttribute("data-job-id")).thenReturn("87302475");
+        assertFalse(worker.matchesSplitDetailCard(loadingPane, 87302475L), "未就绪的 loading 面板不得通过校验");
+
+        Locator conflictingBtn = visibleLocator("聊一聊", "ant-btn");
+        when(conflictingBtn.getAttribute("data-tlg-scm")).thenReturn("cid=2_99999999&scene=search");
+        when(readyDirectPane.locator(Locators.DETAIL_SPLIT_CHAT_BTN)).thenReturn(conflictingBtn);
+        assertNull(worker.findSplitDetailChatButton(readyDirectPane, 87302475L),
+                "右栏按钮 data-tlg-scm 指向其他岗位时必须拒绝点击");
+
+        // 2. 端到端登录态分栏自动沟通：隐藏空卡自动跳过，左卡无悬停按钮，点击左卡后右栏切换为目标岗位并点击「聊一聊」确认成功
+        LiepinEntity saved = new LiepinEntity();
+        saved.setJobId(87302475L);
+        saved.setJobTitle("Java架构师");
+        saved.setCompName("示例直招企业");
+        saved.setJobDescription("已有描述");
+        saved.setDelivered(0);
+        saved.setDeliveryStatus("未投递");
+        when(svc.upsertObservedJob(any(), anyString(), anyBoolean()))
+                .thenReturn(new LiepinService.UpsertObservationResult(saved, true, false));
+
+        Locator hiddenEmptyCard = mock(Locator.class);
+        when(hiddenEmptyCard.isVisible()).thenReturn(false);
+        when(hiddenEmptyCard.locator(anyString())).thenReturn(empty);
+
+        Locator leftCard = visibleLocator("Java架构师", "job-card-pc-container search-job-card");
+        when(leftCard.locator(anyString())).thenReturn(empty);
+        when(leftCard.getAttribute("data-tlg-ext")).thenReturn("%7B%22jobId%22%3A%2287302475%22%7D");
+        ElementHandle leftCardHandle = mock(ElementHandle.class);
+        when(leftCard.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(leftCardHandle);
+
+        AtomicBoolean detailSwitched = new AtomicBoolean(false);
+        doAnswer(inv -> {
+            detailSwitched.set(true);
+            return null;
+        }).when(leftCard).click(any(Locator.ClickOptions.class));
+
+        Locator splitPane = visibleLocator("右栏详情", "search-job-detail-card");
+        when(splitPane.locator(anyString())).thenReturn(empty);
+        when(splitPane.getAttribute("data-status")).thenReturn("ready");
+        when(splitPane.getAttribute("data-job-id")).thenAnswer(inv -> detailSwitched.get() ? "87302475" : "11111111");
+        when(splitPane.getAttribute("data-tlg-scm")).thenAnswer(inv -> detailSwitched.get() ? "cid=2_87302475" : "cid=2_11111111");
+
+        AtomicBoolean chatted = new AtomicBoolean(false);
+        Locator splitChatBtn = visibleLocator("聊一聊", "ant-btn");
+        when(splitChatBtn.getAttribute("data-tlg-scm")).thenReturn("cid=2_87302475&pos=detail");
+        ElementHandle splitBtnHandle = mock(ElementHandle.class);
+        when(splitBtnHandle.textContent()).thenAnswer(inv -> chatted.get() ? "继续聊" : "聊一聊");
+        doAnswer(inv -> {
+            chatted.set(true);
+            return null;
+        }).when(splitBtnHandle).click(any(ElementHandle.ClickOptions.class));
+        when(splitChatBtn.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(splitBtnHandle);
+        when(splitPane.locator(Locators.DETAIL_SPLIT_CHAT_BTN)).thenReturn(splitChatBtn);
+
+        Locator cards = mock(Locator.class);
+        when(cards.count()).thenReturn(2);
+        when(cards.nth(0)).thenReturn(hiddenEmptyCard);
+        when(cards.nth(1)).thenReturn(leftCard);
+        when(page.locator(Locators.JOB_CARDS)).thenReturn(cards);
+        when(page.locator(argThat(s -> s != null && s.startsWith("[data-zeqi-chat-card='")))).thenReturn(leftCard);
+        when(page.locator(Locators.DETAIL_SPLIT_CARD + ":visible")).thenReturn(splitPane);
+
+        LiepinConfig cfg = new LiepinConfig();
+        cfg.setAutoDeliver(true);
+        cfg.setKeywords(java.util.List.of("Java"));
+        cfg.setFullMaxScan(1);
+        worker.setConfig(cfg);
+        worker.prepare();
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            Liepin.RunSummary summary = worker.execute(Liepin.ExecutionMode.FULL_DELIVERY, true);
+            assertEquals(1, summary.deliveredCount(), "2026 登录态左右分栏应跳过隐藏空卡并在右栏完成自动沟通");
+            assertFalse(summary.stoppedByUser());
+        }
+        verify(leftCard, times(1)).click(any(Locator.ClickOptions.class));
+        verify(splitBtnHandle, times(1)).click(any(ElementHandle.ClickOptions.class));
+        verify(svc, times(1)).markDelivered(87302475L);
+
+        // 3. 2026-12-15 直招详情页公司简介改用 .company-intro-container .inner 也能正确提取
+        String detailHtml = """
+                <dl class="job-intro-container"><dd data-selector="job-intro-content">负责核心交易系统研发与性能优化，保障高可用稳定运行。</dd></dl>
+                <section class="company-intro-container">
+                  <div class="paragraph-box"><div class="inner">专注企业级云原生与数据基础设施研发。</div></div>
+                </section>
+                """;
+        Liepin.ParsedLiepinDetail parsed = Liepin.parseDetailHtml(detailHtml);
+        assertEquals("专注企业级云原生与数据基础设施研发。", parsed.introduce());
+    }
 }
