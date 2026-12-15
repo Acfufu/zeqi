@@ -74,7 +74,9 @@ public class PresenceService {
         return t;
     });
 
+    private final Object modeUpdateLock = new Object();
     private final Object stateLock = new Object();
+    private volatile PresenceConfigSnapshot lastKnownConfigSnapshot;
     private PresenceMode mode = PresenceMode.UNSET;
     private String modeUpdatedAt;
     private String activeSid;
@@ -143,9 +145,12 @@ public class PresenceService {
     private void loadInitialModeFromDb() {
         try {
             PresenceConfigSnapshot snap = configService.getPresenceConfigSnapshot();
+            if (snap != null) {
+                this.lastKnownConfigSnapshot = snap;
+            }
             synchronized (stateLock) {
-                this.mode = PresenceMode.parseStored(snap.mode());
-                this.modeUpdatedAt = snap.updatedAt();
+                this.mode = PresenceMode.parseStored(snap != null ? snap.mode() : null);
+                this.modeUpdatedAt = snap != null ? snap.updatedAt() : null;
                 this.syncState = this.mode == PresenceMode.ONLINE ? evaluateIdleOnlineState() : SyncState.OFFLINE;
             }
         } catch (Exception e) {
@@ -247,39 +252,45 @@ public class PresenceService {
     public PresenceStatusDto updateMode(String requestedMode) {
         PresenceMode next = PresenceMode.parseUserSelection(requestedMode);
         String nowIso = LocalDateTime.now().withNano(0).toString();
-        configService.savePresenceMode(next.name(), nowIso);
 
         String sidToLeave = null;
-        EndpointResolution endpointRes = resolveEffectiveEndpoint();
+        EndpointResolution endpointRes;
         boolean triggerHeartbeat = false;
+        PresenceStatusDto statusAfterUpdate;
 
-        synchronized (stateLock) {
-            PresenceMode prev = this.mode;
-            this.mode = next;
-            this.modeUpdatedAt = nowIso;
+        synchronized (modeUpdateLock) {
+            configService.savePresenceMode(next.name(), nowIso);
+            endpointRes = resolveEffectiveEndpoint();
 
-            if (next == PresenceMode.OFFLINE) {
-                if (prev == PresenceMode.ONLINE && this.activeSid != null) {
-                    sidToLeave = this.activeSid;
-                }
-                this.activeSid = null;
-                this.sidCreatedAtMs = 0L;
-                this.onlineCount = null;
-                this.windowMinutes = null;
-                this.consecutiveFailures = 0;
-                this.nextDueMs = 0L;
-                this.syncState = SyncState.OFFLINE;
-            } else {
-                this.consecutiveFailures = 0;
-                this.nextDueMs = 0L;
-                if (endpointRes.canSend()) {
-                    ensureActiveSidLocked(clock.millis());
-                    this.syncState = SyncState.PENDING;
-                    triggerHeartbeat = true;
+            synchronized (stateLock) {
+                PresenceMode prev = this.mode;
+                this.mode = next;
+                this.modeUpdatedAt = nowIso;
+
+                if (next == PresenceMode.OFFLINE) {
+                    if (prev == PresenceMode.ONLINE && this.activeSid != null) {
+                        sidToLeave = this.activeSid;
+                    }
+                    this.activeSid = null;
+                    this.sidCreatedAtMs = 0L;
+                    this.onlineCount = null;
+                    this.windowMinutes = null;
+                    this.consecutiveFailures = 0;
+                    this.nextDueMs = 0L;
+                    this.syncState = SyncState.OFFLINE;
                 } else {
-                    this.syncState = endpointRes.blockedState();
+                    this.consecutiveFailures = 0;
+                    this.nextDueMs = 0L;
+                    if (endpointRes.canSend()) {
+                        ensureActiveSidLocked(clock.millis());
+                        this.syncState = SyncState.PENDING;
+                        triggerHeartbeat = true;
+                    } else {
+                        this.syncState = endpointRes.blockedState();
+                    }
                 }
             }
+            statusAfterUpdate = getStatus();
         }
 
         if (sidToLeave != null && endpointRes.canSend()) {
@@ -297,8 +308,11 @@ public class PresenceService {
             } else {
                 executeHeartbeatNow();
             }
+            if (!autoSchedule) {
+                return getStatus();
+            }
         }
-        return getStatus();
+        return statusAfterUpdate;
     }
 
     public PresenceStatusDto triggerManualRefresh() {
@@ -462,11 +476,19 @@ public class PresenceService {
                     ? new EndpointResolution(explicitEnvEndpoint, null)
                     : new EndpointResolution("", SyncState.NOT_CONFIGURED);
         }
-        PresenceConfigSnapshot snap = null;
+        PresenceConfigSnapshot snap;
         try {
             snap = configService.getPresenceConfigSnapshot();
-        } catch (Exception ignored) {
-            // 读取配置异常时退回内置默认端点
+            if (snap != null) {
+                this.lastKnownConfigSnapshot = snap;
+            }
+        } catch (Exception e) {
+            PresenceConfigSnapshot cached = this.lastKnownConfigSnapshot;
+            if (cached != null && Boolean.FALSE.equals(cached.manifestEnabled())) {
+                return new EndpointResolution("", SyncState.DISABLED_BY_MANIFEST);
+            }
+            log.debug("读取在线状态配置异常，暂缓本次外发以免绕过停发指令: {}", e.getMessage());
+            return new EndpointResolution("", SyncState.UNREACHABLE);
         }
         if (snap != null && Boolean.FALSE.equals(snap.manifestEnabled())) {
             return new EndpointResolution("", SyncState.DISABLED_BY_MANIFEST);

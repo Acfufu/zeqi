@@ -224,6 +224,7 @@ class UpdateSystemTest {
                     triggeredExitCode::set,
                     busyReason::get
             );
+            service.overridePlatformForTest("win", "x64");
 
             // 换源后不兼容的分片需要在同一有效镜像从零重试。
             Path stagingDir = dataDir.resolve(".updater").resolve("staging").resolve("1.4.1");
@@ -635,6 +636,7 @@ class UpdateSystemTest {
                     props, workDir, "1.1.5", kp.getPublic(),
                     new UpdateMirrorDownloader(true), exitCode::set, () -> null
             );
+            service.overridePlatformForTest("win", "x64");
             UpdateStatusDto checked = service.checkForUpdates(true);
             assertEquals("AVAILABLE", checked.getState());
             assertEquals(1, checked.getChangedComponents().size());

@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ChevronDown, RefreshCw } from 'lucide-react'
 import {
   PRESENCE_STATUS_CHANGED_EVENT,
@@ -25,15 +25,44 @@ export default function AnonymousPresenceRow({
 }) {
   const [status, setStatus] = useState<PresenceStatusDto | null>(null)
   const [loading, setLoading] = useState(true)
+  const [loadFailed, setLoadFailed] = useState(false)
+  const [reloading, setReloading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
+  const [cooldownLeft, setCooldownLeft] = useState(0)
   const [showPayload, setShowPayload] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
+
+  const hadCooldownRef = useRef(false)
+  const timersRef = useRef<number[]>([])
+
+  const scheduleReload = useCallback((fn: () => void, delayMs: number) => {
+    const id = window.setTimeout(() => {
+      timersRef.current = timersRef.current.filter((t) => t !== id)
+      fn()
+    }, delayMs)
+    timersRef.current.push(id)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      for (const id of timersRef.current) {
+        window.clearTimeout(id)
+      }
+      timersRef.current = []
+    }
+  }, [])
 
   const loadStatus = useCallback(async () => {
     setErrorMsg(null)
     const data = await fetchPresenceStatus()
-    setStatus(data)
+    if (data) {
+      setStatus(data)
+      setLoadFailed(false)
+    } else {
+      setStatus(null)
+      setLoadFailed(true)
+    }
     setLoading(false)
   }, [])
 
@@ -43,6 +72,7 @@ export default function AnonymousPresenceRow({
       const custom = ev as CustomEvent<PresenceStatusDto | null>
       if (custom.detail) {
         setStatus(custom.detail)
+        setLoadFailed(false)
         setLoading(false)
       } else {
         void loadStatus()
@@ -52,17 +82,52 @@ export default function AnonymousPresenceRow({
     return () => window.removeEventListener(PRESENCE_STATUS_CHANGED_EVENT, onChanged)
   }, [loadStatus])
 
+  useEffect(() => {
+    const nextCooldown = Math.max(0, status?.refreshCooldownSeconds ?? 0)
+    hadCooldownRef.current = nextCooldown > 0
+    setCooldownLeft(nextCooldown)
+  }, [status])
+
+  const isCoolingDown = cooldownLeft > 0
+  useEffect(() => {
+    if (!isCoolingDown) return
+    const timer = window.setInterval(() => {
+      setCooldownLeft((prev) => (prev <= 1 ? 0 : prev - 1))
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [isCoolingDown])
+
+  useEffect(() => {
+    if (cooldownLeft === 0 && hadCooldownRef.current) {
+      hadCooldownRef.current = false
+      void loadStatus()
+    }
+  }, [cooldownLeft, loadStatus])
+
+  const handleReload = async () => {
+    if (reloading) return
+    setReloading(true)
+    try {
+      await loadStatus()
+    } finally {
+      setReloading(false)
+    }
+  }
+
   const handleSelect = async (nextMode: PresenceUserMode) => {
-    if (saving) return
-    const currentEffective: PresenceUserMode = status?.mode === 'ONLINE' ? 'ONLINE' : 'OFFLINE'
-    if (status && status.mode !== 'UNSET' && currentEffective === nextMode) return
+    if (saving || !status) return
+    const currentEffective: PresenceUserMode = status.mode === 'ONLINE' ? 'ONLINE' : 'OFFLINE'
+    if (status.mode !== 'UNSET' && currentEffective === nextMode) return
     setSaving(true)
     setErrorMsg(null)
     try {
       const next = await updatePresenceMode(nextMode)
-      if (next) setStatus(next)
+      if (next) {
+        setStatus(next)
+        setLoadFailed(false)
+      }
       if (nextMode === 'ONLINE') {
-        window.setTimeout(() => void loadStatus(), 2400)
+        scheduleReload(() => void loadStatus(), 2400)
       }
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : '保存失败，请稍后重试')
@@ -71,18 +136,30 @@ export default function AnonymousPresenceRow({
     }
   }
 
+  const canClickRefresh = Boolean(
+    status &&
+      status.mode === 'ONLINE' &&
+      cooldownLeft === 0 &&
+      (status.canRefresh || status.refreshCooldownSeconds > 0)
+  )
+
   const handleRefresh = async () => {
-    if (refreshing || !status?.canRefresh) return
+    if (refreshing || !canClickRefresh) return
     setRefreshing(true)
+    setErrorMsg(null)
     try {
       const next = await refreshPresenceStatus()
-      if (next) setStatus(next)
-      window.setTimeout(() => void loadStatus(), 2200)
+      if (next) {
+        setStatus(next)
+        setLoadFailed(false)
+      }
+      scheduleReload(() => void loadStatus(), 2200)
     } finally {
       setRefreshing(false)
     }
   }
 
+  const isUnknown = !loading && (loadFailed || !status)
   const display = getPresenceBadgeDisplay(status)
   const payloadInfo = describePresencePayload(status?.previewPayloadJson)
   const effectiveMode: PresenceUserMode = status?.mode === 'ONLINE' ? 'ONLINE' : 'OFFLINE'
@@ -100,7 +177,13 @@ export default function AnonymousPresenceRow({
         <div className="min-w-0 flex-1 basis-64 space-y-1">
           <div className="flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-slate-100">
             <span>在线状态</span>
-            {!loading && status && (
+            {!loading && isUnknown && (
+              <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium bg-amber-500/12 text-amber-700 dark:text-amber-300">
+                <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                状态未知
+              </span>
+            )}
+            {!loading && !isUnknown && status && (
               <span
                 className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
                   display.isGreen
@@ -120,6 +203,8 @@ export default function AnonymousPresenceRow({
           <p className="text-xs leading-5 text-slate-500 dark:text-slate-400">
             {loading
               ? '正在读取在线状态设置…'
+              : isUnknown
+              ? '暂时无法读取当前在线状态，请确认本机服务正常运行后重新读取。'
               : effectiveMode === 'ONLINE'
               ? `${display.summary}。仅向公益统计服务器发送临时随机编号、版本号与系统类型，绝不上传简历或任何个人求职信息，随时可关闭。`
               : '已关闭，不连接公益统计服务器；随时可开启，同步看到一起努力找工作的小伙伴人数。'}
@@ -127,15 +212,26 @@ export default function AnonymousPresenceRow({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          {effectiveMode === 'ONLINE' && status?.syncState === 'UNREACHABLE' && (
+          {isUnknown && (
             <button
               type="button"
-              disabled={refreshing || !status.canRefresh}
+              disabled={reloading}
+              onClick={() => void handleReload()}
+              className="inline-flex h-8 items-center gap-1 rounded-full border border-slate-200/90 dark:border-white/12 bg-white dark:bg-white/[0.05] px-3 text-xs font-medium text-slate-600 dark:text-slate-300 hover:border-primary/45 hover:text-primary disabled:opacity-55 transition-colors cursor-pointer"
+            >
+              <RefreshCw className={`h-3 w-3 ${reloading ? 'animate-spin' : ''}`} />
+              <span>重新读取</span>
+            </button>
+          )}
+          {!isUnknown && effectiveMode === 'ONLINE' && status?.syncState === 'UNREACHABLE' && (
+            <button
+              type="button"
+              disabled={refreshing || !canClickRefresh}
               onClick={() => void handleRefresh()}
               className="inline-flex h-8 items-center gap-1 rounded-full border border-slate-200/90 dark:border-white/12 bg-white dark:bg-white/[0.05] px-3 text-xs font-medium text-slate-600 dark:text-slate-300 hover:border-primary/45 hover:text-primary disabled:opacity-55 transition-colors cursor-pointer"
             >
               <RefreshCw className={`h-3 w-3 ${refreshing ? 'animate-spin' : ''}`} />
-              <span>{status.refreshCooldownSeconds > 0 ? `${status.refreshCooldownSeconds}s` : '重试'}</span>
+              <span className="tabular-nums">{cooldownLeft > 0 ? `${cooldownLeft}s` : '重试'}</span>
             </button>
           )}
           <div
@@ -144,13 +240,13 @@ export default function AnonymousPresenceRow({
             className="inline-flex shrink-0 rounded-full border border-slate-200/90 bg-slate-50 p-0.5 dark:border-white/12 dark:bg-white/[0.05]"
           >
             {MODE_OPTIONS.map((opt) => {
-              const pressed = !loading && effectiveMode === opt.mode
+              const pressed = !loading && !isUnknown && effectiveMode === opt.mode
               return (
                 <button
                   key={opt.mode}
                   type="button"
                   aria-pressed={pressed}
-                  disabled={loading || saving}
+                  disabled={loading || saving || isUnknown}
                   onClick={() => void handleSelect(opt.mode)}
                   className="h-8 cursor-pointer rounded-full px-3.5 text-xs font-medium text-slate-600 transition-colors hover:text-primary aria-pressed:bg-primary/10 aria-pressed:text-primary disabled:opacity-60 dark:text-slate-300 dark:aria-pressed:text-primary"
                 >

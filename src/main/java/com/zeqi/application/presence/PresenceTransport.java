@@ -7,14 +7,19 @@ import com.zeqi.application.presence.PresenceModels.PresencePayload;
 import lombok.extern.slf4j.Slf4j;
 
 import java.io.ByteArrayOutputStream;
-import java.io.IOException;
-import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.Flow;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * 纯 JDK 21 HttpClient 传输层：
@@ -81,26 +86,35 @@ public class PresenceTransport {
                     .POST(HttpRequest.BodyPublishers.ofString(wireJson, StandardCharsets.UTF_8))
                     .build();
 
-            HttpResponse<InputStream> response = httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
-            int status = response.statusCode();
-            try (InputStream in = response.body()) {
-                if (status != 200) {
-                    return HeartbeatTransportResult.failure(status);
-                }
-                byte[] bytes = readBounded(in, MAX_RESPONSE_BYTES);
-                if (bytes == null) {
-                    return HeartbeatTransportResult.failure(status);
-                }
-                JsonNode root = MAPPER.readTree(bytes);
-                if (root == null || !root.isObject() || !root.has("online") || !root.get("online").canConvertToInt()) {
-                    return HeartbeatTransportResult.failure(status);
-                }
-                int online = Math.max(0, root.get("online").asInt());
-                int windowMinutes = root.has("windowMinutes") && root.get("windowMinutes").canConvertToInt()
-                        ? Math.max(1, root.get("windowMinutes").asInt())
-                        : 22;
-                return HeartbeatTransportResult.success(online, windowMinutes);
+            CompletableFuture<HttpResponse<byte[]>> future = httpClient.sendAsync(
+                    request,
+                    info -> new BoundedByteArraySubscriber(MAX_RESPONSE_BYTES)
+            );
+            HttpResponse<byte[]> response;
+            try {
+                response = future.get(requestTimeoutMillis, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException e) {
+                future.cancel(true);
+                log.debug("在线状态心跳读取超时({}ms)，已主动取消", requestTimeoutMillis);
+                return HeartbeatTransportResult.failure(0);
             }
+            int status = response.statusCode();
+            if (status != 200) {
+                return HeartbeatTransportResult.failure(status);
+            }
+            byte[] bytes = response.body();
+            if (bytes == null) {
+                return HeartbeatTransportResult.failure(status);
+            }
+            JsonNode root = MAPPER.readTree(bytes);
+            if (root == null || !root.isObject() || !root.has("online") || !root.get("online").canConvertToInt()) {
+                return HeartbeatTransportResult.failure(status);
+            }
+            int online = Math.max(0, root.get("online").asInt());
+            int windowMinutes = root.has("windowMinutes") && root.get("windowMinutes").canConvertToInt()
+                    ? Math.max(1, root.get("windowMinutes").asInt())
+                    : 22;
+            return HeartbeatTransportResult.success(online, windowMinutes);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return HeartbeatTransportResult.failure(0);
@@ -124,7 +138,14 @@ public class PresenceTransport {
                     .header("User-Agent", USER_AGENT)
                     .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
                     .build();
-            HttpResponse<Void> response = httpClient.send(request, HttpResponse.BodyHandlers.discarding());
+            CompletableFuture<HttpResponse<Void>> future = httpClient.sendAsync(request, HttpResponse.BodyHandlers.discarding());
+            HttpResponse<Void> response;
+            try {
+                response = future.get(leaveTimeoutMillis, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException e) {
+                future.cancel(true);
+                return false;
+            }
             int code = response.statusCode();
             return code >= 200 && code < 300;
         } catch (InterruptedException e) {
@@ -168,21 +189,68 @@ public class PresenceTransport {
         return s;
     }
 
-    private static byte[] readBounded(InputStream in, int maxBytes) throws IOException {
-        if (in == null) {
-            return new byte[0];
+    /**
+     * 带硬字节上限的响应体订阅器：超限时立即取消订阅并返回 null，同时配合外层 sendAsync().get(timeout)
+     * 让超时机制完整覆盖响应头与响应正文读取全过程。
+     */
+    private static final class BoundedByteArraySubscriber implements HttpResponse.BodySubscriber<byte[]> {
+        private final int maxBytes;
+        private final ByteArrayOutputStream buffer = new ByteArrayOutputStream(256);
+        private final CompletableFuture<byte[]> result = new CompletableFuture<>();
+        private Flow.Subscription subscription;
+        private int total;
+        private boolean overflowed;
+
+        private BoundedByteArraySubscriber(int maxBytes) {
+            this.maxBytes = maxBytes;
         }
-        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(256, maxBytes));
-        byte[] buf = new byte[256];
-        int total = 0;
-        int n;
-        while ((n = in.read(buf)) != -1) {
-            total += n;
-            if (total > maxBytes) {
-                return null;
+
+        @Override
+        public CompletionStage<byte[]> getBody() {
+            return result;
+        }
+
+        @Override
+        public void onSubscribe(Flow.Subscription subscription) {
+            this.subscription = subscription;
+            subscription.request(Long.MAX_VALUE);
+        }
+
+        @Override
+        public void onNext(List<ByteBuffer> items) {
+            if (overflowed || result.isDone()) {
+                return;
             }
-            out.write(buf, 0, n);
+            for (ByteBuffer bb : items) {
+                int len = bb.remaining();
+                if (len <= 0) continue;
+                total += len;
+                if (total > maxBytes) {
+                    overflowed = true;
+                    if (subscription != null) {
+                        subscription.cancel();
+                    }
+                    result.complete(null);
+                    return;
+                }
+                byte[] chunk = new byte[len];
+                bb.get(chunk);
+                buffer.write(chunk, 0, len);
+            }
         }
-        return out.toByteArray();
+
+        @Override
+        public void onError(Throwable throwable) {
+            if (!result.isDone()) {
+                result.completeExceptionally(throwable);
+            }
+        }
+
+        @Override
+        public void onComplete() {
+            if (!result.isDone()) {
+                result.complete(overflowed ? null : buffer.toByteArray());
+            }
+        }
     }
 }

@@ -20,19 +20,42 @@ const LOCAL_POLL_MS = 60_000
 
 export default function PresenceStatusBadge({ collapsed = false }: { collapsed?: boolean }) {
   const [status, setStatus] = useState<PresenceStatusDto | null>(null)
+  const [loadFailed, setLoadFailed] = useState(false)
   const [open, setOpen] = useState(false)
   const [saving, setSaving] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
+  const [cooldownLeft, setCooldownLeft] = useState(0)
   const [showPayload, setShowPayload] = useState(false)
   const [errorTip, setErrorTip] = useState<string | null>(null)
   const [popoverPos, setPopoverPos] = useState<{ top: number; left: number } | null>(null)
 
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const panelRef = useRef<HTMLDivElement | null>(null)
+  const statusRef = useRef<PresenceStatusDto | null>(null)
+  const hadCooldownRef = useRef(false)
+  const timersRef = useRef<number[]>([])
+
+  useEffect(() => {
+    statusRef.current = status
+  }, [status])
+
+  useEffect(() => {
+    return () => {
+      for (const id of timersRef.current) {
+        window.clearTimeout(id)
+      }
+      timersRef.current = []
+    }
+  }, [])
 
   const loadLocalStatus = useCallback(async () => {
     const data = await fetchPresenceStatus()
-    if (data) setStatus(data)
+    if (data) {
+      setStatus(data)
+      setLoadFailed(false)
+    } else if (!statusRef.current) {
+      setLoadFailed(true)
+    }
   }, [])
 
   useEffect(() => {
@@ -41,6 +64,7 @@ export default function PresenceStatusBadge({ collapsed = false }: { collapsed?:
       const custom = ev as CustomEvent<PresenceStatusDto | null>
       if (custom.detail) {
         setStatus(custom.detail)
+        setLoadFailed(false)
       } else {
         void loadLocalStatus()
       }
@@ -58,6 +82,28 @@ export default function PresenceStatusBadge({ collapsed = false }: { collapsed?:
       window.clearInterval(timer)
     }
   }, [loadLocalStatus])
+
+  useEffect(() => {
+    const nextCooldown = Math.max(0, status?.refreshCooldownSeconds ?? 0)
+    hadCooldownRef.current = nextCooldown > 0
+    setCooldownLeft(nextCooldown)
+  }, [status])
+
+  const isCoolingDown = cooldownLeft > 0
+  useEffect(() => {
+    if (!isCoolingDown) return
+    const timer = window.setInterval(() => {
+      setCooldownLeft((prev) => (prev <= 1 ? 0 : prev - 1))
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [isCoolingDown])
+
+  useEffect(() => {
+    if (cooldownLeft === 0 && hadCooldownRef.current) {
+      hadCooldownRef.current = false
+      void loadLocalStatus()
+    }
+  }, [cooldownLeft, loadLocalStatus])
 
   // 当刚切换到 ONLINE 且处于 PENDING 时，2.5 秒后补拉一次本机状态以尽快显示人数
   useEffect(() => {
@@ -115,22 +161,56 @@ export default function PresenceStatusBadge({ collapsed = false }: { collapsed?:
     }
   }
 
+  const canClickRefresh = Boolean(
+    status &&
+      status.mode === 'ONLINE' &&
+      cooldownLeft === 0 &&
+      (status.canRefresh || status.refreshCooldownSeconds > 0)
+  )
+
   const handleManualRefresh = async () => {
-    if (refreshing || !status?.canRefresh) return
+    if (refreshing) return
+    if (loadFailed && !status) {
+      setRefreshing(true)
+      setErrorTip(null)
+      try {
+        await loadLocalStatus()
+      } finally {
+        setRefreshing(false)
+      }
+      return
+    }
+    if (!canClickRefresh) return
     setRefreshing(true)
     setErrorTip(null)
     try {
       const next = await refreshPresenceStatus()
-      if (next) setStatus(next)
-      window.setTimeout(() => void loadLocalStatus(), 2200)
+      if (next) {
+        setStatus(next)
+        setLoadFailed(false)
+      }
+      const id = window.setTimeout(() => {
+        timersRef.current = timersRef.current.filter((t) => t !== id)
+        void loadLocalStatus()
+      }, 2200)
+      timersRef.current.push(id)
     } finally {
       setRefreshing(false)
     }
   }
 
-  const display = getPresenceBadgeDisplay(status)
+  const isUnknown = loadFailed && !status
+  const display = isUnknown
+    ? {
+        label: '未知',
+        isGreen: false,
+        tooltip: '暂时无法读取在线状态（点击重试）',
+        summary: '暂时无法读取当前在线状态，请稍后重试',
+      }
+    : getPresenceBadgeDisplay(status)
   const payloadInfo = describePresencePayload(status?.previewPayloadJson)
-  const isOnlineSelected = status?.mode === 'ONLINE'
+  const isOnlineSelected = !isUnknown && status?.mode === 'ONLINE'
+  const isOfflineSelected = !isUnknown && Boolean(status) && status?.mode !== 'ONLINE'
   const showNumberIcon = display.isGreen && status?.syncState === 'OK' && (status.onlineCount ?? 0) >= 2
 
   return (
@@ -200,15 +280,17 @@ export default function PresenceStatusBadge({ collapsed = false }: { collapsed?:
                 </div>
                 <p className="text-[11px] leading-4 text-muted-foreground">{display.summary}</p>
               </div>
-              {isOnlineSelected && status?.syncState === 'UNREACHABLE' && (
+              {(isUnknown || (isOnlineSelected && status?.syncState === 'UNREACHABLE')) && (
                 <button
                   type="button"
-                  disabled={refreshing || !status.canRefresh}
+                  disabled={refreshing || (!isUnknown && !canClickRefresh)}
                   onClick={() => void handleManualRefresh()}
                   className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-border/80 bg-muted/40 px-2 text-[10.5px] font-medium text-foreground hover:border-primary/45 hover:text-primary disabled:opacity-50 transition-colors cursor-pointer"
                 >
                   <RefreshCw className={`h-3 w-3 ${refreshing ? 'animate-spin' : ''}`} />
-                  <span>{status.refreshCooldownSeconds > 0 ? `${status.refreshCooldownSeconds}s` : '重试'}</span>
+                  <span className="tabular-nums">
+                    {!isUnknown && cooldownLeft > 0 ? `${cooldownLeft}s` : '重试'}
+                  </span>
                 </button>
               )}
             </div>
@@ -218,9 +300,9 @@ export default function PresenceStatusBadge({ collapsed = false }: { collapsed?:
                 type="button"
                 role="radio"
                 aria-checked={isOnlineSelected}
-                disabled={saving}
+                disabled={saving || isUnknown}
                 onClick={() => void handleSelectMode('ONLINE')}
-                className={`w-full flex items-start justify-between gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                className={`w-full flex items-start justify-between gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors cursor-pointer disabled:opacity-55 ${
                   isOnlineSelected
                     ? 'border-primary/45 bg-primary/[0.07]'
                     : 'border-transparent hover:bg-muted/50'
@@ -241,11 +323,11 @@ export default function PresenceStatusBadge({ collapsed = false }: { collapsed?:
               <button
                 type="button"
                 role="radio"
-                aria-checked={!isOnlineSelected}
-                disabled={saving}
+                aria-checked={isOfflineSelected}
+                disabled={saving || isUnknown}
                 onClick={() => void handleSelectMode('OFFLINE')}
-                className={`w-full flex items-start justify-between gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors cursor-pointer ${
-                  !isOnlineSelected
+                className={`w-full flex items-start justify-between gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors cursor-pointer disabled:opacity-55 ${
+                  isOfflineSelected
                     ? 'border-primary/45 bg-primary/[0.07]'
                     : 'border-transparent hover:bg-muted/50'
                 }`}
@@ -259,7 +341,7 @@ export default function PresenceStatusBadge({ collapsed = false }: { collapsed?:
                     已关闭，不连接公益统计服务器
                   </p>
                 </div>
-                {!isOnlineSelected && <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" />}
+                {isOfflineSelected && <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" />}
               </button>
             </div>
 

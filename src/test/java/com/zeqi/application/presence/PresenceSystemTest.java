@@ -31,7 +31,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -441,5 +446,197 @@ class PresenceSystemTest {
         PresenceStatusDto status = svc.updateMode("ONLINE");
         assertEquals("DISABLED_BY_MANIFEST", status.syncState());
         assertNull(status.onlineCount());
+    }
+
+    @Test
+    void concurrentModeUpdatesKeepDbAndMemoryConsistent() throws Exception {
+        AtomicInteger heartbeats = new AtomicInteger();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/heartbeat", ex -> {
+            heartbeats.incrementAndGet();
+            byte[] resp = "{\"online\":8,\"windowMinutes\":22}".getBytes(StandardCharsets.UTF_8);
+            ex.sendResponseHeaders(200, resp.length);
+            try (OutputStream os = ex.getResponseBody()) {
+                os.write(resp);
+            }
+        });
+        server.createContext("/v1/leave", ex -> {
+            ex.sendResponseHeaders(204, -1);
+            ex.close();
+        });
+        server.start();
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            AtomicReference<String> persistedMode = new AtomicReference<>("UNSET");
+            AtomicReference<String> persistedUpdatedAt = new AtomicReference<>(null);
+            CountDownLatch onlineEnteredSave = new CountDownLatch(1);
+            CountDownLatch offlineStarted = new CountDownLatch(1);
+
+            ConfigService slowSaveConfig = new ConfigService(configMapper, null, null, null, null) {
+                @Override
+                public PresenceConfigSnapshot getPresenceConfigSnapshot() {
+                    return new PresenceConfigSnapshot(persistedMode.get(), persistedUpdatedAt.get(), null, null);
+                }
+
+                @Override
+                public void savePresenceMode(String mode, String updatedAt) {
+                    if ("ONLINE".equals(mode)) {
+                        onlineEnteredSave.countDown();
+                        try {
+                            offlineStarted.await(1, TimeUnit.SECONDS);
+                            Thread.sleep(80);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    persistedMode.set(mode);
+                    persistedUpdatedAt.set(updatedAt);
+                }
+            };
+
+            String base = "http://127.0.0.1:" + server.getAddress().getPort();
+            PresenceService service = new PresenceService(
+                    desktopProps(base),
+                    slowSaveConfig,
+                    new PresenceTransport(500, 800, 300, true),
+                    Clock.systemUTC(),
+                    "1.2.1", "win", "x64", "desktop", "", false
+            );
+
+            Future<PresenceStatusDto> onlineFuture = pool.submit(() -> service.updateMode("ONLINE"));
+            assertTrue(onlineEnteredSave.await(2, TimeUnit.SECONDS));
+            Future<PresenceStatusDto> offlineFuture = pool.submit(() -> {
+                offlineStarted.countDown();
+                return service.updateMode("OFFLINE");
+            });
+
+            onlineFuture.get(5, TimeUnit.SECONDS);
+            PresenceStatusDto offlineResult = offlineFuture.get(5, TimeUnit.SECONDS);
+
+            assertEquals("OFFLINE", persistedMode.get());
+            assertEquals("OFFLINE", offlineResult.mode());
+            assertEquals(persistedMode.get(), service.getStatus().mode(), "数据库与内存模式必须完全一致");
+            assertEquals("OFFLINE", service.getStatus().syncState());
+            assertNull(service.getCurrentInMemorySidForTest());
+
+            int beforeTick = heartbeats.get();
+            service.executeHeartbeatNow();
+            assertEquals(beforeTick, heartbeats.get(), "关闭后不得再触发心跳上报");
+        } finally {
+            pool.shutdownNow();
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void configReadExceptionFailsClosedAndHonorsCachedManifestKillSwitch() throws Exception {
+        AtomicInteger heartbeats = new AtomicInteger();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/heartbeat", ex -> {
+            heartbeats.incrementAndGet();
+            byte[] resp = "{\"online\":12,\"windowMinutes\":22}".getBytes(StandardCharsets.UTF_8);
+            ex.sendResponseHeaders(200, resp.length);
+            try (OutputStream os = ex.getResponseBody()) {
+                os.write(resp);
+            }
+        });
+        server.start();
+
+        try {
+            String base = "http://127.0.0.1:" + server.getAddress().getPort();
+            AtomicBoolean failReads = new AtomicBoolean(false);
+            AtomicReference<Boolean> manifestEnabled = new AtomicReference<>(Boolean.FALSE);
+            AtomicReference<String> storedMode = new AtomicReference<>("ONLINE");
+
+            ConfigService flakyConfig = new ConfigService(configMapper, null, null, null, null) {
+                @Override
+                public PresenceConfigSnapshot getPresenceConfigSnapshot() {
+                    if (failReads.get()) {
+                        throw new IllegalStateException("simulated db error");
+                    }
+                    return new PresenceConfigSnapshot(storedMode.get(), "2026-12-16T02:00:00", null, manifestEnabled.get());
+                }
+
+                @Override
+                public void savePresenceMode(String mode, String updatedAt) {
+                    storedMode.set(mode);
+                }
+            };
+
+            PresenceService service = new PresenceService(
+                    desktopProps(base),
+                    flakyConfig,
+                    new PresenceTransport(500, 800, 300, true),
+                    Clock.systemUTC(),
+                    "1.2.1", "win", "x64", "desktop", "", false
+            );
+
+            assertEquals("DISABLED_BY_MANIFEST", service.getStatus().syncState());
+            service.executeHeartbeatNow();
+            assertEquals(0, heartbeats.get());
+
+            // 数据库读取异常时必须继续维持停发，绝不回退默认服务器
+            failReads.set(true);
+            assertEquals("DISABLED_BY_MANIFEST", service.getStatus().syncState());
+            service.executeHeartbeatNow();
+            assertEquals(0, heartbeats.get());
+
+            // 即使此前未缓存过停发指令，读取异常时也必须 fail-closed 暂停上报
+            failReads.set(false);
+            manifestEnabled.set(Boolean.TRUE);
+            PresenceService enabledService = new PresenceService(
+                    desktopProps(base),
+                    flakyConfig,
+                    new PresenceTransport(500, 800, 300, true),
+                    Clock.systemUTC(),
+                    "1.2.1", "win", "x64", "desktop", "", false
+            );
+            failReads.set(true);
+            assertEquals("UNREACHABLE", enabledService.getStatus().syncState());
+            enabledService.executeHeartbeatNow();
+            assertEquals(0, heartbeats.get());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void slowResponseBodyRespectsTotalRequestTimeout() throws Exception {
+        ExecutorService serverPool = Executors.newCachedThreadPool();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(serverPool);
+        server.createContext("/v1/heartbeat", ex -> {
+            ex.getResponseHeaders().set("Content-Type", "application/json");
+            ex.sendResponseHeaders(200, 0);
+            try (OutputStream os = ex.getResponseBody()) {
+                os.write("{\"onl".getBytes(StandardCharsets.UTF_8));
+                os.flush();
+                Thread.sleep(1500);
+                os.write("ine\":9,\"windowMinutes\":22}".getBytes(StandardCharsets.UTF_8));
+                os.flush();
+            } catch (Exception ignored) {
+                // 客户端超时断开时忽略写流异常
+            }
+        });
+        server.start();
+
+        try {
+            String base = "http://127.0.0.1:" + server.getAddress().getPort();
+            PresenceTransport transport = new PresenceTransport(300, 300, 300, true);
+            PresenceModels.PresencePayload payload = new PresenceModels.PresencePayload(
+                    "00000000-0000-4000-8000-000000000001", "1.2.1", "win", "x64", "desktop"
+            );
+
+            long start = System.nanoTime();
+            PresenceModels.HeartbeatTransportResult result = transport.sendHeartbeat(base, payload);
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+
+            assertFalse(result.ok(), "响应正文超时必须判定失败");
+            assertTrue(elapsedMs < 900, "响应正文超时应尽快返回，实际耗时: " + elapsedMs + "ms");
+        } finally {
+            server.stop(0);
+            serverPool.shutdownNow();
+        }
     }
 }

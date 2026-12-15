@@ -190,7 +190,7 @@ function Sync-FrontendDistIfNeeded {
             Write-Host '[择栖] 检测到 front/out 已为最新构建，正在快速同步至 src/main/resources/dist ...' -ForegroundColor Cyan
             Push-Location $frontDir
             try {
-                & $nodeCmd.Source 'scripts/copy-dist.mjs'
+                & $nodeCmd.Source 'scripts/copy-dist.mjs' | Out-Host
                 if ($LASTEXITCODE -eq 0) {
                     return $false
                 }
