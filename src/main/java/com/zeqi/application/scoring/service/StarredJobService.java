@@ -146,17 +146,16 @@ public class StarredJobService {
                 }
             }
         }
-        // 自动融合该平台原生收藏（Boss / 智联 / 猎聘 / 51job / 外聘网 同步下来的 is_platform_favorite=1）
+        // 轻量融合该平台原生收藏（仅查询 is_platform_favorite=1 或 PLATFORM_FAVORITE 行，绝不加载全表 JD）
         if (adapterRegistry != null) {
             adapterRegistry.find(norm).ifPresent(adapter -> {
-                List<CanonicalJob> jobs = adapter.listAllJobs();
-                if (jobs == null) return;
-                for (CanonicalJob job : jobs) {
-                    if (job == null || !isNonBlank(job.getJobKey())) continue;
-                    if (!CanonicalJob.isPlatformFavorite(job.getIsPlatformFavorite(), job.getSourceType())) continue;
-                    String k = job.getJobKey().trim();
+                Map<String, LocalDateTime> favTimes = adapter.listPlatformFavoriteTimes();
+                if (favTimes == null || favTimes.isEmpty()) return;
+                for (Map.Entry<String, LocalDateTime> entry : favTimes.entrySet()) {
+                    if (entry.getKey() == null || entry.getKey().isBlank()) continue;
+                    String k = entry.getKey().trim();
                     if (!dismissed.contains(k)) {
-                        map.putIfAbsent(k, job.getFirstSeenAt() != null ? job.getFirstSeenAt() : job.getCreatedAt());
+                        map.putIfAbsent(k, entry.getValue());
                     }
                 }
             });
@@ -1100,9 +1099,10 @@ public class StarredJobService {
         boolean ignored = job != null && (Integer.valueOf(1).equals(job.getUserIgnored())
                 || BossService.OBS_IGNORED.equals(job.getObservationStatus()));
         boolean hasJd = job != null && isNonBlank(job.getJobDescription()) && job.getJobDescription().trim().length() >= 50;
-        List<ScoringModels.JobChangeItemDto> limitedChanges = recentChanges == null || recentChanges.isEmpty()
+        int totalRecentChanges = recentChanges == null ? 0 : recentChanges.size();
+        List<ScoringModels.JobChangeItemDto> limitedChanges = totalRecentChanges == 0
                 ? Collections.emptyList()
-                : (recentChanges.size() > 5 ? new ArrayList<>(recentChanges.subList(0, 5)) : recentChanges);
+                : (totalRecentChanges > 5 ? new ArrayList<>(recentChanges.subList(0, 5)) : recentChanges);
 
         return StarredJobItemDto.builder()
                 .starId(row.getId())
@@ -1125,7 +1125,8 @@ public class StarredJobService {
                 .userArchived(userArchived)
                 .staleArchived(staleArchived && !objectiveClosed)
                 .hasFullJd(hasJd)
-                .hasRecentChanges(!limitedChanges.isEmpty())
+                .hasRecentChanges(totalRecentChanges > 0)
+                .recentChangeCount(totalRecentChanges)
                 .recentChanges(limitedChanges)
                 .score(pre != null ? pre.getTotalScore() : null)
                 .grade(pre != null ? pre.getGrade() : null)

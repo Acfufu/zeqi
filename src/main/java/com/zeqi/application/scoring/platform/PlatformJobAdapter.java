@@ -4,9 +4,11 @@ import com.zeqi.application.service.BossService;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -57,6 +59,50 @@ public interface PlatformJobAdapter {
             }
         }
         return updated;
+    }
+
+    /**
+     * 批量更新岗位观测状态并返回每条更新记录的变更前快照，供「撤销」精确回滚。
+     */
+    default SqlPlatformTableHelper.BatchObservationResult batchUpdateObservationStatusDetailed(List<Long> ids, String status) {
+        List<Long> updated = batchUpdateObservationStatus(ids, status);
+        return new SqlPlatformTableHelper.BatchObservationResult(updated, List.of());
+    }
+
+    /**
+     * 按变更前快照原样恢复岗位观测/忽略/归档状态（绝不修改 updated_at）。
+     */
+    default List<Long> restoreObservationStates(List<SqlPlatformTableHelper.PriorObservationState> states) {
+        if (states == null || states.isEmpty()) return List.of();
+        List<Long> restored = new ArrayList<>();
+        for (SqlPlatformTableHelper.PriorObservationState st : states) {
+            if (st == null || st.id() == null) continue;
+            String targetStatus = st.userArchived() == BossService.ARCHIVE_MANUAL_CLOSED
+                    ? BossService.OBS_CLOSED_CONFIRMED
+                    : (st.userArchived() == BossService.ARCHIVE_STALE_FOLDED
+                            ? BossService.OBS_STALE_ARCHIVED
+                            : (st.userIgnored() == 1 ? BossService.OBS_IGNORED : BossService.OBS_ACTIVE));
+            if (updateObservationStatus(st.id(), targetStatus)) {
+                restored.add(st.id());
+            }
+        }
+        return restored;
+    }
+
+    /**
+     * 轻量读取该平台原生收藏（is_platform_favorite=1 或 source_type=PLATFORM_FAVORITE）的 jobKey -> 首次发现时间，
+     * 避免高频页面每次全表加载完整 JD。
+     */
+    default Map<String, LocalDateTime> listPlatformFavoriteTimes() {
+        List<CanonicalJob> jobs = listAllJobs();
+        if (jobs == null || jobs.isEmpty()) return Map.of();
+        Map<String, LocalDateTime> out = new LinkedHashMap<>();
+        for (CanonicalJob job : jobs) {
+            if (job == null || job.getJobKey() == null || job.getJobKey().isBlank()) continue;
+            if (!CanonicalJob.isPlatformFavorite(job.getIsPlatformFavorite(), job.getSourceType())) continue;
+            out.putIfAbsent(job.getJobKey().trim(), job.getFirstSeenAt() != null ? job.getFirstSeenAt() : job.getCreatedAt());
+        }
+        return out;
     }
 
     /**

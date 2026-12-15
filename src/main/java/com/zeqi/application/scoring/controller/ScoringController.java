@@ -744,6 +744,8 @@ public class ScoringController {
             return ResponseEntity.ok(jobLifecycleCleanupService.executeBatchStatusUpdate(platform, req));
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        } catch (IllegalStateException e) {
+            return ResponseEntity.status(500).body(Map.of("success", false, "message", e.getMessage()));
         }
     }
 

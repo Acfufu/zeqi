@@ -288,6 +288,7 @@ public final class ExploreSearchModels {
         private boolean staleArchived;
         private boolean hasFullJd;
         private boolean hasRecentChanges;
+        private int recentChangeCount;
         @Builder.Default
         private List<ScoringModels.JobChangeItemDto> recentChanges = new ArrayList<>();
         private Double score;

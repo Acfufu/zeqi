@@ -269,6 +269,8 @@ public class Job51 {
     private final Set<String> processedRequestIds = ConcurrentHashMap.newKeySet();
     private final List<Job51Entity> lastPageApiEntities = new CopyOnWriteArrayList<>();
     private final Map<Long, Job51Entity> interceptedJobsById = new ConcurrentHashMap<>();
+    private Set<String> cachedStarredWatchKeys = null;
+    private boolean starredWatchKeysLoaded = false;
 
     public void prepare() {
         currentPageNum = 0;
@@ -288,6 +290,8 @@ public class Job51 {
         processedRequestIds.clear();
         lastPageApiEntities.clear();
         interceptedJobsById.clear();
+        cachedStarredWatchKeys = null;
+        starredWatchKeysLoaded = false;
         activeSourceExpectId = null;
         activeSourceExpectLabel = null;
         long todayDelivered = 0L;
@@ -1184,7 +1188,8 @@ public class Job51 {
         try {
             String txt = btn.textContent();
             if (txt != null && (txt.contains("已申请") || txt.contains("已投递")
-                    || txt.contains("已下线") || txt.contains("已暂停"))) {
+                    || txt.contains("已下线") || txt.contains("已暂停")
+                    || txt.contains("取消") || txt.contains("撤销"))) {
                 return false;
             }
             String cls = btn.getAttribute("class");
@@ -2036,9 +2041,32 @@ public class Job51 {
     }
 
     /**
+     * 卡片投递按钮文案严格白名单：
+     * 仅允许明确的投递/申请与历史已投状态文案，严禁子串误命中「取消投递 / 撤销申请 / 去聊聊 / 收藏」等未知操作。
+     */
+    static boolean isAllowedCardApplyButtonText(String rawText) {
+        if (rawText == null) return false;
+        String compact = rawText.trim().replaceAll("\\s+", "");
+        if (compact.isEmpty()) return false;
+        if (compact.contains("取消") || compact.contains("撤销")
+                || compact.contains("聊聊") || compact.contains("沟通")
+                || compact.contains("收藏") || compact.contains("分享")
+                || compact.contains("举报") || compact.contains("不感兴趣")
+                || compact.contains("删除")) {
+            return false;
+        }
+        return switch (compact) {
+            case "投递", "立即投递", "投递简历", "一键投递", "快速投递", "同意并投递",
+                 "申请", "立即申请", "申请职位",
+                 "已投递", "已申请", "已投递简历" -> true;
+            default -> false;
+        };
+    }
+
+    /**
      * 2026-12-15 实测基线：we.51job.com/pc/search 20/20 卡片投递按钮为
      * {@code <button class="btn apply" trace-name="申请职位-职位下">投递</button>}（同卡另有 {@code .chat}「去聊聊」需排除），
-     * 同时兼容历史版本「申请职位 / 申请 / 已申请」按钮。
+     * 同时兼容历史版本「申请职位 / 申请 / 已申请」按钮；统一采用严格文案白名单防止误点「取消投递」等操作。
      */
     Locator findCardApplyButton(Locator card) {
         if (card == null) return null;
@@ -2055,13 +2083,16 @@ public class Job51 {
         };
         for (String sel : selectors) {
             try {
-                Locator btn = card.locator(sel).first();
-                if (btn.count() > 0 && isVisibleSafe(btn)) {
-                    String txt = safeStr(btn.textContent()).trim();
-                    if (txt.contains("聊聊") || txt.contains("沟通") || txt.contains("收藏")) {
-                        continue;
+                Locator matches = card.locator(sel);
+                int count = Math.min(matches.count(), 12);
+                for (int i = 0; i < count; i++) {
+                    Locator btn = (i == 0) ? matches.first() : matches.nth(i);
+                    if (btn != null && isVisibleSafe(btn)) {
+                        String txt = safeStr(btn.textContent()).trim();
+                        if (isAllowedCardApplyButtonText(txt)) {
+                            return btn;
+                        }
                     }
-                    return btn;
                 }
             } catch (Exception ignored) {}
         }
@@ -2245,7 +2276,7 @@ public class Job51 {
                     "a[href*='/pc/jobdetail'], a[href*='jobs.51job.com/'], a.jname[href], a[href*='jobId=']"
             );
             if (anchors != null) {
-                int anchorCount = Math.min(anchors.count(), 4);
+                int anchorCount = Math.min(anchors.count(), 200);
                 for (int i = 0; i < anchorCount; i++) {
                     Locator a = (i == 0) ? anchors.first() : anchors.nth(i);
                     if (a == null) continue;
@@ -2257,7 +2288,7 @@ public class Job51 {
             }
             Locator innerIdEls = card.locator("[data-jobid], [data-analysis-jobid], [data-job-id]");
             if (innerIdEls != null) {
-                int innerCount = Math.min(innerIdEls.count(), 4);
+                int innerCount = Math.min(innerIdEls.count(), 200);
                 for (int i = 0; i < innerCount; i++) {
                     Locator el = (i == 0) ? innerIdEls.first() : innerIdEls.nth(i);
                     if (el == null) continue;
@@ -2271,7 +2302,7 @@ public class Job51 {
             }
             Locator sensorsEls = card.locator("[sensorsdata]");
             if (sensorsEls != null) {
-                int sensorsCount = Math.min(sensorsEls.count(), 4);
+                int sensorsCount = Math.min(sensorsEls.count(), 200);
                 for (int i = 0; i < sensorsCount; i++) {
                     Locator el = (i == 0) ? sensorsEls.first() : sensorsEls.nth(i);
                     if (el == null) continue;
@@ -2916,11 +2947,21 @@ public class Job51 {
     }
 
     private Set<String> loadStarredWatchKeys() {
-        if (starredJobService == null) return Collections.emptySet();
+        if (starredWatchKeysLoaded) {
+            return cachedStarredWatchKeys;
+        }
+        starredWatchKeysLoaded = true;
+        if (starredJobService == null) {
+            cachedStarredWatchKeys = null;
+            return null;
+        }
         try {
-            return starredJobService.loadStarredTimeMap(com.zeqi.application.scoring.dto.ScoringModels.PLATFORM_JOB51).keySet();
+            cachedStarredWatchKeys = new LinkedHashSet<>(
+                    starredJobService.loadStarredTimeMap(com.zeqi.application.scoring.dto.ScoringModels.PLATFORM_JOB51).keySet());
+            return cachedStarredWatchKeys;
         } catch (Exception ignored) {
-            return Collections.emptySet();
+            cachedStarredWatchKeys = null;
+            return null;
         }
     }
 
@@ -2942,10 +2983,11 @@ public class Job51 {
         if (isNew || delivered || !cooldownReady) {
             return false;
         }
-        boolean isFavorite = com.zeqi.application.scoring.platform.CanonicalJob.isPlatformFavorite(
-                saved.getIsPlatformFavorite(), saved.getSourceType());
-        if (isFavorite) return true;
-        if (starredWatchKeys == null || starredWatchKeys.isEmpty()) return false;
+        if (starredWatchKeys == null) {
+            return com.zeqi.application.scoring.platform.CanonicalJob.isPlatformFavorite(
+                    saved.getIsPlatformFavorite(), saved.getSourceType());
+        }
+        if (starredWatchKeys.isEmpty()) return false;
         String jk = com.zeqi.application.scoring.platform.Job51PlatformJobAdapter.buildJob51JobKey(saved);
         return !jk.isBlank() && starredWatchKeys.contains(jk);
     }

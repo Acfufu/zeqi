@@ -9,9 +9,11 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import javax.sql.DataSource;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -77,6 +79,23 @@ public class LiepinPlatformJobAdapter implements PlatformJobAdapter {
     @Override
     public List<Long> batchUpdateObservationStatus(List<Long> ids, String status) {
         return SqlPlatformTableHelper.batchUpdateObservationStatus(dataSource, "liepin_data", "job_id", ids, status);
+    }
+
+    @Override
+    public SqlPlatformTableHelper.BatchObservationResult batchUpdateObservationStatusDetailed(List<Long> ids, String status) {
+        return SqlPlatformTableHelper.batchUpdateObservationStatusDetailed(dataSource, "liepin_data", "job_id", ids, status);
+    }
+
+    @Override
+    public List<Long> restoreObservationStates(List<SqlPlatformTableHelper.PriorObservationState> states) {
+        return SqlPlatformTableHelper.restoreObservationStates(dataSource, "liepin_data", "job_id", states);
+    }
+
+    @Override
+    public Map<String, LocalDateTime> listPlatformFavoriteTimes() {
+        String sql = "SELECT CAST(job_id AS TEXT), first_seen_at, create_time FROM liepin_data "
+                + "WHERE job_id IS NOT NULL AND (COALESCE(is_platform_favorite, 0) = 1 OR source_type = 'PLATFORM_FAVORITE')";
+        return SqlPlatformTableHelper.listPlatformFavoriteTimes(dataSource, sql);
     }
 
     @Override

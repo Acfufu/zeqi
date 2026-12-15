@@ -1033,27 +1033,24 @@ public class BossJobService implements JobPlatformService {
                 }
             }
         }
-        // 2. 星标关注 / 平台收藏岗位享 VIP 优先盯防：即使非 S/A 评级或关闭了评级抽检，冷却期满后仍在日配额内抽检薪资/JD/停招变化
+        // 2. 星标关注 / 平台收藏岗位享 VIP 优先盯防（当 StarredJobService 可用时直接取融合集合，自动尊重本地取消关注 ORIGIN_DISMISSED）
+        boolean loadedFromStarredService = false;
         try {
             com.zeqi.application.scoring.service.StarredJobService starSvc =
                     starredJobServiceProvider != null ? starredJobServiceProvider.getIfAvailable() : null;
             if (starSvc != null) {
                 keys.addAll(starSvc.loadStarredTimeMap(ScoringModels.PLATFORM_BOSS).keySet());
+                loadedFromStarredService = true;
             }
         } catch (Exception ignored) {
         }
-        try {
-            if (bossService != null) {
-                for (var job : bossService.listAllBossJobs()) {
-                    if (job == null || BossService.isHardManualArchived(job) || BossService.isUserIgnored(job)) continue;
-                    if (com.zeqi.application.scoring.platform.CanonicalJob.isPlatformFavorite(
-                            job.getIsPlatformFavorite(), job.getSourceType())) {
-                        String jk = BossService.buildBossJobKey(job);
-                        if (!jk.isBlank()) keys.add(jk);
-                    }
+        if (!loadedFromStarredService) {
+            try {
+                if (bossService != null) {
+                    keys.addAll(bossService.listPlatformFavoriteTimes().keySet());
                 }
+            } catch (Exception ignored) {
             }
-        } catch (Exception ignored) {
         }
         return keys;
     }

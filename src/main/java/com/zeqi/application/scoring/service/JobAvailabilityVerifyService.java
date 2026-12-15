@@ -266,7 +266,8 @@ public class JobAvailabilityVerifyService {
 
         JobLifecycleCleanupService.QuotaSnapshot quota = cleanupService.resolveVerifyQuota(normPlatform);
         if (quota.dailyRemaining() <= 0) {
-            throw new IllegalStateException("今日该平台详情总配额（" + quota.dailyLimit() + " 次）已用完，明日再核验以保护账号安全");
+            throw new IllegalStateException("今日该平台防风控详情上限（" + quota.dailyLimit()
+                    + " 次）已达阈值（择栖完全免费，此限制仅用于保护账号防封；可在「平台配置」调高上限或前往「系统设置」解除防风控限额）");
         }
 
         int requestedCap = req != null && req.getMaxCount() != null && req.getMaxCount() > 0
@@ -332,52 +333,108 @@ public class JobAvailabilityVerifyService {
         String mode = req != null && req.getMode() != null && !req.getMode().isBlank()
                 ? req.getMode().trim().toUpperCase(Locale.ROOT)
                 : JobLifecycleCleanupService.MODE_STALE_UNSEEN;
-
-        Set<Long> activeBeforeIds = new HashSet<>();
-        for (BossJobDataEntity j : adapterRegistry.listScoringViews(ScoringModels.PLATFORM_SOE)) {
-            if (j != null && j.getId() != null && !BossService.isObjectivePlatformClosed(j)) {
-                activeBeforeIds.add(j.getId());
-            }
-        }
-
-        int expiredNow = soeService != null ? soeService.expireOverdueJobs(now) : 0;
-        if (expiredNow > 0 && pendingQueueCountService != null) {
-            pendingQueueCountService.invalidate(ScoringModels.PLATFORM_SOE);
-        }
-
-        List<BossJobDataEntity> inspected;
-        if (JobLifecycleCleanupService.MODE_IDS.equals(mode) && req != null && req.getIds() != null) {
-            inspected = new ArrayList<>();
-            for (Long id : new LinkedHashSet<>(req.getIds())) {
-                BossJobDataEntity view = adapterRegistry.getScoringViewById(ScoringModels.PLATFORM_SOE, id);
-                if (view != null) inspected.add(view);
-            }
-        } else {
-            inspected = adapterRegistry.listScoringViews(ScoringModels.PLATFORM_SOE).stream()
-                    .filter(j -> j != null && j.getId() != null && activeBeforeIds.contains(j.getId())
-                            && BossService.isObjectivePlatformClosed(j))
-                    .limit(100)
-                    .toList();
-        }
+        PlatformJobAdapter soeAdapter = adapterRegistry.getRequired(ScoringModels.PLATFORM_SOE);
 
         String runId = UUID.randomUUID().toString().replace("-", "");
         List<MutableItem> items = new ArrayList<>();
         MutableRun run = new MutableRun(runId, ScoringModels.PLATFORM_SOE, items);
-        for (BossJobDataEntity job : inspected) {
-            boolean closed = BossService.isObjectivePlatformClosed(job);
-            MutableItem item = new MutableItem(job);
-            if (closed) {
-                item.status = "CLOSED";
-                item.message = "已过报名截止日，已自动归档停招";
-                run.closedCount++;
-            } else {
-                item.status = "ACTIVE";
-                item.message = "仍在报名期内（或未标注截止日）";
-                run.activeCount++;
+        Set<String> companiesToRescore = new LinkedHashSet<>();
+        boolean anyMutated = false;
+
+        if (JobLifecycleCleanupService.MODE_IDS.equals(mode)) {
+            List<Long> rawIds = req != null && req.getIds() != null ? req.getIds() : List.of();
+            for (Long id : new LinkedHashSet<>(rawIds)) {
+                if (id == null || id <= 0) continue;
+                BossJobDataEntity job = adapterRegistry.getScoringViewById(ScoringModels.PLATFORM_SOE, id);
+                if (job == null) continue;
+                MutableItem item = new MutableItem(job);
+                if (BossService.isObjectivePlatformClosed(job)) {
+                    item.status = "CLOSED";
+                    item.message = "已确认过报名截止日 / 停招";
+                    run.closedCount++;
+                } else if (job.getDeadlineAt() != null && !job.getDeadlineAt().isAfter(now)) {
+                    boolean marked = soeAdapter.markObjectivePlatformClosed(id);
+                    if (marked) {
+                        anyMutated = true;
+                        if (jobChangeLogService != null) {
+                            jobChangeLogService.recordManualLifecycleChange(
+                                    ScoringModels.PLATFORM_SOE, job, JobChangeLogService.TYPE_CLOSED,
+                                    firstNonBlank(job.getRecruitmentStatus(), "招聘中"),
+                                    "已过报名截止",
+                                    "核验央国企报名截止日已过（" + job.getDeadlineAt().toLocalDate() + "），已自动归档停招"
+                            );
+                        }
+                        if (job.getCompanyName() != null && !job.getCompanyName().isBlank()) {
+                            companiesToRescore.add(job.getCompanyName().trim());
+                        }
+                        item.status = "CLOSED";
+                        item.message = "已过报名截止日（" + job.getDeadlineAt().toLocalDate() + "），已自动归档停招";
+                        run.closedCount++;
+                    } else {
+                        item.status = "UNCONFIRMED";
+                        item.message = "已过报名截止日，但写入本地数据库失败";
+                        run.unconfirmedCount++;
+                    }
+                } else if (job.getDeadlineAt() == null) {
+                    item.status = "UNCONFIRMED";
+                    item.message = "公告未标注报名截止日，无法自动判定在招状态，建议点原链接确认";
+                    run.unconfirmedCount++;
+                } else {
+                    item.status = "ACTIVE";
+                    item.message = "仍在报名期内（截止 " + job.getDeadlineAt().toLocalDate() + "）";
+                    run.activeCount++;
+                }
+                run.processed++;
+                items.add(item);
             }
-            run.processed++;
-            items.add(item);
+        } else {
+            Set<Long> activeBeforeIds = new HashSet<>();
+            for (BossJobDataEntity j : adapterRegistry.listScoringViews(ScoringModels.PLATFORM_SOE)) {
+                if (j != null && j.getId() != null && !BossService.isObjectivePlatformClosed(j)) {
+                    activeBeforeIds.add(j.getId());
+                }
+            }
+
+            int expiredNow = soeService != null ? soeService.expireOverdueJobs(now) : 0;
+            if (expiredNow > 0) {
+                anyMutated = true;
+            }
+
+            List<BossJobDataEntity> newlyClosed = adapterRegistry.listScoringViews(ScoringModels.PLATFORM_SOE).stream()
+                    .filter(j -> j != null && j.getId() != null && activeBeforeIds.contains(j.getId())
+                            && BossService.isObjectivePlatformClosed(j))
+                    .limit(100)
+                    .toList();
+            for (BossJobDataEntity job : newlyClosed) {
+                MutableItem item = new MutableItem(job);
+                item.status = "CLOSED";
+                item.message = job.getDeadlineAt() != null
+                        ? "已过报名截止日（" + job.getDeadlineAt().toLocalDate() + "），已自动归档停招"
+                        : "已过报名截止日，已自动归档停招";
+                run.closedCount++;
+                run.processed++;
+                items.add(item);
+                if (job.getCompanyName() != null && !job.getCompanyName().isBlank()) {
+                    companiesToRescore.add(job.getCompanyName().trim());
+                }
+            }
         }
+
+        if (anyMutated) {
+            if (pendingQueueCountService != null) {
+                pendingQueueCountService.invalidate(ScoringModels.PLATFORM_SOE);
+            }
+            if (!companiesToRescore.isEmpty() && preScreenScoringService != null && preferenceProfileService != null) {
+                try {
+                    ScoringModels.PreferenceProfileDto profile = preferenceProfileService.getOrCreateActiveProfile();
+                    for (String company : companiesToRescore) {
+                        preScreenScoringService.rescoreCompanyJobsAllTracks(ScoringModels.PLATFORM_SOE, company, profile);
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
         run.state = "COMPLETED";
         run.finishedAt = Instant.now().toString();
         latestRuns.put(ScoringModels.PLATFORM_SOE, run);
@@ -400,8 +457,8 @@ public class JobAvailabilityVerifyService {
                 }
 
                 if (!cleanupService.reserveVerifyDetailAttempt(platform, dailyLimit)) {
-                    run.circuitBreakReason = "今日该平台详情总配额已用完，其余岗位明日再核验以保护账号";
-                    markRemainingSkipped(run, i, "今日详情配额已满");
+                    run.circuitBreakReason = "今日该平台防风控详情上限已达阈值（免费软件，仅为保护账号防封；可在「平台配置」调高或到「系统设置」解除限额）";
+                    markRemainingSkipped(run, i, "已达今日防风控详情上限");
                     run.state = "CIRCUIT_BROKEN";
                     break;
                 }
@@ -490,7 +547,7 @@ public class JobAvailabilityVerifyService {
                     } else {
                         LocalDateTime observedAt = LocalDateTime.now();
                         BossJobDataEntity beforeView = adapterRegistry.getScoringViewById(platform, job.getId());
-                        adapter.recordVerifiedActiveObservation(
+                        boolean persistedActive = adapter.recordVerifiedActiveObservation(
                                 job.getId(),
                                 detail.salary(),
                                 detail.experience(),
@@ -499,34 +556,42 @@ public class JobAvailabilityVerifyService {
                                 detail.jobDescription(),
                                 observedAt
                         );
-                        List<String> changeSummaries = List.of();
-                        if (jobChangeLogService != null && beforeView != null) {
-                            BossJobDataEntity afterView = adapterRegistry.getScoringViewById(platform, job.getId());
-                            if (afterView != null) {
-                                var changes = jobChangeLogService.detectAndRecordChanges(platform, beforeView, afterView, observedAt);
-                                if (!changes.isEmpty()) {
-                                    changeSummaries = changes.stream()
-                                            .map(c -> firstNonBlank(c.getSummary(), c.getChangeLabel()))
-                                            .filter(s -> s != null && !s.isBlank())
-                                            .toList();
+                        if (!persistedActive) {
+                            item.status = "UNCONFIRMED";
+                            item.message = "原页显示仍在招，但写入本地数据库失败";
+                            run.unconfirmedCount++;
+                            run.processed++;
+                            consecutiveFailures++;
+                        } else {
+                            List<String> changeSummaries = List.of();
+                            if (jobChangeLogService != null && beforeView != null) {
+                                BossJobDataEntity afterView = adapterRegistry.getScoringViewById(platform, job.getId());
+                                if (afterView != null) {
+                                    var changes = jobChangeLogService.detectAndRecordChanges(platform, beforeView, afterView, observedAt);
+                                    if (!changes.isEmpty()) {
+                                        changeSummaries = changes.stream()
+                                                .map(c -> firstNonBlank(c.getSummary(), c.getChangeLabel()))
+                                                .filter(s -> s != null && !s.isBlank())
+                                                .toList();
+                                    }
                                 }
                             }
-                        }
-                        if (preScreenScoringService != null && preferenceProfileService != null) {
-                            try {
-                                preScreenScoringService.rescoreJob(platform, job.getId(), preferenceProfileService.getOrCreateActiveProfile());
-                            } catch (Exception ignored) {
+                            if (preScreenScoringService != null && preferenceProfileService != null) {
+                                try {
+                                    preScreenScoringService.rescoreJob(platform, job.getId(), preferenceProfileService.getOrCreateActiveProfile());
+                                } catch (Exception ignored) {
+                                }
                             }
+                            if (pendingQueueCountService != null) pendingQueueCountService.invalidate(platform);
+                            item.status = "ACTIVE";
+                            item.changeSummaries = changeSummaries;
+                            item.message = changeSummaries.isEmpty()
+                                    ? "仍在招 · 已刷新在招核验时间"
+                                    : "仍在招 · 捕获异动：" + String.join("；", changeSummaries);
+                            run.activeCount++;
+                            run.processed++;
+                            consecutiveFailures = 0;
                         }
-                        if (pendingQueueCountService != null) pendingQueueCountService.invalidate(platform);
-                        item.status = "ACTIVE";
-                        item.changeSummaries = changeSummaries;
-                        item.message = changeSummaries.isEmpty()
-                                ? "仍在招 · 已刷新在招观测时间"
-                                : "仍在招 · 捕获异动：" + String.join("；", changeSummaries);
-                        run.activeCount++;
-                        run.processed++;
-                        consecutiveFailures = 0;
                     }
                 } else {
                     item.status = "UNCONFIRMED";
@@ -573,7 +638,7 @@ public class JobAvailabilityVerifyService {
                 try {
                     ScoringModels.PreferenceProfileDto profile = preferenceProfileService.getOrCreateActiveProfile();
                     for (String company : companiesToRescore) {
-                        preScreenScoringService.rescoreCompanyJobs(platform, company, profile);
+                        preScreenScoringService.rescoreCompanyJobsAllTracks(platform, company, profile);
                     }
                 } catch (Exception ignored) {
                 }

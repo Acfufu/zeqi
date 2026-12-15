@@ -56,6 +56,9 @@ public class WpinService {
     @Autowired(required = false)
     private PlatformExpectationBindingMapper expectationBindingMapper;
 
+    @Autowired(required = false)
+    private com.zeqi.application.scoring.service.JobChangeLogService jobChangeLogService;
+
     @Autowired
     public WpinService(
             @Autowired(required = false) WpinJobMapper jobMapper,
@@ -585,12 +588,31 @@ public class WpinService {
             existing.setLastSeenAt(now);
             existing.setSeenCount(nextSeen);
             existing.setObservationStatus(incomingClosed ? BossService.OBS_CLOSED_CONFIRMED : BossService.OBS_ACTIVE);
+            if (staleFolded) {
+                existing.setUserArchived(BossService.ARCHIVE_NONE);
+            }
             if (reopenFromClosed) {
                 existing.setRecruitmentStatus(null);
                 existing.setClosedAt(null);
             }
             if (isNonBlank(incoming.getJobDescription())) existing.setJobDescription(incoming.getJobDescription());
             if (detailFetched) existing.setLastDetailFetchedAt(now);
+            if (jobChangeLogService != null && !incomingClosed && (staleFolded || reopenFromClosed)) {
+                try {
+                    var canonical = com.zeqi.application.scoring.platform.WpinPlatformJobAdapter.toCanonical(existing);
+                    if (canonical != null) {
+                        jobChangeLogService.recordManualLifecycleChange(
+                                com.zeqi.application.scoring.dto.ScoringModels.PLATFORM_WPIN,
+                                canonical.toScoringView(),
+                                com.zeqi.application.scoring.service.JobChangeLogService.TYPE_REOPENED,
+                                staleFolded ? BossService.OBS_STALE_ARCHIVED : BossService.OBS_CLOSED_CONFIRMED,
+                                BossService.OBS_ACTIVE,
+                                staleFolded ? "久未见已收起岗位重新出现并恢复在招" : "停招岗位重新开放招聘"
+                        );
+                    }
+                } catch (Exception ignored) {
+                }
+            }
             return new UpsertOutcome(existing, false);
         } finally {
             ScoringWriteLock.LOCK.unlock();

@@ -84,6 +84,7 @@ export interface BatchDeliverModalProps {
   configuredMaxCount?: number
   activeSnapshot?: BatchDeliverSnapshot | null
   statusDelayed?: boolean
+  onOpenConfig?: () => void
   onStarted: (snapshot: BatchDeliverSnapshot) => void
   onStopRequested: (runId: string) => Promise<void> | void
   onClose: () => void
@@ -173,6 +174,7 @@ function BatchDeliverDialogContent({
   configuredMaxCount,
   activeSnapshot = null,
   statusDelayed = false,
+  onOpenConfig,
   onStarted,
   onStopRequested,
   onClose,
@@ -740,9 +742,36 @@ function BatchDeliverDialogContent({
 
               {overLimit && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-900 dark:text-amber-200">
-                  <span className="flex items-center gap-1.5">
+                  <span className="flex flex-wrap items-center gap-1.5">
                     <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                    当前候选共 {candidateJobs.length} 岗，超过当前平台设置的单次上限（{batchLimit} 岗，可在「平台配置」中调整{unrestrictedLimits ? "，已解除默认上限" : `，默认最高 ${MAX_MANUAL_BATCH_LIMIT} 岗`}）。
+                    <span>
+                      当前候选共 {candidateJobs.length} 岗，超过当前防风控单次上限（{batchLimit} 岗，免费本地软件、仅用于防封保护；
+                      {onOpenConfig ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onClose()
+                            onOpenConfig()
+                          }}
+                          className="mx-0.5 font-semibold underline underline-offset-2 hover:opacity-80 cursor-pointer"
+                        >
+                          点此去「平台配置」调整
+                        </button>
+                      ) : (
+                        "可在「平台配置」中调整"
+                      )}
+                      {unrestrictedLimits ? "，已解除默认上限" : `，默认最高 ${MAX_MANUAL_BATCH_LIMIT} 岗，`}
+                      {!unrestrictedLimits && (
+                        <Link
+                          href="/env-config?tab=ai-policy"
+                          onClick={onClose}
+                          className="font-semibold underline underline-offset-2 hover:opacity-80"
+                        >
+                          系统设置可解除上限
+                        </Link>
+                      )}
+                      ）。
+                    </span>
                   </span>
                   <button
                     type="button"

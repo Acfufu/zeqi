@@ -11,6 +11,7 @@ import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.platform.CanonicalJob;
 import com.zeqi.application.scoring.platform.PlatformJobAdapter;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
+import com.zeqi.application.scoring.platform.SqlPlatformTableHelper;
 import com.zeqi.application.service.BossService;
 import com.zeqi.application.service.Job51Service;
 import com.zeqi.application.service.LiepinService;
@@ -46,6 +47,7 @@ public class JobLifecycleCleanupService {
 
     public static final String MODE_IDS = "IDS";
     public static final String MODE_STALE_UNSEEN = "STALE_UNSEEN";
+    public static final String MODE_RESTORE_STATES = "RESTORE_STATES";
     public static final String REASON_RESCANNED_MISSED = "RESCANNED_MISSED";
     public static final String REASON_STOPPED_SOURCE = "STOPPED_SOURCE";
     public static final String REASON_NO_RECENT_SCAN = "NO_RECENT_SCAN";
@@ -199,12 +201,14 @@ public class JobLifecycleCleanupService {
     @AllArgsConstructor
     @Builder
     public static class BatchObservationStatusRequest {
-        /** IDS（勾选批量操作）或 STALE_UNSEEN（模式 B 本地软收起久未出现岗） */
+        /** IDS（勾选批量操作）、STALE_UNSEEN（模式 B 本地软收起久未出现岗）或 RESTORE_STATES（精确撤销回滚） */
         private String mode;
         /** 目标状态：CLOSED_CONFIRMED（手动确认停招 user_archived=1）/ STALE_ARCHIVED（久未见软收起 user_archived=2）/ IGNORED / ACTIVE（恢复） */
         private String status;
         /** mode=IDS 时的目标岗位 ID 列表 */
         private List<Long> ids;
+        /** mode=RESTORE_STATES 时的精确变更前状态快照列表 */
+        private List<SqlPlatformTableHelper.PriorObservationState> restoreStates;
         /** mode=STALE_UNSEEN 时的未出现天数阈值（1~180，默认取当前偏好 unseenWarnDays） */
         private Integer olderThanDays;
         /** 可选：仅限定某个求职岗位方向 */
@@ -230,6 +234,8 @@ public class JobLifecycleCleanupService {
         private String status;
         private int affectedCount;
         private List<Long> affectedIds;
+        /** 本次实际变更记录的变更前精确状态快照，用于「撤销」按原状态回滚 */
+        private List<SqlPlatformTableHelper.PriorObservationState> previousStates;
         private int protectedSkippedCount;
         private String message;
     }
@@ -444,8 +450,7 @@ public class JobLifecycleCleanupService {
         );
         int limit = Math.max(1, maxCount);
         return eval.verifiableEntries().stream()
-                .filter(c -> includeStoppedSources || !REASON_STOPPED_SOURCE.equals(c.reason())
-                        || eval.rescannedMissedCount() == 0)
+                .filter(c -> includeStoppedSources || !REASON_STOPPED_SOURCE.equals(c.reason()))
                 .sorted(Comparator
                         .comparingInt((CandidateEntry c) -> reasonPriority(c.reason()))
                         .thenComparing(CandidateEntry::effectiveSeenAt, Comparator.nullsLast(Comparator.naturalOrder())))
@@ -480,8 +485,48 @@ public class JobLifecycleCleanupService {
         String mode = req != null && req.getMode() != null && !req.getMode().isBlank()
                 ? req.getMode().trim().toUpperCase(Locale.ROOT)
                 : MODE_IDS;
-        if (!MODE_IDS.equals(mode) && !MODE_STALE_UNSEEN.equals(mode)) {
+        if (!MODE_IDS.equals(mode) && !MODE_STALE_UNSEEN.equals(mode) && !MODE_RESTORE_STATES.equals(mode)) {
             throw new IllegalArgumentException("不支持的批量操作模式：" + mode);
+        }
+
+        PlatformJobAdapter adapter = adapterRegistry.getRequired(normPlatform);
+
+        if (MODE_RESTORE_STATES.equals(mode)) {
+            List<SqlPlatformTableHelper.PriorObservationState> restoreStates =
+                    req != null && req.getRestoreStates() != null ? req.getRestoreStates() : List.of();
+            if (restoreStates.isEmpty()) {
+                return BatchObservationStatusResponse.builder()
+                        .success(true)
+                        .platform(normPlatform)
+                        .mode(mode)
+                        .status("RESTORED")
+                        .affectedCount(0)
+                        .affectedIds(List.of())
+                        .previousStates(List.of())
+                        .protectedSkippedCount(0)
+                        .message("没有可撤销的岗位状态记录")
+                        .build();
+            }
+            List<Long> restoredIds = adapter.restoreObservationStates(restoreStates);
+            if (!restoredIds.isEmpty()) {
+                if (pendingQueueCountService != null) {
+                    pendingQueueCountService.invalidate(normPlatform);
+                }
+                rescoreAffectedCompanies(normPlatform, restoredIds, Map.of());
+            }
+            return BatchObservationStatusResponse.builder()
+                    .success(true)
+                    .platform(normPlatform)
+                    .mode(mode)
+                    .status("RESTORED")
+                    .affectedCount(restoredIds.size())
+                    .affectedIds(restoredIds)
+                    .previousStates(List.of())
+                    .protectedSkippedCount(0)
+                    .message(restoredIds.isEmpty()
+                            ? "未恢复任何岗位状态"
+                            : "已按原状态撤销恢复 " + restoredIds.size() + " 个岗位")
+                    .build();
         }
 
         // 模式 B（按天数本地收起）默认强制走诚实的 STALE_ARCHIVED（user_archived=2），绝不冒充平台已停招
@@ -495,7 +540,6 @@ public class JobLifecycleCleanupService {
             throw new IllegalArgumentException("无效的目标状态：" + requestedStatus);
         }
 
-        PlatformJobAdapter adapter = adapterRegistry.getRequired(normPlatform);
         List<Long> targetRowIds;
         int protectedSkippedCount = 0;
         int effectiveDays = 0;
@@ -566,7 +610,13 @@ public class JobLifecycleCleanupService {
                     .build();
         }
 
-        List<Long> updatedIds = adapter.batchUpdateObservationStatus(targetRowIds, requestedStatus);
+        SqlPlatformTableHelper.BatchObservationResult batchResult =
+                adapter.batchUpdateObservationStatusDetailed(targetRowIds, requestedStatus);
+        List<Long> updatedIds = batchResult != null && batchResult.updatedIds() != null
+                ? batchResult.updatedIds() : List.of();
+        List<SqlPlatformTableHelper.PriorObservationState> previousStates =
+                batchResult != null && batchResult.previousStates() != null
+                        ? batchResult.previousStates() : List.of();
         int displayCount = updatedIds.size();
         if (MODE_STALE_UNSEEN.equals(mode) && logicalMatchedCount > 0 && updatedIds.size() >= logicalMatchedCount) {
             Set<Long> updatedSet = new HashSet<>(updatedIds);
@@ -582,7 +632,6 @@ public class JobLifecycleCleanupService {
             }
             try {
                 List<BossJobDataEntity> affectedJobs = new ArrayList<>();
-                Set<String> affectedCompanies = new LinkedHashSet<>();
                 for (Long id : updatedIds) {
                     BossJobDataEntity view = jobById.get(id);
                     if (view == null) {
@@ -590,9 +639,6 @@ public class JobLifecycleCleanupService {
                     }
                     if (view != null) {
                         affectedJobs.add(view);
-                        if (view.getCompanyName() != null && !view.getCompanyName().isBlank()) {
-                            affectedCompanies.add(view.getCompanyName().trim());
-                        }
                     }
                 }
                 // 仅手动确认停招（CLOSED_CONFIRMED / user_archived=1）写停招日志；模式 B 软收起不冒充已停招
@@ -608,12 +654,7 @@ public class JobLifecycleCleanupService {
                             "用户批量标记该岗位已停止招聘（手动归档，后续复扫跳过详情点击）"
                     );
                 }
-                if (preScreenScoringService != null && preferenceProfileService != null && !affectedCompanies.isEmpty()) {
-                    ScoringModels.PreferenceProfileDto profile = preferenceProfileService.getOrCreateActiveProfile();
-                    for (String company : affectedCompanies) {
-                        preScreenScoringService.rescoreCompanyJobs(normPlatform, company, profile);
-                    }
-                }
+                rescoreAffectedCompanies(normPlatform, updatedIds, jobById);
             } catch (Exception e) {
                 log.debug("批量更新岗位观测状态后的派生同步失败（忽略）: {}", e.getMessage());
             }
@@ -627,9 +668,35 @@ public class JobLifecycleCleanupService {
                 .status(requestedStatus)
                 .affectedCount(displayCount)
                 .affectedIds(updatedIds)
+                .previousStates(previousStates)
                 .protectedSkippedCount(protectedSkippedCount)
                 .message(message)
                 .build();
+    }
+
+    private void rescoreAffectedCompanies(String normPlatform, List<Long> affectedIds, Map<Long, BossJobDataEntity> knownViews) {
+        if (preScreenScoringService == null || preferenceProfileService == null || affectedIds == null || affectedIds.isEmpty()) {
+            return;
+        }
+        try {
+            Set<String> affectedCompanies = new LinkedHashSet<>();
+            for (Long id : affectedIds) {
+                BossJobDataEntity view = knownViews != null ? knownViews.get(id) : null;
+                if (view == null) {
+                    view = adapterRegistry.getScoringViewById(normPlatform, id);
+                }
+                if (view != null && view.getCompanyName() != null && !view.getCompanyName().isBlank()) {
+                    affectedCompanies.add(view.getCompanyName().trim());
+                }
+            }
+            if (affectedCompanies.isEmpty()) return;
+            ScoringModels.PreferenceProfileDto profile = preferenceProfileService.getOrCreateActiveProfile();
+            for (String company : affectedCompanies) {
+                preScreenScoringService.rescoreCompanyJobsAllTracks(normPlatform, company, profile);
+            }
+        } catch (Exception e) {
+            log.debug("批量更新后跨方向重评公司岗位失败（忽略）: {}", e.getMessage());
+        }
     }
 
     private String buildBatchMessage(
@@ -734,17 +801,18 @@ public class JobLifecycleCleanupService {
 
         for (BossJobDataEntity raw : allRawViews) {
             if (raw == null) continue;
-            LocalDateTime seenAt = resolveEffectiveSeenAt(raw);
-            if (seenAt != null) {
-                if (latestPlatformSeenAt == null || seenAt.isAfter(latestPlatformSeenAt)) {
-                    latestPlatformSeenAt = seenAt;
+            // 仅使用真实列表扫描时间 last_seen_at 统计平台/来源/关键词的最近复扫时间，绝不受单岗详情核验影响
+            LocalDateTime listSeenAt = resolveListScanSeenAt(raw);
+            if (listSeenAt != null) {
+                if (latestPlatformSeenAt == null || listSeenAt.isAfter(latestPlatformSeenAt)) {
+                    latestPlatformSeenAt = listSeenAt;
                 }
                 String st = CanonicalJob.normalizeSourceType(raw.getSourceType());
-                latestBySourceType.merge(st, seenAt, (a, b) -> b.isAfter(a) ? b : a);
+                latestBySourceType.merge(st, listSeenAt, (a, b) -> b.isAfter(a) ? b : a);
                 for (String kw : BossService.parseSearchKeywords(raw.getSearchKeywords())) {
                     String normKw = kw.trim().toLowerCase(Locale.ROOT);
                     if (!normKw.isEmpty()) {
-                        latestByKeyword.merge(normKw, seenAt, (a, b) -> b.isAfter(a) ? b : a);
+                        latestByKeyword.merge(normKw, listSeenAt, (a, b) -> b.isAfter(a) ? b : a);
                     }
                 }
             }
@@ -804,7 +872,8 @@ public class JobLifecycleCleanupService {
             }
             totalActiveCount++;
 
-            LocalDateTime effectiveSeenAt = resolveEffectiveSeenAt(job);
+            // 判断单个岗位自身是否“久未见”时，同时认列表扫描时间与单岗实测核验时间（max(last_seen_at, last_detail_fetched_at)）
+            LocalDateTime effectiveSeenAt = resolveJobFreshnessAt(job);
             if (effectiveSeenAt == null || !effectiveSeenAt.isBefore(cutoff)) {
                 continue;
             }
@@ -812,8 +881,9 @@ public class JobLifecycleCleanupService {
             String jobKey = BossService.buildBossJobKey(job);
             boolean isDelivered = PlatformJobAdapter.isDeliveredStatus(job.getDeliveryStatus());
             boolean isTracked = isProtectedTracker(trackerMap.get(jobKey));
-            boolean isStarred = starredMap.containsKey(jobKey)
-                    || CanonicalJob.isPlatformFavorite(job.getIsPlatformFavorite(), job.getSourceType());
+            boolean isStarred = starredJobService != null
+                    ? starredMap.containsKey(jobKey)
+                    : CanonicalJob.isPlatformFavorite(job.getIsPlatformFavorite(), job.getSourceType());
 
             boolean skipDelivered = excludeDelivered && isDelivered;
             boolean skipTracked = excludeTracked && isTracked;
@@ -830,7 +900,9 @@ public class JobLifecycleCleanupService {
                     job, effectiveSeenAt, latestPlatformSeenAt, latestBySourceType, latestByKeyword
             );
             CandidateEntry entry = new CandidateEntry(job, effectiveSeenAt, classified.reason(), classified.label());
-            verifiableEntries.add(entry);
+            if (includeStoppedSources || !REASON_STOPPED_SOURCE.equals(classified.reason())) {
+                verifiableEntries.add(entry);
+            }
 
             if (REASON_NO_RECENT_SCAN.equals(classified.reason())) {
                 seenOnLatestScanCount++;
@@ -937,9 +1009,17 @@ public class JobLifecycleCleanupService {
         }
     }
 
-    private static LocalDateTime resolveEffectiveSeenAt(BossJobDataEntity job) {
+    private static LocalDateTime resolveListScanSeenAt(BossJobDataEntity job) {
         if (job == null) return null;
         if (job.getLastSeenAt() != null) return job.getLastSeenAt();
+        if (job.getFirstSeenAt() != null) return job.getFirstSeenAt();
+        return job.getCreatedAt();
+    }
+
+    private static LocalDateTime resolveJobFreshnessAt(BossJobDataEntity job) {
+        if (job == null) return null;
+        LocalDateTime latest = BossService.effectiveLatestObservationAt(job);
+        if (latest != null) return latest;
         if (job.getFirstSeenAt() != null) return job.getFirstSeenAt();
         return job.getCreatedAt();
     }

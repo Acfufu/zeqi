@@ -1,10 +1,10 @@
 "use client"
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
+import Link from "next/link"
 import { Button } from "@/components/ui/button"
 import { API_BASE } from "@/lib/api"
 import { getPlatformDescriptor, type PlatformId } from "@/lib/platforms"
-import { createTimeoutSignal } from "@/lib/utils"
 import type { BossJob } from "@/app/boss/analysis/BossJobDetailDrawer"
 import {
   AlertTriangle,
@@ -19,6 +19,7 @@ import {
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   X,
   XCircle,
 } from "lucide-react"
@@ -116,6 +117,13 @@ export async function fetchVerifyAvailabilityStatus(
   return data.snapshot
 }
 
+export type PriorObservationState = {
+  id: number
+  observationStatus?: string | null
+  userIgnored: number
+  userArchived: number
+}
+
 export interface StaleJobCleanupModalProps {
   open: boolean
   platform: PlatformId
@@ -127,11 +135,13 @@ export interface StaleJobCleanupModalProps {
   activeVerifySnapshot?: VerifyAvailabilitySnapshot | null
   verifyStatusDelayed?: boolean
   onSwitchToDefaultPool?: () => void
+  onOpenConfig?: () => void
   onVerifyStarted: (snapshot: VerifyAvailabilitySnapshot) => void
   onVerifyStopRequested: (runId: string) => Promise<void> | void
   onFoldCompleted: (payload: {
     affectedCount: number
     affectedIds: number[]
+    previousStates?: PriorObservationState[]
     message: string
   }) => void
   onClose: () => void
@@ -164,6 +174,7 @@ export function StaleJobCleanupModal({
   activeVerifySnapshot = null,
   verifyStatusDelayed = false,
   onSwitchToDefaultPool,
+  onOpenConfig,
   onVerifyStarted,
   onVerifyStopRequested,
   onFoldCompleted,
@@ -172,6 +183,7 @@ export function StaleJobCleanupModal({
   const titleId = useId()
   const dialogRef = useRef<HTMLDialogElement | null>(null)
   const pressedOutsideRef = useRef(false)
+  const previewReqSeqRef = useRef(0)
   const desc = getPlatformDescriptor(platform)
   const isSoe = platform === "soe"
 
@@ -184,8 +196,10 @@ export function StaleJobCleanupModal({
   const [excludeStarred, setExcludeStarred] = useState(true)
   const [includeStoppedSources, setIncludeStoppedSources] = useState(false)
   const [useSelectedIdsMode, setUseSelectedIdsMode] = useState<boolean>(selectedJobsForVerify.length > 0)
+  const [verifiedSelectedIds, setVerifiedSelectedIds] = useState<Set<number>>(() => new Set())
 
   const [preview, setPreview] = useState<CleanupPreviewResponse | null>(null)
+  const [previewKey, setPreviewKey] = useState<string | null>(null)
   const [loadingPreview, setLoadingPreview] = useState(false)
   const [previewError, setPreviewError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
@@ -193,6 +207,35 @@ export function StaleJobCleanupModal({
   const [stopping, setStopping] = useState(false)
 
   const isVerifyRunning = activeVerifySnapshot?.state === "RUNNING"
+
+  const selectedJobsSignature = useMemo(
+    () => selectedJobsForVerify.map((j) => j.id).join(","),
+    [selectedJobsForVerify]
+  )
+
+  useEffect(() => {
+    setVerifiedSelectedIds(new Set())
+  }, [open, platform, selectedJobsSignature])
+
+  // 记录本轮已实测确认（在招/停招）的勾选岗位 ID，点「返回继续核验下一批」时自动剔除，避免重复消耗详情配额
+  useEffect(() => {
+    if (!open || !activeVerifySnapshot || activeVerifySnapshot.state === "IDLE") return
+    const finishedIds = activeVerifySnapshot.items
+      .filter((it) => it.status === "CLOSED" || it.status === "ACTIVE")
+      .map((it) => it.jobId)
+    if (finishedIds.length === 0) return
+    setVerifiedSelectedIds((prev) => {
+      let changed = false
+      const next = new Set(prev)
+      for (const id of finishedIds) {
+        if (!next.has(id)) {
+          next.add(id)
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [open, activeVerifySnapshot])
 
   // 同步打开状态与默认 Tab
   useEffect(() => {
@@ -227,14 +270,51 @@ export function StaleJobCleanupModal({
 
   const effectiveTrackId = scopeOnlyTrack && selectedTrackId && selectedTrackId > 0 ? selectedTrackId : null
 
-  // 加载实时预览
+  const buildPreviewKey = useCallback(
+    (daysVal: number) =>
+      JSON.stringify({
+        platform,
+        days: daysVal,
+        trackId: effectiveTrackId,
+        excludeDelivered,
+        excludeTracked,
+        excludeStarred,
+        includeStoppedSources,
+      }),
+    [platform, effectiveTrackId, excludeDelivered, excludeTracked, excludeStarred, includeStoppedSources]
+  )
+
+  const currentPreviewKey = useMemo(
+    () => buildPreviewKey(daysInitialized ? olderThanDays : 0),
+    [buildPreviewKey, daysInitialized, olderThanDays]
+  )
+
+  // 加载实时预览（将预览结果严格绑定到本次筛选参数键，超时后自动恢复可点击刷新）
   const loadPreview = useCallback(
-    async (signal?: AbortSignal, daysOverride?: number) => {
+    async (parentSignal?: AbortSignal, daysOverride?: number) => {
+      const reqSeq = ++previewReqSeqRef.current
+      const d = daysOverride ?? (daysInitialized ? olderThanDays : 0)
+      const requestedKey = buildPreviewKey(d)
       setLoadingPreview(true)
       setPreviewError(null)
+
+      const reqController = new AbortController()
+      let timedOut = false
+      const onParentAbort = () => reqController.abort()
+      if (parentSignal) {
+        if (parentSignal.aborted) {
+          reqController.abort()
+        } else {
+          parentSignal.addEventListener("abort", onParentAbort, { once: true })
+        }
+      }
+      const timer = window.setTimeout(() => {
+        timedOut = true
+        reqController.abort()
+      }, 10000)
+
       try {
         const params = new URLSearchParams()
-        const d = daysOverride ?? (daysInitialized ? olderThanDays : 0)
         if (d > 0) params.set("olderThanDays", String(d))
         if (effectiveTrackId != null) params.set("trackId", String(effectiveTrackId))
         params.set("excludeDelivered", String(excludeDelivered))
@@ -244,24 +324,39 @@ export function StaleJobCleanupModal({
 
         const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/cleanup-preview?${params.toString()}`, {
           cache: "no-store",
-          signal,
+          signal: reqController.signal,
         })
         const data = (await res.json().catch(() => null)) as CleanupPreviewResponse | null
-        if (signal?.aborted) return
+        if (parentSignal?.aborted || reqSeq !== previewReqSeqRef.current) return
         if (!res.ok || !data?.success) {
-          setPreviewError("预览数据加载失败，请稍后重试")
+          setPreviewKey(null)
+          setPreviewError("预览数据加载失败，请点击「刷新预览」重试")
           return
         }
+        const resolvedDays = data.olderThanDays || data.unseenWarnDays || 7
+        const resolvedKey = daysInitialized ? requestedKey : buildPreviewKey(resolvedDays)
         setPreview(data)
+        setPreviewKey(resolvedKey)
         if (!daysInitialized) {
-          setOlderThanDays(data.olderThanDays || data.unseenWarnDays || 7)
+          setOlderThanDays(resolvedDays)
           setDaysInitialized(true)
         }
       } catch (err) {
-        if ((err as { name?: string })?.name === "AbortError") return
-        setPreviewError("无法连接后端预览清理范围，请检查服务是否运行")
+        if (parentSignal?.aborted || reqSeq !== previewReqSeqRef.current) return
+        setPreviewKey(null)
+        if (timedOut || (err as { name?: string })?.name === "AbortError") {
+          setPreviewError("预览请求超时，请点击「刷新预览」重试")
+        } else {
+          setPreviewError("无法连接后端预览清理范围，请检查服务是否运行")
+        }
       } finally {
-        if (!signal?.aborted) setLoadingPreview(false)
+        window.clearTimeout(timer)
+        if (parentSignal) {
+          parentSignal.removeEventListener("abort", onParentAbort)
+        }
+        if (!parentSignal?.aborted && reqSeq === previewReqSeqRef.current) {
+          setLoadingPreview(false)
+        }
       }
     },
     [
@@ -273,31 +368,46 @@ export function StaleJobCleanupModal({
       excludeTracked,
       excludeStarred,
       includeStoppedSources,
+      buildPreviewKey,
     ]
   )
 
   useEffect(() => {
     if (!open) return
     const controller = new AbortController()
-    const timeout = createTimeoutSignal(controller.signal, 10000)
-    void loadPreview(timeout.signal)
+    void loadPreview(controller.signal)
     return () => {
       controller.abort()
-      timeout.cleanup()
     }
   }, [open, loadPreview])
 
-  // 勾选待核验的有效岗位（排除已确认客观停招的）
-  const eligibleSelectedJobs = useMemo(
+  const isPreviewFresh = Boolean(preview && !loadingPreview && !previewError && previewKey === currentPreviewKey)
+
+  // 勾选待核验的有效岗位（排除已确认客观停招的，并自动剔除本轮已完成核验的岗位）
+  const allEligibleSelectedJobs = useMemo(
     () =>
       selectedJobsForVerify.filter(
         (j) => !(j.platformClosed && !j.userArchived) && j.observationStatus !== "CLOSED_CONFIRMED"
       ),
     [selectedJobsForVerify]
   )
+  const eligibleSelectedJobs = useMemo(
+    () => allEligibleSelectedJobs.filter((j) => !verifiedSelectedIds.has(j.id)),
+    [allEligibleSelectedJobs, verifiedSelectedIds]
+  )
+  const verifiedSelectedCount = allEligibleSelectedJobs.length - eligibleSelectedJobs.length
+
+  const handleJumpToPlatformConfig = () => {
+    onClose()
+    if (onOpenConfig) {
+      onOpenConfig()
+    }
+  }
 
   const handleStartLiveVerify = async () => {
     if (submitting || isVerifyRunning) return
+    const isAutoStaleVerify = !(useSelectedIdsMode && eligibleSelectedJobs.length > 0)
+    if (!isSoe && isAutoStaleVerify && !isPreviewFresh) return
     setSubmitting(true)
     setSubmitError(null)
     try {
@@ -309,12 +419,12 @@ export function StaleJobCleanupModal({
             }
           : {
               mode: "STALE_UNSEEN",
-              olderThanDays,
-              trackId: effectiveTrackId,
-              excludeDelivered,
-              excludeTracked,
-              excludeStarred,
-              includeStoppedSources,
+              olderThanDays: preview?.olderThanDays ?? olderThanDays,
+              trackId: preview ? (preview.trackId ?? null) : effectiveTrackId,
+              excludeDelivered: preview ? preview.excludeDelivered : excludeDelivered,
+              excludeTracked: preview ? preview.excludeTracked : excludeTracked,
+              excludeStarred: preview ? preview.excludeStarred : excludeStarred,
+              includeStoppedSources: preview ? preview.includeStoppedSources : includeStoppedSources,
             }
       const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/verify-status/start`, {
         method: "POST",
@@ -336,7 +446,7 @@ export function StaleJobCleanupModal({
   }
 
   const handleExecuteLocalFold = async () => {
-    if (submitting || !preview || preview.matchedCount <= 0 || preview.scanStaleBlocked) return
+    if (submitting || !isPreviewFresh || !preview || preview.matchedCount <= 0 || preview.scanStaleBlocked) return
     setSubmitting(true)
     setSubmitError(null)
     try {
@@ -346,12 +456,12 @@ export function StaleJobCleanupModal({
         body: JSON.stringify({
           mode: "STALE_UNSEEN",
           status: "STALE_ARCHIVED",
-          olderThanDays,
-          trackId: effectiveTrackId,
-          excludeDelivered,
-          excludeTracked,
-          excludeStarred,
-          includeStoppedSources,
+          olderThanDays: preview.olderThanDays,
+          trackId: preview.trackId ?? null,
+          excludeDelivered: preview.excludeDelivered,
+          excludeTracked: preview.excludeTracked,
+          excludeStarred: preview.excludeStarred,
+          includeStoppedSources: preview.includeStoppedSources,
         }),
       })
       const data = await res.json().catch(() => null)
@@ -362,6 +472,7 @@ export function StaleJobCleanupModal({
       onFoldCompleted({
         affectedCount: Number(data.affectedCount ?? 0),
         affectedIds: Array.isArray(data.affectedIds) ? data.affectedIds : [],
+        previousStates: Array.isArray(data.previousStates) ? data.previousStates : undefined,
         message: data.message || "已完成久未见岗位软收起",
       })
       onClose()
@@ -435,9 +546,33 @@ export function StaleJobCleanupModal({
                 清理与核验下架岗位（{desc.displayName}）
               </h1>
               {!isSoe && preview && (
-                <span className="rounded-full bg-teal-500/12 px-2 py-0.5 text-[11px] font-medium text-teal-800 dark:text-teal-300 tabular-nums">
-                  今日详情余量 {preview.verifyDailyRemaining}/{preview.verifyDailyLimit}
-                </span>
+                onOpenConfig ? (
+                  <button
+                    type="button"
+                    onClick={handleJumpToPlatformConfig}
+                    title="择栖完全免费，无任何付费额度；此限额仅用于避免高频打开详情页触发平台风控或封号，点击前往「平台配置」修改上限"
+                    className="inline-flex items-center gap-1 rounded-full bg-teal-500/12 hover:bg-teal-500/20 px-2.5 py-0.5 text-[11px] font-medium text-teal-800 dark:text-teal-300 tabular-nums transition-colors cursor-pointer"
+                  >
+                    <span>
+                      防风控详情余量 {preview.verifyDailyRemaining}/{preview.verifyDailyLimit}
+                    </span>
+                    <SlidersHorizontal className="h-3 w-3 opacity-80" />
+                    <span className="underline underline-offset-2">去调整</span>
+                  </button>
+                ) : (
+                  <Link
+                    href="/env-config?tab=ai-policy"
+                    onClick={onClose}
+                    title="择栖完全免费，无任何付费额度；此限额仅用于避免高频打开详情页触发平台风控或封号，点击前往系统设置调整"
+                    className="inline-flex items-center gap-1 rounded-full bg-teal-500/12 hover:bg-teal-500/20 px-2.5 py-0.5 text-[11px] font-medium text-teal-800 dark:text-teal-300 tabular-nums transition-colors"
+                  >
+                    <span>
+                      防风控详情余量 {preview.verifyDailyRemaining}/{preview.verifyDailyLimit}
+                    </span>
+                    <SlidersHorizontal className="h-3 w-3 opacity-80" />
+                    <span className="underline underline-offset-2">去调整</span>
+                  </Link>
+                )
               )}
             </div>
             <p className="mt-1 text-xs text-muted-foreground">
@@ -584,7 +719,30 @@ export function StaleJobCleanupModal({
               {activeVerifySnapshot.circuitBreakReason && (
                 <div className="flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200 leading-5">
                   <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
-                  <span>{activeVerifySnapshot.circuitBreakReason}</span>
+                  <div className="space-y-1.5">
+                    <div>{activeVerifySnapshot.circuitBreakReason}</div>
+                    {(activeVerifySnapshot.circuitBreakReason.includes("上限") ||
+                      activeVerifySnapshot.circuitBreakReason.includes("配额")) && (
+                      <div className="flex flex-wrap items-center gap-3 text-[11px]">
+                        {onOpenConfig && (
+                          <button
+                            type="button"
+                            onClick={handleJumpToPlatformConfig}
+                            className="font-semibold text-primary underline underline-offset-2 hover:opacity-80 cursor-pointer"
+                          >
+                            前往「平台配置」调高上限
+                          </button>
+                        )}
+                        <Link
+                          href="/env-config?tab=ai-policy"
+                          onClick={onClose}
+                          className="font-semibold text-amber-800 dark:text-amber-200 underline underline-offset-2 hover:opacity-80"
+                        >
+                          前往「系统设置」解除防风控限额
+                        </Link>
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -642,7 +800,7 @@ export function StaleJobCleanupModal({
                         </span>
                       </div>
                       {item.message && (
-                        <div className="mt-1 text-[11px] text-muted-foreground leading-4">{item.message}</div>
+                        <div className="mt-1 text-[11px] text-muted-foreground leading-4 privacy-mask">{item.message}</div>
                       )}
                     </div>
                   ))}
@@ -655,7 +813,10 @@ export function StaleJobCleanupModal({
                     type="button"
                     size="sm"
                     variant="outline"
-                    onClick={() => setActiveTab("verify")}
+                    onClick={() => {
+                      setActiveTab("verify")
+                      void loadPreview()
+                    }}
                     className="h-7 px-3 text-xs"
                   >
                     返回继续核验下一批
@@ -670,20 +831,52 @@ export function StaleJobCleanupModal({
             <>
               {/* 模式说明卡 */}
               {activeTab === "verify" ? (
-                <div className="flex items-start gap-2.5 rounded-xl border border-teal-500/30 bg-teal-500/[0.06] px-3.5 py-2.5 text-teal-950 dark:text-teal-100 leading-5">
-                  <ShieldCheck className="h-4 w-4 shrink-0 mt-0.5 text-teal-600 dark:text-teal-400" />
-                  <div>
-                    {isSoe ? (
-                      <span>
-                        央国企岗位带有官方报名截止日期，无需启动浏览器、不消耗配额，点击下方即可立即核验并自动归档全部已过截止日的岗位。
-                      </span>
-                    ) : (
-                      <span>
-                        后端单线程逐个<strong>只读打开原岗详情页</strong>核验（每条间隔 1.5–2.5 秒，可最小化切页不中断）：
-                        实测确认下架才标为<strong>「平台已停招」</strong>；实测仍在招会自动刷新在招时间、最新薪资与变动异动；遇滑块或掉线立刻自动熔断。
-                      </span>
-                    )}
+                <div className="space-y-2">
+                  <div className="flex items-start gap-2.5 rounded-xl border border-teal-500/30 bg-teal-500/[0.06] px-3.5 py-2.5 text-teal-950 dark:text-teal-100 leading-5">
+                    <ShieldCheck className="h-4 w-4 shrink-0 mt-0.5 text-teal-600 dark:text-teal-400" />
+                    <div>
+                      {isSoe ? (
+                        <span>
+                          央国企岗位带有官方报名截止日期，无需启动浏览器、无频次限制；勾选核验仅检查所选岗位，未标注截止日将诚实标为「未确认」。
+                        </span>
+                      ) : (
+                        <span>
+                          后端单线程逐个<strong>只读打开原岗详情页</strong>核验（每条间隔 1.5–2.5 秒，可最小化切页不中断）：
+                          实测确认下架才标为<strong>「平台已停招」</strong>；实测仍在招会自动刷新在招核验时间、最新薪资与变动异动；遇滑块或掉线立刻自动熔断。
+                        </span>
+                      )}
+                    </div>
                   </div>
+                  {!isSoe && (
+                    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/75 dark:bg-white/[0.03] px-3.5 py-2 text-[11px] text-muted-foreground leading-5">
+                      <span>
+                        <strong className="text-foreground/90">免费本地软件 · 限额仅为防风控</strong>：单次上限{" "}
+                        <span className="tabular-nums font-medium text-foreground">{verifyBatchLimit}</span> 岗、今日详情余量{" "}
+                        <span className="tabular-nums font-medium text-foreground">
+                          {verifyQuotaRemaining}/{preview?.verifyDailyLimit ?? 150}
+                        </span>{" "}
+                        次，仅用于避免高频打开详情页触发 {desc.shortLabel} 滑块或限制账号，绝非付费门槛。
+                      </span>
+                      <span className="inline-flex items-center gap-2.5 shrink-0">
+                        {onOpenConfig && (
+                          <button
+                            type="button"
+                            onClick={handleJumpToPlatformConfig}
+                            className="font-semibold text-primary hover:underline underline-offset-2 cursor-pointer"
+                          >
+                            修改本平台上限
+                          </button>
+                        )}
+                        <Link
+                          href="/env-config?tab=ai-policy"
+                          onClick={onClose}
+                          className="font-semibold text-foreground/80 hover:text-primary hover:underline underline-offset-2"
+                        >
+                          系统设置解除限额
+                        </Link>
+                      </span>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="flex items-start gap-2.5 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50/80 dark:bg-white/[0.04] px-3.5 py-2.5 text-foreground/90 leading-5">
@@ -697,17 +890,39 @@ export function StaleJobCleanupModal({
               )}
 
               {/* 模式 A 勾选来源切换（仅勾选了岗位打开时显示） */}
-              {activeTab === "verify" && selectedJobsForVerify.length > 0 && (
+              {activeTab === "verify" && allEligibleSelectedJobs.length > 0 && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-500/30 bg-blue-500/[0.06] px-3.5 py-2.5">
                   <div className="space-y-0.5">
                     <div className="font-medium text-foreground">
                       {useSelectedIdsMode
-                        ? `当前按列表中勾选的 ${eligibleSelectedJobs.length} 个在招岗位核验`
+                        ? eligibleSelectedJobs.length > 0
+                          ? verifiedSelectedCount > 0
+                            ? `所选 ${allEligibleSelectedJobs.length} 岗已完成 ${verifiedSelectedCount} 岗，剩余 ${eligibleSelectedJobs.length} 岗待核验`
+                            : `当前按列表中勾选的 ${eligibleSelectedJobs.length} 个在招岗位核验`
+                          : `所勾选的 ${allEligibleSelectedJobs.length} 个岗位本轮均已核验完成`
                         : "当前改为按「久未出现天数」自动挑选候选岗位核验"}
                     </div>
                     {useSelectedIdsMode && eligibleSelectedJobs.length > verifyBatchLimit && !isSoe && (
                       <div className="text-[11px] text-amber-700 dark:text-amber-300">
-                        为保护账号单次最多核验 {verifyBatchLimit} 岗，本次将先核验前 {verifyTargetCount} 岗。
+                        为避免高频访问触发平台风控，单次默认先核验前 {verifyTargetCount} 岗（本批结束后点「返回继续核验下一批」会自动跳过已核验岗位；
+                        {onOpenConfig ? (
+                          <button
+                            type="button"
+                            onClick={handleJumpToPlatformConfig}
+                            className="ml-0.5 font-semibold underline underline-offset-2 cursor-pointer"
+                          >
+                            也可前往平台配置调高或解除上限
+                          </button>
+                        ) : (
+                          <Link
+                            href="/env-config?tab=ai-policy"
+                            onClick={onClose}
+                            className="ml-0.5 font-semibold underline underline-offset-2"
+                          >
+                            也可前往系统设置调高或解除上限
+                          </Link>
+                        )}
+                        ）。
                       </div>
                     )}
                   </div>
@@ -716,40 +931,46 @@ export function StaleJobCleanupModal({
                     onClick={() => setUseSelectedIdsMode((v) => !v)}
                     className="text-xs font-medium text-primary hover:underline cursor-pointer shrink-0"
                   >
-                    {useSelectedIdsMode ? "改按久未出现自动挑选" : `切回已勾选 (${eligibleSelectedJobs.length})`}
+                    {useSelectedIdsMode ? "改按久未出现自动挑选" : `切回剩余勾选 (${eligibleSelectedJobs.length})`}
                   </button>
                 </div>
               )}
 
               {/* 勾选列表预览（仅模式 A + 勾选模式） */}
-              {activeTab === "verify" && useSelectedIdsMode && eligibleSelectedJobs.length > 0 ? (
+              {activeTab === "verify" && useSelectedIdsMode && allEligibleSelectedJobs.length > 0 ? (
                 <div className="rounded-xl border border-slate-200/85 dark:border-white/10 p-3 space-y-2">
                   <div className="flex items-center justify-between text-[11.5px] font-medium text-muted-foreground">
-                    <span>待核验勾选岗位（本次执行 {verifyTargetCount} 岗）</span>
+                    <span>
+                      {eligibleSelectedJobs.length > 0
+                        ? `待核验勾选岗位（本次执行 ${verifyTargetCount} 岗${verifiedSelectedCount > 0 ? `，已自动跳过已核验 ${verifiedSelectedCount} 岗` : ""}）`
+                        : "本批所勾选岗位已全部核验完成"}
+                    </span>
                     {!isSoe && (
                       <span className="tabular-nums">
-                        单次上限 {verifyBatchLimit} · 今日剩余 {verifyQuotaRemaining}
+                        单次防风控上限 {verifyBatchLimit} · 今日剩余 {verifyQuotaRemaining}
                       </span>
                     )}
                   </div>
-                  <div className="max-h-48 overflow-y-auto divide-y divide-slate-100 dark:divide-white/[0.06]">
-                    {eligibleSelectedJobs.slice(0, 20).map((job) => (
-                      <div key={job.id} className="flex items-center justify-between gap-2 py-1.5">
-                        <div className="min-w-0 truncate">
-                          <span className="font-medium text-foreground">{job.jobName}</span>
-                          <span className="ml-1.5 text-muted-foreground privacy-mask">{job.companyName}</span>
+                  {eligibleSelectedJobs.length > 0 && (
+                    <div className="max-h-48 overflow-y-auto divide-y divide-slate-100 dark:divide-white/[0.06]">
+                      {eligibleSelectedJobs.slice(0, 20).map((job) => (
+                        <div key={job.id} className="flex items-center justify-between gap-2 py-1.5">
+                          <div className="min-w-0 truncate">
+                            <span className="font-medium text-foreground">{job.jobName}</span>
+                            <span className="ml-1.5 text-muted-foreground privacy-mask">{job.companyName}</span>
+                          </div>
+                          <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
+                            {job.lastSeenAt ? `上次见到 ${formatDateShort(job.lastSeenAt).slice(5, 10)}` : "在招"}
+                          </span>
                         </div>
-                        <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
-                          {job.lastSeenAt ? `上次见到 ${formatDateShort(job.lastSeenAt).slice(5, 10)}` : "在招"}
-                        </span>
-                      </div>
-                    ))}
-                    {eligibleSelectedJobs.length > 20 && (
-                      <div className="pt-1.5 text-[11px] text-muted-foreground text-center">
-                        其余 {eligibleSelectedJobs.length - 20} 岗未展开
-                      </div>
-                    )}
-                  </div>
+                      ))}
+                      {eligibleSelectedJobs.length > 20 && (
+                        <div className="pt-1.5 text-[11px] text-muted-foreground text-center">
+                          其余 {eligibleSelectedJobs.length - 20} 岗未展开
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               ) : (
                 !(activeTab === "verify" && isSoe) && (
@@ -904,16 +1125,24 @@ export function StaleJobCleanupModal({
               )}
 
               {/* 实时预览统计卡 */}
-              {!(activeTab === "verify" && useSelectedIdsMode && eligibleSelectedJobs.length > 0) &&
+              {!(activeTab === "verify" && useSelectedIdsMode && allEligibleSelectedJobs.length > 0) &&
                 !(activeTab === "verify" && isSoe) && (
                   <div className="rounded-xl border border-slate-200/85 dark:border-white/10 bg-slate-50/60 dark:bg-white/[0.02] p-3.5 space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-foreground">实时命中预览</span>
+                      <span className="font-semibold text-foreground flex items-center gap-2">
+                        <span>实时命中预览</span>
+                        {loadingPreview && preview && (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-normal text-primary">
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                            正在按新条件刷新…
+                          </span>
+                        )}
+                      </span>
                       <button
                         type="button"
                         disabled={loadingPreview}
                         onClick={() => void loadPreview()}
-                        className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
+                        className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground cursor-pointer disabled:opacity-50"
                       >
                         <RefreshCw className={`h-3 w-3 ${loadingPreview ? "animate-spin" : ""}`} />
                         刷新预览
@@ -1039,11 +1268,32 @@ export function StaleJobCleanupModal({
         {/* 底部操作栏 */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#d7e0ec]/80 dark:border-white/10 bg-slate-50/75 dark:bg-white/[0.02] px-5 py-3 shrink-0">
           <div className="text-[11px] text-muted-foreground">
-            {activeTab === "monitor" && isVerifyRunning
-              ? "可点击右上角或「转入后台」继续看列表，核验会在后台持续同步。"
-              : activeTab === "verify" && !isSoe && verifyQuotaRemaining <= 0
-              ? "今日详情总配额已用完，可使用模式 B 先本地收起，或明日再实测。"
-              : "所有操作均为软归档，不会删除历史记录或影响投递计数。"}
+            {activeTab === "monitor" && isVerifyRunning ? (
+              "可点击右上角或「转入后台」继续看列表，核验会在后台持续同步。"
+            ) : activeTab === "verify" && !isSoe && verifyQuotaRemaining <= 0 ? (
+              <span>
+                今日防风控详情上限已达阈值（免费软件，仅为护号防封）；可先用模式 B 本地收起，或
+                {onOpenConfig ? (
+                  <button
+                    type="button"
+                    onClick={handleJumpToPlatformConfig}
+                    className="mx-1 font-semibold text-primary underline underline-offset-2 cursor-pointer"
+                  >
+                    前往平台配置调高
+                  </button>
+                ) : null}
+                <Link
+                  href="/env-config?tab=ai-policy"
+                  onClick={onClose}
+                  className="ml-0.5 font-semibold text-primary underline underline-offset-2"
+                >
+                  系统设置解除限额
+                </Link>
+                。
+              </span>
+            ) : (
+              "所有操作均为软归档，不会删除历史记录或影响投递计数。"
+            )}
           </div>
           <div className="flex items-center gap-2">
             {activeTab === "monitor" && isVerifyRunning ? (
@@ -1079,6 +1329,8 @@ export function StaleJobCleanupModal({
                   disabled={
                     submitting ||
                     isVerifyRunning ||
+                    (useSelectedIdsMode && eligibleSelectedJobs.length <= 0) ||
+                    (!isSoe && !useSelectedIdsMode && !isPreviewFresh) ||
                     (!isSoe && (verifyQuotaRemaining <= 0 || verifyTargetCount <= 0))
                   }
                   onClick={() => void handleStartLiveVerify()}
@@ -1090,7 +1342,9 @@ export function StaleJobCleanupModal({
                     <Radar className="mr-1.5 h-3.5 w-3.5" />
                   )}
                   {isSoe
-                    ? "立即核验过期截止日"
+                    ? useSelectedIdsMode
+                      ? `核验所选 (${verifyTargetCount} 岗)`
+                      : "立即核验过期截止日"
                     : `开始实测核验 (${verifyTargetCount} 岗)`}
                 </Button>
               </>
@@ -1102,7 +1356,7 @@ export function StaleJobCleanupModal({
                 <Button
                   type="button"
                   size="sm"
-                  disabled={submitting || !preview || preview.matchedCount <= 0 || preview.scanStaleBlocked}
+                  disabled={submitting || !isPreviewFresh || !preview || preview.matchedCount <= 0 || preview.scanStaleBlocked}
                   onClick={() => void handleExecuteLocalFold()}
                   className="h-8 px-4 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
                 >
@@ -1111,7 +1365,7 @@ export function StaleJobCleanupModal({
                   ) : (
                     <Archive className="mr-1.5 h-3.5 w-3.5" />
                   )}
-                  确认软收起 ({preview?.matchedCount ?? 0} 岗)
+                  {loadingPreview ? "正在刷新预览…" : `确认软收起 (${preview?.matchedCount ?? 0} 岗)`}
                 </Button>
               </>
             )}

@@ -78,7 +78,7 @@ class JobLifecycleCleanupTest {
                 SELECT id, encrypt_id, encrypt_user_id, company_name, job_name, salary, location,
                        experience, degree, job_description, hr_active_status, recruitment_status,
                        delivery_status, job_url, created_at, updated_at, company_address,
-                       first_seen_at, last_seen_at, seen_count, observation_status,
+                       first_seen_at, last_seen_at, last_detail_fetched_at, seen_count, observation_status,
                        user_ignored, user_archived, closed_at, search_keywords, source_type, is_platform_favorite
                   FROM boss_data ORDER BY id
                 """, new org.springframework.jdbc.core.BeanPropertyRowMapper<>(BossJobDataEntity.class));
@@ -434,5 +434,242 @@ class JobLifecycleCleanupTest {
         assertNotNull(lifecycle);
         assertEquals(1, lifecycle.getClosedJobCount(), "久未见已收起不应计入已停招数");
         assertEquals(10.0, lifecycle.getAvgClosedVacancyDays(), "久未见已收起不应拉偏平均招满周期");
+    }
+
+    @Test
+    void singleJobLiveVerifyDoesNotPollutePeerKeywordScanTime(@TempDir Path dir) {
+        SQLiteDataSource ds = createBossDb(dir, "verify-peer-isolation.db");
+        JdbcTemplate jdbc = new JdbcTemplate(ds);
+        LocalDateTime now = LocalDateTime.of(2026, 12, 15, 16, 0);
+        LocalDateTime tenDaysAgo = now.minusDays(10);
+
+        jdbc.update("""
+                INSERT INTO boss_data (id, encrypt_id, encrypt_user_id, company_name, job_name, salary,
+                                       observation_status, user_ignored, user_archived, first_seen_at, last_seen_at,
+                                       search_keywords, source_type, updated_at)
+                VALUES
+                  (1, 'eA', 'uA', '甲司', 'Java岗A', '20-30K', 'ACTIVE', 0, 0, ?, ?, '["Java"]', 'KEYWORD_SEARCH', ?),
+                  (2, 'eB', 'uB', '乙司', 'Java岗B', '20-30K', 'ACTIVE', 0, 0, ?, ?, '["Java"]', 'KEYWORD_SEARCH', ?)
+                """, tenDaysAgo.toString(), tenDaysAgo.toString(), tenDaysAgo.toString(),
+                tenDaysAgo.toString(), tenDaysAgo.toString(), tenDaysAgo.toString());
+
+        BossService bossService = newBossServiceWithDb(ds);
+        PlatformJobAdapterRegistry registry = new PlatformJobAdapterRegistry(List.of(new BossPlatformJobAdapter(bossService)));
+        PreferenceProfileService profileSvc = Mockito.mock(PreferenceProfileService.class);
+        when(profileSvc.getOrCreateActiveProfile()).thenReturn(ScoringModels.PreferenceProfileDto.builder()
+                .unseenWarnDays(7).unseenDemoteDays(14).build());
+        JobLifecycleCleanupService cleanupSvc = new JobLifecycleCleanupService(registry, profileSvc);
+
+        // 核验前：A 和 B 同词且 10 天前同轮扫描，均受情况 4 保护 -> matchedCount = 0
+        var before = cleanupSvc.previewStaleCleanup("boss", 7, null, true, true, true, false, now);
+        assertEquals(0, before.getMatchedCount());
+
+        // 仅对 A 做单岗实测在招核验 -> 只更新 last_detail_fetched_at，严禁修改 last_seen_at
+        assertTrue(bossService.recordVerifiedActiveObservation(1L, "22-32K", null, null, "刚刚活跃", null, now));
+        assertEquals(tenDaysAgo.toString(), jdbc.queryForObject("SELECT last_seen_at FROM boss_data WHERE id=1", String.class));
+        assertEquals(now.toString(), jdbc.queryForObject("SELECT last_detail_fetched_at FROM boss_data WHERE id=1", String.class));
+
+        // 核验后：A 自身恢复新鲜（ACTIVE），但 B 绝不能因 A 的单岗核验被误判为「复扫未命中」
+        BossJobDataEntity jobA = bossService.getBossJobById(1L);
+        assertEquals(BossService.OBS_ACTIVE, BossService.resolveEffectiveObservationStatus(jobA, 7, now));
+        var after = cleanupSvc.previewStaleCleanup("boss", 7, null, true, true, true, false, now);
+        assertEquals(0, after.getMatchedCount(), "单岗核验绝不可导致同关键词其他正常岗位被误判为复扫未命中");
+        assertEquals(0, after.getRescannedMissedCount());
+        assertEquals(1, after.getSeenOnLatestScanCount());
+    }
+
+    @Test
+    void exactUndoRestoresIgnoredAndStaleArchivedWithoutLeakingToActivePool(@TempDir Path dir) {
+        SQLiteDataSource ds = createBossDb(dir, "exact-undo.db");
+        JdbcTemplate jdbc = new JdbcTemplate(ds);
+        String fixedUpdatedAt = "2026-12-01T10:00:00";
+
+        jdbc.update("""
+                INSERT INTO boss_data (id, encrypt_id, encrypt_user_id, company_name, job_name, salary,
+                                       observation_status, user_ignored, user_archived, updated_at)
+                VALUES
+                  (1, 'e1', 'u1', '甲司', '在招岗', '20-30K', 'ACTIVE', 0, 0, ?),
+                  (2, 'e2', 'u2', '乙司', '原已忽略岗', '20-30K', 'ACTIVE', 1, 0, ?),
+                  (3, 'e3', 'u3', '丙司', '原软收起岗', 'ACTIVE', 'ACTIVE', 0, 2, ?)
+                """, fixedUpdatedAt, fixedUpdatedAt, fixedUpdatedAt);
+
+        BossService bossService = newBossServiceWithDb(ds);
+        // 验证 P1-5：user_archived=2 的有效状态必须是 STALE_ARCHIVED 而非 CLOSED_CONFIRMED
+        assertEquals(BossService.OBS_STALE_ARCHIVED,
+                BossService.resolveEffectiveObservationStatus(bossService.getBossJobById(3L), 7, LocalDateTime.now()));
+
+        PlatformJobAdapterRegistry registry = new PlatformJobAdapterRegistry(List.of(new BossPlatformJobAdapter(bossService)));
+        PreferenceProfileService profileSvc = Mockito.mock(PreferenceProfileService.class);
+        when(profileSvc.getOrCreateActiveProfile()).thenReturn(ScoringModels.PreferenceProfileDto.builder().build());
+        JobLifecycleCleanupService cleanupSvc = new JobLifecycleCleanupService(registry, profileSvc);
+
+        // 批量标记为手动停招（user_archived=1）
+        var closedRes = cleanupSvc.executeBatchStatusUpdate("boss",
+                JobLifecycleCleanupService.BatchObservationStatusRequest.builder()
+                        .mode(JobLifecycleCleanupService.MODE_IDS)
+                        .status(BossService.OBS_CLOSED_CONFIRMED)
+                        .ids(List.of(1L, 2L, 3L))
+                        .build());
+        assertEquals(3, closedRes.getAffectedCount());
+        assertEquals(3, closedRes.getPreviousStates().size());
+
+        // 使用 RESTORE_STATES 精确撤销：#1 回 ACTIVE，#2 维持 user_ignored=1，#3 维持 user_archived=2，且不改 updated_at
+        var undoRes = cleanupSvc.executeBatchStatusUpdate("boss",
+                JobLifecycleCleanupService.BatchObservationStatusRequest.builder()
+                        .mode(JobLifecycleCleanupService.MODE_RESTORE_STATES)
+                        .restoreStates(closedRes.getPreviousStates())
+                        .build());
+        assertEquals(3, undoRes.getAffectedCount());
+        assertEquals(0, jdbc.queryForObject("SELECT user_ignored FROM boss_data WHERE id=1", Integer.class));
+        assertEquals(0, jdbc.queryForObject("SELECT user_archived FROM boss_data WHERE id=1", Integer.class));
+        assertEquals(1, jdbc.queryForObject("SELECT user_ignored FROM boss_data WHERE id=2", Integer.class));
+        assertEquals(0, jdbc.queryForObject("SELECT user_archived FROM boss_data WHERE id=2", Integer.class));
+        assertEquals(0, jdbc.queryForObject("SELECT user_ignored FROM boss_data WHERE id=3", Integer.class));
+        assertEquals(2, jdbc.queryForObject("SELECT user_archived FROM boss_data WHERE id=3", Integer.class));
+        assertEquals(List.of(fixedUpdatedAt, fixedUpdatedAt, fixedUpdatedAt),
+                jdbc.queryForList("SELECT updated_at FROM boss_data ORDER BY id", String.class));
+    }
+
+    @Test
+    void stoppedSourcesExcludedConsistentlyAndDbWriteFailureIsNotSwallowed(@TempDir Path dir) throws Exception {
+        SQLiteDataSource ds = createBossDb(dir, "stopped-and-fail.db");
+        JdbcTemplate jdbc = new JdbcTemplate(ds);
+        LocalDateTime now = LocalDateTime.of(2026, 12, 15, 16, 0);
+        LocalDateTime today = now.minusHours(1);
+        LocalDateTime tenDaysAgo = now.minusDays(10);
+
+        // #1 今日 Java 岗，#2 10 天前 PHP 停扫旧词岗 -> rescannedMissedCount=0，stoppedSourceCount=1
+        jdbc.update("""
+                INSERT INTO boss_data (id, encrypt_id, encrypt_user_id, company_name, job_name, salary,
+                                       observation_status, user_ignored, user_archived, last_seen_at, search_keywords, source_type)
+                VALUES
+                  (1, 'e1', 'u1', '甲司', 'Java今日', '20-30K', 'ACTIVE', 0, 0, ?, '["Java"]', 'KEYWORD_SEARCH'),
+                  (2, 'e2', 'u2', '乙司', 'PHP停扫', '18-25K', 'ACTIVE', 0, 0, ?, '["PHP"]', 'KEYWORD_SEARCH')
+                """, today.toString(), tenDaysAgo.toString());
+
+        BossService bossService = newBossServiceWithDb(ds);
+        PlatformJobAdapterRegistry registry = new PlatformJobAdapterRegistry(List.of(new BossPlatformJobAdapter(bossService)));
+        PreferenceProfileService profileSvc = Mockito.mock(PreferenceProfileService.class);
+        when(profileSvc.getOrCreateActiveProfile()).thenReturn(ScoringModels.PreferenceProfileDto.builder()
+                .unseenWarnDays(7).unseenDemoteDays(14).build());
+        JobLifecycleCleanupService cleanupSvc = new JobLifecycleCleanupService(registry, profileSvc);
+
+        // P1-4：includeStoppedSources=false 时，即使 rescannedMissedCount==0，预览与执行候选均必须为 0
+        var previewNoStopped = cleanupSvc.previewStaleCleanup("boss", 7, null, true, true, true, false, now);
+        assertEquals(0, previewNoStopped.getRescannedMissedCount());
+        assertEquals(1, previewNoStopped.getStoppedSourceCount());
+        assertEquals(0, previewNoStopped.getVerifiableCount());
+        assertTrue(cleanupSvc.selectCandidatesForLiveVerify("boss", 7, null, true, true, true, false, 15, now).isEmpty());
+
+        var previewWithStopped = cleanupSvc.previewStaleCleanup("boss", 7, null, true, true, true, true, now);
+        assertEquals(1, previewWithStopped.getVerifiableCount());
+        assertEquals(1, cleanupSvc.selectCandidatesForLiveVerify("boss", 7, null, true, true, true, true, 15, now).size());
+
+        // P1-6a：批量更新 SQL 异常必须抛出 IllegalStateException，绝不静默返回空列表
+        assertThrows(IllegalStateException.class, () ->
+                SqlPlatformTableHelper.batchUpdateObservationStatusDetailed(
+                        ds, "non_existent_table_xyz", "id", List.of(1L), BossService.OBS_CLOSED_CONFIRMED));
+
+        // P1-6b：详情核验写库失败（recordVerifiedActiveObservation 返回 false）时，必须标记为 UNCONFIRMED 而非 ACTIVE
+        var failingAdapter = Mockito.spy(new BossPlatformJobAdapter(bossService));
+        Mockito.doReturn(false).when(failingAdapter).recordVerifiedActiveObservation(
+                any(), any(), any(), any(), any(), any(), any());
+        PlatformJobAdapterRegistry failingRegistry = new PlatformJobAdapterRegistry(List.of(failingAdapter));
+        JobLifecycleCleanupService failingCleanup = new JobLifecycleCleanupService(failingRegistry, profileSvc);
+        PlatformCommFetcher mockFetcher = Mockito.mock(PlatformCommFetcher.class);
+        when(mockFetcher.fetchSingleJobDetail(anyString(), any(), any())).thenReturn(
+                new PlatformCommFetcher.FetchedJobDetail(
+                        PlatformCommFetcher.STATUS_SUCCESS, "ok", "e1", "u1", "Java今日", "甲司",
+                        "20-30K", "上海", "3-5年", "本科", null, null, null, null, null, null,
+                        "刚刚活跃", "完整岗位职责描述长度足够。", null, null));
+        JobAvailabilityVerifyService verifySvc = new JobAvailabilityVerifyService(failingRegistry, failingCleanup);
+        verifySvc.setOptionalDependencies(mockFetcher, null, null, profileSvc, null, null, ms -> {});
+        var snap = verifySvc.startVerification("boss",
+                JobAvailabilityVerifyService.VerifyStartRequest.builder()
+                        .mode(JobLifecycleCleanupService.MODE_IDS)
+                        .ids(List.of(1L))
+                        .build());
+        for (int i = 0; i < 60 && "RUNNING".equals(snap.state()); i++) {
+            Thread.sleep(30);
+            snap = verifySvc.getSnapshot("boss");
+        }
+        assertEquals(0, snap.activeCount());
+        assertEquals(1, snap.unconfirmedCount());
+        assertEquals("UNCONFIRMED", snap.items().getFirst().status());
+        assertTrue(snap.items().getFirst().message().contains("写入本地数据库失败"));
+        verifySvc.shutdown();
+    }
+
+    @Test
+    void soeScopedIdsVerifyDoesNotExpireUnselectedRowsAndReportsMissingDeadlineHonestly(@TempDir Path dir) {
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + dir.resolve("soe-verify.db") + "?busy_timeout=500&journal_mode=WAL");
+        JdbcTemplate jdbc = new JdbcTemplate(ds);
+        jdbc.execute("""
+                CREATE TABLE soe_data (
+                  id INTEGER PRIMARY KEY,
+                  job_key TEXT,
+                  company_name TEXT,
+                  job_name TEXT,
+                  salary TEXT,
+                  recruitment_status TEXT,
+                  delivery_status TEXT DEFAULT '未投递',
+                  observation_status TEXT DEFAULT 'ACTIVE',
+                  user_ignored INTEGER DEFAULT 0,
+                  user_archived INTEGER DEFAULT 0,
+                  deadline_at TEXT,
+                  closed_at TEXT,
+                  created_at TEXT,
+                  updated_at TEXT
+                )
+                """);
+        LocalDateTime now = LocalDateTime.now();
+        String past = now.minusDays(5).toString();
+        String future = now.plusDays(10).toString();
+        String fixedUpdated = now.minusDays(20).toString();
+
+        // #1 未勾选但已过期（勾选核验绝不可误动它）；#2 勾选的已忽略过期岗；#3 勾选的缺截止日岗；#4 勾选的报名期内岗
+        jdbc.update("""
+                INSERT INTO soe_data (id, job_key, company_name, job_name, recruitment_status, observation_status,
+                                      user_ignored, user_archived, deadline_at, updated_at)
+                VALUES
+                  (1, 'soe:1', '国家电网', '未勾选过期岗', '在招', 'ACTIVE', 0, 0, ?, ?),
+                  (2, 'soe:2', '中石油', '忽略的过期岗', '在招', 'ACTIVE', 1, 0, ?, ?),
+                  (3, 'soe:3', '中移动', '无截止日岗', '在招', 'ACTIVE', 0, 0, NULL, ?),
+                  (4, 'soe:4', '中航工业', '报名期内岗', '在招', 'ACTIVE', 0, 0, ?, ?)
+                """, past, fixedUpdated, past, fixedUpdated, fixedUpdated, future, fixedUpdated);
+
+        var soeMapper = Mockito.mock(com.zeqi.application.soe.mapper.SoeJobMapper.class);
+        when(soeMapper.selectById(any())).thenAnswer(inv -> {
+            Long id = inv.getArgument(0);
+            return jdbc.query("SELECT * FROM soe_data WHERE id = ?",
+                    new org.springframework.jdbc.core.BeanPropertyRowMapper<>(com.zeqi.application.soe.entity.SoeJobEntity.class),
+                    id).stream().findFirst().orElse(null);
+        });
+        var soeAdapter = new com.zeqi.application.scoring.platform.SoePlatformJobAdapter(soeMapper, ds);
+        PlatformJobAdapterRegistry registry = new PlatformJobAdapterRegistry(List.of(soeAdapter));
+        PreferenceProfileService profileSvc = Mockito.mock(PreferenceProfileService.class);
+        JobLifecycleCleanupService cleanupSvc = new JobLifecycleCleanupService(registry, profileSvc);
+        var soeService = Mockito.mock(com.zeqi.application.soe.service.SoeService.class);
+
+        JobAvailabilityVerifyService verifySvc = new JobAvailabilityVerifyService(registry, cleanupSvc);
+        verifySvc.setOptionalDependencies(null, null, null, profileSvc, null, soeService, ms -> {});
+
+        var snap = verifySvc.startVerification(ScoringModels.PLATFORM_SOE,
+                JobAvailabilityVerifyService.VerifyStartRequest.builder()
+                        .mode(JobLifecycleCleanupService.MODE_IDS)
+                        .ids(List.of(2L, 3L, 4L))
+                        .build());
+
+        assertEquals("COMPLETED", snap.state());
+        assertEquals(1, snap.closedCount(), "已过截止日的勾选忽略岗应标记为停招");
+        assertEquals(1, snap.unconfirmedCount(), "缺截止日岗应诚实标为 UNCONFIRMED 而非在招");
+        assertEquals(1, snap.activeCount(), "未来截止日岗应标为在招");
+        // 未勾选的 #1 严禁被误改，且绝不调用全表 expireOverdueJobs
+        Mockito.verify(soeService, Mockito.never()).expireOverdueJobs(any());
+        assertEquals("ACTIVE", jdbc.queryForObject("SELECT observation_status FROM soe_data WHERE id=1", String.class));
+        assertEquals("CLOSED_CONFIRMED", jdbc.queryForObject("SELECT observation_status FROM soe_data WHERE id=2", String.class));
+        assertEquals(fixedUpdated, jdbc.queryForObject("SELECT updated_at FROM soe_data WHERE id=2", String.class));
+        verifySvc.shutdown();
     }
 }

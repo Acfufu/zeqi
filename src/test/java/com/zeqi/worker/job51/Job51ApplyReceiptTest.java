@@ -1205,4 +1205,45 @@ class Job51ApplyReceiptTest {
         verify(applyHandle, times(1)).click(any(ElementHandle.ClickOptions.class));
         verify(svc, times(1)).markDelivered(172189266L);
     }
+
+    @Test
+    void cardApplyButtonRejectsCancelDeliveryAndCardIdentityInspectsBeyondFourSensors() {
+        Job51 worker = new Job51(mock(Job51Service.class));
+        Locator empty = emptyLocator();
+
+        // 1. #4：严格白名单拒绝「取消投递 / 撤销申请 / 去聊聊 / 未知按钮」，仅允许明确投递/已投文案
+        assertFalse(Job51.isAllowedCardApplyButtonText("取消投递"));
+        assertFalse(Job51.isAllowedCardApplyButtonText("撤销申请"));
+        assertFalse(Job51.isAllowedCardApplyButtonText("去聊聊"));
+        assertFalse(Job51.isAllowedCardApplyButtonText("查看投递记录"));
+        assertTrue(Job51.isAllowedCardApplyButtonText("投递"));
+        assertTrue(Job51.isAllowedCardApplyButtonText("立即投递"));
+        assertTrue(Job51.isAllowedCardApplyButtonText("申请职位"));
+        assertTrue(Job51.isAllowedCardApplyButtonText("已投递"));
+
+        Locator cancelCard = visibleLocator("某岗位", "joblist-item");
+        when(cancelCard.locator(anyString())).thenReturn(empty);
+        Locator cancelBtn = visibleLocator("取消投递", "btn cancel");
+        when(cancelCard.locator("button:has-text('投递')")).thenReturn(cancelBtn);
+        assertNull(worker.findCardApplyButton(cancelCard), "包含「取消投递」的按钮绝不能误识别为投递按钮");
+
+        // 2. P2-10：第 5 个及之后的 [sensorsdata] 埋点冲突也必须检出并返回 null
+        Locator cardWithFiveSensors = mock(Locator.class);
+        when(cardWithFiveSensors.locator(anyString())).thenReturn(empty);
+        Locator sensorsList = mock(Locator.class);
+        Locator okSensor = visibleLocator("", "sensors");
+        when(okSensor.getAttribute("sensorsdata")).thenReturn("{\"jobId\":\"172189266\"}");
+        Locator conflictSensor = visibleLocator("", "sensors");
+        when(conflictSensor.getAttribute("sensorsdata")).thenReturn("{\"jobId\":\"172199999\"}");
+        when(sensorsList.count()).thenReturn(5);
+        when(sensorsList.first()).thenReturn(okSensor);
+        when(sensorsList.nth(0)).thenReturn(okSensor);
+        when(sensorsList.nth(1)).thenReturn(okSensor);
+        when(sensorsList.nth(2)).thenReturn(okSensor);
+        when(sensorsList.nth(3)).thenReturn(okSensor);
+        when(sensorsList.nth(4)).thenReturn(conflictSensor);
+        when(cardWithFiveSensors.locator("[sensorsdata]")).thenReturn(sensorsList);
+        assertNull(worker.extractJobIdFromCard(cardWithFiveSensors),
+                "第 5 个 sensorsdata 出现冲突 jobId 时必须拒绝返回 null");
+    }
 }

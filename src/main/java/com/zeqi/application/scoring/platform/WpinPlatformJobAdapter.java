@@ -89,6 +89,26 @@ public class WpinPlatformJobAdapter implements PlatformJobAdapter {
     }
 
     @Override
+    public SqlPlatformTableHelper.BatchObservationResult batchUpdateObservationStatusDetailed(List<Long> ids, String status) {
+        return SqlPlatformTableHelper.batchUpdateObservationStatusDetailed(dataSource, "wpin_data", "id", ids, status);
+    }
+
+    @Override
+    public List<Long> restoreObservationStates(List<SqlPlatformTableHelper.PriorObservationState> states) {
+        return SqlPlatformTableHelper.restoreObservationStates(dataSource, "wpin_data", "id", states);
+    }
+
+    @Override
+    public Map<String, LocalDateTime> listPlatformFavoriteTimes() {
+        String sql = "SELECT CASE "
+                + "WHEN TRIM(COALESCE(job_key, '')) <> '' THEN TRIM(job_key) "
+                + "WHEN TRIM(COALESCE(external_job_id, '')) <> '' THEN 'wpin:' || TRIM(external_job_id) "
+                + "ELSE 'wpin:' || id END, first_seen_at, created_at FROM wpin_data "
+                + "WHERE COALESCE(is_platform_favorite, 0) = 1 OR source_type = 'PLATFORM_FAVORITE'";
+        return SqlPlatformTableHelper.listPlatformFavoriteTimes(dataSource, sql);
+    }
+
+    @Override
     public boolean markObjectivePlatformClosed(Long id) {
         return SqlPlatformTableHelper.markObjectivePlatformClosed(dataSource, "wpin_data", "id", id);
     }
@@ -203,6 +223,7 @@ public class WpinPlatformJobAdapter implements PlatformJobAdapter {
                 .deliveryStatus(e.getDeliveryStatus() != null && !e.getDeliveryStatus().isBlank() ? e.getDeliveryStatus() : "未投递")
                 .firstSeenAt(e.getFirstSeenAt() != null ? e.getFirstSeenAt() : e.getCreatedAt())
                 .lastSeenAt(e.getLastSeenAt())
+                .lastDetailFetchedAt(e.getLastDetailFetchedAt())
                 .seenCount(e.getSeenCount())
                 .observationStatus(e.getObservationStatus())
                 .userIgnored(e.getUserIgnored())

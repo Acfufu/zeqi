@@ -101,6 +101,22 @@ public final class SqlPlatformTableHelper {
         }
     }
 
+    public record PriorObservationState(
+            Long id,
+            String observationStatus,
+            int userIgnored,
+            int userArchived
+    ) {}
+
+    public record BatchObservationResult(
+            List<Long> updatedIds,
+            List<PriorObservationState> previousStates
+    ) {
+        public static BatchObservationResult empty() {
+            return new BatchObservationResult(List.of(), List.of());
+        }
+    }
+
     /**
      * 单事务批量更新岗位观测/忽略/手动归档状态，仅返回本次实际发生状态变更的岗位 ID（绝不修改 updated_at / update_time）。
      * <p>
@@ -116,19 +132,33 @@ public final class SqlPlatformTableHelper {
             List<Long> ids,
             String status
     ) {
-        if (dataSource == null || ids == null || ids.isEmpty() || status == null) return List.of();
+        return batchUpdateObservationStatusDetailed(dataSource, table, pkCol, ids, status).updatedIds();
+    }
+
+    /**
+     * 单事务批量更新岗位观测/忽略/手动归档状态，并返回变更前的精确状态快照以支持原样撤销。
+     * 数据库写入异常时显式抛出 {@link IllegalStateException}，绝不静默吞错。
+     */
+    public static BatchObservationResult batchUpdateObservationStatusDetailed(
+            DataSource dataSource,
+            String table,
+            String pkCol,
+            List<Long> ids,
+            String status
+    ) {
+        if (dataSource == null || ids == null || ids.isEmpty() || status == null) return BatchObservationResult.empty();
         if (!BossService.OBS_ACTIVE.equals(status)
                 && !BossService.OBS_UNSEEN_RECENTLY.equals(status)
                 && !BossService.OBS_CLOSED_CONFIRMED.equals(status)
                 && !BossService.OBS_STALE_ARCHIVED.equals(status)
                 && !BossService.OBS_IGNORED.equals(status)) {
-            return List.of();
+            return BatchObservationResult.empty();
         }
         Set<Long> uniqueSet = new LinkedHashSet<>();
         for (Long id : ids) {
             if (id != null && id > 0) uniqueSet.add(id);
         }
-        if (uniqueSet.isEmpty()) return List.of();
+        if (uniqueSet.isEmpty()) return BatchObservationResult.empty();
         List<Long> uniqueIds = new ArrayList<>(uniqueSet);
 
         ScoringWriteLock.LOCK.lock();
@@ -141,6 +171,7 @@ public final class SqlPlatformTableHelper {
                     prime.executeUpdate();
                 }
                 List<Long> updatedIds = new ArrayList<>();
+                List<PriorObservationState> previousStates = new ArrayList<>();
                 final int chunkSize = 400;
                 for (int offset = 0; offset < uniqueIds.size(); offset += chunkSize) {
                     List<Long> chunk = uniqueIds.subList(offset, Math.min(offset + chunkSize, uniqueIds.size()));
@@ -155,7 +186,10 @@ public final class SqlPlatformTableHelper {
                                 if (st == null || st.objectivePlatformClosed()
                                         || st.userArchived() == BossService.ARCHIVE_MANUAL_CLOSED) continue;
                                 ps.setLong(1, id);
-                                if (ps.executeUpdate() > 0) updatedIds.add(id);
+                                if (ps.executeUpdate() > 0) {
+                                    updatedIds.add(id);
+                                    previousStates.add(st.toPrior(id));
+                                }
                             }
                         }
                     } else if (BossService.OBS_STALE_ARCHIVED.equals(status)) {
@@ -166,7 +200,10 @@ public final class SqlPlatformTableHelper {
                                 if (st == null || st.objectivePlatformClosed()
                                         || st.userArchived() > BossService.ARCHIVE_NONE || st.userIgnored()) continue;
                                 ps.setLong(1, id);
-                                if (ps.executeUpdate() > 0) updatedIds.add(id);
+                                if (ps.executeUpdate() > 0) {
+                                    updatedIds.add(id);
+                                    previousStates.add(st.toPrior(id));
+                                }
                             }
                         }
                     } else if (BossService.OBS_IGNORED.equals(status)) {
@@ -177,7 +214,10 @@ public final class SqlPlatformTableHelper {
                                 if (st == null || st.objectivePlatformClosed()
                                         || st.userArchived() > BossService.ARCHIVE_NONE || st.userIgnored()) continue;
                                 ps.setLong(1, id);
-                                if (ps.executeUpdate() > 0) updatedIds.add(id);
+                                if (ps.executeUpdate() > 0) {
+                                    updatedIds.add(id);
+                                    previousStates.add(st.toPrior(id));
+                                }
                             }
                         }
                     } else if (BossService.OBS_ACTIVE.equals(status)) {
@@ -190,7 +230,10 @@ public final class SqlPlatformTableHelper {
                                         ? BossService.OBS_CLOSED_CONFIRMED : BossService.OBS_ACTIVE;
                                 ps.setString(1, nextObs);
                                 ps.setLong(2, id);
-                                if (ps.executeUpdate() > 0) updatedIds.add(id);
+                                if (ps.executeUpdate() > 0) {
+                                    updatedIds.add(id);
+                                    previousStates.add(st.toPrior(id));
+                                }
                             }
                         }
                     } else {
@@ -201,7 +244,10 @@ public final class SqlPlatformTableHelper {
                                 if (st == null || status.equals(st.obsStatus())) continue;
                                 ps.setString(1, status);
                                 ps.setLong(2, id);
-                                if (ps.executeUpdate() > 0) updatedIds.add(id);
+                                if (ps.executeUpdate() > 0) {
+                                    updatedIds.add(id);
+                                    previousStates.add(st.toPrior(id));
+                                }
                             }
                         }
                     }
@@ -210,23 +256,120 @@ public final class SqlPlatformTableHelper {
                 if (!updatedIds.isEmpty()) {
                     ScoringWriteLock.markDataMutated();
                 }
-                return updatedIds;
+                return new BatchObservationResult(updatedIds, previousStates);
             } catch (Exception e) {
                 try {
                     conn.rollback();
                 } catch (Exception ignored) {
                 }
-                log.warn("批量更新 {} 观测状态失败 (count={}, status={}): {}", table, uniqueIds.size(), status, e.getMessage());
-                return List.of();
+                log.error("批量更新 {} 观测状态失败 (count={}, status={}): {}", table, uniqueIds.size(), status, e.getMessage());
+                throw new IllegalStateException("批量更新岗位状态失败，数据库写入异常，请稍后重试", e);
             } finally {
                 try {
                     conn.setAutoCommit(originalAutoCommit);
                 } catch (Exception ignored) {
                 }
             }
+        } catch (IllegalStateException e) {
+            throw e;
         } catch (Exception e) {
-            log.warn("批量更新 {} 观测状态打开连接失败 (count={}, status={}): {}", table, uniqueIds.size(), status, e.getMessage());
-            return List.of();
+            log.error("批量更新 {} 观测状态打开连接失败 (count={}, status={}): {}", table, uniqueIds.size(), status, e.getMessage());
+            throw new IllegalStateException("批量更新岗位状态失败，数据库连接异常，请稍后重试", e);
+        } finally {
+            ScoringWriteLock.LOCK.unlock();
+        }
+    }
+
+    /**
+     * 按变更前状态快照原样恢复岗位观测/忽略/归档状态（单事务执行，绝不修改 updated_at / update_time，
+     * 避免原已忽略或已软收起的岗位在撤销时错误回到推荐池；若期间已变为平台客观停招则拒绝复活）。
+     */
+    public static List<Long> restoreObservationStates(
+            DataSource dataSource,
+            String table,
+            String pkCol,
+            List<PriorObservationState> priorStates
+    ) {
+        if (dataSource == null || priorStates == null || priorStates.isEmpty()) return List.of();
+        Map<Long, PriorObservationState> dedup = new LinkedHashMap<>();
+        for (PriorObservationState st : priorStates) {
+            if (st != null && st.id() != null && st.id() > 0) {
+                dedup.putIfAbsent(st.id(), st);
+            }
+        }
+        if (dedup.isEmpty()) return List.of();
+        List<Long> uniqueIds = new ArrayList<>(dedup.keySet());
+
+        ScoringWriteLock.LOCK.lock();
+        try (Connection conn = dataSource.getConnection()) {
+            boolean originalAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try {
+                try (PreparedStatement prime = conn.prepareStatement(
+                        "UPDATE " + table + " SET " + pkCol + " = " + pkCol + " WHERE 1 = 0")) {
+                    prime.executeUpdate();
+                }
+                List<Long> restoredIds = new ArrayList<>();
+                final int chunkSize = 400;
+                for (int offset = 0; offset < uniqueIds.size(); offset += chunkSize) {
+                    List<Long> chunk = uniqueIds.subList(offset, Math.min(offset + chunkSize, uniqueIds.size()));
+                    Map<Long, RowObsState> currentStates = loadObsStates(conn, table, pkCol, chunk);
+                    if (currentStates.isEmpty()) continue;
+
+                    try (PreparedStatement ps = conn.prepareStatement(
+                            "UPDATE " + table + " SET user_ignored = ?, user_archived = ?, observation_status = ? WHERE " + pkCol + " = ?")) {
+                        for (Long id : chunk) {
+                            RowObsState cur = currentStates.get(id);
+                            PriorObservationState target = dedup.get(id);
+                            if (cur == null || target == null) continue;
+                            int nextIgnored = target.userIgnored() == 1 ? 1 : 0;
+                            int nextArchived = (target.userArchived() == BossService.ARCHIVE_MANUAL_CLOSED
+                                    || target.userArchived() == BossService.ARCHIVE_STALE_FOLDED)
+                                    ? target.userArchived() : BossService.ARCHIVE_NONE;
+                            String rawTargetObs = target.observationStatus();
+                            String safeTargetObs = (BossService.OBS_ACTIVE.equals(rawTargetObs)
+                                    || BossService.OBS_UNSEEN_RECENTLY.equals(rawTargetObs)
+                                    || BossService.OBS_CLOSED_CONFIRMED.equals(rawTargetObs)
+                                    || BossService.OBS_IGNORED.equals(rawTargetObs))
+                                    ? rawTargetObs : BossService.OBS_ACTIVE;
+                            String nextObs = cur.objectivePlatformClosed()
+                                    ? BossService.OBS_CLOSED_CONFIRMED : safeTargetObs;
+                            if (cur.objectivePlatformClosed() && nextArchived == BossService.ARCHIVE_STALE_FOLDED) {
+                                nextArchived = BossService.ARCHIVE_NONE;
+                            }
+                            ps.setInt(1, nextIgnored);
+                            ps.setInt(2, nextArchived);
+                            ps.setString(3, nextObs);
+                            ps.setLong(4, id);
+                            if (ps.executeUpdate() > 0) {
+                                restoredIds.add(id);
+                            }
+                        }
+                    }
+                }
+                conn.commit();
+                if (!restoredIds.isEmpty()) {
+                    ScoringWriteLock.markDataMutated();
+                }
+                return restoredIds;
+            } catch (Exception e) {
+                try {
+                    conn.rollback();
+                } catch (Exception ignored) {
+                }
+                log.error("撤销恢复 {} 观测状态失败 (count={}): {}", table, uniqueIds.size(), e.getMessage());
+                throw new IllegalStateException("撤销岗位状态失败，数据库写入异常，请稍后重试", e);
+            } finally {
+                try {
+                    conn.setAutoCommit(originalAutoCommit);
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (IllegalStateException e) {
+            throw e;
+        } catch (Exception e) {
+            log.error("撤销恢复 {} 观测状态打开连接失败 (count={}): {}", table, uniqueIds.size(), e.getMessage());
+            throw new IllegalStateException("撤销岗位状态失败，数据库连接异常，请稍后重试", e);
         } finally {
             ScoringWriteLock.LOCK.unlock();
         }
@@ -237,7 +380,11 @@ public final class SqlPlatformTableHelper {
             boolean objectivePlatformClosed,
             boolean userIgnored,
             int userArchived
-    ) {}
+    ) {
+        PriorObservationState toPrior(Long id) {
+            return new PriorObservationState(id, obsStatus, userIgnored ? 1 : 0, userArchived);
+        }
+    }
 
     private static Map<Long, RowObsState> loadObsStates(
             Connection conn, String table, String pkCol, List<Long> chunk
@@ -299,7 +446,11 @@ public final class SqlPlatformTableHelper {
     }
 
     /**
-     * 实测原岗详情页确认「仍在招」后刷新观测时间与最新详情字段（绝不修改 updated_at / update_time 与投递状态）。
+     * 实测原岗详情页确认「仍在招」后刷新独立详情核验时间（last_detail_fetched_at）与最新详情字段。
+     * <p>
+     * 重要红线：
+     * 1. 绝不修改 updated_at / update_time 与投递状态；
+     * 2. 绝不覆写列表扫描时间 last_seen_at / first_seen_at，避免单岗核验污染同关键词其他岗位的“近期是否列表复扫过”判定。
      */
     public static boolean recordVerifiedActiveObservation(
             DataSource dataSource,
@@ -325,8 +476,6 @@ public final class SqlPlatformTableHelper {
         String jd = jobDescription != null ? jobDescription.trim() : "";
 
         String sql = "UPDATE " + table + " SET "
-                + "first_seen_at = COALESCE(first_seen_at, ?), "
-                + "last_seen_at = ?, "
                 + "last_detail_fetched_at = ?, "
                 + "seen_count = COALESCE(seen_count, 0) + 1, "
                 + "observation_status = '" + BossService.OBS_ACTIVE + "', "
@@ -348,7 +497,7 @@ public final class SqlPlatformTableHelper {
         try {
             int updated = new JdbcTemplate(dataSource).update(
                     sql,
-                    ts, ts, ts,
+                    ts,
                     hr, ts, hr,
                     sal, exp, deg,
                     jd, jd,
@@ -368,16 +517,20 @@ public final class SqlPlatformTableHelper {
         if (dataSource == null) return 0;
         int safeDays = Math.max(1, warnDays);
         String cutoff = LocalDateTime.now().minusDays(safeDays).toString();
+        String effectiveFreshExpr = "CASE "
+                + "WHEN last_detail_fetched_at IS NOT NULL AND TRIM(last_detail_fetched_at) <> '' "
+                + "  AND (last_seen_at IS NULL OR TRIM(last_seen_at) = '' OR last_detail_fetched_at > last_seen_at) "
+                + "THEN last_detail_fetched_at ELSE last_seen_at END";
         String markUnseenSql = "UPDATE " + table + " SET observation_status = '" + BossService.OBS_UNSEEN_RECENTLY + "' " +
                 "WHERE COALESCE(observation_status, '" + BossService.OBS_ACTIVE + "') = '" + BossService.OBS_ACTIVE + "' " +
                 "AND COALESCE(user_ignored, 0) = 0 AND COALESCE(user_archived, 0) = 0 " +
-                "AND last_seen_at IS NOT NULL AND TRIM(last_seen_at) <> '' " +
-                "AND last_seen_at < ?";
+                "AND (" + effectiveFreshExpr + ") IS NOT NULL AND TRIM(" + effectiveFreshExpr + ") <> '' " +
+                "AND (" + effectiveFreshExpr + ") < ?";
         String restoreActiveSql = "UPDATE " + table + " SET observation_status = '" + BossService.OBS_ACTIVE + "' " +
                 "WHERE observation_status = '" + BossService.OBS_UNSEEN_RECENTLY + "' " +
                 "AND COALESCE(user_ignored, 0) = 0 AND COALESCE(user_archived, 0) = 0 " +
-                "AND last_seen_at IS NOT NULL AND TRIM(last_seen_at) <> '' " +
-                "AND last_seen_at >= ?";
+                "AND (" + effectiveFreshExpr + ") IS NOT NULL AND TRIM(" + effectiveFreshExpr + ") <> '' " +
+                "AND (" + effectiveFreshExpr + ") >= ?";
         try {
             JdbcTemplate jdbc = new JdbcTemplate(dataSource);
             return jdbc.update(markUnseenSql, cutoff) + jdbc.update(restoreActiveSql, cutoff);
@@ -385,6 +538,31 @@ public final class SqlPlatformTableHelper {
             log.warn("刷新 {} 观测过期状态失败: {}", table, e.getMessage());
             return 0;
         }
+    }
+
+    /**
+     * 轻量查询单平台原生收藏岗位的 jobKey -> 首次发现时间，仅扫描 is_platform_favorite=1 或 PLATFORM_FAVORITE 行，绝不读取大字段 JD。
+     */
+    public static Map<String, LocalDateTime> listPlatformFavoriteTimes(
+            DataSource dataSource,
+            String sql
+    ) {
+        if (dataSource == null || sql == null || sql.isBlank()) return Map.of();
+        Map<String, LocalDateTime> out = new LinkedHashMap<>();
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                String key = rs.getString(1);
+                if (key == null || key.isBlank()) continue;
+                LocalDateTime firstSeen = parseFlexibleDateTime(rs.getString(2));
+                LocalDateTime created = parseFlexibleDateTime(rs.getString(3));
+                out.putIfAbsent(key.trim(), firstSeen != null ? firstSeen : created);
+            }
+        } catch (Exception e) {
+            log.debug("轻量查询平台原生收藏失败: {}", e.getMessage());
+        }
+        return out;
     }
 
     static boolean updateGeoFields(

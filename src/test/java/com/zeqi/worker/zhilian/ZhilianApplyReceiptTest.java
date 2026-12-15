@@ -986,4 +986,56 @@ class ZhilianApplyReceiptTest {
         assertTrue(worker.matchesModernDetail(panel, unkeyedJob),
                 "无 jobId 时应通过纯标题子节点与纯公司名子节点匹配，而非被父容器薪资/meta 破坏");
     }
+
+    @Test
+    void detailBudgetRescanValidatesRedirectedJobAndChecksBeyondTwentyLinks() {
+        ZhilianService svc = mock(ZhilianService.class);
+        when(svc.reserveDetailAttempt(anyInt())).thenReturn(true);
+
+        Page mainPage = mock(Page.class);
+        com.microsoft.playwright.BrowserContext ctx = mock(com.microsoft.playwright.BrowserContext.class);
+        Page detailPage = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(mainPage.context()).thenReturn(ctx);
+        when(ctx.newPage()).thenReturn(detailPage);
+        when(detailPage.locator(anyString())).thenReturn(empty);
+        when(detailPage.evaluate(anyString())).thenReturn("");
+        // 1. #7：请求岗位 CC100，但落地页跳转到其他岗位 CC999 -> 绝不能写入 JD 覆盖原岗位
+        when(detailPage.url()).thenReturn("https://www.zhaopin.com/jobdetail/CC999.htm");
+        Locator otherJd = visibleLocator("这是其他岗位的完整描述内容，绝对不能覆盖原岗位的 JD 描述。", "describtion");
+        when(detailPage.locator(".describtion-card__detail-content")).thenReturn(otherJd);
+
+        ZhiLian worker = new ZhiLian(svc);
+        worker.setPage(mainPage);
+        ZhilianConfig cfg = new ZhilianConfig();
+        cfg.setMonitorDailyDetailLimit(50);
+        cfg.setFullDetailClickLimit(10);
+        worker.setConfig(cfg);
+
+        ZhilianJobDataEntity job = new ZhilianJobDataEntity();
+        job.setId(88L);
+        job.setJobId("CC100");
+        job.setJobLink("https://www.zhaopin.com/jobdetail/CC100.htm");
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            ReflectionTestUtils.invokeMethod(worker, "fetchDetailsWithinBudget", java.util.List.of(job));
+        }
+        verify(svc, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any());
+        verify(svc, times(1)).touchDetailAttempted(88L);
+
+        // 2. P2-10：超过 20 个岗位链接后的第 21 个冲突链接仍必须被检出
+        Locator links = mock(Locator.class);
+        Locator okLink = mock(Locator.class);
+        when(okLink.getAttribute("href")).thenReturn("https://www.zhaopin.com/jobdetail/CC100.htm");
+        Locator conflictLink = mock(Locator.class);
+        when(conflictLink.getAttribute("href")).thenReturn("https://www.zhaopin.com/jobdetail/CC999.htm");
+        when(links.count()).thenReturn(21);
+        for (int i = 0; i < 20; i++) {
+            when(links.nth(i)).thenReturn(okLink);
+        }
+        when(links.nth(20)).thenReturn(conflictLink);
+        String[] state = new String[2];
+        Boolean merged = ReflectionTestUtils.invokeMethod(worker, "mergeJobLinks", links, state);
+        assertEquals(Boolean.FALSE, merged, "第 21 个链接出现不同 jobId 时必须判定冲突返回 false");
+    }
 }

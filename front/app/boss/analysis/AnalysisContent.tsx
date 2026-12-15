@@ -64,6 +64,7 @@ import {
 import {
   StaleJobCleanupModal,
   fetchVerifyAvailabilityStatus,
+  type PriorObservationState,
   type VerifyAvailabilitySnapshot,
 } from "./StaleJobCleanupModal"
 import MarketInsightsPanel, { type InsightTrackOption, type MarketInsightsMetaSnapshot } from "./MarketInsightsPanel"
@@ -423,6 +424,7 @@ const AnalysisContent = memo(function AnalysisContent({
     text: string
     privacyText?: string
     undoIds?: number[]
+    undoStates?: PriorObservationState[]
     undoLabel?: string
   } | null>(null)
   const [undoingBatch, setUndoingBatch] = useState(false)
@@ -1085,6 +1087,7 @@ const AnalysisContent = memo(function AnalysisContent({
         return
       }
       const affectedIds: number[] = Array.isArray(data.affectedIds) ? data.affectedIds : []
+      const previousStates: PriorObservationState[] = Array.isArray(data.previousStates) ? data.previousStates : []
       const affectedSet = new Set(affectedIds)
       if (affectedIds.length > 0) {
         setSelectedIds((ids) => ids.filter((id) => !affectedSet.has(id)))
@@ -1099,6 +1102,7 @@ const AnalysisContent = memo(function AnalysisContent({
         success: affectedIds.length > 0,
         text: data.message || `已更新 ${affectedIds.length} 个岗位状态`,
         undoIds: options?.allowUndo && affectedIds.length > 0 ? affectedIds : undefined,
+        undoStates: options?.allowUndo && previousStates.length > 0 ? previousStates : undefined,
         undoLabel: options?.undoLabel,
       })
     } catch {
@@ -1152,14 +1156,18 @@ const AnalysisContent = memo(function AnalysisContent({
     await executeBatchObservationStatus(targetIds, "ACTIVE")
   }
 
-  const handleUndoBatchStatus = async (ids: number[]) => {
-    if (undoingBatch || !ids.length) return
+  const handleUndoBatchStatus = async (ids: number[], undoStates?: PriorObservationState[]) => {
+    if (undoingBatch || (!ids.length && (!undoStates || !undoStates.length))) return
     setUndoingBatch(true)
     try {
+      const payload =
+        undoStates && undoStates.length > 0
+          ? { mode: "RESTORE_STATES", restoreStates: undoStates }
+          : { mode: "IDS", status: "ACTIVE", ids }
       const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/observation-status/batch`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode: "IDS", status: "ACTIVE", ids }),
+        body: JSON.stringify(payload),
       })
       const data = await res.json().catch(() => null)
       if (!res.ok || !data?.success) {
@@ -2665,7 +2673,7 @@ const AnalysisContent = memo(function AnalysisContent({
               <button
                 type="button"
                 disabled={undoingBatch}
-                onClick={() => void handleUndoBatchStatus(actionNotice.undoIds!)}
+                onClick={() => void handleUndoBatchStatus(actionNotice.undoIds!, actionNotice.undoStates)}
                 className="inline-flex items-center gap-1 rounded-md border border-current/30 bg-white/70 dark:bg-black/25 px-2 py-0.5 text-[11px] font-semibold hover:bg-white dark:hover:bg-black/40 cursor-pointer disabled:opacity-50"
               >
                 <RotateCcw className="h-3 w-3" />
@@ -5103,6 +5111,7 @@ const AnalysisContent = memo(function AnalysisContent({
         activeVerifySnapshot={verifyRunSnapshot}
         verifyStatusDelayed={verifyStatusDelayed}
         onSwitchToDefaultPool={() => setObservationFilter("DEFAULT")}
+        onOpenConfig={onOpenConfig}
         onVerifyStarted={(snap) => {
           prevVerifyProgressRef.current = {
             runId: snap.runId,
@@ -5118,11 +5127,12 @@ const AnalysisContent = memo(function AnalysisContent({
           }
         }}
         onVerifyStopRequested={handleStopVerifyStatus}
-        onFoldCompleted={({ affectedCount, affectedIds, message }) => {
+        onFoldCompleted={({ affectedCount, affectedIds, previousStates, message }) => {
           setActionNotice({
             success: affectedCount > 0,
             text: message,
             undoIds: affectedIds.length > 0 ? affectedIds : undefined,
+            undoStates: previousStates && previousStates.length > 0 ? previousStates : undefined,
             undoLabel: "撤销本次收起",
           })
           if (affectedCount > 0) {
@@ -5144,6 +5154,7 @@ const AnalysisContent = memo(function AnalysisContent({
           configuredMaxCount={manualBatchDeliverLimit}
           activeSnapshot={batchRunSnapshot}
           statusDelayed={batchStatusDelayed}
+          onOpenConfig={onOpenConfig}
           onStarted={(snap) => {
             prevBatchProgressRef.current = { runId: snap.runId, successCount: 0, state: "RUNNING" }
             setDismissedBatchRunId(null)

@@ -205,7 +205,7 @@ class JobChangeAndStarredWatchTest {
         zlNormal.setDeliveryStatus("已投递");
         assertFalse(ZhiLian.isEligibleForZhilianDetail(zlNormal, false, false, cutoff, Set.of("zl100")));
 
-        // 2. 猎聘：平台收藏岗即使未在 starredKeys 里也自动纳入冷却盯防
+        // 2. 猎聘：StarredJobService 未注入（null）时回退认平台收藏；注入后以融合集合为准（本地取消关注则不再复扫）
         LiepinEntity lpFav = new LiepinEntity();
         lpFav.setJobId(90001L);
         lpFav.setJobLink("https://www.liepin.com/job/90001.shtml");
@@ -213,8 +213,11 @@ class JobChangeAndStarredWatchTest {
         lpFav.setDelivered(0);
         lpFav.setIsPlatformFavorite(1);
         lpFav.setLastDetailFetchedAt(now.minusHours(36));
-        assertTrue(Liepin.isEligibleForLiepinDetail(lpFav, false, false, cutoff, Set.of()));
-        assertFalse(Liepin.isEligibleForLiepinDetail(lpFav, false, true, cutoff, Set.of()));
+        assertTrue(Liepin.isEligibleForLiepinDetail(lpFav, false, false, cutoff, null));
+        assertTrue(Liepin.isEligibleForLiepinDetail(lpFav, false, false, cutoff, Set.of("90001")));
+        assertFalse(Liepin.isEligibleForLiepinDetail(lpFav, false, false, cutoff, Set.of()),
+                "本地取消关注的平台收藏岗（已从融合星标集合排除）绝不应继续消耗详情额度");
+        assertFalse(Liepin.isEligibleForLiepinDetail(lpFav, false, true, cutoff, null));
 
         // 3. 51job：星标岗冷却到期后纳入详情盯防
         Job51Entity j51Star = new Job51Entity();
@@ -278,5 +281,100 @@ class JobChangeAndStarredWatchTest {
         assertEquals(1, logs.size());
         assertEquals(JobChangeLogService.TYPE_JD_UPDATED, logs.getFirst().getChangeType());
         assertTrue(logs.getFirst().getSummary().contains("智能问数") || logs.getFirst().getNewValue().contains("智能问数"));
+    }
+
+    @Test
+    void jdDiffPreservesLeadingNumbersStaleToClosedLogsClosedAndStarredLoadsLightFavoritesWithTrueCount(@TempDir Path dir) {
+        LocalDateTime now = LocalDateTime.of(2026, 12, 15, 16, 0);
+
+        // 1. P2-13：行首普通数字与小数年限（"3 年经验"、"1.5 年经验"）绝不可被误当序号删掉
+        var jdDiff = JobChangeLogService.buildJdReadableDiff(
+                "5 年经验，熟悉微服务与分布式架构设计。\n2.5 年经验，熟悉高并发缓存治理。",
+                "3 年经验，熟悉微服务与分布式架构设计。\n1.5 年经验，熟悉高并发缓存治理。",
+                "措辞调整", "", ""
+        );
+        assertTrue(jdDiff.addedClauses().stream().anyMatch(c -> c.startsWith("3 年经验")),
+                "行首「3 年经验」不得丢失数字 3，实际=" + jdDiff.addedClauses());
+        assertTrue(jdDiff.addedClauses().stream().anyMatch(c -> c.startsWith("1.5 年经验")),
+                "行首「1.5 年经验」不得变成「5 年经验」，实际=" + jdDiff.addedClauses());
+
+        // 2. P2-9：软收起岗位（user_archived=2）后续实测客观停招（CLOSED_CONFIRMED）必须正常记录 CLOSED 异动
+        BossJobDataEntity staleBefore = new BossJobDataEntity();
+        staleBefore.setId(21L);
+        staleBefore.setEncryptId("s21");
+        staleBefore.setEncryptUserId("u21");
+        staleBefore.setCompanyName("沧海科技");
+        staleBefore.setJobName("算法工程师");
+        staleBefore.setObservationStatus(BossService.OBS_ACTIVE);
+        staleBefore.setUserArchived(BossService.ARCHIVE_STALE_FOLDED);
+        BossJobDataEntity closedAfter = new BossJobDataEntity();
+        closedAfter.setId(21L);
+        closedAfter.setEncryptId("s21");
+        closedAfter.setEncryptUserId("u21");
+        closedAfter.setCompanyName("沧海科技");
+        closedAfter.setJobName("算法工程师");
+        closedAfter.setObservationStatus(BossService.OBS_CLOSED_CONFIRMED);
+        closedAfter.setRecruitmentStatus("已关闭");
+        closedAfter.setUserArchived(BossService.ARCHIVE_NONE);
+        var lifecycleDiffs = JobChangeLogService.computeBossDiffs(staleBefore, closedAfter, now);
+        assertTrue(lifecycleDiffs.stream().anyMatch(c -> JobChangeLogService.TYPE_CLOSED.equals(c.getChangeType())),
+                "软收起岗位真正客观停招时必须记录 CLOSED 日志");
+
+        // 3. P2-11 & P2-12：loadStarredTimeMap 只走轻量 listPlatformFavoriteTimes（不调用 listAllJobs），且尊重 ORIGIN_DISMISSED
+        UserStarredJobEntity dismissed = new UserStarredJobEntity();
+        dismissed.setPlatform(ScoringModels.PLATFORM_BOSS);
+        dismissed.setJobKey("fav_dismissed");
+        dismissed.setOriginType(UserStarredJobEntity.ORIGIN_DISMISSED);
+        dismissed.setCreatedAt(now);
+
+        UserStarredJobMapper starMapper = Mockito.mock(UserStarredJobMapper.class);
+        when(starMapper.selectList(any())).thenReturn(List.of(dismissed));
+        PlatformJobAdapter lightAdapter = Mockito.mock(PlatformJobAdapter.class);
+        when(lightAdapter.platform()).thenReturn(ScoringModels.PLATFORM_BOSS);
+        when(lightAdapter.listPlatformFavoriteTimes()).thenReturn(java.util.Map.of(
+                "fav_active", now.minusDays(2),
+                "fav_dismissed", now.minusDays(3)
+        ));
+        StarredJobService starSvc = new StarredJobService(starMapper);
+        starSvc.setAdapterRegistryForTesting(new PlatformJobAdapterRegistry(List.of(lightAdapter)));
+        var timeMap = starSvc.loadStarredTimeMap(ScoringModels.PLATFORM_BOSS);
+        assertEquals(Set.of("fav_active"), timeMap.keySet(), "本地取消关注的平台收藏必须被排除");
+        Mockito.verify(lightAdapter, Mockito.times(1)).listPlatformFavoriteTimes();
+        Mockito.verify(lightAdapter, Mockito.never()).listAllJobs();
+
+        // 4. P2-14：30 天内超过 5 条异动时，recentChanges 保留前 5 条，recentChangeCount 返回真实总数 7
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + dir.resolve("star-count.db") + "?busy_timeout=500&journal_mode=WAL");
+        new ScoringSchemaInitializer(ds).ensureSchema();
+        JobChangeLogService changeLogSvc = new JobChangeLogService(ds);
+        BossJobDataEntity j = new BossJobDataEntity();
+        j.setId(77L);
+        j.setEncryptId("many77");
+        j.setEncryptUserId("u77");
+        j.setCompanyName("长风科技");
+        j.setJobName("全栈工程师");
+        for (int i = 0; i < 7; i++) {
+            changeLogSvc.recordManualLifecycleChange(ScoringModels.PLATFORM_BOSS, j,
+                    JobChangeLogService.TYPE_JD_UPDATED, "v" + i, "v" + (i + 1), "第 " + (i + 1) + " 次变动");
+        }
+        UserStarredJobEntity star77 = new UserStarredJobEntity();
+        star77.setId(770L);
+        star77.setPlatform(ScoringModels.PLATFORM_BOSS);
+        star77.setJobKey("many77:u77");
+        star77.setSourceRowId(77L);
+        star77.setCompanyName("长风科技");
+        star77.setJobName("全栈工程师");
+        star77.setCreatedAt(now.minusDays(1));
+        when(starMapper.selectList(any())).thenReturn(List.of(star77));
+        CanonicalJob c77 = CanonicalJob.builder()
+                .platform(ScoringModels.PLATFORM_BOSS).id(77L).jobKey("many77:u77")
+                .companyName("长风科技").jobName("全栈工程师").salary("20-30K").build();
+        when(lightAdapter.listAllJobs()).thenReturn(List.of(c77));
+        starSvc.setJobChangeLogServiceForTesting(changeLogSvc);
+
+        var items = starSvc.listStarredJobs("boss", null, null, "latest");
+        assertEquals(1, items.size());
+        assertEquals(5, items.getFirst().getRecentChanges().size());
+        assertEquals(7, items.getFirst().getRecentChangeCount(), "recentChangeCount 必须反映近 30 天真实异动总数");
     }
 }

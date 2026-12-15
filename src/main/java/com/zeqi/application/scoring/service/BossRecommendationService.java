@@ -647,11 +647,11 @@ public class BossRecommendationService {
                 preSummary = null;
             }
 
-            // 动态推导有效观测状态：平台关闭最高优先，用户忽略独立保存，新鲜度按当前窗口实时生效
+            // 动态推导有效观测状态：客观停招最高优先，久未见软收起独立标识，用户忽略独立保存，新鲜度按当前窗口实时生效
             boolean platformClosed = BossService.isPlatformClosed(job);
             boolean userIgnored = BossService.isUserIgnored(job);
             String obsStatus = BossService.resolveEffectiveObservationStatus(job, warnDays, now);
-            boolean demotedByUnseen = isDemotedByUnseen(obsStatus, job.getLastSeenAt(), demoteDays, now);
+            boolean demotedByUnseen = isDemotedByUnseen(obsStatus, BossService.effectiveLatestObservationAt(job), demoteDays, now);
 
             // 红线过滤（基于叠加了实时黑名单兜底的 preSummary）
             if (hideVetoed && preSummary != null && preSummary.isVetoTriggered()) {
@@ -1012,7 +1012,7 @@ public class BossRecommendationService {
         boolean platformClosed = BossService.isPlatformClosed(job);
         boolean userIgnored = BossService.isUserIgnored(job);
         String obsStatus = BossService.resolveEffectiveObservationStatus(job, warnDays, now);
-        boolean demotedByUnseen = isDemotedByUnseen(obsStatus, job.getLastSeenAt(), demoteDays, now);
+        boolean demotedByUnseen = isDemotedByUnseen(obsStatus, BossService.effectiveLatestObservationAt(job), demoteDays, now);
 
         BossService.SalaryInfo salaryInfo = BossService.parseSalary(job.getSalary());
         PreScreenScoringService.CompanyPeerStats peer = job.getCompanyName() != null
@@ -1630,10 +1630,13 @@ public class BossRecommendationService {
             case "ALL" -> true;
             case "ACTIVE_ONLY" -> BossService.OBS_ACTIVE.equals(obsStatus);
             case "UNSEEN_ONLY" -> BossService.OBS_UNSEEN_RECENTLY.equals(obsStatus);
-            case "IGNORED_ONLY" -> BossService.OBS_IGNORED.equals(obsStatus) || BossService.OBS_CLOSED_CONFIRMED.equals(obsStatus);
-            default -> // DEFAULT: 排除已忽略、已确认关闭及超过 demoteDays 沉降的未见岗
+            case "IGNORED_ONLY" -> BossService.OBS_IGNORED.equals(obsStatus)
+                    || BossService.OBS_CLOSED_CONFIRMED.equals(obsStatus)
+                    || BossService.OBS_STALE_ARCHIVED.equals(obsStatus);
+            default -> // DEFAULT: 排除已忽略、已确认关闭、久未见已收起及超过 demoteDays 沉降的未见岗
                     !BossService.OBS_IGNORED.equals(obsStatus)
                             && !BossService.OBS_CLOSED_CONFIRMED.equals(obsStatus)
+                            && !BossService.OBS_STALE_ARCHIVED.equals(obsStatus)
                             && !demotedByUnseen;
         };
     }

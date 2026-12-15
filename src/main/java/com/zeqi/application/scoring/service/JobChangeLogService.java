@@ -175,23 +175,36 @@ public class JobChangeLogService {
             }
         }
 
-        // 6. 招聘生命周期转换（停招归档 / 停招或沉寂后重启）
-        boolean wasClosed = BossService.isPlatformClosed(before);
-        boolean nowClosed = BossService.isPlatformClosed(after);
+        // 6. 招聘生命周期转换（停招归档 / 停招或久未见软收起后重启）
+        boolean wasObjectiveClosed = BossService.isObjectivePlatformClosed(before);
+        boolean nowObjectiveClosed = BossService.isObjectivePlatformClosed(after);
+        boolean wasStaleArchived = BossService.isStaleArchived(before);
+        boolean wasHardArchived = BossService.isHardManualArchived(before);
+        boolean nowHardArchived = BossService.isHardManualArchived(after);
+        boolean wasClosedOrFolded = wasObjectiveClosed || wasHardArchived || wasStaleArchived;
+        boolean nowClosedOrFolded = nowObjectiveClosed || nowHardArchived || BossService.isStaleArchived(after);
         boolean wasUnseen = BossService.OBS_UNSEEN_RECENTLY.equals(before.getObservationStatus());
         boolean nowActive = BossService.OBS_ACTIVE.equals(after.getObservationStatus());
-        if (!wasClosed && nowClosed) {
+        if (!wasObjectiveClosed && nowObjectiveClosed) {
             String rec = safe(after.getRecruitmentStatus());
             String summary = "岗位已停止招聘" + (rec.isEmpty() ? "" : "（" + rec + "）");
             list.add(buildChange(rowId, jobKey, company, jobName, "recruitment_status",
                     TYPE_CLOSED, nonBlank(before.getRecruitmentStatus(), "招聘中"),
                     nonBlank(rec, "已停招"), summary, ts));
-        } else if ((wasClosed || wasUnseen) && !nowClosed && nowActive) {
-            String summary = BossService.isStaleArchived(before)
+        } else if (!wasHardArchived && !wasObjectiveClosed && nowHardArchived) {
+            String rec = safe(after.getRecruitmentStatus());
+            String summary = "岗位已停止招聘" + (rec.isEmpty() ? "" : "（" + rec + "）");
+            list.add(buildChange(rowId, jobKey, company, jobName, "recruitment_status",
+                    TYPE_CLOSED, nonBlank(before.getRecruitmentStatus(), "招聘中"),
+                    nonBlank(rec, "已停招"), summary, ts));
+        } else if ((wasClosedOrFolded || wasUnseen) && !nowClosedOrFolded && nowActive) {
+            String summary = wasStaleArchived
                     ? "久未见已收起岗位重新出现并恢复在招"
-                    : (wasClosed ? "停招岗位重新开放招聘" : "近期未见岗位重新出现并恢复在招");
+                    : (wasClosedOrFolded ? "停招岗位重新开放招聘" : "近期未见岗位重新出现并恢复在招");
             list.add(buildChange(rowId, jobKey, company, jobName, "observation_status",
-                    TYPE_REOPENED, before.getObservationStatus(), BossService.OBS_ACTIVE, summary, ts));
+                    TYPE_REOPENED,
+                    wasStaleArchived ? BossService.OBS_STALE_ARCHIVED : before.getObservationStatus(),
+                    BossService.OBS_ACTIVE, summary, ts));
         }
 
         return list;
@@ -520,9 +533,9 @@ public class JobChangeLogService {
     private static final java.util.regex.Pattern JD_CLAUSE_SPLIT_PATTERN =
             java.util.regex.Pattern.compile("[\\r\\n]+|[。；;！!]+");
     private static final java.util.regex.Pattern JD_INLINE_BULLET_SPLIT_PATTERN =
-            java.util.regex.Pattern.compile("(?<=\\S)\\s+(?=(?:\\d{1,2}[\\.、\\)）]|[（(]\\d{1,2}[）)]|[•·▪■●]))");
+            java.util.regex.Pattern.compile("(?<=\\S)\\s+(?=(?:\\d{1,2}(?:[、\\)）]|\\.(?!\\d))|[（(]\\d{1,2}[）)]|[•·▪■●]))");
     private static final java.util.regex.Pattern JD_LEADING_BULLET_PATTERN =
-            java.util.regex.Pattern.compile("^(?:\\d{1,2}[\\.、\\)）\\s]+|[（(]\\d{1,2}[）)]\\s*|[•·▪■●\\-*—]+\\s*)");
+            java.util.regex.Pattern.compile("^(?:\\d{1,2}(?:[、\\)）]|\\.(?!\\d))\\s*|[（(]\\d{1,2}[）)]\\s*|[•·▪■●\\-*—]+\\s*)");
     private static final java.util.regex.Pattern JD_DIGITS_PATTERN =
             java.util.regex.Pattern.compile("\\d+(?:\\.\\d+)?");
 

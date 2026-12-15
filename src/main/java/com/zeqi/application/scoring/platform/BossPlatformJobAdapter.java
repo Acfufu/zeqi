@@ -6,8 +6,10 @@ import com.zeqi.application.service.BossService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -67,6 +69,21 @@ public class BossPlatformJobAdapter implements PlatformJobAdapter {
     @Override
     public List<Long> batchUpdateObservationStatus(List<Long> ids, String status) {
         return bossService.batchUpdateObservationStatus(ids, status);
+    }
+
+    @Override
+    public SqlPlatformTableHelper.BatchObservationResult batchUpdateObservationStatusDetailed(List<Long> ids, String status) {
+        return bossService.batchUpdateObservationStatusDetailed(ids, status);
+    }
+
+    @Override
+    public List<Long> restoreObservationStates(List<SqlPlatformTableHelper.PriorObservationState> states) {
+        return bossService.restoreObservationStates(states);
+    }
+
+    @Override
+    public Map<String, LocalDateTime> listPlatformFavoriteTimes() {
+        return bossService.listPlatformFavoriteTimes();
     }
 
     @Override

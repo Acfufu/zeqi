@@ -188,6 +188,39 @@ class LiepinDeliveryDomTest {
             var hhBtn = worker.findSplitDetailChatButton(detailPane, 82499581L);
             assertNotNull(hhBtn);
             assertEquals("聊一聊", hhBtn.textContent().trim());
+
+            // 1. 推荐区按钮与无岗位标识按钮绝不能被选中；2. 面板显示停招时绝不能选中聊一聊按钮
+            page.evaluate("""
+                    () => {
+                      const pane = document.querySelector('.search-job-detail-card');
+                      pane.innerHTML = `
+                        <div class="recommend">
+                          <button type="button" data-tlg-elem-id="c_pc_search_job_detail_card_chat_btn"
+                                  data-tlg-scm="cid=1_82499581&scene=recommend">聊一聊</button>
+                          <button type="button">聊一聊</button>
+                        </div>
+                        <div class="job-apply-container">
+                          <button type="button">聊一聊</button>
+                        </div>
+                      `;
+                    }
+                    """);
+            assertNull(worker.findSplitDetailChatButton(detailPane, 82499581L),
+                    "推荐区域按钮与缺少岗位标识的按钮均不可被选中");
+
+            page.evaluate("""
+                    () => {
+                      const pane = document.querySelector('.search-job-detail-card');
+                      pane.innerHTML = `
+                        <div class="job-status">该职位已暂停招聘</div>
+                        <button type="button" data-tlg-elem-id="c_pc_search_job_detail_card_chat_btn"
+                                data-tlg-scm="cid=1_82499581&scene=search">聊一聊</button>
+                      `;
+                    }
+                    """);
+            assertTrue(worker.isClosedOrPausedSplitDetailCard(detailPane));
+            assertNull(worker.findSplitDetailChatButton(detailPane, 82499581L),
+                    "分栏同时显示停招与聊一聊按钮时必须拦截返回 null");
         }
     }
 }

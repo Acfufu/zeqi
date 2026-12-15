@@ -455,6 +455,25 @@ public class PreScreenScoringService {
         return rescoreCompanyJobs(platform, companyName, profile, resolveDefaultTrackId());
     }
 
+    /**
+     * 跨所有已配置求职方向重评同一公司的在招与同司薪资分位（避免仅更新默认方向导致其他方向分数过期）。
+     */
+    public int rescoreCompanyJobsAllTracks(String platform, String companyName, PreferenceProfileDto activeProfile) {
+        if (companyName == null || companyName.isBlank()) return 0;
+        String p = ScoringModels.normalizePlatform(platform);
+        if (jobTrackService == null) {
+            return rescoreCompanyJobs(p, companyName, activeProfile, resolveDefaultTrackId());
+        }
+        int updated = 0;
+        for (var track : jobTrackService.listTrackEntities()) {
+            PreferenceProfileDto trackProfile = jobTrackService.getProfileForTrack(track.getId());
+            if (trackProfile != null) {
+                updated += rescoreCompanyJobs(p, companyName, trackProfile, track.getId());
+            }
+        }
+        return updated;
+    }
+
     public int rescoreCompanyJobs(String platform, String companyName, PreferenceProfileDto profile, long trackId) {
         if (profile == null || companyName == null || companyName.isBlank()) return 0;
         long effectiveTrackId = trackId > 0 ? trackId : resolveDefaultTrackId();
@@ -1496,8 +1515,11 @@ public class PreScreenScoringService {
             LocalDateTime now,
             List<String> topReasons
     ) {
-        if (BossService.isPlatformClosed(job)) {
+        if (BossService.isObjectivePlatformClosed(job) || BossService.isHardManualArchived(job)) {
             return scoredDimension(ScoringModels.DIM_JOB_FRESHNESS, 10.0, "HIGH", "岗位已停止招聘 / 招满归档");
+        }
+        if (BossService.isStaleArchived(job)) {
+            return scoredDimension(ScoringModels.DIM_JOB_FRESHNESS, 35.0, "MEDIUM", "久未扫描命中已本地软收起（尚未实测停招）");
         }
         LocalDateTime refNow = now != null ? now : LocalDateTime.now();
         String hrActive = BossService.recentHrStatus(job, refNow);

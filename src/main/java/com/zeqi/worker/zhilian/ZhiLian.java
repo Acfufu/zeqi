@@ -273,6 +273,8 @@ public class ZhiLian {
         keywordApiTotalCount = -1;
         activeSourceExpectId = null;
         activeSourceExpectLabel = null;
+        cachedStarredWatchKeys = null;
+        starredWatchKeysLoaded = false;
         try {
             initialBaselineRun = zhilianService.countAllJobs() == 0;
             log.info("智联今日已投={}，投递尝试={}，详情尝试={}", zhilianService.countTodayDeliveredJobs(),
@@ -1808,7 +1810,7 @@ public class ZhiLian {
 
     private boolean mergeJobLinks(Locator links, String[] state) {
         if (links == null) return true;
-        int count = Math.min(links.count(), 20);
+        int count = Math.min(links.count(), 200);
         for (int i = 0; i < count; i++) {
             String href = links.nth(i).getAttribute("href");
             if (isBlank(href)) continue;
@@ -2346,6 +2348,18 @@ public class ZhiLian {
                 if (checkAndRecordBlock(detailPage)) {
                     log.warn("智联详情页触发{}，停止本轮详情补抓与自动投递", hitLoginExpired ? "登录失效" : "安全验证");
                     break;
+                }
+                if (!matchesRequestedJob(detailPage, job)) {
+                    log.warn("智联详情页落地 URL 与目标岗位不符，跳过写入 JD 防止串岗 (id={}, jobId={}, landedUrl={})",
+                            job.getId(), job.getJobId(), safeUrl(detailPage));
+                    continue;
+                }
+                if (isDetailJobClosedOnPage(detailPage)) {
+                    zhilianService.markZhilianJobClosedWithoutTouchingUpdatedAt(job.getId());
+                    updated = true;
+                    log.info("智联详情页显示已下线/停招，已同步观测态为 CLOSED (id={}, jobId={})",
+                            job.getId(), job.getJobId());
+                    continue;
                 }
 
                 updated = enrichDetailFromCurrentPage(detailPage, job.getId());
@@ -3205,12 +3219,25 @@ public class ZhiLian {
         }
     }
 
+    private Set<String> cachedStarredWatchKeys = null;
+    private boolean starredWatchKeysLoaded = false;
+
     private Set<String> loadStarredWatchKeys() {
-        if (starredJobService == null) return Collections.emptySet();
+        if (starredWatchKeysLoaded) {
+            return cachedStarredWatchKeys;
+        }
+        starredWatchKeysLoaded = true;
+        if (starredJobService == null) {
+            cachedStarredWatchKeys = null;
+            return null;
+        }
         try {
-            return starredJobService.loadStarredTimeMap(com.zeqi.application.scoring.dto.ScoringModels.PLATFORM_ZHILIAN).keySet();
+            cachedStarredWatchKeys = new LinkedHashSet<>(
+                    starredJobService.loadStarredTimeMap(com.zeqi.application.scoring.dto.ScoringModels.PLATFORM_ZHILIAN).keySet());
+            return cachedStarredWatchKeys;
         } catch (Exception ignored) {
-            return Collections.emptySet();
+            cachedStarredWatchKeys = null;
+            return null;
         }
     }
 
@@ -3231,10 +3258,11 @@ public class ZhiLian {
         if (isNew || "已投递".equals(saved.getDeliveryStatus()) || !cooldownReady) {
             return false;
         }
-        boolean isFavorite = com.zeqi.application.scoring.platform.CanonicalJob.isPlatformFavorite(
-                saved.getIsPlatformFavorite(), saved.getSourceType());
-        if (isFavorite) return true;
-        if (starredWatchKeys == null || starredWatchKeys.isEmpty()) return false;
+        if (starredWatchKeys == null) {
+            return com.zeqi.application.scoring.platform.CanonicalJob.isPlatformFavorite(
+                    saved.getIsPlatformFavorite(), saved.getSourceType());
+        }
+        if (starredWatchKeys.isEmpty()) return false;
         String jk = com.zeqi.application.scoring.platform.ZhilianPlatformJobAdapter.buildZhilianJobKey(saved);
         return !jk.isBlank() && starredWatchKeys.contains(jk);
     }

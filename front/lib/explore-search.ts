@@ -212,6 +212,7 @@ export interface StarredJobItemDto {
   staleArchived?: boolean
   hasFullJd: boolean
   hasRecentChanges?: boolean
+  recentChangeCount?: number
   recentChanges?: StarredJobChangeItem[]
   score?: number | null
   grade?: string | null

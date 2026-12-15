@@ -1912,6 +1912,10 @@ export default function BossPage() {
                 externalRefreshSignal={dataRefreshSeq}
                 focusJobId={jobsFocusJobId}
                 onFocusJobConsumed={() => setJobsFocusJobId(null)}
+                onOpenConfig={() => {
+                  setActiveView('config')
+                  if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' })
+                }}
               />
             )}
           </>

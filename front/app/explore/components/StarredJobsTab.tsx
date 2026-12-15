@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
+import { usePrivacy } from '@/app/components/PrivacyProvider'
 import type { DrawerTab } from '@/app/boss/analysis/BossJobDetailDrawer'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -88,6 +89,7 @@ export default function StarredJobsTab({
   onJobUnstarred?: (platform: PlatformId, jobKey: string, sourceRowId?: number | null) => void
   onNotice?: (n: { success: boolean; text: string }) => void
 }) {
+  const { privacyMode } = usePrivacy()
   const [items, setItems] = useState<StarredJobItemDto[]>([])
   const [loading, setLoading] = useState(true)
   const [platformFilter, setPlatformFilter] = useState<string>('all')
@@ -404,7 +406,14 @@ export default function StarredJobsTab({
                           </span>
                         )}
                         {dedupeRecentChanges(item.recentChanges).map((ch, idx) => (
-                          <Tooltip key={ch.id ?? `${ch.changeType}-${idx}`} content={ch.summary || ch.changeLabel || ch.changeType}>
+                          <Tooltip
+                            key={ch.id ?? `${ch.changeType}-${idx}`}
+                            content={
+                              privacyMode
+                                ? ch.changeLabel || '岗位条件变动（隐私模式已隐藏明细）'
+                                : ch.summary || ch.changeLabel || ch.changeType
+                            }
+                          >
                             <button
                               type="button"
                               disabled={!item.localRowExists || !item.sourceRowId}
@@ -443,24 +452,27 @@ export default function StarredJobsTab({
                         )}
                       </div>
 
-                      {item.hasRecentChanges && item.recentChanges && item.recentChanges.length > 0 && (
-                        <button
-                          type="button"
-                          disabled={!item.localRowExists || !item.sourceRowId}
-                          onClick={() => {
-                            if (item.sourceRowId) {
-                              onOpenJobDetail(item.platform, item.sourceRowId, item.trackId, 'company')
-                            }
-                          }}
-                          className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-violet-500/20 bg-violet-500/[0.06] px-2 py-0.5 text-[11px] text-violet-900 dark:text-violet-200 hover:bg-violet-500/12 transition-colors cursor-pointer text-left"
-                        >
-                          <Activity className="h-3 w-3 shrink-0 text-violet-600 dark:text-violet-400" />
-                          <span className="truncate">
-                            最新变动：{item.recentChanges[0].summary || item.recentChanges[0].changeLabel}
-                            {item.recentChanges.length > 1 ? `（近30天共 ${item.recentChanges.length} 条）` : ''}
-                          </span>
-                        </button>
-                      )}
+                      {item.hasRecentChanges && item.recentChanges && item.recentChanges.length > 0 && (() => {
+                        const totalChanges = item.recentChangeCount ?? item.recentChanges.length
+                        return (
+                          <button
+                            type="button"
+                            disabled={!item.localRowExists || !item.sourceRowId}
+                            onClick={() => {
+                              if (item.sourceRowId) {
+                                onOpenJobDetail(item.platform, item.sourceRowId, item.trackId, 'company')
+                              }
+                            }}
+                            className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-violet-500/20 bg-violet-500/[0.06] px-2 py-0.5 text-[11px] text-violet-900 dark:text-violet-200 hover:bg-violet-500/12 transition-colors cursor-pointer text-left"
+                          >
+                            <Activity className="h-3 w-3 shrink-0 text-violet-600 dark:text-violet-400" />
+                            <span className="truncate privacy-mask">
+                              最新变动：{item.recentChanges[0].summary || item.recentChanges[0].changeLabel}
+                              {totalChanges > 1 ? `（近30天共 ${totalChanges} 条）` : ''}
+                            </span>
+                          </button>
+                        )
+                      })()}
                     </div>
 
                     <div className="flex items-center gap-1.5 shrink-0">

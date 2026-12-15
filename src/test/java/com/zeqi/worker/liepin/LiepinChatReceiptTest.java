@@ -677,7 +677,7 @@ class LiepinChatReceiptTest {
             return null;
         }).when(splitBtnHandle).click(any(ElementHandle.ClickOptions.class));
         when(splitChatBtn.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(splitBtnHandle);
-        when(splitPane.locator(Locators.DETAIL_SPLIT_CHAT_BTN)).thenReturn(splitChatBtn);
+        when(splitPane.locator(argThat((String s) -> s != null && s.startsWith(Locators.DETAIL_SPLIT_CHAT_BTN)))).thenReturn(splitChatBtn);
 
         Locator cards = mock(Locator.class);
         when(cards.count()).thenReturn(2);
@@ -712,5 +712,57 @@ class LiepinChatReceiptTest {
                 """;
         Liepin.ParsedLiepinDetail parsed = Liepin.parseDetailHtml(detailHtml);
         assertEquals("专注企业级云原生与数据基础设施研发。", parsed.introduce());
+    }
+
+    @Test
+    void splitPaneRejectsUnidentifiedOrPausedButtonsAndResolvesHeadhunterAlias() {
+        Liepin worker = new Liepin();
+
+        // 1. #1：分栏主按钮缺少岗位标识（data-tlg-scm / data-tlg-ext / data-job-id 均为空）时，绝不允许选中
+        Locator paneUnidentified = visibleLocator("右栏详情", "search-job-detail-card");
+        Locator empty = emptyLocator();
+        when(paneUnidentified.locator(anyString())).thenReturn(empty);
+        when(paneUnidentified.evaluate(anyString())).thenReturn("");
+        Locator noIdBtn = visibleLocator("聊一聊", "ant-btn");
+        when(paneUnidentified.locator(argThat((String s) -> s != null && s.startsWith(Locators.DETAIL_SPLIT_CHAT_BTN)))).thenReturn(noIdBtn);
+        assertNull(worker.findSplitDetailChatButton(paneUnidentified, 87302475L),
+                "缺少岗位标识的分栏沟通按钮绝不可被选中");
+
+        // 2. #2：分栏面板显示「该职位已暂停招聘」时，即使存在身份一致的聊一聊按钮也必须阻断返回 null
+        Locator panePaused = visibleLocator("右栏详情", "search-job-detail-card");
+        when(panePaused.locator(anyString())).thenReturn(empty);
+        when(panePaused.evaluate(anyString())).thenReturn("该职位已暂停招聘");
+        Locator validBtn = visibleLocator("聊一聊", "ant-btn");
+        when(validBtn.getAttribute("data-tlg-scm")).thenReturn("cid=2_87302475&scene=search");
+        when(panePaused.locator(argThat((String s) -> s != null && s.startsWith(Locators.DETAIL_SPLIT_CHAT_BTN)))).thenReturn(validBtn);
+        assertTrue(worker.isClosedOrPausedSplitDetailCard(panePaused));
+        assertNull(worker.findSplitDetailChatButton(panePaused, 87302475L),
+                "右侧详情面板已暂停招聘时绝不可选中聊一聊按钮");
+
+        // 3. #3：/a/1982499581.shtml 长号能按 LiepinJobKey 唯一关联接口短号 82499581，且备用卡片解析支持 /a/ 链接
+        LiepinEntity shortApiEntity = new LiepinEntity();
+        shortApiEntity.setJobId(82499581L);
+        shortApiEntity.setJobTitle("猎头Java专家");
+        shortApiEntity.setCompName("某知名科技公司");
+        @SuppressWarnings("unchecked")
+        java.util.Map<Long, LiepinEntity> intercepted =
+                (java.util.Map<Long, LiepinEntity>) ReflectionTestUtils.getField(worker, "interceptedJobsById");
+        assertNotNull(intercepted);
+        intercepted.put(82499581L, shortApiEntity);
+        assertSame(shortApiEntity, worker.resolveInterceptedJobByCardId(1982499581L),
+                "长号 1982499581 必须唯一命中短号 82499581 的接口数据");
+        assertTrue(Liepin.matchesJobIdAlias(1982499581L, 82499581L));
+
+        Locator fallbackCard = visibleLocator("猎头卡片", "job-card-pc-container");
+        when(fallbackCard.locator(anyString())).thenReturn(empty);
+        Locator aLink = visibleLocator("猎头Java专家", "");
+        when(aLink.getAttribute("href")).thenReturn("/a/1982499581.shtml");
+        when(fallbackCard.locator("a[href*='/job/'], a[href*='/a/']")).thenReturn(aLink);
+        Locator compEl = visibleLocator("某知名科技公司", "company-name");
+        when(fallbackCard.locator("[class*='company-name'], .company-name")).thenReturn(compEl);
+        LiepinEntity fallback = worker.extractFallbackCardEntity(fallbackCard, 1982499581L);
+        assertEquals("https://www.liepin.com/a/1982499581.shtml", fallback.getJobLink());
+        assertEquals("猎头Java专家", fallback.getJobTitle());
+        assertEquals("某知名科技公司", fallback.getCompName());
     }
 }

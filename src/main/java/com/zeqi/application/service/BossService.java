@@ -1031,23 +1031,44 @@ public class BossService {
     }
 
     /**
-     * 综合客观平台关闭、用户手动忽略、以及基于当前 unseenWarnDays 与 last_seen_at 的新鲜度，
+     * 返回单个岗位自身最近一次确认在招的观测时间：取列表扫描时间（last_seen_at）与实测原页时间（last_detail_fetched_at）的较新者。
+     * 注意：此值仅用于判断该岗位自身新鲜度，绝不可当作平台/关键词列表复扫时间使用。
+     */
+    public static LocalDateTime effectiveLatestObservationAt(BossJobDataEntity job) {
+        if (job == null) return null;
+        LocalDateTime listSeen = job.getLastSeenAt();
+        LocalDateTime detailSeen = job.getLastDetailFetchedAt();
+        if (listSeen != null && detailSeen != null) {
+            return detailSeen.isAfter(listSeen) ? detailSeen : listSeen;
+        }
+        if (listSeen != null) return listSeen;
+        return detailSeen;
+    }
+
+    /**
+     * 综合客观平台关闭、用户手动归档、久未见本地软收起、用户手动忽略，
+     * 以及基于当前 unseenWarnDays 与自身最新观测时间（max(last_seen_at, last_detail_fetched_at)）的新鲜度，
      * 动态推导岗位的有效观测状态：
-     * 1. 平台确认关闭优先级最高，绝不因忽略/恢复而复活；
-     * 2. 用户手动忽略独立保留；
-     * 3. 其余按 last_seen_at 与当前窗口实时推导 ACTIVE / UNSEEN_RECENTLY（调长或调短窗口均即时生效）。
+     * 1. 客观停招与手动确认停招（user_archived=1）优先级最高，返回 CLOSED_CONFIRMED；
+     * 2. 久未见本地软收起（user_archived=2）独立返回 STALE_ARCHIVED（不冒充已停招，支持后续勾选实测核验）；
+     * 3. 用户手动忽略独立保留；
+     * 4. 其余按最新观测时间与当前窗口实时推导 ACTIVE / UNSEEN_RECENTLY（调长或调短窗口均即时生效）。
      */
     public static String resolveEffectiveObservationStatus(BossJobDataEntity job, int unseenWarnDays, LocalDateTime now) {
         if (job == null) return OBS_ACTIVE;
-        if (isPlatformClosed(job)) {
+        if (isObjectivePlatformClosed(job) || isHardManualArchived(job)) {
             return OBS_CLOSED_CONFIRMED;
+        }
+        if (isStaleArchived(job)) {
+            return OBS_STALE_ARCHIVED;
         }
         if (isUserIgnored(job)) {
             return OBS_IGNORED;
         }
-        if (job.getLastSeenAt() != null && now != null) {
+        LocalDateTime latestObserved = effectiveLatestObservationAt(job);
+        if (latestObserved != null && now != null) {
             LocalDateTime cutoff = now.minusDays(Math.max(1, unseenWarnDays));
-            return job.getLastSeenAt().isBefore(cutoff) ? OBS_UNSEEN_RECENTLY : OBS_ACTIVE;
+            return latestObserved.isBefore(cutoff) ? OBS_UNSEEN_RECENTLY : OBS_ACTIVE;
         }
         return OBS_ACTIVE;
     }
@@ -1814,16 +1835,20 @@ public class BossService {
         int days = Math.max(1, unseenWarnDays);
         LocalDateTime ref = now != null ? now : LocalDateTime.now();
         String cutoff = ref.minusDays(days).toString();
+        String effectiveFreshExpr = "CASE "
+                + "WHEN last_detail_fetched_at IS NOT NULL AND TRIM(last_detail_fetched_at) <> '' "
+                + "  AND (last_seen_at IS NULL OR TRIM(last_seen_at) = '' OR last_detail_fetched_at > last_seen_at) "
+                + "THEN last_detail_fetched_at ELSE last_seen_at END";
         String markUnseenSql = "UPDATE boss_data SET observation_status = '" + OBS_UNSEEN_RECENTLY + "' " +
                 "WHERE observation_status = '" + OBS_ACTIVE + "' " +
-                "AND COALESCE(user_ignored, 0) = 0 " +
-                "AND last_seen_at IS NOT NULL AND TRIM(last_seen_at) <> '' " +
-                "AND last_seen_at < ?";
+                "AND COALESCE(user_ignored, 0) = 0 AND COALESCE(user_archived, 0) = 0 " +
+                "AND (" + effectiveFreshExpr + ") IS NOT NULL AND TRIM(" + effectiveFreshExpr + ") <> '' " +
+                "AND (" + effectiveFreshExpr + ") < ?";
         String restoreActiveSql = "UPDATE boss_data SET observation_status = '" + OBS_ACTIVE + "' " +
                 "WHERE observation_status = '" + OBS_UNSEEN_RECENTLY + "' " +
-                "AND COALESCE(user_ignored, 0) = 0 " +
-                "AND last_seen_at IS NOT NULL AND TRIM(last_seen_at) <> '' " +
-                "AND last_seen_at >= ?";
+                "AND COALESCE(user_ignored, 0) = 0 AND COALESCE(user_archived, 0) = 0 " +
+                "AND (" + effectiveFreshExpr + ") IS NOT NULL AND TRIM(" + effectiveFreshExpr + ") <> '' " +
+                "AND (" + effectiveFreshExpr + ") >= ?";
         JdbcTemplate jdbc = new JdbcTemplate(dataSource);
         return jdbc.update(markUnseenSql, cutoff) + jdbc.update(restoreActiveSql, cutoff);
     }
@@ -1905,6 +1930,36 @@ public class BossService {
         return com.zeqi.application.scoring.platform.SqlPlatformTableHelper.batchUpdateObservationStatus(
                 dataSource, "boss_data", "id", ids, status
         );
+    }
+
+    public com.zeqi.application.scoring.platform.SqlPlatformTableHelper.BatchObservationResult
+    batchUpdateObservationStatusDetailed(List<Long> ids, String status) {
+        return com.zeqi.application.scoring.platform.SqlPlatformTableHelper.batchUpdateObservationStatusDetailed(
+                dataSource, "boss_data", "id", ids, status
+        );
+    }
+
+    public List<Long> restoreObservationStates(
+            List<com.zeqi.application.scoring.platform.SqlPlatformTableHelper.PriorObservationState> states
+    ) {
+        return com.zeqi.application.scoring.platform.SqlPlatformTableHelper.restoreObservationStates(
+                dataSource, "boss_data", "id", states
+        );
+    }
+
+    /**
+     * 轻量查询 Boss 平台原生收藏岗位的 jobKey -> 首次发现时间（绝不读取大字段 JD）。
+     */
+    public Map<String, LocalDateTime> listPlatformFavoriteTimes() {
+        if (dataSource == null) return Collections.emptyMap();
+        String sql = "SELECT CASE "
+                + "WHEN TRIM(COALESCE(encrypt_id, '')) <> '' AND TRIM(COALESCE(encrypt_user_id, '')) <> '' "
+                + "  THEN TRIM(encrypt_id) || ':' || TRIM(encrypt_user_id) "
+                + "WHEN TRIM(COALESCE(encrypt_id, '')) <> '' THEN TRIM(encrypt_id) "
+                + "ELSE 'row:' || id END AS job_key, first_seen_at, created_at "
+                + "FROM boss_data "
+                + "WHERE COALESCE(is_platform_favorite, 0) = 1 OR source_type = 'PLATFORM_FAVORITE'";
+        return com.zeqi.application.scoring.platform.SqlPlatformTableHelper.listPlatformFavoriteTimes(dataSource, sql);
     }
 
     /**
