@@ -351,11 +351,11 @@ public class JobLifecycleCleanupService {
         List<CandidateEntry> sampleSource = !eval.modeBMatchedEntries().isEmpty()
                 ? eval.modeBMatchedEntries()
                 : eval.verifiableEntries();
+        // 与 selectCandidatesForLiveVerify 保持同一排序（原因优先再按最久未见），确保弹窗「即将处理的岗位示例」与首批核验顺序一致
         List<CleanupSampleJob> samples = sampleSource.stream()
-                .sorted(Comparator.comparing(
-                        (CandidateEntry c) -> c.effectiveSeenAt(),
-                        Comparator.nullsLast(Comparator.naturalOrder())
-                ))
+                .sorted(Comparator
+                        .comparingInt((CandidateEntry c) -> reasonPriority(c.reason()))
+                        .thenComparing(CandidateEntry::effectiveSeenAt, Comparator.nullsLast(Comparator.naturalOrder())))
                 .limit(MAX_PREVIEW_SAMPLES)
                 .map(c -> {
                     BossJobDataEntity j = c.job();
@@ -691,9 +691,7 @@ public class JobLifecycleCleanupService {
             }
             if (affectedCompanies.isEmpty()) return;
             ScoringModels.PreferenceProfileDto profile = preferenceProfileService.getOrCreateActiveProfile();
-            for (String company : affectedCompanies) {
-                preScreenScoringService.rescoreCompanyJobsAllTracks(normPlatform, company, profile);
-            }
+            preScreenScoringService.rescoreCompaniesJobsAllTracks(normPlatform, affectedCompanies, profile);
         } catch (Exception e) {
             log.debug("批量更新后跨方向重评公司岗位失败（忽略）: {}", e.getMessage());
         }
@@ -954,18 +952,18 @@ public class JobLifecycleCleanupService {
             Map<String, LocalDateTime> latestBySourceType,
             Map<String, LocalDateTime> latestByKeyword
     ) {
-        // 情况 4：该岗位在平台最近一次扫描日（24 小时窗口内）仍正常出现，只是之后用户没再开软件扫描
-        if (latestPlatformSeenAt != null && !effectiveSeenAt.isBefore(latestPlatformSeenAt.minusHours(RESCAN_CONFIRM_GAP_HOURS))) {
-            return new ReasonClassification(REASON_NO_RECENT_SCAN, "最近一次扫描仍出现（之后未再扫）");
-        }
-
         String sourceType = CanonicalJob.normalizeSourceType(job.getSourceType());
-        // 情况 3a：主动寻岗或平台收藏本来就不参与定时快扫
+        // 情况 3a（优先于平台扫描窗口）：主动寻岗与平台收藏天然不参与定时复扫，即便落盘当天碰巧有平台扫描也应归类为非定时来源
         if (CanonicalJob.SOURCE_TARGETED_SEARCH.equals(sourceType)) {
             return new ReasonClassification(REASON_STOPPED_SOURCE, "来自主动寻岗（非定时复扫来源）");
         }
         if (CanonicalJob.SOURCE_PLATFORM_FAVORITE.equals(sourceType)) {
             return new ReasonClassification(REASON_STOPPED_SOURCE, "来自平台收藏（非定时复扫来源）");
+        }
+
+        // 情况 4：该岗位在平台最近一次扫描日（24 小时窗口内）仍正常出现，只是之后用户没再开软件扫描
+        if (latestPlatformSeenAt != null && !effectiveSeenAt.isBefore(latestPlatformSeenAt.minusHours(RESCAN_CONFIRM_GAP_HOURS))) {
+            return new ReasonClassification(REASON_NO_RECENT_SCAN, "最近一次扫描仍出现（之后未再扫）");
         }
 
         LocalDateTime confirmAfter = effectiveSeenAt.plusHours(RESCAN_CONFIRM_GAP_HOURS);

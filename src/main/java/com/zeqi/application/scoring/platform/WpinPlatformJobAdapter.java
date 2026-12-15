@@ -104,7 +104,7 @@ public class WpinPlatformJobAdapter implements PlatformJobAdapter {
                 + "WHEN TRIM(COALESCE(job_key, '')) <> '' THEN TRIM(job_key) "
                 + "WHEN TRIM(COALESCE(external_job_id, '')) <> '' THEN 'wpin:' || TRIM(external_job_id) "
                 + "ELSE 'wpin:' || id END, first_seen_at, created_at FROM wpin_data "
-                + "WHERE COALESCE(is_platform_favorite, 0) = 1 OR source_type = 'PLATFORM_FAVORITE'";
+                + "WHERE is_platform_favorite = 1 OR (is_platform_favorite IS NULL AND source_type = 'PLATFORM_FAVORITE')";
         return SqlPlatformTableHelper.listPlatformFavoriteTimes(dataSource, sql);
     }
 
@@ -224,6 +224,7 @@ public class WpinPlatformJobAdapter implements PlatformJobAdapter {
                 .firstSeenAt(e.getFirstSeenAt() != null ? e.getFirstSeenAt() : e.getCreatedAt())
                 .lastSeenAt(e.getLastSeenAt())
                 .lastDetailFetchedAt(e.getLastDetailFetchedAt())
+                .lastVerifiedActiveAt(e.getLastVerifiedActiveAt())
                 .seenCount(e.getSeenCount())
                 .observationStatus(e.getObservationStatus())
                 .userIgnored(e.getUserIgnored())

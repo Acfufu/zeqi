@@ -460,15 +460,30 @@ public class PreScreenScoringService {
      */
     public int rescoreCompanyJobsAllTracks(String platform, String companyName, PreferenceProfileDto activeProfile) {
         if (companyName == null || companyName.isBlank()) return 0;
+        return rescoreCompaniesJobsAllTracks(platform, List.of(companyName), activeProfile);
+    }
+
+    /**
+     * 批量跨方向重评多家公司的在招与同司薪资分位：每个求职方向仅加载一次平台轻量视图与预筛快照，
+     * 将 N 家公司 × T 个方向的 N×T 次全量加载收敛为 T 次，显著缩短写锁持有时间。
+     */
+    public int rescoreCompaniesJobsAllTracks(String platform, Collection<String> companyNames, PreferenceProfileDto activeProfile) {
+        if (companyNames == null || companyNames.isEmpty()) return 0;
+        Set<String> companyKeys = new LinkedHashSet<>();
+        for (String name : companyNames) {
+            String key = normalizeCompanyKey(name);
+            if (!key.isEmpty()) companyKeys.add(key);
+        }
+        if (companyKeys.isEmpty()) return 0;
         String p = ScoringModels.normalizePlatform(platform);
         if (jobTrackService == null) {
-            return rescoreCompanyJobs(p, companyName, activeProfile, resolveDefaultTrackId());
+            return rescoreCompaniesJobs(p, companyKeys, activeProfile, resolveDefaultTrackId());
         }
         int updated = 0;
         for (var track : jobTrackService.listTrackEntities()) {
             PreferenceProfileDto trackProfile = jobTrackService.getProfileForTrack(track.getId());
             if (trackProfile != null) {
-                updated += rescoreCompanyJobs(p, companyName, trackProfile, track.getId());
+                updated += rescoreCompaniesJobs(p, companyKeys, trackProfile, track.getId());
             }
         }
         return updated;
@@ -476,16 +491,23 @@ public class PreScreenScoringService {
 
     public int rescoreCompanyJobs(String platform, String companyName, PreferenceProfileDto profile, long trackId) {
         if (profile == null || companyName == null || companyName.isBlank()) return 0;
+        String companyKey = normalizeCompanyKey(companyName);
+        if (companyKey.isEmpty()) return 0;
+        return rescoreCompaniesJobs(platform, Set.of(companyKey), profile, trackId);
+    }
+
+    private int rescoreCompaniesJobs(String platform, Set<String> companyKeys, PreferenceProfileDto profile, long trackId) {
+        if (profile == null || companyKeys == null || companyKeys.isEmpty()) return 0;
         long effectiveTrackId = trackId > 0 ? trackId : resolveDefaultTrackId();
         String p = ScoringModels.normalizePlatform(platform);
-        String companyKey = normalizeCompanyKey(companyName);
         return runInWriteLockTransaction(() -> {
             if (!isCurrentProfile(profile)) return 0;
             List<BossJobDataEntity> jobs = loadTrackScoringViews(p, profile, effectiveTrackId);
             if (hasIncompatibleSnapshots(jobs, loadPreScreenMap(p, effectiveTrackId), profile)) return 0;
             List<BossJobDataEntity> peers = jobs.stream()
-                    .filter(job -> companyKey.equals(normalizeCompanyKey(job.getCompanyName())))
+                    .filter(job -> companyKeys.contains(normalizeCompanyKey(job.getCompanyName())))
                     .toList();
+            if (peers.isEmpty()) return 0;
             return executePlatformRescoreBatch(p, jobs, peers, profile, effectiveTrackId);
         });
     }
@@ -823,7 +845,8 @@ public class PreScreenScoringService {
         for (BossJobDataEntity j : jobs) {
             if (j.getCompanyName() == null || j.getCompanyName().isBlank()) continue;
             if (BossService.isPlatformClosed(j) || BossService.isUserIgnored(j)) continue;
-            LocalDateTime recencyRef = j.getLastSeenAt() != null ? j.getLastSeenAt() : j.getCreatedAt();
+            LocalDateTime recencyRef = BossService.effectiveLatestObservationAt(j);
+            if (recencyRef == null) recencyRef = j.getCreatedAt();
             if (cutoff != null && recencyRef != null && recencyRef.isBefore(cutoff)) continue;
             grouped.computeIfAbsent(normalizeCompanyKey(j.getCompanyName()), k -> new ArrayList<>()).add(j);
         }

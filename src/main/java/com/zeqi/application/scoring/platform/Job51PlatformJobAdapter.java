@@ -94,7 +94,7 @@ public class Job51PlatformJobAdapter implements PlatformJobAdapter {
     @Override
     public Map<String, LocalDateTime> listPlatformFavoriteTimes() {
         String sql = "SELECT CAST(job_id AS TEXT), first_seen_at, create_time FROM job51_data "
-                + "WHERE job_id IS NOT NULL AND (COALESCE(is_platform_favorite, 0) = 1 OR source_type = 'PLATFORM_FAVORITE')";
+                + "WHERE job_id IS NOT NULL AND (is_platform_favorite = 1 OR (is_platform_favorite IS NULL AND source_type = 'PLATFORM_FAVORITE'))";
         return SqlPlatformTableHelper.listPlatformFavoriteTimes(dataSource, sql);
     }
 
@@ -190,6 +190,7 @@ public class Job51PlatformJobAdapter implements PlatformJobAdapter {
                 .userArchived(e.getUserArchived())
                 .isBaseline(e.getIsBaseline())
                 .lastDetailFetchedAt(e.getLastDetailFetchedAt())
+                .lastVerifiedActiveAt(e.getLastVerifiedActiveAt())
                 .closedAt(e.getClosedAt())
                 .searchKeywords(e.getSearchKeywords())
                 .trackIdsJson(e.getTrackIdsJson())

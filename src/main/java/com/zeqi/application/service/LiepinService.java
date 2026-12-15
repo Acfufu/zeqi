@@ -554,15 +554,39 @@ public class LiepinService {
                 .set("is_platform_favorite", favorite ? 1 : 0));
     }
 
-    /** 标记猎聘收藏/同步岗位已在平台关闭停招（绝不修改 update_time 与投递状态）。 */
+    /** 标记猎聘收藏/同步岗位已在平台关闭停招（绝不修改 update_time 与投递状态，首次转闭同步记 CLOSED 异动）。 */
     public boolean markLiepinJobClosedWithoutTouchingUpdatedAt(Long jobId) {
         if (liepinMapper == null || jobId == null) return false;
-        return liepinMapper.update(null, new UpdateWrapper<LiepinEntity>()
+        LiepinEntity existing = liepinMapper.selectById(jobId);
+        boolean wasOpen = existing != null
+                && !BossService.OBS_CLOSED_CONFIRMED.equals(existing.getObservationStatus())
+                && !BossService.isClosedRecruitmentStatus(existing.getRecruitmentStatus());
+        boolean updated = liepinMapper.update(null, new UpdateWrapper<LiepinEntity>()
                 .eq("job_id", jobId)
                 .set("observation_status", BossService.OBS_CLOSED_CONFIRMED)
                 .set("recruitment_status", "已关闭")
                 .setSql("user_archived = CASE WHEN COALESCE(user_archived, 0) = 2 THEN 0 ELSE COALESCE(user_archived, 0) END")
                 .setSql("closed_at = COALESCE(closed_at, {0})", LocalDateTime.now().toString())) > 0;
+        if (updated && wasOpen && jobChangeLogService != null) {
+            try {
+                var canonical = LiepinPlatformJobAdapter.toCanonical(existing);
+                if (canonical != null) {
+                    String oldRec = (existing.getRecruitmentStatus() != null && !existing.getRecruitmentStatus().isBlank())
+                            ? existing.getRecruitmentStatus().trim() : "招聘中";
+                    jobChangeLogService.recordManualLifecycleChange(
+                            ScoringModels.PLATFORM_LIEPIN,
+                            canonical.toScoringView(),
+                            JobChangeLogService.TYPE_CLOSED,
+                            oldRec,
+                            "已关闭",
+                            "详情核验确认该猎聘岗位已暂停或停止招聘"
+                    );
+                }
+            } catch (Exception e) {
+                log.debug("记录猎聘停招异动失败（忽略）(jobId={}): {}", jobId, e.getMessage());
+            }
+        }
+        return updated;
     }
 
     public void reopenLiepinJobWithoutTouchingUpdatedAt(Long jobId) {

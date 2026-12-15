@@ -852,15 +852,38 @@ public class ZhilianService {
                 .set("is_platform_favorite", favorite ? 1 : 0));
     }
 
-    /** 标记智联收藏/同步岗位已在平台关闭停招（绝不修改 update_time 与投递状态）。 */
+    /** 标记智联收藏/同步岗位已在平台关闭停招（绝不修改 update_time 与投递状态，首次转闭同步记 CLOSED 异动）。 */
     public boolean markZhilianJobClosedWithoutTouchingUpdatedAt(Long rowId) {
         if (zhilianJobDataMapper == null || rowId == null) return false;
-        return zhilianJobDataMapper.update(null, new UpdateWrapper<ZhilianJobDataEntity>()
+        ZhilianJobDataEntity existing = zhilianJobDataMapper.selectById(rowId);
+        boolean wasOpen = existing != null
+                && !BossService.OBS_CLOSED_CONFIRMED.equals(existing.getObservationStatus())
+                && !BossService.isClosedRecruitmentStatus(existing.getRecruitmentStatus());
+        boolean updated = zhilianJobDataMapper.update(null, new UpdateWrapper<ZhilianJobDataEntity>()
                 .eq("id", rowId)
                 .set("observation_status", BossService.OBS_CLOSED_CONFIRMED)
                 .set("recruitment_status", "已关闭")
                 .setSql("user_archived = CASE WHEN COALESCE(user_archived, 0) = 2 THEN 0 ELSE COALESCE(user_archived, 0) END")
                 .setSql("closed_at = COALESCE(closed_at, {0})", LocalDateTime.now().toString())) > 0;
+        if (updated && wasOpen && jobChangeLogService != null) {
+            try {
+                var canonical = com.zeqi.application.scoring.platform.ZhilianPlatformJobAdapter.toCanonical(existing);
+                if (canonical != null) {
+                    String oldRec = nonBlank(existing.getRecruitmentStatus()) ? existing.getRecruitmentStatus().trim() : "招聘中";
+                    jobChangeLogService.recordManualLifecycleChange(
+                            ScoringModels.PLATFORM_ZHILIAN,
+                            canonical.toScoringView(),
+                            JobChangeLogService.TYPE_CLOSED,
+                            oldRec,
+                            "已关闭",
+                            "详情核验确认该智联岗位已下线或停止招聘"
+                    );
+                }
+            } catch (Exception e) {
+                log.debug("记录智联停招异动失败（忽略）(id={}): {}", rowId, e.getMessage());
+            }
+        }
+        return updated;
     }
 
     public void reopenZhilianJobWithoutTouchingUpdatedAt(Long rowId) {

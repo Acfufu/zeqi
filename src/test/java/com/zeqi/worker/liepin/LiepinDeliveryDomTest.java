@@ -221,6 +221,20 @@ class LiepinDeliveryDomTest {
             assertTrue(worker.isClosedOrPausedSplitDetailCard(detailPane));
             assertNull(worker.findSplitDetailChatButton(detailPane, 82499581L),
                     "分栏同时显示停招与聊一聊按钮时必须拦截返回 null");
+
+            // 审查阻断项 #3 真实浏览器 DOM 验证：原下标 0 为别名 1982499581，下标 1 为精确 ID 82499581 -> 必须精确命中后者
+            page.evaluate("""
+                    () => {
+                      document.body.innerHTML = `
+                        <div class="job-card-pc-container" data-tlg-scm="jobId=1982499581">别名卡</div>
+                        <div class="job-card-pc-container" data-tlg-scm="jobId=82499581">精确卡</div>
+                      `;
+                    }
+                    """);
+            var resolved = worker.resolveVerifiedCardForJob(0, 82499581L);
+            assertNotNull(resolved);
+            assertEquals("精确卡", resolved.textContent().trim(),
+                    "全页存在精确 ID 卡片时，绝不可被原下标的别名卡片抢先命中");
         }
     }
 }

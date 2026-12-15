@@ -992,8 +992,8 @@ public class StarredJobService {
         ResolvedTrackScores resolved = resolveConsistentTrackScores(row, job, explicitTrackId, preByTrack, aiByTrack);
         List<ScoringModels.JobChangeItemDto> itemChanges = Collections.emptyList();
         if (jobChangeLogService != null && row != null && isNonBlank(row.getPlatform()) && isNonBlank(row.getJobKey())) {
-            itemChanges = jobChangeLogService.loadChangesForJob(
-                    ScoringModels.normalizePlatform(row.getPlatform()), row.getJobKey().trim(), 5);
+            itemChanges = jobChangeLogService.loadRecentChangesForJob(
+                    ScoringModels.normalizePlatform(row.getPlatform()), row.getJobKey().trim(), 30);
         }
         return buildStarItem(row, job, resolved.preScreen(), resolved.aiDeep(), resolved.trackId(), itemChanges);
     }

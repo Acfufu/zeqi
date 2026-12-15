@@ -403,19 +403,21 @@ public class JobAvailabilityVerifyService {
             List<BossJobDataEntity> newlyClosed = adapterRegistry.listScoringViews(ScoringModels.PLATFORM_SOE).stream()
                     .filter(j -> j != null && j.getId() != null && activeBeforeIds.contains(j.getId())
                             && BossService.isObjectivePlatformClosed(j))
-                    .limit(100)
                     .toList();
+            // 全量统计关闭计数与待重评公司，仅截断明细展示列表（前 100 条），避免超过 100 岗时漏计或漏重评
             for (BossJobDataEntity job : newlyClosed) {
-                MutableItem item = new MutableItem(job);
-                item.status = "CLOSED";
-                item.message = job.getDeadlineAt() != null
-                        ? "已过报名截止日（" + job.getDeadlineAt().toLocalDate() + "），已自动归档停招"
-                        : "已过报名截止日，已自动归档停招";
                 run.closedCount++;
                 run.processed++;
-                items.add(item);
                 if (job.getCompanyName() != null && !job.getCompanyName().isBlank()) {
                     companiesToRescore.add(job.getCompanyName().trim());
+                }
+                if (items.size() < 100) {
+                    MutableItem item = new MutableItem(job);
+                    item.status = "CLOSED";
+                    item.message = job.getDeadlineAt() != null
+                            ? "已过报名截止日（" + job.getDeadlineAt().toLocalDate() + "），已自动归档停招"
+                            : "已过报名截止日，已自动归档停招";
+                    items.add(item);
                 }
             }
         }
@@ -427,9 +429,7 @@ public class JobAvailabilityVerifyService {
             if (!companiesToRescore.isEmpty() && preScreenScoringService != null && preferenceProfileService != null) {
                 try {
                     ScoringModels.PreferenceProfileDto profile = preferenceProfileService.getOrCreateActiveProfile();
-                    for (String company : companiesToRescore) {
-                        preScreenScoringService.rescoreCompanyJobsAllTracks(ScoringModels.PLATFORM_SOE, company, profile);
-                    }
+                    preScreenScoringService.rescoreCompaniesJobsAllTracks(ScoringModels.PLATFORM_SOE, companiesToRescore, profile);
                 } catch (Exception ignored) {
                 }
             }
@@ -637,9 +637,7 @@ public class JobAvailabilityVerifyService {
             if (!companiesToRescore.isEmpty() && preScreenScoringService != null && preferenceProfileService != null) {
                 try {
                     ScoringModels.PreferenceProfileDto profile = preferenceProfileService.getOrCreateActiveProfile();
-                    for (String company : companiesToRescore) {
-                        preScreenScoringService.rescoreCompanyJobsAllTracks(platform, company, profile);
-                    }
+                    preScreenScoringService.rescoreCompaniesJobsAllTracks(platform, companiesToRescore, profile);
                 } catch (Exception ignored) {
                 }
             }

@@ -1031,18 +1031,18 @@ public class BossService {
     }
 
     /**
-     * 返回单个岗位自身最近一次确认在招的观测时间：取列表扫描时间（last_seen_at）与实测原页时间（last_detail_fetched_at）的较新者。
-     * 注意：此值仅用于判断该岗位自身新鲜度，绝不可当作平台/关键词列表复扫时间使用。
+     * 返回单个岗位自身最近一次确认在招的观测时间：取列表扫描时间（last_seen_at）与实测确认在招时间（last_verified_active_at）的较新者。
+     * 注意：绝不使用含失败尝试的 last_detail_fetched_at，且此值仅用于判断该岗位自身新鲜度，绝不可当作平台/关键词列表复扫时间使用。
      */
     public static LocalDateTime effectiveLatestObservationAt(BossJobDataEntity job) {
         if (job == null) return null;
         LocalDateTime listSeen = job.getLastSeenAt();
-        LocalDateTime detailSeen = job.getLastDetailFetchedAt();
-        if (listSeen != null && detailSeen != null) {
-            return detailSeen.isAfter(listSeen) ? detailSeen : listSeen;
+        LocalDateTime verifiedActive = job.getLastVerifiedActiveAt();
+        if (listSeen != null && verifiedActive != null) {
+            return verifiedActive.isAfter(listSeen) ? verifiedActive : listSeen;
         }
         if (listSeen != null) return listSeen;
-        return detailSeen;
+        return verifiedActive;
     }
 
     /**
@@ -1835,10 +1835,14 @@ public class BossService {
         int days = Math.max(1, unseenWarnDays);
         LocalDateTime ref = now != null ? now : LocalDateTime.now();
         String cutoff = ref.minusDays(days).toString();
-        String effectiveFreshExpr = "CASE "
-                + "WHEN last_detail_fetched_at IS NOT NULL AND TRIM(last_detail_fetched_at) <> '' "
-                + "  AND (last_seen_at IS NULL OR TRIM(last_seen_at) = '' OR last_detail_fetched_at > last_seen_at) "
-                + "THEN last_detail_fetched_at ELSE last_seen_at END";
+        boolean hasVerifiedCol = com.zeqi.application.scoring.platform.SqlPlatformTableHelper
+                .hasColumn(dataSource, "boss_data", "last_verified_active_at");
+        String effectiveFreshExpr = hasVerifiedCol
+                ? "CASE "
+                        + "WHEN last_verified_active_at IS NOT NULL AND TRIM(last_verified_active_at) <> '' "
+                        + "  AND (last_seen_at IS NULL OR TRIM(last_seen_at) = '' OR last_verified_active_at > last_seen_at) "
+                        + "THEN last_verified_active_at ELSE last_seen_at END"
+                : "last_seen_at";
         String markUnseenSql = "UPDATE boss_data SET observation_status = '" + OBS_UNSEEN_RECENTLY + "' " +
                 "WHERE observation_status = '" + OBS_ACTIVE + "' " +
                 "AND COALESCE(user_ignored, 0) = 0 AND COALESCE(user_archived, 0) = 0 " +
@@ -1958,7 +1962,7 @@ public class BossService {
                 + "WHEN TRIM(COALESCE(encrypt_id, '')) <> '' THEN TRIM(encrypt_id) "
                 + "ELSE 'row:' || id END AS job_key, first_seen_at, created_at "
                 + "FROM boss_data "
-                + "WHERE COALESCE(is_platform_favorite, 0) = 1 OR source_type = 'PLATFORM_FAVORITE'";
+                + "WHERE is_platform_favorite = 1 OR (is_platform_favorite IS NULL AND source_type = 'PLATFORM_FAVORITE')";
         return com.zeqi.application.scoring.platform.SqlPlatformTableHelper.listPlatformFavoriteTimes(dataSource, sql);
     }
 

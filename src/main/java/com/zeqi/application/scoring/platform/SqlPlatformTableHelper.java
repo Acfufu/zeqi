@@ -105,8 +105,15 @@ public final class SqlPlatformTableHelper {
             Long id,
             String observationStatus,
             int userIgnored,
-            int userArchived
-    ) {}
+            int userArchived,
+            Integer appliedUserIgnored,
+            Integer appliedUserArchived,
+            String appliedObservationStatus
+    ) {
+        public PriorObservationState(Long id, String observationStatus, int userIgnored, int userArchived) {
+            this(id, observationStatus, userIgnored, userArchived, null, null, null);
+        }
+    }
 
     public record BatchObservationResult(
             List<Long> updatedIds,
@@ -188,7 +195,7 @@ public final class SqlPlatformTableHelper {
                                 ps.setLong(1, id);
                                 if (ps.executeUpdate() > 0) {
                                     updatedIds.add(id);
-                                    previousStates.add(st.toPrior(id));
+                                    previousStates.add(st.toPrior(id, st.userIgnored() ? 1 : 0, BossService.ARCHIVE_MANUAL_CLOSED, null));
                                 }
                             }
                         }
@@ -202,7 +209,7 @@ public final class SqlPlatformTableHelper {
                                 ps.setLong(1, id);
                                 if (ps.executeUpdate() > 0) {
                                     updatedIds.add(id);
-                                    previousStates.add(st.toPrior(id));
+                                    previousStates.add(st.toPrior(id, st.userIgnored() ? 1 : 0, BossService.ARCHIVE_STALE_FOLDED, null));
                                 }
                             }
                         }
@@ -216,7 +223,7 @@ public final class SqlPlatformTableHelper {
                                 ps.setLong(1, id);
                                 if (ps.executeUpdate() > 0) {
                                     updatedIds.add(id);
-                                    previousStates.add(st.toPrior(id));
+                                    previousStates.add(st.toPrior(id, 1, st.userArchived(), null));
                                 }
                             }
                         }
@@ -232,7 +239,7 @@ public final class SqlPlatformTableHelper {
                                 ps.setLong(2, id);
                                 if (ps.executeUpdate() > 0) {
                                     updatedIds.add(id);
-                                    previousStates.add(st.toPrior(id));
+                                    previousStates.add(st.toPrior(id, 0, BossService.ARCHIVE_NONE, nextObs));
                                 }
                             }
                         }
@@ -246,7 +253,7 @@ public final class SqlPlatformTableHelper {
                                 ps.setLong(2, id);
                                 if (ps.executeUpdate() > 0) {
                                     updatedIds.add(id);
-                                    previousStates.add(st.toPrior(id));
+                                    previousStates.add(st.toPrior(id, st.userIgnored() ? 1 : 0, st.userArchived(), status));
                                 }
                             }
                         }
@@ -322,6 +329,20 @@ public final class SqlPlatformTableHelper {
                             RowObsState cur = currentStates.get(id);
                             PriorObservationState target = dedup.get(id);
                             if (cur == null || target == null) continue;
+                            // 并发/后续操作保护：若该行在批操作之后已被用户改为其他归档/忽略/观测状态（如软收起后又手动标停招），跳过撤销防止覆盖新操作
+                            if (target.appliedUserArchived() != null && cur.userArchived() != target.appliedUserArchived()) {
+                                continue;
+                            }
+                            if (target.appliedUserIgnored() != null && (cur.userIgnored() ? 1 : 0) != target.appliedUserIgnored()) {
+                                continue;
+                            }
+                            if (target.appliedObservationStatus() != null
+                                    && !target.appliedObservationStatus().equals(cur.obsStatus())) {
+                                continue;
+                            }
+                            if (cur.objectivePlatformClosed()) {
+                                continue;
+                            }
                             int nextIgnored = target.userIgnored() == 1 ? 1 : 0;
                             int nextArchived = (target.userArchived() == BossService.ARCHIVE_MANUAL_CLOSED
                                     || target.userArchived() == BossService.ARCHIVE_STALE_FOLDED)
@@ -332,14 +353,9 @@ public final class SqlPlatformTableHelper {
                                     || BossService.OBS_CLOSED_CONFIRMED.equals(rawTargetObs)
                                     || BossService.OBS_IGNORED.equals(rawTargetObs))
                                     ? rawTargetObs : BossService.OBS_ACTIVE;
-                            String nextObs = cur.objectivePlatformClosed()
-                                    ? BossService.OBS_CLOSED_CONFIRMED : safeTargetObs;
-                            if (cur.objectivePlatformClosed() && nextArchived == BossService.ARCHIVE_STALE_FOLDED) {
-                                nextArchived = BossService.ARCHIVE_NONE;
-                            }
                             ps.setInt(1, nextIgnored);
                             ps.setInt(2, nextArchived);
-                            ps.setString(3, nextObs);
+                            ps.setString(3, safeTargetObs);
                             ps.setLong(4, id);
                             if (ps.executeUpdate() > 0) {
                                 restoredIds.add(id);
@@ -381,8 +397,9 @@ public final class SqlPlatformTableHelper {
             boolean userIgnored,
             int userArchived
     ) {
-        PriorObservationState toPrior(Long id) {
-            return new PriorObservationState(id, obsStatus, userIgnored ? 1 : 0, userArchived);
+        PriorObservationState toPrior(Long id, Integer appliedIgnored, Integer appliedArchived, String appliedObs) {
+            return new PriorObservationState(id, obsStatus, userIgnored ? 1 : 0, userArchived,
+                    appliedIgnored, appliedArchived, appliedObs);
         }
     }
 
@@ -446,11 +463,13 @@ public final class SqlPlatformTableHelper {
     }
 
     /**
-     * 实测原岗详情页确认「仍在招」后刷新独立详情核验时间（last_detail_fetched_at）与最新详情字段。
+     * 实测原岗详情页确认「仍在招」后，同步写入详情冷却时间（last_detail_fetched_at）与独立在招实测时间（last_verified_active_at），
+     * 并更新最新详情字段。
      * <p>
      * 重要红线：
      * 1. 绝不修改 updated_at / update_time 与投递状态；
-     * 2. 绝不覆写列表扫描时间 last_seen_at / first_seen_at，避免单岗核验污染同关键词其他岗位的“近期是否列表复扫过”判定。
+     * 2. 绝不覆写列表扫描时间 last_seen_at / first_seen_at，避免单岗核验污染同关键词其他岗位的“近期是否列表复扫过”判定；
+     * 3. 失败尝试只写 last_detail_fetched_at，仅本方法（实测明确确认在招）写 last_verified_active_at，彻底杜绝失败尝试误续鲜。
      */
     public static boolean recordVerifiedActiveObservation(
             DataSource dataSource,
@@ -475,8 +494,11 @@ public final class SqlPlatformTableHelper {
         String hr = hrActiveStatus != null ? hrActiveStatus.trim() : "";
         String jd = jobDescription != null ? jobDescription.trim() : "";
 
+        boolean hasVerifiedCol = hasColumn(dataSource, table, "last_verified_active_at");
+        String verifiedColClause = hasVerifiedCol ? "last_verified_active_at = ?, " : "";
         String sql = "UPDATE " + table + " SET "
                 + "last_detail_fetched_at = ?, "
+                + verifiedColClause
                 + "seen_count = COALESCE(seen_count, 0) + 1, "
                 + "observation_status = '" + BossService.OBS_ACTIVE + "', "
                 + "closed_at = NULL, "
@@ -495,14 +517,10 @@ public final class SqlPlatformTableHelper {
                 + "WHERE " + pkCol + " = ?";
         ScoringWriteLock.LOCK.lock();
         try {
-            int updated = new JdbcTemplate(dataSource).update(
-                    sql,
-                    ts,
-                    hr, ts, hr,
-                    sal, exp, deg,
-                    jd, jd,
-                    id
-            );
+            Object[] params = hasVerifiedCol
+                    ? new Object[]{ts, ts, hr, ts, hr, sal, exp, deg, jd, jd, id}
+                    : new Object[]{ts, hr, ts, hr, sal, exp, deg, jd, jd, id};
+            int updated = new JdbcTemplate(dataSource).update(sql, params);
             if (updated > 0) ScoringWriteLock.markDataMutated();
             return updated > 0;
         } catch (Exception e) {
@@ -513,14 +531,33 @@ public final class SqlPlatformTableHelper {
         }
     }
 
+    public static boolean hasColumn(DataSource dataSource, String table, String columnName) {
+        if (dataSource == null || table == null || columnName == null) return false;
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement("PRAGMA table_info('" + table + "')");
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                if (columnName.equalsIgnoreCase(rs.getString("name"))) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
     static int refreshObservationStaleness(DataSource dataSource, String table, int warnDays) {
         if (dataSource == null) return 0;
         int safeDays = Math.max(1, warnDays);
         String cutoff = LocalDateTime.now().minusDays(safeDays).toString();
-        String effectiveFreshExpr = "CASE "
-                + "WHEN last_detail_fetched_at IS NOT NULL AND TRIM(last_detail_fetched_at) <> '' "
-                + "  AND (last_seen_at IS NULL OR TRIM(last_seen_at) = '' OR last_detail_fetched_at > last_seen_at) "
-                + "THEN last_detail_fetched_at ELSE last_seen_at END";
+        // 央国企 soe_data 无详情核验列，仅按 last_seen_at 刷新；其余 5 商业平台按 max(last_seen_at, last_verified_active_at) 刷新，绝不混入失败尝试 last_detail_fetched_at
+        boolean hasVerifiedCol = hasColumn(dataSource, table, "last_verified_active_at");
+        String effectiveFreshExpr = hasVerifiedCol
+                ? "CASE "
+                        + "WHEN last_verified_active_at IS NOT NULL AND TRIM(last_verified_active_at) <> '' "
+                        + "  AND (last_seen_at IS NULL OR TRIM(last_seen_at) = '' OR last_verified_active_at > last_seen_at) "
+                        + "THEN last_verified_active_at ELSE last_seen_at END"
+                : "last_seen_at";
         String markUnseenSql = "UPDATE " + table + " SET observation_status = '" + BossService.OBS_UNSEEN_RECENTLY + "' " +
                 "WHERE COALESCE(observation_status, '" + BossService.OBS_ACTIVE + "') = '" + BossService.OBS_ACTIVE + "' " +
                 "AND COALESCE(user_ignored, 0) = 0 AND COALESCE(user_archived, 0) = 0 " +

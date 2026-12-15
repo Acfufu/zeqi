@@ -670,8 +670,29 @@ public class Job51 {
         if (jobId == null || jobId <= 0 || shouldStop()) return null;
         try (Page history = page.context().newPage()) {
             if (shouldStop()) return null;
-            Response response = history.navigate(Job51ApplicationPages.HISTORY_URL, new Page.NavigateOptions()
-                    .setWaitUntil(WaitUntilState.DOMCONTENTLOADED).setTimeout(8_000));
+            Response response = null;
+            try {
+                response = history.navigate(Job51ApplicationPages.HISTORY_URL, new Page.NavigateOptions()
+                        .setWaitUntil(WaitUntilState.DOMCONTENTLOADED).setTimeout(8_000));
+            } catch (RuntimeException navEx) {
+                DeliveryBlock navBlock = findDeliveryBlock(history);
+                if (navBlock != DeliveryBlock.NONE) {
+                    recordBlock(navBlock);
+                    record51jobApplyDiag(page, "UNCONFIRMED", navBlock, null);
+                    return new SingleDeliverResult(false, "待核对", navBlock.loginExpired()
+                            ? "查看前程无忧投递记录需要登录，请登录后核对，勿重复申请"
+                            : "查看前程无忧投递记录需要验证，请先核对，勿重复申请", navBlock);
+                }
+                throw navEx;
+            }
+            DeliveryBlock responseBlock = classifyHistoryResponseBlock(response);
+            if (responseBlock != DeliveryBlock.NONE) {
+                recordBlock(responseBlock);
+                record51jobApplyDiag(page, "UNCONFIRMED", responseBlock, null);
+                return new SingleDeliverResult(false, "待核对", responseBlock.loginExpired()
+                        ? "查看前程无忧投递记录需要登录，请登录后核对，勿重复申请"
+                        : "查看前程无忧投递记录需要验证，请先核对，勿重复申请", responseBlock);
+            }
             for (int poll = 0; poll < 12 && !shouldStop(); poll++) {
                 DeliveryBlock block = findDeliveryBlock(history);
                 if (block != DeliveryBlock.NONE) {
@@ -695,6 +716,37 @@ public class Job51 {
             log.debug("未能只读核对前程无忧投递记录，保留待核对状态");
         }
         return null;
+    }
+
+    private static DeliveryBlock classifyHistoryResponseBlock(Response response) {
+        if (response == null) return DeliveryBlock.NONE;
+        List<String> urlsToCheck = new ArrayList<>();
+        try {
+            if (response.url() != null) urlsToCheck.add(response.url());
+        } catch (Exception ignored) {}
+        try {
+            Map<String, String> headers = response.headers();
+            if (headers != null) {
+                for (Map.Entry<String, String> e : headers.entrySet()) {
+                    if ("location".equalsIgnoreCase(e.getKey()) && e.getValue() != null) {
+                        urlsToCheck.add(e.getValue());
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        for (String raw : urlsToCheck) {
+            String hostAndPath = stripQueryAndFragment(raw).toLowerCase(Locale.ROOT);
+            if (hostAndPath.contains("captcha") || hostAndPath.contains("waf") || hostAndPath.contains("verify")) {
+                return DeliveryBlock.VERIFICATION_REQUIRED;
+            }
+            if (hostAndPath.contains("login.51job.com")
+                    || hostAndPath.contains("passport.51job.com")
+                    || hostAndPath.contains("/login")
+                    || hostAndPath.contains("/signin")) {
+                return DeliveryBlock.LOGIN_REQUIRED;
+            }
+        }
+        return DeliveryBlock.NONE;
     }
 
     private void recordApplyPhase(String code) {
@@ -1868,6 +1920,11 @@ public class Job51 {
                                 return -1;
                             }
                             if (!pj.jobId().equals(extractJobIdFromCard(currentCard))) continue;
+                            if (!isCardApplyHandleStillActionable(clickedHandle, pj.jobId())) {
+                                log.info("51job 自动投递跳过（滚动后按钮文案或状态变化）：{} - {} (jobId={})",
+                                        pj.companyName(), pj.jobTitle(), pj.jobId());
+                                continue;
+                            }
                             if (!job51Service.reserveDeliverAttempt(dailyCap)) {
                                 isLimit = true;
                                 log.info("51job 自动投递尝试已达今日自定义上限 {}", dailyCap);
@@ -1884,6 +1941,7 @@ public class Job51 {
                             ElementHandle button = clickedHandle;
                             ApplyOutcome outcome = clickAndCheck(page, currentCard, button,
                                     () -> matchesTrackedCard(currentCard, pj.jobId()),
+                                    () -> isCardApplyHandleStillActionable(button, pj.jobId()),
                                     cardApiListener, cardApiOutcome,
                                     () -> {
                                         clickStarted.set(true);
@@ -1904,6 +1962,11 @@ public class Job51 {
                                 log.info("51job 批量投递未确认成功（state={}，跳过标记已投但已计入当日安全尝试上限）：{} - {}，原因：{}",
                                         outcome.state(), pj.companyName(), pj.jobTitle(), outcome.message());
                             }
+                        } else if (hasRejectedCardActionButton(currentCard)) {
+                            // 卡片已存在可见操作按钮但文案不在投递白名单内（如「取消投递 / 撤销申请」），绝不落入旧版勾选批量投递分支
+                            log.info("51job 自动投递跳过（卡片按钮为非投递操作，拒绝回退勾选投递）：{} - {} (jobId={})",
+                                    pj.companyName(), pj.jobTitle(), pj.jobId());
+                            continue;
                         } else {
                             // 卡片无独立申请按钮时：仅勾选当前已核验的单张卡片并提交单条批量投递，杜绝错标其他岗位
                             if (!applySingleVerifiedCheckboxCard(currentCard, pj, dailyCap)) {
@@ -2038,6 +2101,60 @@ public class Job51 {
         } catch (Exception ignored) {
             return -1;
         }
+    }
+
+    /**
+     * 预扣额度前与真正 click 前复核已绑定的卡片按钮句柄：
+     * 防止滚动/局部刷新期间按钮原地切换为「取消投递 / 已投递 / 禁用」等非可投状态。
+     */
+    private boolean isCardApplyHandleStillActionable(ElementHandle handle, Long jobId) {
+        if (handle == null) return false;
+        try {
+            if (handle.getAttribute("disabled") != null
+                    || "true".equalsIgnoreCase(handle.getAttribute("aria-disabled"))) {
+                return false;
+            }
+            String liveText = handle.textContent();
+            if (liveText == null || liveText.isBlank()) return false;
+            if (!isAllowedCardApplyButtonText(liveText)) return false;
+            String compact = liveText.trim().replaceAll("\\s+", "");
+            if (compact.contains("已投递") || compact.contains("已申请")) {
+                if (jobId != null && job51Service != null) {
+                    job51Service.syncAlreadyDelivered(jobId);
+                }
+                return false;
+            }
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private boolean hasRejectedCardActionButton(Locator card) {
+        if (card == null) return false;
+        String[] probes = {
+                "button.btn.apply",
+                "button[trace-name*='申请职位']",
+                "button.apply-btn",
+                "button:has-text('取消投递')",
+                "button:has-text('撤销申请')"
+        };
+        for (String sel : probes) {
+            try {
+                Locator matches = card.locator(sel);
+                int count = Math.min(matches.count(), 6);
+                for (int i = 0; i < count; i++) {
+                    Locator btn = (i == 0) ? matches.first() : matches.nth(i);
+                    if (btn != null && isVisibleSafe(btn)) {
+                        String txt = safeStr(btn.textContent()).trim();
+                        if (!txt.isEmpty() && !isAllowedCardApplyButtonText(txt)) {
+                            return true;
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        return false;
     }
 
     /**
@@ -2276,7 +2393,8 @@ public class Job51 {
                     "a[href*='/pc/jobdetail'], a[href*='jobs.51job.com/'], a.jname[href], a[href*='jobId=']"
             );
             if (anchors != null) {
-                int anchorCount = Math.min(anchors.count(), 200);
+                int anchorCount = anchors.count();
+                if (anchorCount > 200) return null;
                 for (int i = 0; i < anchorCount; i++) {
                     Locator a = (i == 0) ? anchors.first() : anchors.nth(i);
                     if (a == null) continue;
@@ -2288,7 +2406,8 @@ public class Job51 {
             }
             Locator innerIdEls = card.locator("[data-jobid], [data-analysis-jobid], [data-job-id]");
             if (innerIdEls != null) {
-                int innerCount = Math.min(innerIdEls.count(), 200);
+                int innerCount = innerIdEls.count();
+                if (innerCount > 200) return null;
                 for (int i = 0; i < innerCount; i++) {
                     Locator el = (i == 0) ? innerIdEls.first() : innerIdEls.nth(i);
                     if (el == null) continue;
@@ -2302,7 +2421,8 @@ public class Job51 {
             }
             Locator sensorsEls = card.locator("[sensorsdata]");
             if (sensorsEls != null) {
-                int sensorsCount = Math.min(sensorsEls.count(), 200);
+                int sensorsCount = sensorsEls.count();
+                if (sensorsCount > 200) return null;
                 for (int i = 0; i < sensorsCount; i++) {
                     Locator el = (i == 0) ? sensorsEls.first() : sensorsEls.nth(i);
                     if (el == null) continue;
@@ -2751,6 +2871,14 @@ public class Job51 {
             Locator loginLink = targetPage.locator("a.uname:has-text('登录')").first();
             if (loginLink.count() > 0 && isVisibleSafe(loginLink)) {
                 return DeliveryBlock.LOGIN_REQUIRED;
+            }
+            Locator loginForms = targetPage.locator(Job51ApplicationPages.LOGIN_FORM_SELECTOR);
+            int formLimit = Math.min(loginForms.count(), 6);
+            for (int i = 0; i < formLimit; i++) {
+                Locator form = (i == 0) ? loginForms.first() : loginForms.nth(i);
+                if (form != null && isVisibleSafe(form)) {
+                    return DeliveryBlock.LOGIN_REQUIRED;
+                }
             }
         } catch (Exception ignored) {}
         return loginUrl ? DeliveryBlock.LOGIN_REQUIRED : DeliveryBlock.NONE;

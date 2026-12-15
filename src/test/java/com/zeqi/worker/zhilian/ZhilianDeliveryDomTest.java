@@ -419,6 +419,38 @@ class ZhilianDeliveryDomTest {
             assertEquals(Boolean.TRUE, page.evaluate("window.applied"),
                     "2026 真实分栏 DOM（summary 外 view-more、含薪资标题、代招公司名、侧栏推荐链接）应正常完成投递");
             verify(service, times(1)).markDeliveredById(202699L);
+
+            // 审查阻断项 #1 真实浏览器 DOM 验证：JD 含“本岗位正在招聘，招满后停止招聘。”且有正常「立即投递」时绝不可误判停招；真实停招错误页必须识别
+            String detailOpenUrl = "https://www.zhaopin.com/jobdetail/CC_OPEN_JD.htm";
+            String detailClosedUrl = "https://www.zhaopin.com/jobdetail/CC_REAL_CLOSED.htm";
+            page.route("**/*", route -> {
+                String target = route.request().url();
+                if (detailOpenUrl.equals(target)) {
+                    route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody("""
+                            <!doctype html><body>
+                            <div class="summary-planes__action">
+                              <button class="a-button a--bordered a--filled">立即投递</button>
+                            </div>
+                            <div class="describtion-card__detail-content">
+                              本岗位正在招聘，招满后停止招聘。
+                            </div>
+                            <aside class="recommend"><div>其他职位已停止招聘</div></aside>
+                            """));
+                } else if (detailClosedUrl.equals(target)) {
+                    route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody("""
+                            <!doctype html><body>
+                            <div class="job-detail-status">抱歉，该职位已停止招聘</div>
+                            """));
+                } else {
+                    route.abort();
+                }
+            });
+            page.navigate(detailOpenUrl);
+            assertFalse(worker.isDetailJobClosedOnPage(page),
+                    "正常在招岗位且 JD 包含「招满后停止招聘」条件描述时，绝不可误判为已停招");
+            page.navigate(detailClosedUrl);
+            assertTrue(worker.isDetailJobClosedOnPage(page),
+                    "明确停招状态容器必须被正确识别为已停招");
         }
     }
 }

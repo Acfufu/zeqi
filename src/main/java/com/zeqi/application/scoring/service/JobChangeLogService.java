@@ -294,6 +294,33 @@ public class JobChangeLogService {
     }
 
     /**
+     * 加载单条岗位近 N 天内的全部变更记录（按时间倒序，与批量列表口径保持完全一致）。
+     */
+    public List<JobChangeItemDto> loadRecentChangesForJob(String platform, String jobKey, int days) {
+        if (dataSource == null || jobKey == null || jobKey.isBlank()) return Collections.emptyList();
+        LocalDateTime cutoff = LocalDateTime.now().minusDays(Math.max(1, days));
+        String sql = "SELECT id, platform, source_row_id, job_key, company_name, job_name, field_name, " +
+                "change_type, old_value, new_value, summary, detected_at " +
+                "FROM job_change_log WHERE platform = ? AND job_key = ? AND detected_at >= ? " +
+                "ORDER BY detected_at DESC, id DESC";
+        List<JobChangeItemDto> list = new ArrayList<>();
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, platform);
+            ps.setString(2, jobKey);
+            ps.setString(3, cutoff.toString());
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    list.add(mapRow(rs));
+                }
+            }
+        } catch (Exception e) {
+            log.debug("读取单岗近期 job_change_log 失败: {}", e.getMessage());
+        }
+        return list;
+    }
+
+    /**
      * 加载单条岗位的完整历史变更时间轴（按时间倒序）。
      */
     public List<JobChangeItemDto> loadChangesForJob(String platform, String jobKey, int limit) {

@@ -78,7 +78,7 @@ class JobLifecycleCleanupTest {
                 SELECT id, encrypt_id, encrypt_user_id, company_name, job_name, salary, location,
                        experience, degree, job_description, hr_active_status, recruitment_status,
                        delivery_status, job_url, created_at, updated_at, company_address,
-                       first_seen_at, last_seen_at, last_detail_fetched_at, seen_count, observation_status,
+                       first_seen_at, last_seen_at, last_detail_fetched_at, last_verified_active_at, seen_count, observation_status,
                        user_ignored, user_archived, closed_at, search_keywords, source_type, is_platform_favorite
                   FROM boss_data ORDER BY id
                 """, new org.springframework.jdbc.core.BeanPropertyRowMapper<>(BossJobDataEntity.class));
@@ -464,14 +464,32 @@ class JobLifecycleCleanupTest {
         var before = cleanupSvc.previewStaleCleanup("boss", 7, null, true, true, true, false, now);
         assertEquals(0, before.getMatchedCount());
 
-        // 仅对 A 做单岗实测在招核验 -> 只更新 last_detail_fetched_at，严禁修改 last_seen_at
+        // 仅对 A 做单岗实测在招核验 -> 更新 last_detail_fetched_at 与 last_verified_active_at，严禁修改 last_seen_at
         assertTrue(bossService.recordVerifiedActiveObservation(1L, "22-32K", null, null, "刚刚活跃", null, now));
         assertEquals(tenDaysAgo.toString(), jdbc.queryForObject("SELECT last_seen_at FROM boss_data WHERE id=1", String.class));
         assertEquals(now.toString(), jdbc.queryForObject("SELECT last_detail_fetched_at FROM boss_data WHERE id=1", String.class));
+        assertEquals(now.toString(), jdbc.queryForObject("SELECT last_verified_active_at FROM boss_data WHERE id=1", String.class));
 
-        // 核验后：A 自身恢复新鲜（ACTIVE），但 B 绝不能因 A 的单岗核验被误判为「复扫未命中」
+        // 仅对 B 模拟失败详情尝试（只更新 last_detail_fetched_at，不更新 last_verified_active_at）-> 绝不可把 B 误刷新为 ACTIVE
+        jdbc.update("UPDATE boss_data SET last_detail_fetched_at = ? WHERE id = 2", now.toString());
+
+        // 核验后：A 自身恢复新鲜（ACTIVE），B 仍为 UNSEEN_RECENTLY；且 B 绝不能因 A 的单岗核验被误判为「复扫未命中」
         BossJobDataEntity jobA = bossService.getBossJobById(1L);
+        BossJobDataEntity jobB = bossService.getBossJobById(2L);
         assertEquals(BossService.OBS_ACTIVE, BossService.resolveEffectiveObservationStatus(jobA, 7, now));
+        assertEquals(BossService.OBS_UNSEEN_RECENTLY, BossService.resolveEffectiveObservationStatus(jobB, 7, now),
+                "失败的详情拉取尝试（仅更新 last_detail_fetched_at）绝不可把老岗位误续鲜为 ACTIVE");
+
+        // refreshObservationStaleness 也应仅依据 max(last_seen_at, last_verified_active_at) 判定新鲜度
+        bossService.refreshObservationStaleness(7);
+        assertEquals(BossService.OBS_ACTIVE, jdbc.queryForObject("SELECT observation_status FROM boss_data WHERE id=1", String.class));
+        assertEquals(BossService.OBS_UNSEEN_RECENTLY, jdbc.queryForObject("SELECT observation_status FROM boss_data WHERE id=2", String.class));
+
+        // 同公司薪资分位统计应保留实测确认在招的老岗位 A，同时排除仅发生失败详情拉取的旧岗位 B
+        var peerStats = PreScreenScoringService.buildCompanyPeerStats(List.of(jobA, jobB), 7, now);
+        assertTrue(peerStats.containsKey("甲司"), "实测确认仍在招的老岗位必须继续纳入同公司薪资分位统计");
+        assertFalse(peerStats.containsKey("乙司"), "仅失败拉取过详情的旧岗位不应混入同公司薪资分位统计");
+
         var after = cleanupSvc.previewStaleCleanup("boss", 7, null, true, true, true, false, now);
         assertEquals(0, after.getMatchedCount(), "单岗核验绝不可导致同关键词其他正常岗位被误判为复扫未命中");
         assertEquals(0, after.getRescannedMissedCount());
@@ -671,5 +689,169 @@ class JobLifecycleCleanupTest {
         assertEquals("CLOSED_CONFIRMED", jdbc.queryForObject("SELECT observation_status FROM soe_data WHERE id=2", String.class));
         assertEquals(fixedUpdated, jdbc.queryForObject("SELECT updated_at FROM soe_data WHERE id=2", String.class));
         verifySvc.shutdown();
+    }
+
+    @Test
+    void lifecycleReviewFixesSoeStalenessUnfavoriteUndoGuardPrioritySampleOrderAndChangeLog30d(@TempDir Path dir) {
+        // 1. 央国企真实表结构（无 last_detail_fetched_at / last_verified_active_at）刷新观测陈旧度必须生效
+        SQLiteDataSource soeDs = new SQLiteDataSource();
+        soeDs.setUrl("jdbc:sqlite:" + dir.resolve("soe-staleness-105.db") + "?busy_timeout=500&journal_mode=WAL");
+        JdbcTemplate soeJdbc = new JdbcTemplate(soeDs);
+        soeJdbc.execute("""
+                CREATE TABLE soe_data (
+                  id INTEGER PRIMARY KEY,
+                  job_key TEXT,
+                  company_name TEXT,
+                  job_name TEXT,
+                  salary TEXT,
+                  recruitment_status TEXT,
+                  delivery_status TEXT DEFAULT '未投递',
+                  observation_status TEXT DEFAULT 'ACTIVE',
+                  user_ignored INTEGER DEFAULT 0,
+                  user_archived INTEGER DEFAULT 0,
+                  last_seen_at TEXT,
+                  deadline_at TEXT,
+                  closed_at TEXT,
+                  created_at TEXT,
+                  updated_at TEXT
+                )
+                """);
+        LocalDateTime now = LocalDateTime.now();
+        soeJdbc.update("""
+                INSERT INTO soe_data (id, job_key, company_name, job_name, recruitment_status, observation_status, last_seen_at, deadline_at)
+                VALUES
+                  (1, 'soe:old', '中建集团', '久未见央企岗', '在招', 'ACTIVE', ?, ?),
+                  (2, 'soe:fresh', '中铁建', '新复现央企岗', '在招', 'UNSEEN_RECENTLY', ?, ?)
+                """, now.minusDays(15).toString(), now.plusDays(20).toString(),
+                now.minusHours(3).toString(), now.plusDays(20).toString());
+
+        var soeMapper = Mockito.mock(com.zeqi.application.soe.mapper.SoeJobMapper.class);
+        var soeAdapter = new com.zeqi.application.scoring.platform.SoePlatformJobAdapter(soeMapper, soeDs);
+        int refreshed = soeAdapter.refreshObservationStaleness(7);
+        assertEquals(2, refreshed, "soe_data 无详情时间列时应自动退化为仅按 last_seen_at 刷新");
+        assertEquals(BossService.OBS_UNSEEN_RECENTLY,
+                soeJdbc.queryForObject("SELECT observation_status FROM soe_data WHERE id=1", String.class));
+        assertEquals(BossService.OBS_ACTIVE,
+                soeJdbc.queryForObject("SELECT observation_status FROM soe_data WHERE id=2", String.class));
+
+        // 2. 央国企全局核验超过 100 岗时，全部计数与重评公司都应完整覆盖，仅明细 items 截断 100 条
+        for (int i = 1; i <= 105; i++) {
+            soeJdbc.update("""
+                    INSERT INTO soe_data (id, job_key, company_name, job_name, recruitment_status, observation_status, last_seen_at, deadline_at)
+                    VALUES (?, ?, ?, ?, '在招', 'ACTIVE', ?, ?)
+                    """, 1000L + i, "soe:ov:" + i, i <= 60 ? "国家电网" : "中国电信",
+                    "过期岗-" + i, now.minusDays(5).toString(), now.minusDays(2).toString());
+        }
+        when(soeMapper.selectList(any())).thenAnswer(inv -> soeJdbc.query(
+                "SELECT * FROM soe_data ORDER BY id",
+                new org.springframework.jdbc.core.BeanPropertyRowMapper<>(com.zeqi.application.soe.entity.SoeJobEntity.class)));
+        var soeService = Mockito.mock(com.zeqi.application.soe.service.SoeService.class);
+        when(soeService.expireOverdueJobs(any())).thenAnswer(inv ->
+                soeJdbc.update("UPDATE soe_data SET observation_status='CLOSED_CONFIRMED', recruitment_status='已过截止' WHERE id >= 1001"));
+        PreScreenScoringService mockPreScreen = Mockito.mock(PreScreenScoringService.class);
+        PreferenceProfileService mockProfileSvc = Mockito.mock(PreferenceProfileService.class);
+        when(mockProfileSvc.getOrCreateActiveProfile()).thenReturn(ScoringModels.PreferenceProfileDto.builder().build());
+
+        PlatformJobAdapterRegistry soeRegistry = new PlatformJobAdapterRegistry(List.of(soeAdapter));
+        JobLifecycleCleanupService soeCleanup = new JobLifecycleCleanupService(soeRegistry, mockProfileSvc);
+        JobAvailabilityVerifyService soeVerify = new JobAvailabilityVerifyService(soeRegistry, soeCleanup);
+        soeVerify.setOptionalDependencies(null, null, mockPreScreen, mockProfileSvc, null, soeService, ms -> {});
+        var soeSnap = soeVerify.startVerification(ScoringModels.PLATFORM_SOE,
+                JobAvailabilityVerifyService.VerifyStartRequest.builder()
+                        .mode(JobLifecycleCleanupService.MODE_STALE_UNSEEN)
+                        .build());
+        assertEquals("COMPLETED", soeSnap.state());
+        assertEquals(105, soeSnap.closedCount(), "超过 100 条过期央企岗应全部计入 closedCount");
+        assertEquals(105, soeSnap.processed());
+        assertEquals(100, soeSnap.items().size(), "仅明细展示列表保留前 100 条");
+        Mockito.verify(mockPreScreen, Mockito.times(1)).rescoreCompaniesJobsAllTracks(
+                Mockito.eq(ScoringModels.PLATFORM_SOE),
+                Mockito.argThat(set -> set.contains("国家电网") && set.contains("中国电信")),
+                any());
+        soeVerify.shutdown();
+
+        // 3. Boss 平台取关排除 + 撤销防并发覆盖 + 停扫来源优先于最近扫描窗口 + 样本按原因优先级排序 + 30天异动全量计数
+        SQLiteDataSource bossDs = createBossDb(dir, "boss-review-fixes.db");
+        JdbcTemplate bossJdbc = new JdbcTemplate(bossDs);
+        LocalDateTime baseNow = LocalDateTime.of(2026, 12, 15, 18, 0);
+        LocalDateTime tenDaysAgo = baseNow.minusDays(10);
+
+        bossJdbc.update("""
+                INSERT INTO boss_data (id, encrypt_id, encrypt_user_id, company_name, job_name, salary,
+                                       observation_status, user_ignored, user_archived, last_seen_at,
+                                       search_keywords, source_type, is_platform_favorite)
+                VALUES
+                  (1, 'fav_on', 'u1', '甲司', '收藏中', '20K', 'ACTIVE', 0, 0, ?, '["Java"]', 'PLATFORM_FAVORITE', 1),
+                  (2, 'fav_off', 'u2', '乙司', '已取关', '20K', 'ACTIVE', 0, 0, ?, '["Java"]', 'PLATFORM_FAVORITE', 0),
+                  (3, 'fav_kw', 'u3', '丙司', '搜索并收藏', '20K', 'ACTIVE', 0, 0, ?, '["Java"]', 'KEYWORD_SEARCH', 1),
+                  (4, 'targeted_same_day', 'u4', '丁司', '主动寻岗同日', '20K', 'ACTIVE', 0, 0, ?, '["Java"]', 'TARGETED_SEARCH', 0)
+                """, tenDaysAgo.toString(), tenDaysAgo.toString(), tenDaysAgo.toString(), tenDaysAgo.toString());
+
+        BossService bossService = newBossServiceWithDb(bossDs);
+        Map<String, LocalDateTime> favTimes = bossService.listPlatformFavoriteTimes();
+        assertTrue(favTimes.containsKey("fav_on:u1"));
+        assertFalse(favTimes.containsKey("fav_off:u2"), "显式取消平台收藏（is_platform_favorite=0）后绝不可再被纳入平台收藏盯防集合");
+        assertTrue(favTimes.containsKey("fav_kw:u3"), "关键词来源但已同步为平台收藏（is_platform_favorite=1）应纳入收藏盯防集合");
+
+        // 撤销防并发覆盖：先批量软收起 #1,#2 -> 将 #2 升级为手动停招(1) -> 撤销软收起时仅恢复 #1，保留 #2 的手动停招
+        PlatformJobAdapterRegistry bossRegistry = new PlatformJobAdapterRegistry(List.of(new BossPlatformJobAdapter(bossService)));
+        JobLifecycleCleanupService bossCleanup = new JobLifecycleCleanupService(bossRegistry, mockProfileSvc);
+        var foldRes = bossCleanup.executeBatchStatusUpdate("boss",
+                JobLifecycleCleanupService.BatchObservationStatusRequest.builder()
+                        .mode(JobLifecycleCleanupService.MODE_IDS)
+                        .status(BossService.OBS_STALE_ARCHIVED)
+                        .ids(List.of(1L, 2L))
+                        .build());
+        assertEquals(2, foldRes.getAffectedCount());
+        bossCleanup.executeBatchStatusUpdate("boss",
+                JobLifecycleCleanupService.BatchObservationStatusRequest.builder()
+                        .mode(JobLifecycleCleanupService.MODE_IDS)
+                        .status(BossService.OBS_CLOSED_CONFIRMED)
+                        .ids(List.of(2L))
+                        .build());
+        var undoFold = bossCleanup.executeBatchStatusUpdate("boss",
+                JobLifecycleCleanupService.BatchObservationStatusRequest.builder()
+                        .mode(JobLifecycleCleanupService.MODE_RESTORE_STATES)
+                        .restoreStates(foldRes.getPreviousStates())
+                        .build());
+        assertEquals(1, undoFold.getAffectedCount(), "已被后续手动归档覆盖的记录在撤销旧批次时必须跳过");
+        assertEquals(0, bossJdbc.queryForObject("SELECT user_archived FROM boss_data WHERE id=1", Integer.class));
+        assertEquals(1, bossJdbc.queryForObject("SELECT user_archived FROM boss_data WHERE id=2", Integer.class));
+
+        // 停扫来源（主动寻岗 #4、平台收藏 #1）即使落盘日与普通关键词岗 #3 同属平台最近扫描日，也必须归类为停扫来源，而非误归为最近扫描岗
+        var previewTargeted = bossCleanup.previewStaleCleanup("boss", 7, null, true, true, false, false, baseNow);
+        assertEquals(0, previewTargeted.getMatchedCount());
+        assertEquals(2, previewTargeted.getStoppedSourceCount(), "平台收藏(#1)与主动寻岗(#4)必须归类为停扫/非定时来源");
+        assertEquals(1, previewTargeted.getSeenOnLatestScanCount(), "仅普通关键词岗(#3)属于最近扫描窗口保护分类");
+
+        // 预览 sampleJobs 顺序必须与真实核验 selectCandidatesForLiveVerify 一致：复扫未命中优先于更老的停扫来源
+        bossJdbc.update("""
+                INSERT INTO boss_data (id, encrypt_id, encrypt_user_id, company_name, job_name, salary,
+                                       observation_status, user_ignored, user_archived, last_seen_at,
+                                       search_keywords, source_type)
+                VALUES
+                  (10, 'fresh_java', 'u10', '新司', 'Java今日', '25K', 'ACTIVE', 0, 0, ?, '["Java"]', 'KEYWORD_SEARCH'),
+                  (11, 'missed_java', 'u11', '漏司', 'Java复扫未命中', '25K', 'ACTIVE', 0, 0, ?, '["Java"]', 'KEYWORD_SEARCH'),
+                  (12, 'older_php', 'u12', '老司', 'PHP极老停扫', '25K', 'ACTIVE', 0, 0, ?, '["PHP"]', 'KEYWORD_SEARCH')
+                """, baseNow.minusHours(1).toString(), baseNow.minusDays(8).toString(), baseNow.minusDays(25).toString());
+        var orderedPreview = bossCleanup.previewStaleCleanup("boss", 7, null, true, true, true, true, baseNow);
+        assertFalse(orderedPreview.getSampleJobs().isEmpty());
+        assertEquals(11L, orderedPreview.getSampleJobs().getFirst().getId(),
+                "预览首批样本应与真实核验同序：复扫未命中（#11）排在更老的停扫来源（#12）之前");
+
+        // 30 天异动全量查询（单条星标接口与列表接口对齐，不被 LIMIT 5 截断）
+        JobChangeLogService changeLogSvc = new JobChangeLogService(bossDs);
+        for (int i = 0; i < 7; i++) {
+            bossJdbc.update("""
+                    INSERT INTO job_change_log (platform, job_key, field_name, change_type, summary, detected_at)
+                    VALUES ('boss', 'fav_on:u1', 'salary', 'SALARY_UP', ?, ?)
+                    """, "第" + i + "次变动", now.minusDays(i + 1).toString());
+        }
+        bossJdbc.update("""
+                INSERT INTO job_change_log (platform, job_key, field_name, change_type, summary, detected_at)
+                VALUES ('boss', 'fav_on:u1', 'salary', 'SALARY_DOWN', '45天前旧变动', ?)
+                """, now.minusDays(45).toString());
+        assertEquals(7, changeLogSvc.loadRecentChangesForJob("boss", "fav_on:u1", 30).size(),
+                "30 天单岗异动查询应返回完整 7 条而非被 LIMIT 5 截断，并排除 45 天前记录");
     }
 }

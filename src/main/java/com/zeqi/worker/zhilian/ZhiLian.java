@@ -511,9 +511,9 @@ public class ZhiLian {
             }
             dismissOverlayGuides(page);
 
-            // 顺手补抓一次详情 JD
+            // 顺手补抓一次详情 JD（写库前再次核验目标岗位，防止提取期间页面跳转串岗）
             try {
-                enrichDetailFromCurrentPage(page, entity.getId());
+                enrichDetailFromCurrentPage(page, entity.getId(), entity);
             } catch (Exception ignored) {}
 
             if (shouldStop()) {
@@ -1094,22 +1094,57 @@ public class ZhiLian {
         return hasAnyVisibleMatch(locator.apply(CONTINUE_CHAT_SELECTOR), 8);
     }
 
-    private boolean isDetailJobClosedOnPage(Page targetPage) {
+    private static final Pattern JOB_CLOSED_LINE_PATTERN = Pattern.compile(
+            "^(?:(?:提示|很抱歉|抱歉)[，,:：！!]?)?(?:(?:该|本)?(?:岗位|职位)(?:已经|已)?(?:暂停招聘|停止招聘|下线|失效|关闭|不存在|结束招聘)"
+                    + "|已暂停招聘|已停止招聘|停止招聘|暂停招聘|已下线|已失效|职位已关闭|招聘已结束)"
+                    + "(?:[或/、](?:已经|已)?(?:暂停招聘|停止招聘|下线|失效|关闭|不存在|结束招聘))*(?:了|啦)?(?:[，,。！!：:、~～].*)?$");
+
+    static boolean isClosedOrPausedJobText(String rawText) {
+        if (rawText == null || rawText.isBlank()) return false;
+        return rawText.lines()
+                .map(line -> line.replaceAll("\\s+", ""))
+                .anyMatch(line -> JOB_CLOSED_LINE_PATTERN.matcher(line).matches());
+    }
+
+    boolean isDetailJobClosedOnPage(Page targetPage) {
         if (targetPage == null) return false;
         try {
             Locator closedBtn = targetPage.locator(DETAIL_ACTION_SELECTOR
-                    + ":is(:has-text('已下线'), :has-text('已失效'), :has-text('停止招聘'))");
+                    + ":is(:has-text('已下线'), :has-text('已失效'), :has-text('停止招聘'), :has-text('已关闭'))");
             if (hasAnyVisibleMatch(closedBtn, 6)) {
                 return true;
             }
-            Object raw = targetPage.evaluate("() => (document.body?.innerText || '').slice(0, 500)");
-            if (raw != null) {
-                String head = String.valueOf(raw);
-                if (head.contains("职位已下线") || head.contains("岗位已失效") || head.contains("该职位已失效")
-                        || head.contains("停止招聘") || head.contains("该职位不存在") || head.contains("职位已关闭")) {
-                    return true;
-                }
+            // 主操作区仍存在可见且可用的「立即投递 / 申请职位」按钮时，直接排除停招误判（防 JD 中“招满即停止招聘”等条件语句污染）
+            if (findDetailApplyButton(targetPage::locator) != null) {
+                return false;
             }
+            // 仅读取主岗状态/操作区/错误容器文本，严格排除 JD 正文、推荐区与隐藏节点
+            Object scoped = targetPage.evaluate("""
+                () => {
+                  const description = '.describtion-card__detail-content, .job-detail-desc__content, .job-detail-desc, '
+                    + '.describtion__detail-content, .job-detail__content, .pos-ul, [class*="describtion" i], [class*="job-desc" i]';
+                  const other = "aside, [role='complementary'], [class*='recommend' i], [class*='similar' i], "
+                    + "[class*='related' i], [class*='other-job' i], .job-card, .joblist-box__item";
+                  const exclude = other + ', ' + description + ", [hidden], [aria-hidden='true']";
+                  const scopes = '.summary-planes__action, .summary-plane__action, .job-detail-summary__actions, '
+                    + '.job-detail-status, .position-status, .job-status, .error-content, .error-box, .not-found, '
+                    + '.empty-box, [class*="offline" i], [class*="expired" i]';
+                  const parts = new Set();
+                  for (const el of document.querySelectorAll(scopes)) {
+                    if (el.closest(exclude) || !el.getClientRects().length) continue;
+                    const st = getComputedStyle(el);
+                    if (st.visibility !== 'visible' || st.opacity === '0') continue;
+                    const t = (el.innerText || '').trim();
+                    if (t && t.length <= 160) parts.add(t);
+                  }
+                  if (parts.size) return [...parts].join('\\n');
+                  const main = document.querySelector('main, #root, #app, body');
+                  if (!main || main.querySelector(exclude)) return '';
+                  const text = (main.innerText || '').trim();
+                  return text.length <= 240 ? text : '';
+                }
+                """);
+            return scoped != null && isClosedOrPausedJobText(String.valueOf(scoped));
         } catch (Exception ignored) {}
         return false;
     }
@@ -1810,8 +1845,9 @@ public class ZhiLian {
 
     private boolean mergeJobLinks(Locator links, String[] state) {
         if (links == null) return true;
-        int count = Math.min(links.count(), 200);
-        for (int i = 0; i < count; i++) {
+        int rawCount = links.count();
+        if (rawCount > 200) return false; // 异常海量链接节点直接 fail-closed 拒认，避免截断遗漏冲突
+        for (int i = 0; i < rawCount; i++) {
             String href = links.nth(i).getAttribute("href");
             if (isBlank(href)) continue;
             try {
@@ -2103,15 +2139,15 @@ public class ZhiLian {
                 ));
             }
 
-            // 低风控受控详情补抓（在独立临时标签页执行）
-            fetchDetailsWithinBudget(detailCandidates);
+            // 低风控受控详情补抓（在独立临时标签页执行），同步回收本轮确认已停招的行 ID 以防旧版列表继续自动投递
+            Set<Long> closedThisRound = fetchDetailsWithinBudget(detailCandidates);
 
             // 若详情补抓期间触发安全验证、登录失效或手动停止，绝不进入当页自动投递
             if (isBlocked() || stoppedByUser) {
                 return -1;
             }
 
-            // 仅当双保险确认开启「自动投递」时，才执行列表投递（跳过已投 / 已忽略 / 已归档 / 已停招）
+            // 仅当双保险确认开启「自动投递」时，才执行列表投递（跳过已投 / 已忽略 / 已归档 / 本轮及历史已停招）
             if (effectiveAutoDeliver) {
                 int dailyCap = config.getDailyDeliverLimit() != null
                         ? config.getDailyDeliverLimit()
@@ -2125,7 +2161,8 @@ public class ZhiLian {
                     if (isBlocked() || checkAndRecordBlock(page)) {
                         return -1;
                     }
-                    if ("已投递".equals(pj.deliveryStatus()) || pj.skipAutoDeliver() || isBlank(pj.jobId())) {
+                    if ("已投递".equals(pj.deliveryStatus()) || pj.skipAutoDeliver() || isBlank(pj.jobId())
+                            || (pj.rowId() != null && closedThisRound.contains(pj.rowId()))) {
                         continue;
                     }
 
@@ -2316,8 +2353,9 @@ public class ZhiLian {
         }
     }
 
-    private void fetchDetailsWithinBudget(List<ZhilianJobDataEntity> candidates) {
-        if (candidates == null || candidates.isEmpty() || page == null) return;
+    private Set<Long> fetchDetailsWithinBudget(List<ZhilianJobDataEntity> candidates) {
+        Set<Long> closedRowIds = new LinkedHashSet<>();
+        if (candidates == null || candidates.isEmpty() || page == null) return closedRowIds;
         int dailyCap = com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDetailLimit(
                 config.getMonitorDailyDetailLimit(), true);
         int rawRoundCap = activeExecutionMode == ExecutionMode.MONITOR_SCAN
@@ -2327,7 +2365,7 @@ public class ZhiLian {
                 ? com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMaxMonitorDetailClickLimit()
                 : com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMaxFullDetailClickLimit();
         int roundCap = Math.max(0, Math.min(rawRoundCap, Math.min(maxAllowedRound, dailyCap)));
-        if (roundCap <= 0 || dailyCap <= 0) return;
+        if (roundCap <= 0 || dailyCap <= 0) return closedRowIds;
 
         for (ZhilianJobDataEntity job : candidates) {
             if (shouldStop() || isBlocked()) break;
@@ -2355,14 +2393,17 @@ public class ZhiLian {
                     continue;
                 }
                 if (isDetailJobClosedOnPage(detailPage)) {
-                    zhilianService.markZhilianJobClosedWithoutTouchingUpdatedAt(job.getId());
-                    updated = true;
-                    log.info("智联详情页显示已下线/停招，已同步观测态为 CLOSED (id={}, jobId={})",
-                            job.getId(), job.getJobId());
+                    closedRowIds.add(job.getId());
+                    if (matchesRequestedJob(detailPage, job)) {
+                        zhilianService.markZhilianJobClosedWithoutTouchingUpdatedAt(job.getId());
+                        updated = true;
+                        log.info("智联详情页显示已下线/停招，已同步观测态为 CLOSED (id={}, jobId={})",
+                                job.getId(), job.getJobId());
+                    }
                     continue;
                 }
 
-                updated = enrichDetailFromCurrentPage(detailPage, job.getId());
+                updated = enrichDetailFromCurrentPage(detailPage, job.getId(), job);
             } catch (Exception e) {
                 log.debug("补抓智联岗位详情失败 (id={}): {}", job.getId(), e.getMessage());
             } finally {
@@ -2374,9 +2415,14 @@ public class ZhiLian {
                 }
             }
         }
+        return closedRowIds;
     }
 
     private boolean enrichDetailFromCurrentPage(Page targetPage, Long rowId) {
+        return enrichDetailFromCurrentPage(targetPage, rowId, null);
+    }
+
+    private boolean enrichDetailFromCurrentPage(Page targetPage, Long rowId, ZhilianJobDataEntity expectedJob) {
         if (targetPage == null || rowId == null) return false;
         ZhilianDetailDraft stateDraft = extractDetailInitialState(targetPage);
 
@@ -2424,6 +2470,12 @@ public class ZhiLian {
 
         if (isBlank(jd) && isBlank(addr) && isBlank(intro) && isBlank(hrName) && isBlank(hrTitle)
                 && isBlank(labelsJson) && isBlank(financingStage) && isBlank(industry) && isBlank(companyScale)) {
+            return false;
+        }
+        // 提取完成后落库前再次核验目标岗位，防止提取期间页面重定向或异步跳转导致串岗写错 JD
+        if (expectedJob != null && !matchesRequestedJob(targetPage, expectedJob)) {
+            log.warn("智联详情提取完成但页面已偏离目标岗位，取消写入 JD (id={}, jobId={}, landedUrl={})",
+                    rowId, expectedJob.getJobId(), safeUrl(targetPage));
             return false;
         }
         zhilianService.updateDetailFields(rowId, jd, addr, intro, hrName, hrTitle, labelsJson, financingStage, industry, companyScale);

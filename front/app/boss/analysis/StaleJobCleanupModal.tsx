@@ -184,6 +184,9 @@ export function StaleJobCleanupModal({
   const dialogRef = useRef<HTMLDialogElement | null>(null)
   const pressedOutsideRef = useRef(false)
   const previewReqSeqRef = useRef(0)
+  const sessionRunIdsRef = useRef<Set<string>>(new Set())
+  const wasOpenRef = useRef(false)
+  const wasRunningRef = useRef(false)
   const desc = getPlatformDescriptor(platform)
   const isSoe = platform === "soe"
 
@@ -218,12 +221,15 @@ export function StaleJobCleanupModal({
   )
 
   useEffect(() => {
+    sessionRunIdsRef.current.clear()
     setVerifiedSelectedIds(new Set())
   }, [open, platform, selectedJobsSignature])
 
-  // 记录本轮已实测确认（在招/停招）的勾选岗位 ID，点「返回继续核验下一批」时自动剔除，避免重复消耗详情配额
+  // 仅记录本次弹窗会话新发起的核验 runId 中已确认（在招/停招）的勾选岗位 ID，
+  // 既支持「返回继续核验下一批」自动跳过，也允许关闭重开后对同一岗位主动重新核验。
   useEffect(() => {
     if (!open || !activeVerifySnapshot || activeVerifySnapshot.state === "IDLE") return
+    if (!activeVerifySnapshot.runId || !sessionRunIdsRef.current.has(activeVerifySnapshot.runId)) return
     const finishedIds = activeVerifySnapshot.items
       .filter((it) => it.status === "CLOSED" || it.status === "ACTIVE")
       .map((it) => it.jobId)
@@ -241,16 +247,28 @@ export function StaleJobCleanupModal({
     })
   }, [open, activeVerifySnapshot])
 
-  // 同步打开状态与默认视图
+  // 仅在弹窗打开瞬间重置默认视图与安全保护项（绝不在核验结束时强制切离结果页）
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      wasOpenRef.current = false
+      return
+    }
+    if (wasOpenRef.current) return
+    wasOpenRef.current = true
     setSubmitError(null)
     setStopping(false)
     setShowAdvancedOptions(false)
     setShowSampleList(false)
+    setExcludeDelivered(true)
+    setExcludeTracked(true)
+    setExcludeStarred(true)
+    setIncludeStoppedSources(false)
     setScopeOnlyTrack(Boolean(selectedTrackId && selectedTrackId > 0))
     setUseSelectedIdsMode(selectedJobsForVerify.length > 0)
     if (isVerifyRunning && initialTab !== "fold") {
+      if (activeVerifySnapshot?.runId) {
+        sessionRunIdsRef.current.add(activeVerifySnapshot.runId)
+      }
       setActiveTab("monitor")
     } else {
       setActiveTab(initialTab)
@@ -387,6 +405,14 @@ export function StaleJobCleanupModal({
     }
   }, [open, loadPreview])
 
+  // 核验任务从运行态结束（完成 / 停止 / 熔断）时停留在结果页，并立即刷新今日余量与预览
+  useEffect(() => {
+    if (open && wasRunningRef.current && !isVerifyRunning) {
+      void loadPreview()
+    }
+    wasRunningRef.current = isVerifyRunning
+  }, [open, isVerifyRunning, loadPreview])
+
   const isPreviewFresh = Boolean(preview && !loadingPreview && !previewError && previewKey === currentPreviewKey)
 
   // 勾选待核验的有效岗位（排除已确认客观停招的，并剔除本轮已完成核验的岗位）
@@ -442,7 +468,11 @@ export function StaleJobCleanupModal({
         setSubmitError(data?.message || "启动原页核验失败，请检查平台登录状态")
         return
       }
-      onVerifyStarted(data.snapshot as VerifyAvailabilitySnapshot)
+      const startedSnapshot = data.snapshot as VerifyAvailabilitySnapshot
+      if (startedSnapshot.runId) {
+        sessionRunIdsRef.current.add(startedSnapshot.runId)
+      }
+      onVerifyStarted(startedSnapshot)
       setActiveTab("monitor")
     } catch {
       setSubmitError("启动核验请求失败，请检查本地服务连接")
@@ -501,9 +531,11 @@ export function StaleJobCleanupModal({
 
   if (!open) return null
 
+  const hasQuotaSnapshot = Boolean(preview && !previewError)
   const verifyQuotaRemaining = preview?.verifyDailyRemaining ?? 0
   const verifyDailyLimit = preview?.verifyDailyLimit ?? 150
   const verifyBatchLimit = preview?.verifyBatchLimit ?? 15
+  const isQuotaExhausted = !isSoe && hasQuotaSnapshot && verifyQuotaRemaining <= 0
   const inSelectedVerifyMode = activeTab === "verify" && useSelectedIdsMode && allEligibleSelectedJobs.length > 0
 
   const verifyTargetCount = isSoe
@@ -511,7 +543,9 @@ export function StaleJobCleanupModal({
       ? eligibleSelectedJobs.length
       : preview?.totalActiveCount ?? 0
     : inSelectedVerifyMode
-    ? Math.min(eligibleSelectedJobs.length, verifyBatchLimit, verifyQuotaRemaining)
+    ? hasQuotaSnapshot
+      ? Math.min(eligibleSelectedJobs.length, verifyBatchLimit, verifyQuotaRemaining)
+      : Math.min(eligibleSelectedJobs.length, verifyBatchLimit)
     : Math.min(preview?.verifiableCount ?? 0, verifyBatchLimit, verifyQuotaRemaining)
 
   const presetDays = Array.from(new Set([3, preview?.unseenWarnDays || 7, preview?.unseenDemoteDays || 14])).sort(
@@ -529,10 +563,13 @@ export function StaleJobCleanupModal({
         ? selectedTrackName || "当前方向"
         : "全部方向"
       : "全平台"
-  const advancedSummary =
+  const baseAdvancedSummary =
     protectedLabels.length > 0
       ? `${scopeLabel} · 自动保留${protectedLabels.join("/")}`
       : `${scopeLabel} · 未开启自动保护`
+  const advancedSummary = includeStoppedSources
+    ? `${baseAdvancedSummary} · 含停扫来源`
+    : baseAdvancedSummary
 
   const sampleCount = inSelectedVerifyMode ? eligibleSelectedJobs.length : preview?.sampleJobs.length ?? 0
 
@@ -903,13 +940,34 @@ export function StaleJobCleanupModal({
                         改按久未出现自动挑
                       </button>
                     </div>
-                    {eligibleSelectedJobs.length > 0 && (
+                    {!isSoe && previewError && (
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-rose-700 dark:text-rose-300">
+                        <span className="inline-flex items-center gap-1.5">
+                          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                          <span>{previewError}（未能获取今日防风控余量）</span>
+                        </span>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={loadingPreview}
+                          onClick={() => void loadPreview()}
+                          className="h-6 px-2 text-[11px] shrink-0"
+                        >
+                          <RefreshCw className={`mr-1 h-3 w-3 ${loadingPreview ? "animate-spin" : ""}`} />
+                          重试
+                        </Button>
+                      </div>
+                    )}
+                    {eligibleSelectedJobs.length > 0 && !(!isSoe && previewError) && (
                       <div className="text-muted-foreground leading-5">
                         {isSoe ? (
                           <span>
                             仅核验你勾选的 <strong className="text-foreground tabular-nums">{verifyTargetCount}</strong>{" "}
                             个岗位，未标注截止日的公告将诚实标为「未确认」。
                           </span>
+                        ) : !hasQuotaSnapshot && loadingPreview ? (
+                          <span>正在读取今日防风控核验余量…</span>
                         ) : (
                           <span>
                             本次将依次只读核验前{" "}
@@ -1284,7 +1342,7 @@ export function StaleJobCleanupModal({
                       <span className="text-[11px] text-muted-foreground tabular-nums">
                         {inSelectedVerifyMode
                           ? `剩余 ${eligibleSelectedJobs.length} 岗`
-                          : `最久未见前 ${preview?.sampleJobs.length ?? 0} 条`}
+                          : `优先处理前 ${preview?.sampleJobs.length ?? 0} 条`}
                       </span>
                     </button>
 
@@ -1352,7 +1410,11 @@ export function StaleJobCleanupModal({
           <div className="text-[11px] text-muted-foreground">
             {activeTab === "monitor" && isVerifyRunning
               ? "可转入后台继续看列表，核验结果自动同步。"
-              : activeTab === "verify" && !isSoe && verifyQuotaRemaining <= 0
+              : activeTab === "verify" && !isSoe && previewError
+              ? "防风控余量加载失败，请点击上方「重试」或切「直接先收起」。"
+              : activeTab === "verify" && !isSoe && !hasQuotaSnapshot && loadingPreview
+              ? "正在查询今日防风控余量…"
+              : activeTab === "verify" && isQuotaExhausted
               ? "今日防风控余量已满，可切「直接先收起」或点上方调整上限。"
               : "仅软归档不删记录，随时可撤销。"}
           </div>
@@ -1392,7 +1454,7 @@ export function StaleJobCleanupModal({
                     isVerifyRunning ||
                     (inSelectedVerifyMode && eligibleSelectedJobs.length <= 0) ||
                     (!isSoe && !inSelectedVerifyMode && !isPreviewFresh) ||
-                    (!isSoe && (verifyQuotaRemaining <= 0 || verifyTargetCount <= 0))
+                    (!isSoe && (!hasQuotaSnapshot || verifyQuotaRemaining <= 0 || verifyTargetCount <= 0))
                   }
                   onClick={() => void handleStartLiveVerify()}
                   className="h-8 px-4 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"

@@ -731,6 +731,7 @@ class Job51ApplyReceiptTest {
         when(card.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(cardHandle);
         Locator cardApplyBtn = visibleLocator("申请职位", "apply-btn");
         ElementHandle applyHandle = mock(ElementHandle.class);
+        when(applyHandle.textContent()).thenReturn("申请职位");
         when(cardApplyBtn.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(applyHandle);
         when(card.locator("button:has-text('申请职位')")).thenReturn(cardApplyBtn);
 
@@ -834,6 +835,7 @@ class Job51ApplyReceiptTest {
         when(card.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(cardHandle);
         Locator cardApplyBtn = visibleLocator("申请职位", "apply-btn");
         ElementHandle applyHandle = mock(ElementHandle.class);
+        when(applyHandle.textContent()).thenReturn("申请职位");
         doThrow(new RuntimeException("click detached after dispatch"))
                 .when(applyHandle).click(any(ElementHandle.ClickOptions.class));
         when(cardApplyBtn.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(applyHandle);
@@ -1245,5 +1247,116 @@ class Job51ApplyReceiptTest {
         when(cardWithFiveSensors.locator("[sensorsdata]")).thenReturn(sensorsList);
         assertNull(worker.extractJobIdFromCard(cardWithFiveSensors),
                 "第 5 个 sensorsdata 出现冲突 jobId 时必须拒绝返回 null");
+
+        // 3. >200 个 [sensorsdata] 必须 fail-closed 返回 null
+        Locator hugeCard = mock(Locator.class);
+        when(hugeCard.locator(anyString())).thenReturn(empty);
+        Locator hugeSensors = mock(Locator.class);
+        when(hugeSensors.count()).thenReturn(201);
+        when(hugeCard.locator("[sensorsdata]")).thenReturn(hugeSensors);
+        assertNull(worker.extractJobIdFromCard(hugeCard), "sensorsdata 数量超过 200 上限时必须 fail-closed 返回 null");
+    }
+
+    @Test
+    void dynamicMutationToCancelDeliveryBlocksClickAndRejectedActionNeverFallsBackToCheckbox() {
+        // 1. 同一按钮滚动后原地从「投递」变成「取消投递」-> 预扣额度前拦截，绝不扣额度也不点击
+        Job51Service svc1 = mock(Job51Service.class);
+        when(svc1.reserveDeliverAttempt(anyLong())).thenReturn(true);
+        Job51Entity saved = new Job51Entity();
+        saved.setJobId(189001L);
+        saved.setJobTitle("后端开发");
+        saved.setCompName("测试公司");
+        saved.setJobDescription("完整职位描述内容");
+        saved.setDelivered(0);
+        saved.setDeliveryStatus("未投递");
+        when(svc1.upsertObservedJob(any(), anyString(), anyBoolean()))
+                .thenReturn(new Job51Service.UpsertObservationResult(saved, true, false));
+
+        Page page1 = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page1.locator(anyString())).thenReturn(empty);
+        java.util.concurrent.atomic.AtomicReference<String> url1 = new java.util.concurrent.atomic.AtomicReference<>("");
+        when(page1.url()).thenAnswer(inv -> url1.get());
+        when(page1.navigate(anyString(), any())).thenAnswer(inv -> {
+            url1.set(inv.getArgument(0, String.class));
+            return null;
+        });
+
+        Locator card1 = visibleLocator("后端开发", "joblist-item");
+        when(card1.locator(anyString())).thenReturn(empty);
+        when(card1.getAttribute("data-jobid")).thenReturn("189001");
+        ElementHandle cardHandle1 = mock(ElementHandle.class);
+        when(card1.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(cardHandle1);
+        Locator btn1 = visibleLocator("投递", "btn apply");
+        ElementHandle handle1 = mock(ElementHandle.class);
+        AtomicBoolean mutatedToCancel = new AtomicBoolean(false);
+        doAnswer(inv -> {
+            mutatedToCancel.set(true);
+            return null;
+        }).when(handle1).scrollIntoViewIfNeeded();
+        when(handle1.textContent()).thenAnswer(inv -> mutatedToCancel.get() ? "取消投递" : "投递");
+        when(btn1.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(handle1);
+        when(card1.locator("button.btn.apply")).thenReturn(btn1);
+        when(page1.locator("div.joblist-item:visible")).thenReturn(card1);
+        when(page1.locator(argThat(s -> s != null && s.startsWith("[data-zeqi-job51-card='")))).thenReturn(card1);
+
+        Job51Config cfg = new Job51Config();
+        cfg.setAutoDeliver(true);
+        cfg.setKeywords(java.util.List.of("Java"));
+        cfg.setFullMaxScan(1);
+        Job51 worker1 = new Job51(svc1);
+        worker1.setPage(page1);
+        worker1.setConfig(cfg);
+        worker1.prepare();
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            Job51.RunSummary summary = worker1.execute(Job51.ExecutionMode.FULL_DELIVERY, true);
+            assertEquals(0, summary.deliveredCount());
+        }
+        verify(svc1, never()).reserveDeliverAttempt(anyLong());
+        verify(handle1, never()).click(any());
+
+        // 2. 卡片已有被白名单拒绝的「取消投递」按钮且页面存在旧版勾选栏 -> 严禁滑入旧版勾选投递分支
+        Job51Service svc2 = mock(Job51Service.class);
+        when(svc2.reserveDeliverAttempt(anyLong())).thenReturn(true);
+        when(svc2.upsertObservedJob(any(), anyString(), anyBoolean()))
+                .thenReturn(new Job51Service.UpsertObservationResult(saved, true, false));
+        Page page2 = mock(Page.class);
+        when(page2.locator(anyString())).thenReturn(empty);
+        java.util.concurrent.atomic.AtomicReference<String> url2 = new java.util.concurrent.atomic.AtomicReference<>("");
+        when(page2.url()).thenAnswer(inv -> url2.get());
+        when(page2.navigate(anyString(), any())).thenAnswer(inv -> {
+            url2.set(inv.getArgument(0, String.class));
+            return null;
+        });
+
+        Locator card2 = visibleLocator("后端开发", "joblist-item");
+        when(card2.locator(anyString())).thenReturn(empty);
+        when(card2.getAttribute("data-jobid")).thenReturn("189001");
+        ElementHandle cardHandle2 = mock(ElementHandle.class);
+        when(card2.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(cardHandle2);
+        Locator cancelBtn = visibleLocator("取消投递", "btn cancel");
+        when(card2.locator("button:has-text('投递')")).thenReturn(cancelBtn);
+        when(card2.locator("button:visible, a:visible")).thenReturn(cancelBtn);
+        Locator checkbox = visibleLocator("", "ick");
+        when(card2.locator("div.ick")).thenReturn(checkbox);
+        Locator batchBar = mock(Locator.class);
+        when(batchBar.count()).thenReturn(2);
+        when(page2.locator("div.tabs_in button.p_but")).thenReturn(batchBar);
+        when(page2.locator("div.joblist-item:visible")).thenReturn(card2);
+        when(page2.locator(argThat(s -> s != null && s.startsWith("[data-zeqi-job51-card='")))).thenReturn(card2);
+
+        Job51 worker2 = new Job51(svc2);
+        worker2.setPage(page2);
+        worker2.setConfig(cfg);
+        worker2.prepare();
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            Job51.RunSummary summary2 = worker2.execute(Job51.ExecutionMode.FULL_DELIVERY, true);
+            assertEquals(0, summary2.deliveredCount());
+        }
+        verify(checkbox, never()).click();
+        verify(checkbox, never()).click(any());
+        verify(svc2, never()).reserveDeliverAttempt(anyLong());
     }
 }

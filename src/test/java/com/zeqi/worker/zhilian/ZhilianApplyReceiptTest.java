@@ -1037,5 +1037,95 @@ class ZhilianApplyReceiptTest {
         String[] state = new String[2];
         Boolean merged = ReflectionTestUtils.invokeMethod(worker, "mergeJobLinks", links, state);
         assertEquals(Boolean.FALSE, merged, "第 21 个链接出现不同 jobId 时必须判定冲突返回 false");
+
+        // 3. >200 个岗位链接必须 fail-closed 返回 false（防止超上限截断漏检）
+        Locator hugeLinks = mock(Locator.class);
+        when(hugeLinks.count()).thenReturn(201);
+        assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(worker, "mergeJobLinks", hugeLinks, new String[2]),
+                "链接数量超过 200 安全上限时必须 fail-closed 返回 false");
+    }
+
+    @Test
+    void detailClosedCheckIgnoresJdConditionalTextAndTracksClosedRowIdsAndRechecksIdentityBeforeWrite() {
+        // 1. 复现审查阻断项 #1：JD 中“本岗位正在招聘，招满后停止招聘。”绝不可误判停招；明确停招文案必须命中
+        assertFalse(ZhiLian.isClosedOrPausedJobText("本岗位正在招聘，招满后停止招聘。"),
+                "JD 条件性描述绝不可误判为已停招");
+        assertTrue(ZhiLian.isClosedOrPausedJobText("抱歉，该职位已下线或停止招聘"));
+        assertTrue(ZhiLian.isClosedOrPausedJobText("该岗位已暂停招聘"));
+
+        // 存在可见可用「立即投递」按钮时，即使 evaluate 返回杂项文本也直接短路返回 false
+        ZhilianService svc = mock(ZhilianService.class);
+        Page openPage = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(openPage.locator(anyString())).thenReturn(empty);
+        Locator applyBtn = visibleLocator("立即投递", "a-job-apply-button");
+        when(openPage.locator(ZhiLian.DETAIL_ACTION_SELECTOR)).thenReturn(applyBtn);
+        when(openPage.evaluate(anyString())).thenReturn("该职位已停止招聘");
+        ZhiLian worker = new ZhiLian(svc);
+        assertFalse(worker.isDetailJobClosedOnPage(openPage),
+                "存在正常可见可用「立即投递」按钮的岗位绝不可被误判为停招");
+
+        // 2. 审查阻断项 #2：详情补抓确认停招时返回 closedRowIds 并落库停招（供旧版列表跳过投递）
+        when(svc.reserveDetailAttempt(anyInt())).thenReturn(true);
+        Page mainPage = mock(Page.class);
+        com.microsoft.playwright.BrowserContext ctx = mock(com.microsoft.playwright.BrowserContext.class);
+        Page closedDetailPage = mock(Page.class);
+        when(mainPage.context()).thenReturn(ctx);
+        when(ctx.newPage()).thenReturn(closedDetailPage);
+        when(closedDetailPage.locator(anyString())).thenReturn(empty);
+        when(closedDetailPage.url()).thenReturn("https://www.zhaopin.com/jobdetail/CC555.htm");
+        when(closedDetailPage.evaluate(anyString())).thenReturn("该职位已停止招聘");
+
+        worker.setPage(mainPage);
+        ZhilianConfig cfg = new ZhilianConfig();
+        cfg.setMonitorDailyDetailLimit(50);
+        cfg.setFullDetailClickLimit(10);
+        worker.setConfig(cfg);
+
+        ZhilianJobDataEntity closedJob = new ZhilianJobDataEntity();
+        closedJob.setId(555L);
+        closedJob.setJobId("CC555");
+        closedJob.setJobLink("https://www.zhaopin.com/jobdetail/CC555.htm");
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            @SuppressWarnings("unchecked")
+            java.util.Set<Long> closedIds = ReflectionTestUtils.invokeMethod(
+                    worker, "fetchDetailsWithinBudget", java.util.List.of(closedJob));
+            assertNotNull(closedIds);
+            assertTrue(closedIds.contains(555L), "本轮详情确认停招的岗位行 ID 必须返回给旧版自动投递链路做强制跳过");
+        }
+        verify(svc, times(1)).markZhilianJobClosedWithoutTouchingUpdatedAt(555L);
+
+        // 3. 审查阻断项 #4：详情提取过程中 URL 跳转到另一岗位 -> 写库前二次核验拦截 updateDetailFields
+        ZhilianService svcRedirect = mock(ZhilianService.class);
+        when(svcRedirect.reserveDetailAttempt(anyInt())).thenReturn(true);
+        Page redirectPage = mock(Page.class);
+        when(redirectPage.locator(anyString())).thenReturn(empty);
+        when(redirectPage.evaluate(anyString())).thenReturn("");
+        // 首次 matchesRequestedJob 为 CC777，提取 JD 时页面已跳到 CC888
+        AtomicReference<String> detailUrl = new AtomicReference<>("https://www.zhaopin.com/jobdetail/CC777.htm");
+        when(redirectPage.url()).thenAnswer(inv -> detailUrl.get());
+        Locator jdLoc = mock(Locator.class);
+        when(jdLoc.count()).thenReturn(1);
+        when(jdLoc.first()).thenReturn(jdLoc);
+        when(jdLoc.textContent()).thenAnswer(inv -> {
+            detailUrl.set("https://www.zhaopin.com/jobdetail/CC888.htm");
+            return "这是一段在提取期间页面跳转后的另一岗位完整职位描述内容，绝不可写入原岗位。";
+        });
+        when(redirectPage.locator(".describtion-card__detail-content")).thenReturn(jdLoc);
+        when(ctx.newPage()).thenReturn(redirectPage);
+
+        ZhiLian redirectWorker = new ZhiLian(svcRedirect);
+        redirectWorker.setPage(mainPage);
+        redirectWorker.setConfig(cfg);
+        ZhilianJobDataEntity job777 = new ZhilianJobDataEntity();
+        job777.setId(777L);
+        job777.setJobId("CC777");
+        job777.setJobLink("https://www.zhaopin.com/jobdetail/CC777.htm");
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            ReflectionTestUtils.invokeMethod(redirectWorker, "fetchDetailsWithinBudget", java.util.List.of(job777));
+        }
+        verify(svcRedirect, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any());
     }
 }

@@ -534,6 +534,7 @@ class LiepinChatReceiptTest {
         when(cErr.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(hErr);
         Locator chatBtnErr = visibleLocator("聊一聊", "ant-btn");
         ElementHandle btnHandleErr = mock(ElementHandle.class);
+        when(btnHandleErr.textContent()).thenReturn("聊一聊");
         doThrow(new RuntimeException("click detached after dispatch"))
                 .when(btnHandleErr).click(any(ElementHandle.ClickOptions.class));
         when(chatBtnErr.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(btnHandleErr);
@@ -570,6 +571,7 @@ class LiepinChatReceiptTest {
         when(cDrift.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(hDrift);
         Locator chatBtnDrift = visibleLocator("聊一聊", "ant-btn");
         ElementHandle btnHandleDrift = mock(ElementHandle.class);
+        when(btnHandleDrift.textContent()).thenReturn("聊一聊");
         doAnswer(inv -> {
             drifted.set(true);
             return null;
@@ -764,5 +766,107 @@ class LiepinChatReceiptTest {
         assertEquals("https://www.liepin.com/a/1982499581.shtml", fallback.getJobLink());
         assertEquals("猎头Java专家", fallback.getJobTitle());
         assertEquals("某知名科技公司", fallback.getCompName());
+    }
+
+    @Test
+    void exactIdBeatsAliasAtExpectedIndexAmbiguousAliasReturnsNullAndSplitButtonDriftBlocksClick() {
+        // 1. 复现审查阻断项 #3：原下标 0 是别名 1982499581，下标 1 是精确 ID 82499581 -> 必须选精确匹配卡片
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+
+        Locator aliasCard = visibleLocator("别名岗", "job-card-pc-container");
+        when(aliasCard.locator(anyString())).thenReturn(empty);
+        when(aliasCard.getAttribute("data-tlg-scm")).thenReturn("jobId=1982499581");
+        Locator exactCard = visibleLocator("精确岗", "job-card-pc-container");
+        when(exactCard.locator(anyString())).thenReturn(empty);
+        when(exactCard.getAttribute("data-tlg-scm")).thenReturn("jobId=82499581");
+
+        Locator cards = mock(Locator.class);
+        when(cards.count()).thenReturn(2);
+        when(cards.nth(0)).thenReturn(aliasCard);
+        when(cards.nth(1)).thenReturn(exactCard);
+        when(page.locator(Locators.JOB_CARDS)).thenReturn(cards);
+
+        Liepin worker = new Liepin();
+        worker.setPage(page);
+        assertSame(exactCard, worker.resolveVerifiedCardForJob(0, 82499581L),
+                "精确 ID 必须优先于原下标别名卡片");
+
+        // 2. 两个不同长号别名（1982499581 与 1882499581）同时存在且无精确匹配 -> 必须返回 null 禁止盲点
+        Locator aliasCard2 = visibleLocator("别名岗2", "job-card-pc-container");
+        when(aliasCard2.locator(anyString())).thenReturn(empty);
+        when(aliasCard2.getAttribute("data-tlg-scm")).thenReturn("jobId=1882499581");
+        Locator ambiguousCards = mock(Locator.class);
+        when(ambiguousCards.count()).thenReturn(2);
+        when(ambiguousCards.nth(0)).thenReturn(aliasCard);
+        when(ambiguousCards.nth(1)).thenReturn(aliasCard2);
+        when(page.locator(Locators.JOB_CARDS)).thenReturn(ambiguousCards);
+        assertNull(worker.resolveVerifiedCardForJob(0, 82499581L),
+                "存在多个别名候选时必须返回 null，严禁回退原下标");
+
+        // 3. 审查阻断项 #4：分栏按钮在滚动后自身 data-tlg-scm 漂移到其他岗位 -> 预扣额度前阻断点击
+        LiepinService svc = mock(LiepinService.class);
+        when(svc.reserveDeliverAttempt(anyLong())).thenReturn(true);
+        LiepinEntity saved = new LiepinEntity();
+        saved.setJobId(87302475L);
+        saved.setJobTitle("Java架构师");
+        saved.setCompName("示例直招企业");
+        saved.setJobDescription("已有描述");
+        saved.setDelivered(0);
+        saved.setDeliveryStatus("未投递");
+        when(svc.upsertObservedJob(any(), anyString(), anyBoolean()))
+                .thenReturn(new LiepinService.UpsertObservationResult(saved, true, false));
+
+        Page splitPage = mock(Page.class);
+        when(splitPage.locator(anyString())).thenReturn(empty);
+        when(splitPage.url()).thenReturn("https://www.liepin.com/zhaopin/?key=Java");
+
+        Locator leftCard = visibleLocator("Java架构师", "job-card-pc-container");
+        when(leftCard.locator(anyString())).thenReturn(empty);
+        when(leftCard.getAttribute("data-tlg-ext")).thenReturn("%7B%22jobId%22%3A%2287302475%22%7D");
+        ElementHandle leftHandle = mock(ElementHandle.class);
+        when(leftCard.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(leftHandle);
+
+        Locator splitPane = visibleLocator("右栏详情", "search-job-detail-card");
+        when(splitPane.locator(anyString())).thenReturn(empty);
+        when(splitPane.getAttribute("data-status")).thenReturn("ready");
+        when(splitPane.getAttribute("data-job-id")).thenReturn("87302475");
+        when(splitPane.getAttribute("data-tlg-scm")).thenReturn("cid=2_87302475");
+
+        Locator splitBtn = visibleLocator("聊一聊", "ant-btn");
+        when(splitBtn.getAttribute("data-tlg-scm")).thenReturn("cid=2_87302475&pos=detail");
+        ElementHandle splitBtnHandle = mock(ElementHandle.class);
+        AtomicBoolean btnDrifted = new AtomicBoolean(false);
+        doAnswer(inv -> {
+            btnDrifted.set(true);
+            return null;
+        }).when(splitBtnHandle).scrollIntoViewIfNeeded();
+        when(splitBtnHandle.textContent()).thenReturn("聊一聊");
+        when(splitBtnHandle.getAttribute("data-tlg-scm"))
+                .thenAnswer(inv -> btnDrifted.get() ? "cid=2_99999999&pos=detail" : "cid=2_87302475&pos=detail");
+        when(splitBtn.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(splitBtnHandle);
+        when(splitPane.locator(argThat((String s) -> s != null && s.startsWith(Locators.DETAIL_SPLIT_CHAT_BTN)))).thenReturn(splitBtn);
+
+        when(splitPage.locator(Locators.JOB_CARDS)).thenReturn(leftCard);
+        when(splitPage.locator(argThat(s -> s != null && s.startsWith("[data-zeqi-chat-card='")))).thenReturn(leftCard);
+        when(splitPage.locator(Locators.DETAIL_SPLIT_CARD + ":visible")).thenReturn(splitPane);
+
+        LiepinConfig cfg = new LiepinConfig();
+        cfg.setAutoDeliver(true);
+        cfg.setKeywords(java.util.List.of("Java"));
+        cfg.setFullMaxScan(1);
+        Liepin splitWorker = new Liepin();
+        splitWorker.setLiepinService(svc);
+        splitWorker.setPage(splitPage);
+        splitWorker.setConfig(cfg);
+        splitWorker.prepare();
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            Liepin.RunSummary summary = splitWorker.execute(Liepin.ExecutionMode.FULL_DELIVERY, true);
+            assertEquals(0, summary.deliveredCount());
+        }
+        verify(svc, never()).reserveDeliverAttempt(anyLong());
+        verify(splitBtnHandle, never()).click(any());
     }
 }
