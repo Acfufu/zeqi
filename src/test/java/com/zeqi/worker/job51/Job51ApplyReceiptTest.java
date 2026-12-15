@@ -1357,6 +1357,8 @@ class Job51ApplyReceiptTest {
         }
         verify(checkbox, never()).click();
         verify(checkbox, never()).click(any());
+        verify(checkbox, never()).evaluate(anyString());
+        verify(checkbox, never()).evaluate(anyString(), any());
         verify(svc2, never()).reserveDeliverAttempt(anyLong());
     }
 }

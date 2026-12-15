@@ -1127,5 +1127,6 @@ class ZhilianApplyReceiptTest {
             ReflectionTestUtils.invokeMethod(redirectWorker, "fetchDetailsWithinBudget", java.util.List.of(job777));
         }
         verify(svcRedirect, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any());
+        verify(svcRedirect, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any(), any(), any(), any());
     }
 }

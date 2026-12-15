@@ -130,6 +130,7 @@ public class JobAvailabilityVerifyService {
         final String startedAt;
         final AtomicBoolean stopRequested = new AtomicBoolean(false);
         volatile String state = "RUNNING";
+        volatile int totalCount = 0;
         volatile int processed = 0;
         volatile int closedCount = 0;
         volatile int activeCount = 0;
@@ -145,6 +146,7 @@ public class JobAvailabilityVerifyService {
             this.runId = runId;
             this.platform = platform;
             this.items = items;
+            this.totalCount = items != null ? items.size() : 0;
             this.startedAt = Instant.now().toString();
         }
 
@@ -153,7 +155,7 @@ public class JobAvailabilityVerifyService {
                     runId,
                     platform,
                     state,
-                    items.size(),
+                    Math.max(totalCount, items.size()),
                     processed,
                     closedCount,
                     activeCount,
@@ -387,6 +389,7 @@ public class JobAvailabilityVerifyService {
                 run.processed++;
                 items.add(item);
             }
+            run.totalCount = items.size();
         } else {
             Set<Long> activeBeforeIds = new HashSet<>();
             for (BossJobDataEntity j : adapterRegistry.listScoringViews(ScoringModels.PLATFORM_SOE)) {
@@ -404,7 +407,8 @@ public class JobAvailabilityVerifyService {
                     .filter(j -> j != null && j.getId() != null && activeBeforeIds.contains(j.getId())
                             && BossService.isObjectivePlatformClosed(j))
                     .toList();
-            // 全量统计关闭计数与待重评公司，仅截断明细展示列表（前 100 条），避免超过 100 岗时漏计或漏重评
+            // 全量统计关闭计数与待重评公司，仅截断明细展示列表（前 100 条），避免超过 100 岗时漏计、漏重评或进度超 100%
+            run.totalCount = newlyClosed.size();
             for (BossJobDataEntity job : newlyClosed) {
                 run.closedCount++;
                 run.processed++;
@@ -576,7 +580,10 @@ public class JobAvailabilityVerifyService {
                                     }
                                 }
                             }
-                            if (preScreenScoringService != null && preferenceProfileService != null) {
+                            if (job.getCompanyName() != null && !job.getCompanyName().isBlank()) {
+                                // 实测老岗恢复在招会改变同社在招样本数与薪资分位，统一纳入同公司跨方向批量重评
+                                companiesToRescore.add(job.getCompanyName().trim());
+                            } else if (preScreenScoringService != null && preferenceProfileService != null) {
                                 try {
                                     preScreenScoringService.rescoreJob(platform, job.getId(), preferenceProfileService.getOrCreateActiveProfile());
                                 } catch (Exception ignored) {

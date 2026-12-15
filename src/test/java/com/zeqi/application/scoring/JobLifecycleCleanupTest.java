@@ -761,6 +761,7 @@ class JobLifecycleCleanupTest {
                         .mode(JobLifecycleCleanupService.MODE_STALE_UNSEEN)
                         .build());
         assertEquals("COMPLETED", soeSnap.state());
+        assertEquals(105, soeSnap.total(), "超过 100 条过期央企岗应保持真实总数 105 而非截断长度 100");
         assertEquals(105, soeSnap.closedCount(), "超过 100 条过期央企岗应全部计入 closedCount");
         assertEquals(105, soeSnap.processed());
         assertEquals(100, soeSnap.items().size(), "仅明细展示列表保留前 100 条");
@@ -853,5 +854,76 @@ class JobLifecycleCleanupTest {
                 """, now.minusDays(45).toString());
         assertEquals(7, changeLogSvc.loadRecentChangesForJob("boss", "fav_on:u1", 30).size(),
                 "30 天单岗异动查询应返回完整 7 条而非被 LIMIT 5 截断，并排除 45 天前记录");
+    }
+
+    @Test
+    void jdBackfillRefreshesVerifiedActivePreviewVerifySamplesMatchActualOrderAndActiveVerifyRescoresPeers(@TempDir Path dir) throws Exception {
+        SQLiteDataSource ds = createBossDb(dir, "polish-verify.db");
+        JdbcTemplate jdbc = new JdbcTemplate(ds);
+        LocalDateTime now = LocalDateTime.of(2026, 12, 15, 19, 0);
+        LocalDateTime twentyDaysAgo = now.minusDays(20);
+        LocalDateTime tenDaysAgo = now.minusDays(10);
+        LocalDateTime thirtyDaysAgo = now.minusDays(30);
+
+        // #1: 20 天前缺 JD 且为 UNSEEN_RECENTLY（用于验补拉 JD 续鲜）；#2: 10 天前最近扫描仍出现(NO_RECENT_SCAN)；#3: 30 天前停扫来源(STOPPED_SOURCE)
+        jdbc.update("""
+                INSERT INTO boss_data (id, encrypt_id, encrypt_user_id, company_name, job_name, salary,
+                                       job_description, observation_status, user_ignored, user_archived,
+                                       last_seen_at, search_keywords, source_type)
+                VALUES
+                  (1, 'e_jd', 'u1', '同司测试', '缺JD老岗', '25-35K', '', 'UNSEEN_RECENTLY', 0, 0, ?, '["Go"]', 'KEYWORD_SEARCH'),
+                  (2, 'e_recent', 'u2', '甲司', '最近扫描岗A', '20-30K', '有描述', 'ACTIVE', 0, 0, ?, '["Java"]', 'KEYWORD_SEARCH'),
+                  (3, 'e_stopped', 'u3', '乙司', '停扫旧岗B', '20-30K', '有描述', 'ACTIVE', 0, 0, ?, '["PHP"]', 'TARGETED_SEARCH')
+                """, twentyDaysAgo.toString(), tenDaysAgo.toString(), thirtyDaysAgo.toString());
+
+        BossService bossService = newBossServiceWithDb(ds);
+        // 1. P1：补拉完整 JD 必须同步更新 last_verified_active_at 并恢复 ACTIVE，同时绝不修改 last_seen_at
+        bossService.fillMissingJobDescription(1L, "负责核心高并发后端架构研发与线上稳定性保障。");
+        assertEquals(twentyDaysAgo.toString(), jdbc.queryForObject("SELECT last_seen_at FROM boss_data WHERE id=1", String.class));
+        assertNotNull(jdbc.queryForObject("SELECT last_verified_active_at FROM boss_data WHERE id=1", String.class));
+        assertEquals(BossService.OBS_ACTIVE, jdbc.queryForObject("SELECT observation_status FROM boss_data WHERE id=1", String.class));
+        assertEquals(BossService.OBS_ACTIVE, BossService.resolveEffectiveObservationStatus(bossService.getBossJobById(1L), 7, now));
+
+        // 2. P2：预览 sampleJobs（本地收起）与 verifySampleJobs（联网核验）各自对齐真实候选名单
+        PlatformJobAdapterRegistry registry = new PlatformJobAdapterRegistry(List.of(new BossPlatformJobAdapter(bossService)));
+        PreferenceProfileService profileSvc = Mockito.mock(PreferenceProfileService.class);
+        when(profileSvc.getOrCreateActiveProfile()).thenReturn(ScoringModels.PreferenceProfileDto.builder()
+                .unseenWarnDays(7).unseenDemoteDays(14).build());
+        JobLifecycleCleanupService cleanupSvc = new JobLifecycleCleanupService(registry, profileSvc);
+
+        var preview = cleanupSvc.previewStaleCleanup("boss", 7, null, true, true, true, true, now);
+        assertEquals(List.of(3L), preview.getSampleJobs().stream().map(JobLifecycleCleanupService.CleanupSampleJob::getId).toList(),
+                "本地收起示例应只包含模式 B 命中的停扫旧岗 B(#3)");
+        assertEquals(2L, preview.getVerifySampleJobs().getFirst().getId(),
+                "联网核验示例首条应为优先级更高的最近扫描岗 A(#2)");
+        var actualTop1 = cleanupSvc.selectCandidatesForLiveVerify("boss", 7, null, true, true, true, true, 1, now);
+        assertEquals(preview.getVerifySampleJobs().getFirst().getId(), actualTop1.getFirst().getId(),
+                "联网核验预览首条必须与额度=1 时的真实首批核验岗位完全一致");
+
+        // 3. P2：实测确认老岗仍在招（ACTIVE）后，必须把所属公司纳入同公司跨方向批量重评
+        PreScreenScoringService mockPreScreen = Mockito.mock(PreScreenScoringService.class);
+        PlatformCommFetcher mockFetcher = Mockito.mock(PlatformCommFetcher.class);
+        when(mockFetcher.fetchSingleJobDetail(anyString(), any(), any())).thenReturn(
+                new PlatformCommFetcher.FetchedJobDetail(
+                        PlatformCommFetcher.STATUS_SUCCESS, "ok", "e_recent", "u2", "最近扫描岗A", "甲司",
+                        "22-32K", "上海", "3-5年", "本科", null, null, null, null, null, null,
+                        "刚刚活跃", "完整在招职位描述内容。", null, null));
+        JobAvailabilityVerifyService verifySvc = new JobAvailabilityVerifyService(registry, cleanupSvc);
+        verifySvc.setOptionalDependencies(mockFetcher, null, mockPreScreen, profileSvc, null, null, ms -> {});
+        var snap = verifySvc.startVerification("boss",
+                JobAvailabilityVerifyService.VerifyStartRequest.builder()
+                        .mode(JobLifecycleCleanupService.MODE_IDS)
+                        .ids(List.of(2L))
+                        .build());
+        for (int i = 0; i < 60 && "RUNNING".equals(snap.state()); i++) {
+            Thread.sleep(30);
+            snap = verifySvc.getSnapshot("boss");
+        }
+        assertEquals(1, snap.activeCount());
+        Mockito.verify(mockPreScreen, Mockito.times(1)).rescoreCompaniesJobsAllTracks(
+                Mockito.eq("boss"),
+                Mockito.argThat(set -> set.contains("甲司")),
+                any());
+        verifySvc.shutdown();
     }
 }

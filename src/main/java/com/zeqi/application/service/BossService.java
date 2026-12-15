@@ -1516,13 +1516,27 @@ public class BossService {
      * 并通过 JobChangeLogService 记录实质变化（涨薪/降薪/门槛放宽/JD改写/HR升降温/停招/重启）。
      * 严守红线：绝不修改 updated_at 与 delivery_status！
      */
-    /** 给已核验的本地岗位补正文，不刷新投递时间，也不覆盖已补齐的正文。 */
+    /** 给已核验的本地岗位补正文，不刷新列表扫描与投递时间，同步刷新在招核验时间，也不覆盖已补齐的正文。 */
     public void fillMissingJobDescription(Long rowId, String description) {
         if (dataSource == null || rowId == null || description == null || description.isBlank()) return;
-        new JdbcTemplate(dataSource).update("""
-                UPDATE boss_data SET job_description = ?, last_detail_fetched_at = ?
-                WHERE id = ? AND (job_description IS NULL OR TRIM(job_description) = '')
-                """, description.trim(), LocalDateTime.now().toString(), rowId);
+        String nowIso = LocalDateTime.now().toString();
+        boolean hasVerifiedCol = com.zeqi.application.scoring.platform.SqlPlatformTableHelper
+                .hasColumn(dataSource, "boss_data", "last_verified_active_at");
+        if (hasVerifiedCol) {
+            new JdbcTemplate(dataSource).update("""
+                    UPDATE boss_data SET
+                        job_description = ?,
+                        last_detail_fetched_at = ?,
+                        last_verified_active_at = ?,
+                        observation_status = CASE WHEN observation_status = 'UNSEEN_RECENTLY' THEN 'ACTIVE' ELSE observation_status END
+                    WHERE id = ? AND (job_description IS NULL OR TRIM(job_description) = '')
+                    """, description.trim(), nowIso, nowIso, rowId);
+        } else {
+            new JdbcTemplate(dataSource).update("""
+                    UPDATE boss_data SET job_description = ?, last_detail_fetched_at = ?
+                    WHERE id = ? AND (job_description IS NULL OR TRIM(job_description) = '')
+                    """, description.trim(), nowIso, rowId);
+        }
     }
 
     /** 标记或取消平台收藏/感兴趣状态（绝不修改 updated_at 与投递状态，也绝不覆盖首次发现的 source_type）。 */
@@ -1587,6 +1601,54 @@ public class BossService {
         LocalDateTime now = LocalDateTime.now();
         String jd = detail.jobDescription() != null ? detail.jobDescription().trim() : "";
         String hrActive = detail.hrActiveStatus() != null ? detail.hrActiveStatus().trim() : "";
+        boolean hasVerifiedCol = com.zeqi.application.scoring.platform.SqlPlatformTableHelper
+                .hasColumn(dataSource, "boss_data", "last_verified_active_at");
+        if (hasVerifiedCol) {
+            new JdbcTemplate(dataSource).update("""
+                    UPDATE boss_data SET
+                        job_description = COALESCE(NULLIF(TRIM(job_description), ''), NULLIF(?, '')),
+                        salary = COALESCE(NULLIF(TRIM(salary), ''), NULLIF(?, '')),
+                        location = COALESCE(NULLIF(TRIM(location), ''), NULLIF(?, '')),
+                        experience = COALESCE(NULLIF(TRIM(experience), ''), NULLIF(?, '')),
+                        degree = COALESCE(NULLIF(TRIM(degree), ''), NULLIF(?, '')),
+                        industry = COALESCE(NULLIF(TRIM(industry), ''), NULLIF(?, '')),
+                        company_scale = COALESCE(NULLIF(TRIM(company_scale), ''), NULLIF(?, '')),
+                        financing_stage = COALESCE(NULLIF(TRIM(financing_stage), ''), NULLIF(?, '')),
+                        company_address = COALESCE(NULLIF(TRIM(company_address), ''), NULLIF(?, '')),
+                        hr_name = COALESCE(NULLIF(TRIM(hr_name), ''), NULLIF(?, '')),
+                        hr_position = COALESCE(NULLIF(TRIM(hr_position), ''), NULLIF(?, '')),
+                        hr_active_status = COALESCE(NULLIF(TRIM(hr_active_status), ''), NULLIF(?, '')),
+                        hr_status_observed_at = CASE WHEN NULLIF(?, '') IS NOT NULL THEN COALESCE(hr_status_observed_at, ?) ELSE hr_status_observed_at END,
+                        job_labels = COALESCE(NULLIF(TRIM(job_labels), ''), NULLIF(?, '')),
+                        last_detail_fetched_at = CASE WHEN NULLIF(?, '') IS NOT NULL THEN ? ELSE last_detail_fetched_at END,
+                        last_verified_active_at = CASE WHEN NULLIF(?, '') IS NOT NULL THEN ? ELSE last_verified_active_at END,
+                        observation_status = CASE WHEN NULLIF(?, '') IS NOT NULL AND observation_status = 'UNSEEN_RECENTLY' THEN 'ACTIVE' ELSE observation_status END
+                    WHERE id = ?
+                    """,
+                    jd,
+                    trimOrEmpty(detail.salary()),
+                    trimOrEmpty(detail.location()),
+                    trimOrEmpty(detail.experience()),
+                    trimOrEmpty(detail.degree()),
+                    trimOrEmpty(detail.industry()),
+                    trimOrEmpty(detail.companyScale()),
+                    trimOrEmpty(detail.financingStage()),
+                    trimOrEmpty(detail.companyAddress()),
+                    trimOrEmpty(detail.hrName()),
+                    trimOrEmpty(detail.hrPosition()),
+                    hrActive,
+                    hrActive,
+                    now.toString(),
+                    trimOrEmpty(detail.jobLabels()),
+                    jd,
+                    now.toString(),
+                    jd,
+                    now.toString(),
+                    jd,
+                    rowId
+            );
+            return;
+        }
         new JdbcTemplate(dataSource).update("""
                 UPDATE boss_data SET
                     job_description = COALESCE(NULLIF(TRIM(job_description), ''), NULLIF(?, '')),

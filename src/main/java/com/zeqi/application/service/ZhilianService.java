@@ -768,30 +768,39 @@ public class ZhilianService {
     private void updateDetailFieldsLocked(Long id, String jobDescription, String companyAddress, String introduce, String hrName,
                                           String hrTitle, String jobLabels, String financingStage, String industry, String companyScale) {
         LocalDateTime now = LocalDateTime.now();
-        boolean needExisting = nonBlank(jobDescription) || nonBlank(jobLabels)
-                || nonBlank(financingStage) || nonBlank(industry) || nonBlank(companyScale);
-        ZhilianJobDataEntity existing = needExisting ? zhilianJobDataMapper.selectById(id) : null;
+        ZhilianJobDataEntity existing = zhilianJobDataMapper.selectById(id);
         ZhilianJobDataEntity upd = new ZhilianJobDataEntity();
         upd.setId(id);
-        if (nonBlank(jobDescription)) upd.setJobDescription(jobDescription.trim());
-        if (nonBlank(companyAddress)) upd.setCompanyAddress(companyAddress.trim());
-        if (nonBlank(introduce)) upd.setIntroduce(introduce.trim());
-        if (nonBlank(hrName)) upd.setHrName(hrName.trim());
-        if (nonBlank(hrTitle)) upd.setHrTitle(hrTitle.trim());
+        boolean hasDetailPayload = false;
+        if (nonBlank(jobDescription)) { upd.setJobDescription(jobDescription.trim()); hasDetailPayload = true; }
+        if (nonBlank(companyAddress)) { upd.setCompanyAddress(companyAddress.trim()); hasDetailPayload = true; }
+        if (nonBlank(introduce)) { upd.setIntroduce(introduce.trim()); hasDetailPayload = true; }
+        if (nonBlank(hrName)) { upd.setHrName(hrName.trim()); hasDetailPayload = true; }
+        if (nonBlank(hrTitle)) { upd.setHrTitle(hrTitle.trim()); hasDetailPayload = true; }
         if (nonBlank(jobLabels)) {
             upd.setJobLabels(JobLabels.mergeJson(existing != null ? existing.getJobLabels() : null, jobLabels));
+            hasDetailPayload = true;
         }
         if (nonBlank(financingStage) && (existing == null || !nonBlank(existing.getFinancingStage())
                 || "其他".equals(existing.getFinancingStage().trim()))) {
             upd.setFinancingStage(financingStage.trim());
+            hasDetailPayload = true;
         }
         if (nonBlank(industry) && (existing == null || !nonBlank(existing.getIndustry()))) {
             upd.setIndustry(industry.trim());
+            hasDetailPayload = true;
         }
         if (nonBlank(companyScale) && (existing == null || !nonBlank(existing.getCompanyScale()))) {
             upd.setCompanyScale(companyScale.trim());
+            hasDetailPayload = true;
         }
         upd.setLastDetailFetchedAt(now);
+        if (hasDetailPayload) {
+            upd.setLastVerifiedActiveAt(now);
+            if (existing != null && BossService.OBS_UNSEEN_RECENTLY.equalsIgnoreCase(existing.getObservationStatus())) {
+                upd.setObservationStatus(BossService.OBS_ACTIVE);
+            }
+        }
         zhilianJobDataMapper.updateById(upd);
 
         if (jobChangeLogService != null && existing != null && nonBlank(existing.getJobDescription()) && nonBlank(jobDescription)) {

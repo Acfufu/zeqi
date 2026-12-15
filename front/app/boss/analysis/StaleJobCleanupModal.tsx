@@ -70,6 +70,7 @@ export type CleanupPreviewResponse = {
   scanStaleBlocked: boolean
   scanStaleWarningMessage?: string | null
   sampleJobs: CleanupSampleJob[]
+  verifySampleJobs?: CleanupSampleJob[]
 }
 
 export type VerifyItemStatusDto = {
@@ -571,7 +572,11 @@ export function StaleJobCleanupModal({
     ? `${baseAdvancedSummary} · 含停扫来源`
     : baseAdvancedSummary
 
-  const sampleCount = inSelectedVerifyMode ? eligibleSelectedJobs.length : preview?.sampleJobs.length ?? 0
+  const activePreviewSamples =
+    activeTab === "verify"
+      ? preview?.verifySampleJobs ?? preview?.sampleJobs ?? []
+      : preview?.sampleJobs ?? []
+  const sampleCount = inSelectedVerifyMode ? eligibleSelectedJobs.length : activePreviewSamples.length
 
   return (
     <dialog
@@ -1342,7 +1347,7 @@ export function StaleJobCleanupModal({
                       <span className="text-[11px] text-muted-foreground tabular-nums">
                         {inSelectedVerifyMode
                           ? `剩余 ${eligibleSelectedJobs.length} 岗`
-                          : `优先处理前 ${preview?.sampleJobs.length ?? 0} 条`}
+                          : `优先处理前 ${activePreviewSamples.length} 条`}
                       </span>
                     </button>
 
@@ -1370,7 +1375,7 @@ export function StaleJobCleanupModal({
                             )}
                           </>
                         ) : (
-                          preview?.sampleJobs.map((s) => (
+                          activePreviewSamples.map((s) => (
                             <div key={s.id} className="flex items-center justify-between gap-2 py-1.5 text-[11.5px]">
                               <div className="min-w-0 truncate">
                                 <span className="font-medium text-foreground">{s.jobName || "未命名岗位"}</span>

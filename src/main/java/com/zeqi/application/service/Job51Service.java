@@ -692,14 +692,21 @@ public class Job51Service {
         Job51Entity existing = job51Mapper.selectById(jobId);
         Job51Entity upd = new Job51Entity();
         upd.setJobId(jobId);
-        if (nonBlank(jobDescription)) upd.setJobDescription(jobDescription.trim());
-        if (nonBlank(companyAddress)) upd.setCompanyAddress(companyAddress.trim());
-        if (nonBlank(introduce)) upd.setIntroduce(introduce.trim());
+        boolean hasDetailPayload = false;
+        if (nonBlank(jobDescription)) { upd.setJobDescription(jobDescription.trim()); hasDetailPayload = true; }
+        if (nonBlank(companyAddress)) { upd.setCompanyAddress(companyAddress.trim()); hasDetailPayload = true; }
+        if (nonBlank(introduce)) { upd.setIntroduce(introduce.trim()); hasDetailPayload = true; }
         if (nonBlank(jobLabels)) {
             String merged = JobLabels.mergeJson(existing != null ? existing.getJobLabels() : null, jobLabels);
-            if (nonBlank(merged)) upd.setJobLabels(merged);
+            if (nonBlank(merged)) { upd.setJobLabels(merged); hasDetailPayload = true; }
         }
         upd.setLastDetailFetchedAt(now);
+        if (hasDetailPayload) {
+            upd.setLastVerifiedActiveAt(now);
+            if (existing != null && BossService.OBS_UNSEEN_RECENTLY.equalsIgnoreCase(existing.getObservationStatus())) {
+                upd.setObservationStatus(BossService.OBS_ACTIVE);
+            }
+        }
         // 详情补抓仅更新内容与观测时间，不修改 update_time
         job51Mapper.updateById(upd);
 

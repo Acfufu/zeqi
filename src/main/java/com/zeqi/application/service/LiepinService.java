@@ -472,24 +472,34 @@ public class LiepinService {
         LiepinEntity existing = liepinMapper.selectById(jobId);
         LiepinEntity upd = new LiepinEntity();
         upd.setJobId(jobId);
-        if (nonBlank(jobDescription)) upd.setJobDescription(jobDescription.trim());
-        if (nonBlank(companyAddress)) upd.setCompanyAddress(companyAddress.trim());
-        if (nonBlank(introduce)) upd.setIntroduce(introduce.trim());
+        boolean hasDetailPayload = false;
+        if (nonBlank(jobDescription)) { upd.setJobDescription(jobDescription.trim()); hasDetailPayload = true; }
+        if (nonBlank(companyAddress)) { upd.setCompanyAddress(companyAddress.trim()); hasDetailPayload = true; }
+        if (nonBlank(introduce)) { upd.setIntroduce(introduce.trim()); hasDetailPayload = true; }
         if (nonBlank(jobLabels)) {
             String merged = JobLabels.mergeJson(existing != null ? existing.getJobLabels() : null, jobLabels);
-            if (nonBlank(merged)) upd.setJobLabels(merged);
+            if (nonBlank(merged)) { upd.setJobLabels(merged); hasDetailPayload = true; }
         }
         if (nonBlank(compIndustry) && (existing == null || !nonBlank(existing.getCompIndustry()))) {
             upd.setCompIndustry(compIndustry.trim());
+            hasDetailPayload = true;
         }
         if (nonBlank(compScale) && (existing == null || !nonBlank(existing.getCompScale()))) {
             upd.setCompScale(compScale.trim());
+            hasDetailPayload = true;
         }
         if (nonBlank(financingStage) && (existing == null || !nonBlank(existing.getFinancingStage())
                 || "融资未公开".equals(existing.getFinancingStage().trim()))) {
             upd.setFinancingStage(financingStage.trim());
+            hasDetailPayload = true;
         }
         upd.setLastDetailFetchedAt(now);
+        if (hasDetailPayload) {
+            upd.setLastVerifiedActiveAt(now);
+            if (existing != null && BossService.OBS_UNSEEN_RECENTLY.equalsIgnoreCase(existing.getObservationStatus())) {
+                upd.setObservationStatus(BossService.OBS_ACTIVE);
+            }
+        }
         // 详情补抓仅更新内容与观测时间，不修改 update_time
         liepinMapper.updateById(upd);
 

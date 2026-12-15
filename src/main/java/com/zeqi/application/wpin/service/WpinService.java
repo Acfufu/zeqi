@@ -404,9 +404,12 @@ public class WpinService {
         if (jobMapper == null || id == null || d == null) return;
         ScoringWriteLock.LOCK.lock();
         try {
+            LocalDateTime now = LocalDateTime.now();
+            boolean hasJd = isNonBlank(d.jobDescription());
             UpdateWrapper<WpinJobEntity> uw = new UpdateWrapper<WpinJobEntity>()
                     .eq("id", id)
-                    .set("last_detail_fetched_at", LocalDateTime.now())
+                    .set("last_detail_fetched_at", now)
+                    .set(hasJd, "last_verified_active_at", now)
                     .set(isNonBlank(d.jobDescription()), "job_description", d.jobDescription())
                     .set(isNonBlank(d.salary()), "salary", d.salary())
                     .set(isNonBlank(d.location()), "location", d.location())
@@ -417,8 +420,11 @@ public class WpinService {
                     .set(isNonBlank(d.financingStage()), "company_nature", d.financingStage())
                     .set(isNonBlank(d.companyAddress()), "company_address", d.companyAddress())
                     .set(isNonBlank(d.hrActiveStatus()), "hr_active_status", d.hrActiveStatus())
-                    .set(isNonBlank(d.hrActiveStatus()), "hr_status_observed_at", LocalDateTime.now())
+                    .set(isNonBlank(d.hrActiveStatus()), "hr_status_observed_at", now)
                     .set(isNonBlank(d.jobLabels()), "job_labels", d.jobLabels());
+            if (hasJd) {
+                uw.setSql("observation_status = CASE WHEN observation_status = 'UNSEEN_RECENTLY' THEN 'ACTIVE' ELSE observation_status END");
+            }
             jobMapper.update(null, uw);
         } finally {
             ScoringWriteLock.LOCK.unlock();
@@ -581,6 +587,7 @@ public class WpinService {
                     .set(isNonBlank(incoming.getSourceType()) && !isNonBlank(existing.getSourceType()), "source_type", incoming.getSourceType())
                     .set(Integer.valueOf(1).equals(incoming.getIsPlatformFavorite()), "is_platform_favorite", 1)
                     .set(detailFetched, "last_detail_fetched_at", now)
+                    .set(detailFetched && !incomingClosed, "last_verified_active_at", now)
                     .set(mergedTrackIds != null, "track_ids_json", mergedTrackIds)
                     .set(mergedKeywords != null, "search_keywords", mergedKeywords);
             jobMapper.update(null, uw);

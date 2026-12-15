@@ -193,7 +193,10 @@ public class JobLifecycleCleanupService {
         /** 情况 4 门禁：当平台久未扫描且无「复扫未命中」岗时，阻断模式 B 盲目整库收起 */
         private boolean scanStaleBlocked;
         private String scanStaleWarningMessage;
+        /** 模式 B（本地软收起）优先展示的岗位示例（与实际批量收起候选一致） */
         private List<CleanupSampleJob> sampleJobs;
+        /** 模式 A（联网实测核验）优先展示的岗位示例（与 selectCandidatesForLiveVerify 候选集合及排序完全一致） */
+        private List<CleanupSampleJob> verifySampleJobs;
     }
 
     @Data
@@ -348,33 +351,9 @@ public class JobLifecycleCleanupService {
         );
         QuotaSnapshot quota = resolveVerifyQuota(normPlatform);
 
-        List<CandidateEntry> sampleSource = !eval.modeBMatchedEntries().isEmpty()
-                ? eval.modeBMatchedEntries()
-                : eval.verifiableEntries();
-        // 与 selectCandidatesForLiveVerify 保持同一排序（原因优先再按最久未见），确保弹窗「即将处理的岗位示例」与首批核验顺序一致
-        List<CleanupSampleJob> samples = sampleSource.stream()
-                .sorted(Comparator
-                        .comparingInt((CandidateEntry c) -> reasonPriority(c.reason()))
-                        .thenComparing(CandidateEntry::effectiveSeenAt, Comparator.nullsLast(Comparator.naturalOrder())))
-                .limit(MAX_PREVIEW_SAMPLES)
-                .map(c -> {
-                    BossJobDataEntity j = c.job();
-                    long days = c.effectiveSeenAt() != null
-                            ? Math.max(1L, Duration.between(c.effectiveSeenAt(), refNow).toDays())
-                            : eval.safeDays();
-                    return CleanupSampleJob.builder()
-                            .id(j.getId())
-                            .jobName(j.getJobName())
-                            .companyName(j.getCompanyName())
-                            .salary(j.getSalary())
-                            .location(j.getLocation())
-                            .lastSeenAt(c.effectiveSeenAt())
-                            .daysUnseen(days)
-                            .staleReason(c.reason())
-                            .staleReasonLabel(c.reasonLabel())
-                            .build();
-                })
-                .toList();
+        // 分别复用模式 B（本地收起）与模式 A（联网实测核验）各自的候选集合，保持与真实执行名单完全一致
+        List<CleanupSampleJob> foldSamples = buildPreviewSamples(eval.modeBMatchedEntries(), eval.safeDays(), refNow);
+        List<CleanupSampleJob> verifySamples = buildPreviewSamples(eval.verifiableEntries(), eval.safeDays(), refNow);
 
         boolean scanStaleBlocked = false;
         String scanStaleWarningMessage = null;
@@ -424,8 +403,38 @@ public class JobLifecycleCleanupService {
                 .daysSinceLastScan(eval.daysSinceLastScan())
                 .scanStaleBlocked(scanStaleBlocked)
                 .scanStaleWarningMessage(scanStaleWarningMessage)
-                .sampleJobs(samples)
+                .sampleJobs(foldSamples)
+                .verifySampleJobs(verifySamples)
                 .build();
+    }
+
+    private static List<CleanupSampleJob> buildPreviewSamples(
+            List<CandidateEntry> source, int safeDays, LocalDateTime refNow
+    ) {
+        if (source == null || source.isEmpty()) return List.of();
+        return source.stream()
+                .sorted(Comparator
+                        .comparingInt((CandidateEntry c) -> reasonPriority(c.reason()))
+                        .thenComparing(CandidateEntry::effectiveSeenAt, Comparator.nullsLast(Comparator.naturalOrder())))
+                .limit(MAX_PREVIEW_SAMPLES)
+                .map(c -> {
+                    BossJobDataEntity j = c.job();
+                    long days = c.effectiveSeenAt() != null
+                            ? Math.max(1L, Duration.between(c.effectiveSeenAt(), refNow).toDays())
+                            : safeDays;
+                    return CleanupSampleJob.builder()
+                            .id(j.getId())
+                            .jobName(j.getJobName())
+                            .companyName(j.getCompanyName())
+                            .salary(j.getSalary())
+                            .location(j.getLocation())
+                            .lastSeenAt(c.effectiveSeenAt())
+                            .daysUnseen(days)
+                            .staleReason(c.reason())
+                            .staleReasonLabel(c.reasonLabel())
+                            .build();
+                })
+                .toList();
     }
 
     /**

@@ -14,6 +14,7 @@ import com.zeqi.worker.utils.PlaywrightUtil;
 import com.microsoft.playwright.ElementHandle;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
+import com.microsoft.playwright.Request;
 import com.microsoft.playwright.Response;
 import com.microsoft.playwright.TimeoutError;
 import com.microsoft.playwright.options.WaitForSelectorState;
@@ -670,12 +671,42 @@ public class Job51 {
         if (jobId == null || jobId <= 0 || shouldStop()) return null;
         try (Page history = page.context().newPage()) {
             if (shouldStop()) return null;
+            AtomicReference<DeliveryBlock> observedNavBlock = new AtomicReference<>(DeliveryBlock.NONE);
+            Consumer<Request> navRequestListener = req -> {
+                if (req == null) return;
+                try {
+                    if (req.isNavigationRequest() && req.frame() == history.mainFrame()) {
+                        DeliveryBlock b = classifyHistoryUrlBlock(req.url());
+                        if (b != DeliveryBlock.NONE) {
+                            observedNavBlock.compareAndSet(DeliveryBlock.NONE, b);
+                        }
+                    }
+                } catch (Exception ignored) {}
+            };
+            Consumer<Response> navResponseListener = resp -> {
+                if (resp == null) return;
+                try {
+                    if (resp.request() != null && resp.request().isNavigationRequest()
+                            && resp.frame() == history.mainFrame()) {
+                        DeliveryBlock b = classifyHistoryResponseBlock(resp);
+                        if (b != DeliveryBlock.NONE) {
+                            observedNavBlock.compareAndSet(DeliveryBlock.NONE, b);
+                        }
+                    }
+                } catch (Exception ignored) {}
+            };
+            history.onRequest(navRequestListener);
+            history.onRequestFailed(navRequestListener);
+            history.onResponse(navResponseListener);
             Response response = null;
             try {
                 response = history.navigate(Job51ApplicationPages.HISTORY_URL, new Page.NavigateOptions()
                         .setWaitUntil(WaitUntilState.DOMCONTENTLOADED).setTimeout(8_000));
             } catch (RuntimeException navEx) {
-                DeliveryBlock navBlock = findDeliveryBlock(history);
+                DeliveryBlock navBlock = observedNavBlock.get();
+                if (navBlock == DeliveryBlock.NONE) {
+                    navBlock = findDeliveryBlock(history);
+                }
                 if (navBlock != DeliveryBlock.NONE) {
                     recordBlock(navBlock);
                     record51jobApplyDiag(page, "UNCONFIRMED", navBlock, null);
@@ -684,8 +715,15 @@ public class Job51 {
                             : "查看前程无忧投递记录需要验证，请先核对，勿重复申请", navBlock);
                 }
                 throw navEx;
+            } finally {
+                try { history.offRequest(navRequestListener); } catch (Exception ignored) {}
+                try { history.offRequestFailed(navRequestListener); } catch (Exception ignored) {}
+                try { history.offResponse(navResponseListener); } catch (Exception ignored) {}
             }
-            DeliveryBlock responseBlock = classifyHistoryResponseBlock(response);
+            DeliveryBlock responseBlock = observedNavBlock.get();
+            if (responseBlock == DeliveryBlock.NONE) {
+                responseBlock = classifyHistoryResponseBlock(response);
+            }
             if (responseBlock != DeliveryBlock.NONE) {
                 recordBlock(responseBlock);
                 record51jobApplyDiag(page, "UNCONFIRMED", responseBlock, null);
@@ -725,6 +763,10 @@ public class Job51 {
             if (response.url() != null) urlsToCheck.add(response.url());
         } catch (Exception ignored) {}
         try {
+            String loc = response.headerValue("location");
+            if (loc != null && !loc.isBlank()) urlsToCheck.add(loc);
+        } catch (Exception ignored) {}
+        try {
             Map<String, String> headers = response.headers();
             if (headers != null) {
                 for (Map.Entry<String, String> e : headers.entrySet()) {
@@ -735,16 +777,23 @@ public class Job51 {
             }
         } catch (Exception ignored) {}
         for (String raw : urlsToCheck) {
-            String hostAndPath = stripQueryAndFragment(raw).toLowerCase(Locale.ROOT);
-            if (hostAndPath.contains("captcha") || hostAndPath.contains("waf") || hostAndPath.contains("verify")) {
-                return DeliveryBlock.VERIFICATION_REQUIRED;
-            }
-            if (hostAndPath.contains("login.51job.com")
-                    || hostAndPath.contains("passport.51job.com")
-                    || hostAndPath.contains("/login")
-                    || hostAndPath.contains("/signin")) {
-                return DeliveryBlock.LOGIN_REQUIRED;
-            }
+            DeliveryBlock block = classifyHistoryUrlBlock(raw);
+            if (block != DeliveryBlock.NONE) return block;
+        }
+        return DeliveryBlock.NONE;
+    }
+
+    private static DeliveryBlock classifyHistoryUrlBlock(String rawUrl) {
+        if (rawUrl == null || rawUrl.isBlank()) return DeliveryBlock.NONE;
+        String hostAndPath = stripQueryAndFragment(rawUrl).toLowerCase(Locale.ROOT);
+        if (hostAndPath.contains("captcha") || hostAndPath.contains("waf") || hostAndPath.contains("verify")) {
+            return DeliveryBlock.VERIFICATION_REQUIRED;
+        }
+        if (hostAndPath.contains("login.51job.com")
+                || hostAndPath.contains("passport.51job.com")
+                || hostAndPath.contains("/login")
+                || hostAndPath.contains("/signin")) {
+            return DeliveryBlock.LOGIN_REQUIRED;
         }
         return DeliveryBlock.NONE;
     }
@@ -2137,12 +2186,16 @@ public class Job51 {
                 "button[trace-name*='申请职位']",
                 "button.apply-btn",
                 "button:has-text('取消投递')",
-                "button:has-text('撤销申请')"
+                "button:has-text('撤销申请')",
+                "button:has-text('投递')",
+                "button:has-text('申请')",
+                "a:has-text('取消投递')",
+                "a:has-text('撤销申请')"
         };
         for (String sel : probes) {
             try {
                 Locator matches = card.locator(sel);
-                int count = Math.min(matches.count(), 6);
+                int count = Math.min(matches.count(), 12);
                 for (int i = 0; i < count; i++) {
                     Locator btn = (i == 0) ? matches.first() : matches.nth(i);
                     if (btn != null && isVisibleSafe(btn)) {
