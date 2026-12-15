@@ -10,8 +10,8 @@ import {
   AlertTriangle,
   Archive,
   CheckCircle2,
-  Clock,
-  Info,
+  ChevronDown,
+  ChevronRight,
   Loader2,
   Minimize2,
   PauseCircle,
@@ -198,6 +198,10 @@ export function StaleJobCleanupModal({
   const [useSelectedIdsMode, setUseSelectedIdsMode] = useState<boolean>(selectedJobsForVerify.length > 0)
   const [verifiedSelectedIds, setVerifiedSelectedIds] = useState<Set<number>>(() => new Set())
 
+  // 渐进式披露：低频保护项与示例名单默认折叠，保持首屏清爽
+  const [showAdvancedOptions, setShowAdvancedOptions] = useState(false)
+  const [showSampleList, setShowSampleList] = useState(false)
+
   const [preview, setPreview] = useState<CleanupPreviewResponse | null>(null)
   const [previewKey, setPreviewKey] = useState<string | null>(null)
   const [loadingPreview, setLoadingPreview] = useState(false)
@@ -237,11 +241,13 @@ export function StaleJobCleanupModal({
     })
   }, [open, activeVerifySnapshot])
 
-  // 同步打开状态与默认 Tab
+  // 同步打开状态与默认视图
   useEffect(() => {
     if (!open) return
     setSubmitError(null)
     setStopping(false)
+    setShowAdvancedOptions(false)
+    setShowSampleList(false)
     setScopeOnlyTrack(Boolean(selectedTrackId && selectedTrackId > 0))
     setUseSelectedIdsMode(selectedJobsForVerify.length > 0)
     if (isVerifyRunning && initialTab !== "fold") {
@@ -289,7 +295,7 @@ export function StaleJobCleanupModal({
     [buildPreviewKey, daysInitialized, olderThanDays]
   )
 
-  // 加载实时预览（将预览结果严格绑定到本次筛选参数键，超时后自动恢复可点击刷新）
+  // 加载实时预览（绑定参数键防止旧预览误提交，超时后可立即重试）
   const loadPreview = useCallback(
     async (parentSignal?: AbortSignal, daysOverride?: number) => {
       const reqSeq = ++previewReqSeqRef.current
@@ -330,7 +336,7 @@ export function StaleJobCleanupModal({
         if (parentSignal?.aborted || reqSeq !== previewReqSeqRef.current) return
         if (!res.ok || !data?.success) {
           setPreviewKey(null)
-          setPreviewError("预览数据加载失败，请点击「刷新预览」重试")
+          setPreviewError("预览数据加载失败，请点击刷新重试")
           return
         }
         const resolvedDays = data.olderThanDays || data.unseenWarnDays || 7
@@ -345,9 +351,9 @@ export function StaleJobCleanupModal({
         if (parentSignal?.aborted || reqSeq !== previewReqSeqRef.current) return
         setPreviewKey(null)
         if (timedOut || (err as { name?: string })?.name === "AbortError") {
-          setPreviewError("预览请求超时，请点击「刷新预览」重试")
+          setPreviewError("预览请求超时，请点击刷新重试")
         } else {
-          setPreviewError("无法连接后端预览清理范围，请检查服务是否运行")
+          setPreviewError("无法连接本地服务，请检查后端是否正在运行")
         }
       } finally {
         window.clearTimeout(timer)
@@ -383,7 +389,7 @@ export function StaleJobCleanupModal({
 
   const isPreviewFresh = Boolean(preview && !loadingPreview && !previewError && previewKey === currentPreviewKey)
 
-  // 勾选待核验的有效岗位（排除已确认客观停招的，并自动剔除本轮已完成核验的岗位）
+  // 勾选待核验的有效岗位（排除已确认客观停招的，并剔除本轮已完成核验的岗位）
   const allEligibleSelectedJobs = useMemo(
     () =>
       selectedJobsForVerify.filter(
@@ -496,18 +502,39 @@ export function StaleJobCleanupModal({
   if (!open) return null
 
   const verifyQuotaRemaining = preview?.verifyDailyRemaining ?? 0
+  const verifyDailyLimit = preview?.verifyDailyLimit ?? 150
   const verifyBatchLimit = preview?.verifyBatchLimit ?? 15
+  const inSelectedVerifyMode = activeTab === "verify" && useSelectedIdsMode && allEligibleSelectedJobs.length > 0
+
   const verifyTargetCount = isSoe
-    ? useSelectedIdsMode
+    ? inSelectedVerifyMode
       ? eligibleSelectedJobs.length
       : preview?.totalActiveCount ?? 0
-    : useSelectedIdsMode
+    : inSelectedVerifyMode
     ? Math.min(eligibleSelectedJobs.length, verifyBatchLimit, verifyQuotaRemaining)
     : Math.min(preview?.verifiableCount ?? 0, verifyBatchLimit, verifyQuotaRemaining)
 
-  const presetDays = Array.from(new Set([1, 3, preview?.unseenWarnDays || 7, preview?.unseenDemoteDays || 14])).sort(
+  const presetDays = Array.from(new Set([3, preview?.unseenWarnDays || 7, preview?.unseenDemoteDays || 14])).sort(
     (a, b) => a - b
   )
+
+  // 折叠行里的简明状态摘要（不展开也一目了然）
+  const protectedLabels: string[] = []
+  if (excludeDelivered) protectedLabels.push("已投递")
+  if (excludeTracked) protectedLabels.push("跟进/面试")
+  if (excludeStarred) protectedLabels.push("星标收藏")
+  const scopeLabel =
+    selectedTrackId && selectedTrackId > 0
+      ? scopeOnlyTrack
+        ? selectedTrackName || "当前方向"
+        : "全部方向"
+      : "全平台"
+  const advancedSummary =
+    protectedLabels.length > 0
+      ? `${scopeLabel} · 自动保留${protectedLabels.join("/")}`
+      : `${scopeLabel} · 未开启自动保护`
+
+  const sampleCount = inSelectedVerifyMode ? eligibleSelectedJobs.length : preview?.sampleJobs.length ?? 0
 
   return (
     <dialog
@@ -532,129 +559,68 @@ export function StaleJobCleanupModal({
         }
         pressedOutsideRef.current = false
       }}
-      className="celadon-corners m-auto w-[min(700px,calc(100vw-2rem))] max-h-[88vh] rounded-2xl border border-[#d7e0ec] dark:border-white/[0.14] bg-white dark:bg-[#171d29] p-0 text-foreground shadow-2xl overflow-hidden backdrop:bg-slate-950/45 dark:backdrop:bg-black/65"
+      className="celadon-corners m-auto w-[min(580px,calc(100vw-2rem))] max-h-[86vh] rounded-2xl border border-[#d7e0ec] dark:border-white/[0.14] bg-white dark:bg-[#171d29] p-0 text-foreground shadow-2xl overflow-hidden backdrop:bg-slate-950/45 dark:backdrop:bg-black/65"
     >
-      <div className="flex max-h-[88vh] flex-col">
-        {/* 顶栏 */}
-        <div className="flex items-start justify-between gap-3 border-b border-[#d7e0ec]/80 dark:border-white/10 px-5 py-4 shrink-0">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-primary/15 text-primary">
-                {activeTab === "fold" ? <Archive className="h-3.5 w-3.5" /> : <Radar className="h-3.5 w-3.5" />}
-              </span>
-              <h1 id={titleId} className="text-base font-bold text-foreground truncate">
-                清理与核验下架岗位（{desc.displayName}）
-              </h1>
-              {!isSoe && preview && (
-                onOpenConfig ? (
-                  <button
-                    type="button"
-                    onClick={handleJumpToPlatformConfig}
-                    title="择栖完全免费，无任何付费额度；此限额仅用于避免高频打开详情页触发平台风控或封号，点击前往「平台配置」修改上限"
-                    className="inline-flex items-center gap-1 rounded-full bg-teal-500/12 hover:bg-teal-500/20 px-2.5 py-0.5 text-[11px] font-medium text-teal-800 dark:text-teal-300 tabular-nums transition-colors cursor-pointer"
-                  >
-                    <span>
-                      防风控详情余量 {preview.verifyDailyRemaining}/{preview.verifyDailyLimit}
-                    </span>
-                    <SlidersHorizontal className="h-3 w-3 opacity-80" />
-                    <span className="underline underline-offset-2">去调整</span>
-                  </button>
-                ) : (
-                  <Link
-                    href="/env-config?tab=ai-policy"
-                    onClick={onClose}
-                    title="择栖完全免费，无任何付费额度；此限额仅用于避免高频打开详情页触发平台风控或封号，点击前往系统设置调整"
-                    className="inline-flex items-center gap-1 rounded-full bg-teal-500/12 hover:bg-teal-500/20 px-2.5 py-0.5 text-[11px] font-medium text-teal-800 dark:text-teal-300 tabular-nums transition-colors"
-                  >
-                    <span>
-                      防风控详情余量 {preview.verifyDailyRemaining}/{preview.verifyDailyLimit}
-                    </span>
-                    <SlidersHorizontal className="h-3 w-3 opacity-80" />
-                    <span className="underline underline-offset-2">去调整</span>
-                  </Link>
-                )
-              )}
-            </div>
-            <p className="mt-1 text-xs text-muted-foreground">
-              区分「实测原页确认停招」与「本地软收起久未见岗位」，绝不删库、不碰投递统计，随时可恢复。
-            </p>
+      <div className="flex max-h-[86vh] flex-col">
+        {/* 极简顶栏 */}
+        <div className="flex items-center justify-between gap-3 border-b border-[#d7e0ec]/75 dark:border-white/10 px-5 py-3.5 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-primary/12 text-primary">
+              {activeTab === "fold" ? <Archive className="h-3.5 w-3.5" /> : <Radar className="h-3.5 w-3.5" />}
+            </span>
+            <h1 id={titleId} className="text-[15px] font-bold text-foreground truncate">
+              {activeTab === "monitor" ? "在招状态核验进度" : "清理久未出现岗位"}
+            </h1>
+            <span className="rounded-full bg-slate-100 dark:bg-white/10 px-2 py-0.5 text-[11px] font-medium text-muted-foreground shrink-0">
+              {desc.shortLabel}
+            </span>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label={isVerifyRunning ? "最小化至后台继续核验" : "关闭清理弹窗"}
-            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-white/10 hover:text-foreground transition-colors"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-
-        {/* 模式切换 Tab */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.02] px-5 py-2.5 shrink-0">
-          <div className="inline-flex items-center gap-1 rounded-lg border border-slate-200/90 dark:border-white/15 bg-white dark:bg-blacksection p-0.5 text-xs">
+          <div className="flex items-center gap-2 shrink-0">
+            {activeVerifySnapshot && activeVerifySnapshot.state !== "IDLE" && activeTab !== "monitor" && (
+              <button
+                type="button"
+                onClick={() => setActiveTab("monitor")}
+                className="text-xs font-medium text-primary hover:underline cursor-pointer"
+              >
+                {isVerifyRunning
+                  ? `核验中 ${activeVerifySnapshot.processed}/${activeVerifySnapshot.total}`
+                  : `上次结果 (${activeVerifySnapshot.processed}/${activeVerifySnapshot.total})`}
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => setActiveTab(isVerifyRunning ? "monitor" : "verify")}
-              className={`rounded-md px-3 py-1 font-medium transition-colors cursor-pointer ${
-                activeTab === "verify" || activeTab === "monitor"
-                  ? "bg-primary text-primary-foreground shadow-sm"
-                  : "text-muted-foreground hover:text-foreground hover:bg-slate-100/80 dark:hover:bg-white/10"
-              }`}
+              onClick={onClose}
+              aria-label={isVerifyRunning ? "最小化至后台继续核验" : "关闭清理弹窗"}
+              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-white/10 hover:text-foreground transition-colors"
             >
-              {isSoe ? "按截止日核验过期岗" : "模式 A：实测原页核验"}
-              {isVerifyRunning && activeVerifySnapshot
-                ? ` (${activeVerifySnapshot.processed}/${activeVerifySnapshot.total})`
-                : ""}
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab("fold")}
-              className={`rounded-md px-3 py-1 font-medium transition-colors cursor-pointer ${
-                activeTab === "fold"
-                  ? "bg-primary text-primary-foreground shadow-sm"
-                  : "text-muted-foreground hover:text-foreground hover:bg-slate-100/80 dark:hover:bg-white/10"
-              }`}
-            >
-              模式 B：本地快速收起（0 风控）
+              <X className="h-4 w-4" />
             </button>
           </div>
-
-          {activeVerifySnapshot && activeVerifySnapshot.state !== "IDLE" && activeTab !== "monitor" && (
-            <button
-              type="button"
-              onClick={() => setActiveTab("monitor")}
-              className="text-xs font-medium text-primary hover:underline cursor-pointer"
-            >
-              查看最近核验结果 ({activeVerifySnapshot.processed}/{activeVerifySnapshot.total})
-            </button>
-          )}
         </div>
 
-        {/* 滚动主体 */}
+        {/* 主体内容 */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3.5 text-xs">
           {/* 误切「全部」视角贴心提示 */}
           {currentObservationFilter === "ALL" && onSwitchToDefaultPool && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-500/30 bg-blue-500/[0.07] px-3.5 py-2.5 text-xs text-blue-900 dark:text-blue-200">
-              <span>当前列表停留在「全部」视角，已停招或已收起的岗位也会一并展示。</span>
-              <Button
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-500/25 bg-blue-500/[0.06] px-3.5 py-2 text-xs text-blue-900 dark:text-blue-200">
+              <span>当前处于「全部」视角，已停招/收起的岗位仍会展示。</span>
+              <button
                 type="button"
-                size="sm"
-                variant="outline"
                 onClick={() => {
                   onSwitchToDefaultPool()
                   onClose()
                 }}
-                className="h-7 px-2.5 text-xs border-blue-500/40 bg-white/85 dark:bg-blacksection"
+                className="font-semibold text-primary hover:underline cursor-pointer shrink-0"
               >
-                切回「推荐池」立即隐藏
-              </Button>
+                切回推荐池隐藏
+              </button>
             </div>
           )}
 
-          {/* ==================== 核验进度与结果监控视图 ==================== */}
+          {/* ==================== 核验进度与结果视图 ==================== */}
           {activeTab === "monitor" && activeVerifySnapshot && (
             <div className="space-y-3">
-              <div className="rounded-xl border border-primary/30 bg-primary/[0.06] p-3.5 space-y-2">
+              <div className="rounded-xl border border-primary/25 bg-primary/[0.05] p-3.5 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 font-semibold text-foreground">
                     {activeVerifySnapshot.state === "RUNNING" ? (
@@ -667,27 +633,27 @@ export function StaleJobCleanupModal({
                     <span>
                       {activeVerifySnapshot.state === "RUNNING"
                         ? activeVerifySnapshot.stopRequested
-                          ? `正在等待当前条结束并停止（${activeVerifySnapshot.processed}/${activeVerifySnapshot.total}）`
+                          ? `正在等待本条结束并停止（${activeVerifySnapshot.processed}/${activeVerifySnapshot.total}）`
                           : activeVerifySnapshot.waitingNext
-                          ? `只读核验中（${activeVerifySnapshot.processed}/${activeVerifySnapshot.total}）· 自然停顿 1.5–2.5 秒后继续…`
-                          : `只读核验中（${activeVerifySnapshot.processed}/${activeVerifySnapshot.total}）${
+                          ? `核验中（${activeVerifySnapshot.processed}/${activeVerifySnapshot.total}）· 拟人停顿中…`
+                          : `核验中（${activeVerifySnapshot.processed}/${activeVerifySnapshot.total}）${
                               activeVerifySnapshot.currentJobName ? ` · ${activeVerifySnapshot.currentJobName}` : ""
                             }`
                         : activeVerifySnapshot.state === "STOPPED"
                         ? "已手动停止核验"
                         : activeVerifySnapshot.state === "CIRCUIT_BROKEN"
-                        ? "核验已触发安全熔断并暂停"
+                        ? "核验已自动暂停保护账号"
                         : activeVerifySnapshot.total === 0
-                        ? "校验完成：当前没有新增已过报名截止日的岗位"
-                        : "本批在招状态实测核验已完成"}
+                        ? "校验完成：暂无新增已过截止日的岗位"
+                        : "本批核验已完成"}
                     </span>
                   </div>
                   <div className="flex items-center gap-2.5 text-[11.5px] tabular-nums">
                     <span className="text-rose-700 dark:text-rose-300 font-medium">
-                      确认停招 {activeVerifySnapshot.closedCount}
+                      停招 {activeVerifySnapshot.closedCount}
                     </span>
                     <span className="text-emerald-700 dark:text-emerald-300 font-medium">
-                      仍在招 {activeVerifySnapshot.activeCount}
+                      在招 {activeVerifySnapshot.activeCount}
                     </span>
                     {activeVerifySnapshot.unconfirmedCount > 0 && (
                       <span className="text-amber-700 dark:text-amber-300 font-medium">
@@ -711,13 +677,13 @@ export function StaleJobCleanupModal({
                 )}
                 {verifyStatusDelayed && (
                   <p role="status" className="text-muted-foreground">
-                    进度暂时无法刷新，正在重试连接…
+                    进度暂时无法刷新，正在自动重试…
                   </p>
                 )}
               </div>
 
               {activeVerifySnapshot.circuitBreakReason && (
-                <div className="flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200 leading-5">
+                <div className="flex items-start gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200 leading-5">
                   <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
                   <div className="space-y-1.5">
                     <div>{activeVerifySnapshot.circuitBreakReason}</div>
@@ -730,7 +696,7 @@ export function StaleJobCleanupModal({
                             onClick={handleJumpToPlatformConfig}
                             className="font-semibold text-primary underline underline-offset-2 hover:opacity-80 cursor-pointer"
                           >
-                            前往「平台配置」调高上限
+                            调整本平台上限
                           </button>
                         )}
                         <Link
@@ -738,7 +704,7 @@ export function StaleJobCleanupModal({
                           onClick={onClose}
                           className="font-semibold text-amber-800 dark:text-amber-200 underline underline-offset-2 hover:opacity-80"
                         >
-                          前往「系统设置」解除防风控限额
+                          系统设置解除限制
                         </Link>
                       </div>
                     )}
@@ -751,14 +717,14 @@ export function StaleJobCleanupModal({
                   {activeVerifySnapshot.items.map((item) => (
                     <div
                       key={item.jobId}
-                      className={`rounded-xl border px-3.5 py-2 transition-colors ${
+                      className={`rounded-xl border px-3 py-2 transition-colors ${
                         item.status === "CLOSED"
-                          ? "border-rose-500/30 bg-rose-500/[0.05]"
+                          ? "border-rose-500/25 bg-rose-500/[0.04]"
                           : item.status === "ACTIVE"
-                          ? "border-emerald-500/30 bg-emerald-500/[0.05]"
+                          ? "border-emerald-500/25 bg-emerald-500/[0.04]"
                           : item.status === "CHECKING"
-                          ? "border-primary/40 bg-primary/[0.06]"
-                          : "border-slate-200/80 dark:border-white/10 bg-slate-50/60 dark:bg-white/[0.02]"
+                          ? "border-primary/35 bg-primary/[0.05]"
+                          : "border-slate-200/80 dark:border-white/10 bg-slate-50/50 dark:bg-white/[0.02]"
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
@@ -800,7 +766,9 @@ export function StaleJobCleanupModal({
                         </span>
                       </div>
                       {item.message && (
-                        <div className="mt-1 text-[11px] text-muted-foreground leading-4 privacy-mask">{item.message}</div>
+                        <div className="mt-1 text-[11px] text-muted-foreground leading-4 privacy-mask">
+                          {item.message}
+                        </div>
                       )}
                     </div>
                   ))}
@@ -826,200 +794,177 @@ export function StaleJobCleanupModal({
             </div>
           )}
 
-          {/* ==================== 配置与预览视图（模式 A / 模式 B） ==================== */}
+          {/* ==================== 3 层极简配置与结论视图 ==================== */}
           {activeTab !== "monitor" && (
             <>
-              {/* 模式说明卡 */}
-              {activeTab === "verify" ? (
-                <div className="space-y-2">
-                  <div className="flex items-start gap-2.5 rounded-xl border border-teal-500/30 bg-teal-500/[0.06] px-3.5 py-2.5 text-teal-950 dark:text-teal-100 leading-5">
+              {/* 第 1 层：并排双卡选择处理方式（取代 Tab + 大段说明盒） */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab(isVerifyRunning ? "monitor" : "verify")}
+                  className={`group text-left rounded-xl border p-3 transition-all cursor-pointer ${
+                    activeTab === "verify"
+                      ? "border-primary bg-primary/[0.06] ring-1 ring-primary/25 shadow-sm"
+                      : "border-slate-200/90 dark:border-white/12 bg-white dark:bg-blacksection/60 hover:border-primary/40"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`h-3.5 w-3.5 rounded-full border-2 flex items-center justify-center transition-colors ${
+                          activeTab === "verify"
+                            ? "border-primary"
+                            : "border-slate-300 dark:border-white/25 group-hover:border-primary/50"
+                        }`}
+                      >
+                        {activeTab === "verify" && <span className="h-1.5 w-1.5 rounded-full bg-primary" />}
+                      </span>
+                      <span className="font-semibold text-[13px] text-foreground">
+                        {isSoe ? "按截止日核验" : "联网查原页"}
+                      </span>
+                    </div>
+                    <span className="rounded-full bg-teal-500/12 px-1.5 py-0.5 text-[10px] font-medium text-teal-700 dark:text-teal-300">
+                      {isSoe ? "免浏览器" : "推荐"}
+                    </span>
+                  </div>
+                  <p className="mt-1.5 pl-[22px] text-[11px] text-muted-foreground leading-4">
+                    {isSoe ? "按官方报名截止日自动归档过期岗" : "逐个查原页，确认下架才标停招，在招顺手刷新变动"}
+                  </p>
+                  <div className="mt-2 pl-[22px] text-[11.5px] font-semibold text-primary tabular-nums">
+                    {loadingPreview && !preview && !inSelectedVerifyMode
+                      ? "计算中…"
+                      : isSoe
+                      ? inSelectedVerifyMode
+                        ? `核验所选 ${eligibleSelectedJobs.length} 岗`
+                        : "扫描全部已过截止日岗位"
+                      : `本次先验 ${verifyTargetCount} 岗`}
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("fold")}
+                  className={`group text-left rounded-xl border p-3 transition-all cursor-pointer ${
+                    activeTab === "fold"
+                      ? "border-primary bg-primary/[0.06] ring-1 ring-primary/25 shadow-sm"
+                      : "border-slate-200/90 dark:border-white/12 bg-white dark:bg-blacksection/60 hover:border-primary/40"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`h-3.5 w-3.5 rounded-full border-2 flex items-center justify-center transition-colors ${
+                          activeTab === "fold"
+                            ? "border-primary"
+                            : "border-slate-300 dark:border-white/25 group-hover:border-primary/50"
+                        }`}
+                      >
+                        {activeTab === "fold" && <span className="h-1.5 w-1.5 rounded-full bg-primary" />}
+                      </span>
+                      <span className="font-semibold text-[13px] text-foreground">直接先收起</span>
+                    </div>
+                    <span className="rounded-full bg-slate-100 dark:bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                      0 风控 · 秒完成
+                    </span>
+                  </div>
+                  <p className="mt-1.5 pl-[22px] text-[11px] text-muted-foreground leading-4">
+                    不联网、不冒充停招；先藏起久未见岗位，再扫到自动回来
+                  </p>
+                  <div className="mt-2 pl-[22px] text-[11.5px] font-semibold tabular-nums">
+                    {loadingPreview && !preview ? (
+                      <span className="text-muted-foreground">计算中…</span>
+                    ) : preview?.scanStaleBlocked ? (
+                      <span className="text-amber-700 dark:text-amber-300">久未扫描已拦截</span>
+                    ) : (
+                      <span className="text-primary">本次收起 {preview?.matchedCount ?? 0} 岗</span>
+                    )}
+                  </div>
+                </button>
+              </div>
+
+              {/* 第 2 层：时间范围 + 单一主角结论卡 */}
+              <div className="rounded-xl border border-slate-200/85 dark:border-white/10 bg-slate-50/55 dark:bg-white/[0.025] p-3.5 space-y-3">
+                {inSelectedVerifyMode ? (
+                  /* 勾选模式简洁结论 */
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-foreground">
+                        {eligibleSelectedJobs.length > 0
+                          ? verifiedSelectedCount > 0
+                            ? `所选 ${allEligibleSelectedJobs.length} 岗已完成 ${verifiedSelectedCount} 岗，剩余 ${eligibleSelectedJobs.length} 岗`
+                            : `按列表中勾选的 ${eligibleSelectedJobs.length} 个在招岗位核验`
+                          : `所勾选的 ${allEligibleSelectedJobs.length} 个岗位本轮均已核验完成`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setUseSelectedIdsMode(false)}
+                        className="text-[11px] font-medium text-primary hover:underline cursor-pointer shrink-0"
+                      >
+                        改按久未出现自动挑
+                      </button>
+                    </div>
+                    {eligibleSelectedJobs.length > 0 && (
+                      <div className="text-muted-foreground leading-5">
+                        {isSoe ? (
+                          <span>
+                            仅核验你勾选的 <strong className="text-foreground tabular-nums">{verifyTargetCount}</strong>{" "}
+                            个岗位，未标注截止日的公告将诚实标为「未确认」。
+                          </span>
+                        ) : (
+                          <span>
+                            本次将依次只读核验前{" "}
+                            <strong className="text-foreground text-[13px] tabular-nums">{verifyTargetCount}</strong>{" "}
+                            岗（每条间隔 1.5–2.5 秒，可切页后台运行，遇滑块自动熔断）。
+                            {eligibleSelectedJobs.length > verifyBatchLimit && "完成后可点「继续核验下一批」自动跳过已验岗位。"}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ) : activeTab === "verify" && isSoe ? (
+                  /* 央国企全局截止日校验简洁结论 */
+                  <div className="flex items-start gap-2.5 text-muted-foreground leading-5">
                     <ShieldCheck className="h-4 w-4 shrink-0 mt-0.5 text-teal-600 dark:text-teal-400" />
                     <div>
-                      {isSoe ? (
-                        <span>
-                          央国企岗位带有官方报名截止日期，无需启动浏览器、无频次限制；勾选核验仅检查所选岗位，未标注截止日将诚实标为「未确认」。
-                        </span>
-                      ) : (
-                        <span>
-                          后端单线程逐个<strong>只读打开原岗详情页</strong>核验（每条间隔 1.5–2.5 秒，可最小化切页不中断）：
-                          实测确认下架才标为<strong>「平台已停招」</strong>；实测仍在招会自动刷新在招核验时间、最新薪资与变动异动；遇滑块或掉线立刻自动熔断。
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                  {!isSoe && (
-                    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/75 dark:bg-white/[0.03] px-3.5 py-2 text-[11px] text-muted-foreground leading-5">
                       <span>
-                        <strong className="text-foreground/90">免费本地软件 · 限额仅为防风控</strong>：单次上限{" "}
-                        <span className="tabular-nums font-medium text-foreground">{verifyBatchLimit}</span> 岗、今日详情余量{" "}
-                        <span className="tabular-nums font-medium text-foreground">
-                          {verifyQuotaRemaining}/{preview?.verifyDailyLimit ?? 150}
-                        </span>{" "}
-                        次，仅用于避免高频打开详情页触发 {desc.shortLabel} 滑块或限制账号，绝非付费门槛。
+                        立即扫描全部在招央国企岗位：已过官方报名截止日的自动归档停招，无截止日或未到期的保持原状，无需打开浏览器。
                       </span>
-                      <span className="inline-flex items-center gap-2.5 shrink-0">
-                        {onOpenConfig && (
-                          <button
-                            type="button"
-                            onClick={handleJumpToPlatformConfig}
-                            className="font-semibold text-primary hover:underline underline-offset-2 cursor-pointer"
-                          >
-                            修改本平台上限
-                          </button>
-                        )}
-                        <Link
-                          href="/env-config?tab=ai-policy"
-                          onClick={onClose}
-                          className="font-semibold text-foreground/80 hover:text-primary hover:underline underline-offset-2"
+                      {allEligibleSelectedJobs.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setUseSelectedIdsMode(true)}
+                          className="ml-2 font-medium text-primary hover:underline cursor-pointer"
                         >
-                          系统设置解除限额
-                        </Link>
-                      </span>
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div className="flex items-start gap-2.5 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50/80 dark:bg-white/[0.04] px-3.5 py-2.5 text-foreground/90 leading-5">
-                  <Info className="h-4 w-4 shrink-0 mt-0.5 text-blue-600 dark:text-blue-400" />
-                  <div>
-                    纯本地 0 风控软收起：仅把久未再次命中的岗位收进「已忽略/关闭」并标为
-                    <strong>「久未见已收起」</strong>（<strong>不冒充平台已停招</strong>，不删记录，不拉偏平均招满周期）。
-                    后续扫描如果再次翻出该岗位，会自动恢复回「在招」并记一条重开与变动异动；也可随时一键撤销。
-                  </div>
-                </div>
-              )}
-
-              {/* 模式 A 勾选来源切换（仅勾选了岗位打开时显示） */}
-              {activeTab === "verify" && allEligibleSelectedJobs.length > 0 && (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-500/30 bg-blue-500/[0.06] px-3.5 py-2.5">
-                  <div className="space-y-0.5">
-                    <div className="font-medium text-foreground">
-                      {useSelectedIdsMode
-                        ? eligibleSelectedJobs.length > 0
-                          ? verifiedSelectedCount > 0
-                            ? `所选 ${allEligibleSelectedJobs.length} 岗已完成 ${verifiedSelectedCount} 岗，剩余 ${eligibleSelectedJobs.length} 岗待核验`
-                            : `当前按列表中勾选的 ${eligibleSelectedJobs.length} 个在招岗位核验`
-                          : `所勾选的 ${allEligibleSelectedJobs.length} 个岗位本轮均已核验完成`
-                        : "当前改为按「久未出现天数」自动挑选候选岗位核验"}
-                    </div>
-                    {useSelectedIdsMode && eligibleSelectedJobs.length > verifyBatchLimit && !isSoe && (
-                      <div className="text-[11px] text-amber-700 dark:text-amber-300">
-                        为避免高频访问触发平台风控，单次默认先核验前 {verifyTargetCount} 岗（本批结束后点「返回继续核验下一批」会自动跳过已核验岗位；
-                        {onOpenConfig ? (
-                          <button
-                            type="button"
-                            onClick={handleJumpToPlatformConfig}
-                            className="ml-0.5 font-semibold underline underline-offset-2 cursor-pointer"
-                          >
-                            也可前往平台配置调高或解除上限
-                          </button>
-                        ) : (
-                          <Link
-                            href="/env-config?tab=ai-policy"
-                            onClick={onClose}
-                            className="ml-0.5 font-semibold underline underline-offset-2"
-                          >
-                            也可前往系统设置调高或解除上限
-                          </Link>
-                        )}
-                        ）。
-                      </div>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setUseSelectedIdsMode((v) => !v)}
-                    className="text-xs font-medium text-primary hover:underline cursor-pointer shrink-0"
-                  >
-                    {useSelectedIdsMode ? "改按久未出现自动挑选" : `切回剩余勾选 (${eligibleSelectedJobs.length})`}
-                  </button>
-                </div>
-              )}
-
-              {/* 勾选列表预览（仅模式 A + 勾选模式） */}
-              {activeTab === "verify" && useSelectedIdsMode && allEligibleSelectedJobs.length > 0 ? (
-                <div className="rounded-xl border border-slate-200/85 dark:border-white/10 p-3 space-y-2">
-                  <div className="flex items-center justify-between text-[11.5px] font-medium text-muted-foreground">
-                    <span>
-                      {eligibleSelectedJobs.length > 0
-                        ? `待核验勾选岗位（本次执行 ${verifyTargetCount} 岗${verifiedSelectedCount > 0 ? `，已自动跳过已核验 ${verifiedSelectedCount} 岗` : ""}）`
-                        : "本批所勾选岗位已全部核验完成"}
-                    </span>
-                    {!isSoe && (
-                      <span className="tabular-nums">
-                        单次防风控上限 {verifyBatchLimit} · 今日剩余 {verifyQuotaRemaining}
-                      </span>
-                    )}
-                  </div>
-                  {eligibleSelectedJobs.length > 0 && (
-                    <div className="max-h-48 overflow-y-auto divide-y divide-slate-100 dark:divide-white/[0.06]">
-                      {eligibleSelectedJobs.slice(0, 20).map((job) => (
-                        <div key={job.id} className="flex items-center justify-between gap-2 py-1.5">
-                          <div className="min-w-0 truncate">
-                            <span className="font-medium text-foreground">{job.jobName}</span>
-                            <span className="ml-1.5 text-muted-foreground privacy-mask">{job.companyName}</span>
-                          </div>
-                          <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
-                            {job.lastSeenAt ? `上次见到 ${formatDateShort(job.lastSeenAt).slice(5, 10)}` : "在招"}
-                          </span>
-                        </div>
-                      ))}
-                      {eligibleSelectedJobs.length > 20 && (
-                        <div className="pt-1.5 text-[11px] text-muted-foreground text-center">
-                          其余 {eligibleSelectedJobs.length - 20} 岗未展开
-                        </div>
+                          切回已勾选 ({eligibleSelectedJobs.length})
+                        </button>
                       )}
                     </div>
-                  )}
-                </div>
-              ) : (
-                !(activeTab === "verify" && isSoe) && (
-                  /* 条件配置区（天数 + 方向范围 + 3 项安全保护 + 情况 3 选项） */
-                  <div className="rounded-xl border border-slate-200/85 dark:border-white/10 p-3.5 space-y-3">
-                    {/* 1. 未出现天数阈值 */}
-                    <div className="space-y-1.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-semibold text-foreground flex items-center gap-1.5">
-                          <Clock className="h-3.5 w-3.5 text-primary" />
-                          多久未再次出现
-                        </span>
-                        {preview?.latestPlatformSeenAt && (
-                          <span className="text-[11px] text-muted-foreground tabular-nums">
-                            本平台最近扫描：{formatDateShort(preview.latestPlatformSeenAt)}
-                            {preview.daysSinceLastScan != null && preview.daysSinceLastScan > 0
-                              ? `（${preview.daysSinceLastScan} 天前）`
-                              : "（今天）"}
-                          </span>
-                        )}
-                      </div>
+                  </div>
+                ) : (
+                  /* 按天数自动筛选（联网查原页 / 直接先收起 共用） */
+                  <>
+                    {/* 紧凑天数选择行 */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        {presetDays.map((d) => {
-                          const tag =
-                            d === preview?.unseenWarnDays
-                              ? " · 预警线"
-                              : d === preview?.unseenDemoteDays
-                              ? " · 沉降线"
-                              : ""
-                          return (
-                            <button
-                              key={d}
-                              type="button"
-                              onClick={() => {
-                                setOlderThanDays(d)
-                                setDaysInitialized(true)
-                              }}
-                              className={`rounded-full border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer tabular-nums ${
-                                olderThanDays === d
-                                  ? "border-primary bg-primary/12 text-primary"
-                                  : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:text-foreground"
-                              }`}
-                            >
-                              超过 {d} 天{tag}
-                            </button>
-                          )
-                        })}
-                        <div className="inline-flex items-center gap-1 ml-1">
-                          <span className="text-muted-foreground">自定义</span>
+                        <span className="text-muted-foreground mr-0.5">超过</span>
+                        {presetDays.map((d) => (
+                          <button
+                            key={d}
+                            type="button"
+                            onClick={() => {
+                              setOlderThanDays(d)
+                              setDaysInitialized(true)
+                            }}
+                            className={`rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors cursor-pointer tabular-nums ${
+                              olderThanDays === d
+                                ? "border-primary bg-primary/12 text-primary"
+                                : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:text-foreground"
+                            }`}
+                          >
+                            {d} 天
+                          </button>
+                        ))}
+                        <div className="inline-flex items-center gap-1 ml-0.5">
                           <input
                             type="number"
                             min={1}
@@ -1031,229 +976,366 @@ export function StaleJobCleanupModal({
                               setDaysInitialized(true)
                             }}
                             aria-label="自定义未出现天数"
-                            className="h-7 w-16 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-2 text-xs tabular-nums text-center"
+                            className="h-6 w-12 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-1.5 text-xs tabular-nums text-center"
                           />
-                          <span className="text-muted-foreground">天</span>
+                          <span className="text-muted-foreground">天未见</span>
                         </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {activeTab === "verify" && allEligibleSelectedJobs.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setUseSelectedIdsMode(true)}
+                            className="text-[11px] font-medium text-primary hover:underline cursor-pointer"
+                          >
+                            切回勾选 ({eligibleSelectedJobs.length})
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={loadingPreview}
+                          onClick={() => void loadPreview()}
+                          title="重新统计命中数量"
+                          className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground cursor-pointer disabled:opacity-50"
+                        >
+                          <RefreshCw className={`h-3 w-3 ${loadingPreview ? "animate-spin" : ""}`} />
+                          <span>{loadingPreview ? "更新中" : "刷新"}</span>
+                        </button>
                       </div>
                     </div>
 
-                    {/* 2. 求职方向作用域（仅当前选了方向时展示） */}
-                    {selectedTrackId && selectedTrackId > 0 && (
-                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-white/10">
-                        <span className="font-medium text-foreground">作用范围</span>
-                        <div className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/15 p-0.5 bg-slate-50 dark:bg-white/5">
+                    {/* 主角数字 + 一句人话总结 */}
+                    <div className="pt-2.5 border-t border-slate-200/70 dark:border-white/10">
+                      {previewError ? (
+                        <div className="flex items-center justify-between gap-2 text-rose-600 dark:text-rose-400">
+                          <span>{previewError}</span>
                           <button
                             type="button"
-                            onClick={() => setScopeOnlyTrack(true)}
-                            className={`rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer ${
-                              scopeOnlyTrack
-                                ? "bg-white dark:bg-blacksection text-foreground shadow-sm"
-                                : "text-muted-foreground"
-                            }`}
+                            onClick={() => void loadPreview()}
+                            className="font-semibold underline cursor-pointer shrink-0"
                           >
-                            仅当前方向{selectedTrackName ? `（${selectedTrackName}）` : ""}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setScopeOnlyTrack(false)}
-                            className={`rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer ${
-                              !scopeOnlyTrack
-                                ? "bg-white dark:bg-blacksection text-foreground shadow-sm"
-                                : "text-muted-foreground"
-                            }`}
-                          >
-                            本平台全部方向
+                            重试
                           </button>
                         </div>
-                      </div>
-                    )}
+                      ) : loadingPreview && !preview ? (
+                        <div className="flex items-center gap-2 py-1 text-muted-foreground">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          <span>正在统计久未出现的岗位…</span>
+                        </div>
+                      ) : preview ? (
+                        <div className="space-y-2">
+                          <div className="flex items-baseline flex-wrap gap-x-2 gap-y-0.5">
+                            <span className="text-muted-foreground">
+                              {activeTab === "verify" ? "本次将核验" : "本次将收起"}
+                            </span>
+                            <span className="text-xl font-bold text-primary tabular-nums leading-none">
+                              {activeTab === "verify" ? verifyTargetCount : preview.matchedCount}
+                            </span>
+                            <span className="text-muted-foreground">岗</span>
+                            {activeTab === "verify" && preview.verifiableCount > verifyTargetCount && (
+                              <span className="text-[11px] text-muted-foreground tabular-nums">
+                                （共 {preview.verifiableCount} 岗超 {preview.olderThanDays} 天未见，按最久未见优先）
+                              </span>
+                            )}
+                          </div>
 
-                    {/* 3. 默认安全保护开关 */}
-                    <div className="pt-2 border-t border-slate-100 dark:border-white/10 space-y-1.5">
-                      <div className="font-medium text-foreground">自动保护（勾选的岗位不会被收起或占用核验名额）</div>
-                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-                        <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-                          <input
-                            type="checkbox"
-                            checked={excludeDelivered}
-                            onChange={(e) => setExcludeDelivered(e.target.checked)}
-                            className="h-3.5 w-3.5 accent-teal-600"
-                          />
-                          <span>保留已投递岗位</span>
-                        </label>
-                        <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-                          <input
-                            type="checkbox"
-                            checked={excludeTracked}
-                            onChange={(e) => setExcludeTracked(e.target.checked)}
-                            className="h-3.5 w-3.5 accent-teal-600"
-                          />
-                          <span>保留跟进中 / 面试 / Offer</span>
-                        </label>
-                        <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-                          <input
-                            type="checkbox"
-                            checked={excludeStarred}
-                            onChange={(e) => setExcludeStarred(e.target.checked)}
-                            className="h-3.5 w-3.5 accent-teal-600"
-                          />
-                          <span>保留星标 / 平台收藏</span>
-                        </label>
-                      </div>
+                          <p className="text-[11.5px] text-muted-foreground leading-5">
+                            {activeTab === "verify" ? (
+                              <>
+                                只读打开原页核对（每条间隔 1.5–2.5 秒，可切页后台运行，遇滑块自动熔断）。
+                                {preview.protectedTotalCount > 0 && (
+                                  <span className="text-emerald-700 dark:text-emerald-300 font-medium">
+                                    {" "}已自动跳过 {preview.protectedTotalCount} 个已投/跟进/星标岗。
+                                  </span>
+                                )}
+                              </>
+                            ) : (
+                              <>
+                                仅把同条件复扫未再命中的老岗收进「已忽略/关闭」，后续扫到会自动恢复在招。
+                                {preview.protectedTotalCount > 0 && (
+                                  <span className="text-emerald-700 dark:text-emerald-300 font-medium">
+                                    {" "}已保护 {preview.protectedTotalCount} 个重要岗
+                                  </span>
+                                )}
+                                {preview.seenOnLatestScanCount > 0 && (
+                                  <span className="text-teal-700 dark:text-teal-300 font-medium">
+                                    {preview.protectedTotalCount > 0 ? "，" : " "}
+                                    已跳过最近扫描日仍健在的 {preview.seenOnLatestScanCount} 岗
+                                  </span>
+                                )}
+                                {(preview.protectedTotalCount > 0 || preview.seenOnLatestScanCount > 0) && "。"}
+                              </>
+                            )}
+                          </p>
+
+                          {/* 情况 4 久未扫描警告：仅真正触发时出现 */}
+                          {preview.scanStaleWarningMessage && (
+                            <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-900 dark:text-amber-200 leading-5">
+                              <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                              <span>{preview.scanStaleWarningMessage}</span>
+                            </div>
+                          )}
+                        </div>
+                      ) : null}
                     </div>
+                  </>
+                )}
 
-                    {/* 4. 情况 3 精确开关（仅存在已停扫旧词/寻岗来源岗时突出显示） */}
-                    {preview && preview.stoppedSourceCount > 0 && (
-                      <div className="pt-2 border-t border-slate-100 dark:border-white/10">
-                        <label className="flex items-start gap-2 cursor-pointer select-none text-foreground/90">
-                          <input
-                            type="checkbox"
-                            checked={includeStoppedSources}
-                            onChange={(e) => setIncludeStoppedSources(e.target.checked)}
-                            className="h-3.5 w-3.5 mt-0.5 accent-amber-600"
-                          />
-                          <span>
-                            一并包含<strong>「原搜索词已停扫 / 主动寻岗或收藏来源」</strong>的久未见岗位（
-                            <span className="tabular-nums font-semibold">{preview.stoppedSourceCount}</span> 岗；这些岗位未见可能是因为换了关键词，默认不自动纳入）
-                          </span>
-                        </label>
-                      </div>
-                    )}
+                {/* 单行免费护号防风控限额说明 + 可点击跳转（仅商业平台联网核验模式显示） */}
+                {activeTab === "verify" && !isSoe && preview && (
+                  <div
+                    title="择栖完全免费，无任何付费额度；限额仅用于避免高频打开详情页触发平台风控或封号"
+                    className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 pt-2.5 border-t border-slate-200/70 dark:border-white/10 text-[11px] text-muted-foreground"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <SlidersHorizontal className="h-3 w-3 text-teal-600 dark:text-teal-400 shrink-0" />
+                      <span>
+                        免费护号防风控：单次{" "}
+                        <strong className="font-medium text-foreground tabular-nums">{verifyBatchLimit}</strong> 岗，今日余量{" "}
+                        <strong
+                          className={`font-medium tabular-nums ${
+                            verifyQuotaRemaining <= 0 ? "text-rose-600 dark:text-rose-400" : "text-foreground"
+                          }`}
+                        >
+                          {verifyQuotaRemaining}/{verifyDailyLimit}
+                        </strong>
+                      </span>
+                    </span>
+                    <span className="inline-flex items-center gap-2.5 shrink-0">
+                      {onOpenConfig && (
+                        <button
+                          type="button"
+                          onClick={handleJumpToPlatformConfig}
+                          className="font-medium text-primary hover:underline underline-offset-2 cursor-pointer"
+                        >
+                          调整上限
+                        </button>
+                      )}
+                      <Link
+                        href="/env-config?tab=ai-policy"
+                        onClick={onClose}
+                        className="font-medium text-muted-foreground hover:text-primary hover:underline underline-offset-2"
+                      >
+                        解除限制
+                      </Link>
+                    </span>
                   </div>
-                )
-              )}
+                )}
+              </div>
 
-              {/* 实时预览统计卡 */}
-              {!(activeTab === "verify" && useSelectedIdsMode && allEligibleSelectedJobs.length > 0) &&
-                !(activeTab === "verify" && isSoe) && (
-                  <div className="rounded-xl border border-slate-200/85 dark:border-white/10 bg-slate-50/60 dark:bg-white/[0.02] p-3.5 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-foreground flex items-center gap-2">
-                        <span>实时命中预览</span>
-                        {loadingPreview && preview && (
-                          <span className="inline-flex items-center gap-1 text-[11px] font-normal text-primary">
-                            <Loader2 className="h-3 w-3 animate-spin" />
-                            正在按新条件刷新…
+              {/* 第 3 层：两行默认收起的轻折叠抽屉 */}
+              <div className="space-y-2">
+                {/* 抽屉 1：筛选与保护设置（勾选模式或央国企全局模式无需显示） */}
+                {!inSelectedVerifyMode && !(activeTab === "verify" && isSoe) && (
+                  <div className="rounded-xl border border-slate-200/80 dark:border-white/10 overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setShowAdvancedOptions((v) => !v)}
+                      className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left hover:bg-slate-50/80 dark:hover:bg-white/[0.03] transition-colors cursor-pointer"
+                    >
+                      <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                        {showAdvancedOptions ? (
+                          <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
+                        )}
+                        <span>筛选与保护设置</span>
+                      </span>
+                      <span className="flex items-center gap-1.5 text-[11px] text-muted-foreground truncate">
+                        <span className="truncate">{advancedSummary}</span>
+                        {preview && preview.stoppedSourceCount > 0 && (
+                          <span className="shrink-0 rounded-full bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300 tabular-nums">
+                            {includeStoppedSources ? "含" : "+"}
+                            {preview.stoppedSourceCount} 停扫旧词
                           </span>
                         )}
                       </span>
-                      <button
-                        type="button"
-                        disabled={loadingPreview}
-                        onClick={() => void loadPreview()}
-                        className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground cursor-pointer disabled:opacity-50"
-                      >
-                        <RefreshCw className={`h-3 w-3 ${loadingPreview ? "animate-spin" : ""}`} />
-                        刷新预览
-                      </button>
-                    </div>
+                    </button>
 
-                    {previewError ? (
-                      <div className="text-rose-600 dark:text-rose-400">{previewError}</div>
-                    ) : loadingPreview && !preview ? (
-                      <div className="flex items-center gap-2 py-2 text-muted-foreground">
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        正在分析本平台岗位观测记录…
+                    {showAdvancedOptions && (
+                      <div className="border-t border-slate-100 dark:border-white/10 bg-slate-50/40 dark:bg-white/[0.015] px-3.5 py-3 space-y-2.5">
+                        {selectedTrackId && selectedTrackId > 0 && (
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-muted-foreground">作用范围</span>
+                            <div className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/15 p-0.5 bg-white dark:bg-blacksection">
+                              <button
+                                type="button"
+                                onClick={() => setScopeOnlyTrack(true)}
+                                className={`rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer ${
+                                  scopeOnlyTrack
+                                    ? "bg-primary/12 text-primary"
+                                    : "text-muted-foreground hover:text-foreground"
+                                }`}
+                              >
+                                仅当前方向{selectedTrackName ? `（${selectedTrackName}）` : ""}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setScopeOnlyTrack(false)}
+                                className={`rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer ${
+                                  !scopeOnlyTrack
+                                    ? "bg-primary/12 text-primary"
+                                    : "text-muted-foreground hover:text-foreground"
+                                }`}
+                              >
+                                本平台全部方向
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="space-y-1.5">
+                          <div className="text-muted-foreground">
+                            自动跳过保护（勾选的岗位不会被收起或占用核验名额）
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-foreground/90">
+                            <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={excludeDelivered}
+                                onChange={(e) => setExcludeDelivered(e.target.checked)}
+                                className="h-3.5 w-3.5 accent-teal-600"
+                              />
+                              <span>
+                                保留已投递
+                                {preview && preview.protectedDeliveredCount > 0
+                                  ? ` (${preview.protectedDeliveredCount})`
+                                  : ""}
+                              </span>
+                            </label>
+                            <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={excludeTracked}
+                                onChange={(e) => setExcludeTracked(e.target.checked)}
+                                className="h-3.5 w-3.5 accent-teal-600"
+                              />
+                              <span>
+                                保留跟进/面试/Offer
+                                {preview && preview.protectedTrackedCount > 0
+                                  ? ` (${preview.protectedTrackedCount})`
+                                  : ""}
+                              </span>
+                            </label>
+                            <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={excludeStarred}
+                                onChange={(e) => setExcludeStarred(e.target.checked)}
+                                className="h-3.5 w-3.5 accent-teal-600"
+                              />
+                              <span>
+                                保留星标/平台收藏
+                                {preview && preview.protectedStarredCount > 0
+                                  ? ` (${preview.protectedStarredCount})`
+                                  : ""}
+                              </span>
+                            </label>
+                          </div>
+                        </div>
+
+                        {preview && preview.stoppedSourceCount > 0 && (
+                          <div className="pt-2 border-t border-slate-200/60 dark:border-white/10">
+                            <label className="flex items-start gap-2 cursor-pointer select-none text-foreground/90 leading-5">
+                              <input
+                                type="checkbox"
+                                checked={includeStoppedSources}
+                                onChange={(e) => setIncludeStoppedSources(e.target.checked)}
+                                className="h-3.5 w-3.5 mt-0.5 accent-amber-600"
+                              />
+                              <span>
+                                一并包含原搜索词已停扫或寻岗/收藏来源的久未见岗位（
+                                <span className="font-semibold tabular-nums">{preview.stoppedSourceCount}</span>{" "}
+                                岗，未见可能是因为换了关键词，默认不纳入）
+                              </span>
+                            </label>
+                          </div>
+                        )}
+
+                        {preview?.latestPlatformSeenAt && (
+                          <div className="pt-1.5 border-t border-slate-200/60 dark:border-white/10 text-[11px] text-muted-foreground tabular-nums">
+                            本平台最近一次列表扫描：{formatDateShort(preview.latestPlatformSeenAt)}
+                            {preview.daysSinceLastScan != null && preview.daysSinceLastScan > 0
+                              ? `（${preview.daysSinceLastScan} 天前）`
+                              : "（今天）"}
+                          </div>
+                        )}
                       </div>
-                    ) : preview ? (
-                      <>
-                        {/* 情况 4 久未扫描阻断/警告 */}
-                        {preview.scanStaleWarningMessage && (
-                          <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-amber-900 dark:text-amber-200 leading-5">
-                            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
-                            <span>{preview.scanStaleWarningMessage}</span>
-                          </div>
-                        )}
-
-                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 tabular-nums">
-                          <div className="rounded-lg bg-white dark:bg-blacksection border border-slate-200/75 dark:border-white/10 px-2.5 py-2">
-                            <div className="text-[11px] text-muted-foreground">
-                              {activeTab === "verify" ? "本次可实测" : "本次将软收起"}
-                            </div>
-                            <div className="text-base font-bold text-primary mt-0.5">
-                              {activeTab === "verify" ? verifyTargetCount : preview.matchedCount}
-                              <span className="text-[11px] font-normal text-muted-foreground ml-1">岗</span>
-                            </div>
-                          </div>
-                          <div className="rounded-lg bg-white dark:bg-blacksection border border-slate-200/75 dark:border-white/10 px-2.5 py-2">
-                            <div className="text-[11px] text-muted-foreground">复扫未再命中</div>
-                            <div className="text-base font-bold text-foreground mt-0.5">
-                              {preview.rescannedMissedCount}
-                              <span className="text-[11px] font-normal text-muted-foreground ml-1">岗</span>
-                            </div>
-                          </div>
-                          <div className="rounded-lg bg-white dark:bg-blacksection border border-slate-200/75 dark:border-white/10 px-2.5 py-2">
-                            <div className="text-[11px] text-muted-foreground">原词停扫 / 寻岗</div>
-                            <div className="text-base font-bold text-amber-700 dark:text-amber-300 mt-0.5">
-                              {preview.stoppedSourceCount}
-                              <span className="text-[11px] font-normal text-muted-foreground ml-1">岗</span>
-                            </div>
-                          </div>
-                          <div className="rounded-lg bg-white dark:bg-blacksection border border-slate-200/75 dark:border-white/10 px-2.5 py-2">
-                            <div className="text-[11px] text-muted-foreground">已自动保护跳过</div>
-                            <div className="text-base font-bold text-emerald-700 dark:text-emerald-300 mt-0.5">
-                              {preview.protectedTotalCount}
-                              <span className="text-[11px] font-normal text-muted-foreground ml-1">岗</span>
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
-                          {preview.protectedTotalCount > 0 && (
-                            <span>
-                              保护明细：已投递 {preview.protectedDeliveredCount} · 跟进/Offer {preview.protectedTrackedCount} · 星标收藏 {preview.protectedStarredCount}
-                            </span>
-                          )}
-                          {preview.seenOnLatestScanCount > 0 && activeTab === "fold" && (
-                            <span className="text-teal-700 dark:text-teal-300">
-                              已跳过最近一轮扫描日仍健在的 {preview.seenOnLatestScanCount} 岗
-                            </span>
-                          )}
-                          {activeTab === "verify" && preview.verifiableCount > verifyTargetCount && (
-                            <span>
-                              符合条件共 {preview.verifiableCount} 岗，本次按最久未见优先先验 {verifyTargetCount} 岗
-                            </span>
-                          )}
-                        </div>
-
-                        {/* 示例岗位预览 */}
-                        {preview.sampleJobs.length > 0 && (
-                          <div className="pt-2 border-t border-slate-200/70 dark:border-white/10 space-y-1">
-                            <div className="text-[11px] font-medium text-muted-foreground">
-                              示例岗位（按最久未出现排序，最多展示 {preview.sampleJobs.length} 条）
-                            </div>
-                            <div className="divide-y divide-slate-200/60 dark:divide-white/[0.06] rounded-lg border border-slate-200/70 dark:border-white/10 bg-white dark:bg-blacksection px-2.5">
-                              {preview.sampleJobs.map((s) => (
-                                <div key={s.id} className="flex flex-wrap items-center justify-between gap-2 py-1.5 text-[11.5px]">
-                                  <div className="min-w-0 truncate">
-                                    <span className="font-medium text-foreground">{s.jobName || "未命名岗位"}</span>
-                                    {s.companyName && (
-                                      <span className="ml-1.5 text-muted-foreground privacy-mask">{s.companyName}</span>
-                                    )}
-                                    {s.salary && (
-                                      <span className="ml-1.5 text-orange-600 dark:text-orange-400 font-medium privacy-mask tabular-nums">
-                                        {s.salary}
-                                      </span>
-                                    )}
-                                  </div>
-                                  <div className="flex items-center gap-1.5 shrink-0 text-[10.5px]">
-                                    <span className="rounded bg-slate-100 dark:bg-white/10 px-1.5 py-0.5 text-muted-foreground">
-                                      {s.staleReasonLabel || "久未出现"}
-                                    </span>
-                                    <span className="font-semibold text-amber-700 dark:text-amber-300 tabular-nums">
-                                      {s.daysUnseen} 天未见
-                                    </span>
-                                  </div>
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-                      </>
-                    ) : null}
+                    )}
                   </div>
                 )}
+
+                {/* 抽屉 2：即将处理的岗位名单（默认收起） */}
+                {sampleCount > 0 && !(activeTab === "verify" && isSoe && !inSelectedVerifyMode) && (
+                  <div className="rounded-xl border border-slate-200/80 dark:border-white/10 overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setShowSampleList((v) => !v)}
+                      className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left hover:bg-slate-50/80 dark:hover:bg-white/[0.03] transition-colors cursor-pointer"
+                    >
+                      <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                        {showSampleList ? (
+                          <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
+                        )}
+                        <span>{inSelectedVerifyMode ? "查看已勾选的待核验岗位" : "查看即将处理的岗位示例"}</span>
+                      </span>
+                      <span className="text-[11px] text-muted-foreground tabular-nums">
+                        {inSelectedVerifyMode
+                          ? `剩余 ${eligibleSelectedJobs.length} 岗`
+                          : `最久未见前 ${preview?.sampleJobs.length ?? 0} 条`}
+                      </span>
+                    </button>
+
+                    {showSampleList && (
+                      <div className="border-t border-slate-100 dark:border-white/10 bg-white dark:bg-blacksection/60 max-h-48 overflow-y-auto divide-y divide-slate-100 dark:divide-white/[0.06] px-3.5">
+                        {inSelectedVerifyMode ? (
+                          <>
+                            {eligibleSelectedJobs.slice(0, 20).map((job) => (
+                              <div key={job.id} className="flex items-center justify-between gap-2 py-1.5 text-[11.5px]">
+                                <div className="min-w-0 truncate">
+                                  <span className="font-medium text-foreground">{job.jobName}</span>
+                                  {job.companyName && (
+                                    <span className="ml-1.5 text-muted-foreground privacy-mask">{job.companyName}</span>
+                                  )}
+                                </div>
+                                <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
+                                  {job.lastSeenAt ? `上次见到 ${formatDateShort(job.lastSeenAt).slice(5, 10)}` : "在招"}
+                                </span>
+                              </div>
+                            ))}
+                            {eligibleSelectedJobs.length > 20 && (
+                              <div className="py-1.5 text-[11px] text-muted-foreground text-center">
+                                其余 {eligibleSelectedJobs.length - 20} 岗未展开
+                              </div>
+                            )}
+                          </>
+                        ) : (
+                          preview?.sampleJobs.map((s) => (
+                            <div key={s.id} className="flex items-center justify-between gap-2 py-1.5 text-[11.5px]">
+                              <div className="min-w-0 truncate">
+                                <span className="font-medium text-foreground">{s.jobName || "未命名岗位"}</span>
+                                {s.companyName && (
+                                  <span className="ml-1.5 text-muted-foreground privacy-mask">{s.companyName}</span>
+                                )}
+                                {s.salary && (
+                                  <span className="ml-1.5 text-orange-600 dark:text-orange-400 font-medium privacy-mask tabular-nums">
+                                    {s.salary}
+                                  </span>
+                                )}
+                              </div>
+                              <span className="shrink-0 text-[11px] font-medium text-amber-700 dark:text-amber-300 tabular-nums">
+                                {s.daysUnseen} 天未见
+                              </span>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
 
               {submitError && (
                 <div className="flex items-start gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300">
@@ -1265,35 +1347,14 @@ export function StaleJobCleanupModal({
           )}
         </div>
 
-        {/* 底部操作栏 */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#d7e0ec]/80 dark:border-white/10 bg-slate-50/75 dark:bg-white/[0.02] px-5 py-3 shrink-0">
+        {/* 极简底部操作栏 */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#d7e0ec]/75 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.02] px-5 py-3 shrink-0">
           <div className="text-[11px] text-muted-foreground">
-            {activeTab === "monitor" && isVerifyRunning ? (
-              "可点击右上角或「转入后台」继续看列表，核验会在后台持续同步。"
-            ) : activeTab === "verify" && !isSoe && verifyQuotaRemaining <= 0 ? (
-              <span>
-                今日防风控详情上限已达阈值（免费软件，仅为护号防封）；可先用模式 B 本地收起，或
-                {onOpenConfig ? (
-                  <button
-                    type="button"
-                    onClick={handleJumpToPlatformConfig}
-                    className="mx-1 font-semibold text-primary underline underline-offset-2 cursor-pointer"
-                  >
-                    前往平台配置调高
-                  </button>
-                ) : null}
-                <Link
-                  href="/env-config?tab=ai-policy"
-                  onClick={onClose}
-                  className="ml-0.5 font-semibold text-primary underline underline-offset-2"
-                >
-                  系统设置解除限额
-                </Link>
-                。
-              </span>
-            ) : (
-              "所有操作均为软归档，不会删除历史记录或影响投递计数。"
-            )}
+            {activeTab === "monitor" && isVerifyRunning
+              ? "可转入后台继续看列表，核验结果自动同步。"
+              : activeTab === "verify" && !isSoe && verifyQuotaRemaining <= 0
+              ? "今日防风控余量已满，可切「直接先收起」或点上方调整上限。"
+              : "仅软归档不删记录，随时可撤销。"}
           </div>
           <div className="flex items-center gap-2">
             {activeTab === "monitor" && isVerifyRunning ? (
@@ -1329,8 +1390,8 @@ export function StaleJobCleanupModal({
                   disabled={
                     submitting ||
                     isVerifyRunning ||
-                    (useSelectedIdsMode && eligibleSelectedJobs.length <= 0) ||
-                    (!isSoe && !useSelectedIdsMode && !isPreviewFresh) ||
+                    (inSelectedVerifyMode && eligibleSelectedJobs.length <= 0) ||
+                    (!isSoe && !inSelectedVerifyMode && !isPreviewFresh) ||
                     (!isSoe && (verifyQuotaRemaining <= 0 || verifyTargetCount <= 0))
                   }
                   onClick={() => void handleStartLiveVerify()}
@@ -1342,10 +1403,10 @@ export function StaleJobCleanupModal({
                     <Radar className="mr-1.5 h-3.5 w-3.5" />
                   )}
                   {isSoe
-                    ? useSelectedIdsMode
+                    ? inSelectedVerifyMode
                       ? `核验所选 (${verifyTargetCount} 岗)`
-                      : "立即核验过期截止日"
-                    : `开始实测核验 (${verifyTargetCount} 岗)`}
+                      : "立即核验截止日"
+                    : `开始核验 (${verifyTargetCount} 岗)`}
                 </Button>
               </>
             ) : (
@@ -1365,7 +1426,7 @@ export function StaleJobCleanupModal({
                   ) : (
                     <Archive className="mr-1.5 h-3.5 w-3.5" />
                   )}
-                  {loadingPreview ? "正在刷新预览…" : `确认软收起 (${preview?.matchedCount ?? 0} 岗)`}
+                  {loadingPreview ? "更新中…" : `确认收起 (${preview?.matchedCount ?? 0} 岗)`}
                 </Button>
               </>
             )}
