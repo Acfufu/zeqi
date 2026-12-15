@@ -738,6 +738,96 @@ class UpdateSystemTest {
         }
     }
 
+    @Test
+    void macOsAppBundleAllowsUpdateCheckWithoutAutoApplyAndProvidesDmgLink(
+            @TempDir(factory = UpdateSystemTest.RealPathTempDir.class) Path tempDir) throws Exception {
+        Path bundleRes = tempDir.resolve("ZeQi.app").resolve("Contents").resolve("Resources");
+        Path dataDir = tempDir.resolve("UserData");
+        Files.createDirectories(bundleRes.resolve("app"));
+        Files.writeString(bundleRes.resolve("app").resolve("zeqi.jar"), "OLD-MAC-JAR", StandardCharsets.UTF_8);
+
+        KeyPair kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        UpdateManifest manifest = UpdateManifest.builder()
+                .schemaVersion(1)
+                .version("1.3.0")
+                .publishedAt("2026-12-16T04:00:00Z")
+                .minShellVersion("1.1.0")
+                .releasePageUrl("https://github.com/banbanzhige/zeqi/releases/tag/v1.3.0")
+                .fullPackageUrl("https://github.com/banbanzhige/zeqi/releases/download/v1.3.0/ZeQi-Portable-Full-v1.3.0-win-x64.zip")
+                .highlights(List.of("新增醒目更新提醒", "优化多平台体验"))
+                .components(Map.of(
+                        "bundle", ManifestComponent.builder()
+                                .version("1.3.0").kind("zip-bundle").target(".")
+                                .asset("zeqi-update-v1.3.0.zip")
+                                .allowedEntries(List.of("app/zeqi.jar"))
+                                .size(1024).sha256("a".repeat(64)).build()
+                ))
+                .build();
+        byte[] manifestBytes = MAPPER.writeValueAsBytes(manifest);
+        String sig = signBase64(kp.getPrivate(), manifestBytes);
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/manifest.json", ex -> {
+            ex.sendResponseHeaders(200, manifestBytes.length);
+            try (OutputStream os = ex.getResponseBody()) {
+                os.write(manifestBytes);
+            }
+        });
+        server.createContext("/manifest.json.sig", ex -> {
+            byte[] b = sig.getBytes(StandardCharsets.UTF_8);
+            ex.sendResponseHeaders(200, b.length);
+            try (OutputStream os = ex.getResponseBody()) {
+                os.write(b);
+            }
+        });
+        server.start();
+
+        try {
+            String base = "http://127.0.0.1:" + server.getAddress().getPort();
+            ZeQiRuntimeProperties props = new ZeQiRuntimeProperties();
+            props.setRunMode("desktop");
+            props.setDataDir(dataDir.toString());
+            props.getUpdate().setEnabled(true);
+            props.getUpdate().setAutoCheck(true);
+            props.getUpdate().setUpdaterProtocol(0);
+            props.getUpdate().setShellVersion("1.2.1");
+            props.getUpdate().setManifestUrl(base + "/manifest.json");
+            props.getUpdate().setManifestSigUrl(base + "/manifest.json.sig");
+
+            // 1. Apple Silicon (mac/arm64)
+            UpdateService armMac = new UpdateService(
+                    props, bundleRes, "1.2.1", kp.getPublic(),
+                    new UpdateMirrorDownloader(true), code -> {}, () -> null
+            );
+            armMac.overridePlatformForTest("mac", "arm64");
+            UpdateStatusDto armStatus = armMac.checkForUpdates(true);
+            assertEquals("AVAILABLE", armStatus.getState());
+            assertTrue(armStatus.isUpdateAvailable());
+            assertTrue(armStatus.isAutoCheckEnabled());
+            assertFalse(armStatus.isAutoApplySupported());
+            assertFalse(armStatus.isShellUpgradeRequired());
+            assertEquals("mac", armStatus.getPlatformOs());
+            assertEquals("arm64", armStatus.getPlatformArch());
+            assertEquals(
+                    "https://github.com/banbanzhige/zeqi/releases/download/v1.3.0/ZeQi-v1.3.0-mac-arm64.dmg",
+                    armStatus.getRecommendedDownloadUrl()
+            );
+            assertTrue(Files.exists(dataDir.resolve(".updater").resolve("last-check.txt")));
+            assertFalse(Files.exists(bundleRes.resolve(".updater")));
+
+            // 2. Intel Mac (mac/x64) 安全指向 Release 发布页，避免无 Intel 资产时 404
+            UpdateService intelMac = new UpdateService(
+                    props, bundleRes, "1.2.1", kp.getPublic(),
+                    new UpdateMirrorDownloader(true), code -> {}, () -> null
+            );
+            intelMac.overridePlatformForTest("mac", "x64");
+            UpdateStatusDto intelStatus = intelMac.checkForUpdates(true);
+            assertEquals("https://github.com/banbanzhige/zeqi/releases/tag/v1.3.0", intelStatus.getRecommendedDownloadUrl());
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private static String signBase64(PrivateKey privateKey, byte[] payload) throws Exception {
         Signature sig = Signature.getInstance("Ed25519");
         sig.initSign(privateKey);

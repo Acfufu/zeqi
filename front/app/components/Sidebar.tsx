@@ -5,6 +5,7 @@ import { usePathname } from 'next/navigation'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTheme } from 'next-themes'
 import {
+  ArrowUpCircle,
   Bell,
   Check,
   ChevronDown,
@@ -50,7 +51,14 @@ import {
   normalizePlatformId,
   notifyPlatformVisibilityChanged,
 } from '@/lib/platforms'
-import { fetchUpdateStatus, latestUpdateStatus, type UpdateStatusDto } from '@/lib/updater'
+import {
+  OPEN_UPDATE_MODAL_EVENT,
+  UPDATE_STATUS_CHANGED_EVENT,
+  fetchUpdateStatus,
+  latestUpdateStatus,
+  notifyUpdateStatusChanged,
+  type UpdateStatusDto,
+} from '@/lib/updater'
 
 type LoginInfo = { isLoggedIn: boolean; checked: boolean; savedSession?: boolean }
 type ActiveAiInfo = {
@@ -113,8 +121,16 @@ export default function Sidebar({
   const [changelogOpen, setChangelogOpen] = useState(false)
   const [hasUnreadRelease, setHasUnreadRelease] = useState(false)
   const [updateStatus, setUpdateStatus] = useState<UpdateStatusDto | null>(null)
-  const syncUpdateStatus = useCallback((next: UpdateStatusDto | null) => {
-    setUpdateStatus((current) => latestUpdateStatus(current, next))
+  const updateStatusRef = useRef<UpdateStatusDto | null>(null)
+  const syncUpdateStatus = useCallback((next: UpdateStatusDto | null, broadcast = true) => {
+    const merged = latestUpdateStatus(updateStatusRef.current, next)
+    if (merged !== updateStatusRef.current) {
+      updateStatusRef.current = merged
+      setUpdateStatus(merged)
+      if (broadcast && merged) {
+        notifyUpdateStatusChanged(merged)
+      }
+    }
   }, [])
   const [themeMenuOpen, setThemeMenuOpen] = useState(false)
   const themeMenuRef = useRef<HTMLDivElement | null>(null)
@@ -248,13 +264,29 @@ export default function Sidebar({
     } catch {}
   }, [])
 
-  const openChangelog = () => {
+  const openChangelog = useCallback(() => {
     setChangelogOpen(true)
     setHasUnreadRelease(false)
     try {
       window.localStorage.setItem(SEEN_CHANGELOG_VERSION_KEY, BRAND.version)
     } catch {}
-  }
+  }, [])
+
+  useEffect(() => {
+    const onOpenModal = () => openChangelog()
+    const onStatusChanged = (ev: Event) => {
+      const custom = ev as CustomEvent<UpdateStatusDto | null>
+      if (custom.detail) {
+        syncUpdateStatus(custom.detail, false)
+      }
+    }
+    window.addEventListener(OPEN_UPDATE_MODAL_EVENT, onOpenModal)
+    window.addEventListener(UPDATE_STATUS_CHANGED_EVENT, onStatusChanged)
+    return () => {
+      window.removeEventListener(OPEN_UPDATE_MODAL_EVENT, onOpenModal)
+      window.removeEventListener(UPDATE_STATUS_CHANGED_EVENT, onStatusChanged)
+    }
+  }, [openChangelog, syncUpdateStatus])
 
   useEffect(() => {
     if (!themeMenuOpen) return
@@ -322,9 +354,21 @@ export default function Sidebar({
     const startupTimer = window.setTimeout(() => {
       void check()
     }, 600)
+    // 后端启动 5 秒后执行静默更新检查，前端在第 8 秒补拉一次更新状态，避免干等 30 秒轮询
+    const fastUpdateTimer = window.setTimeout(async () => {
+      try {
+        const upd = await fetchUpdateStatus(AbortSignal.timeout(3000))
+        if (upd) {
+          syncUpdateStatus(upd)
+        }
+      } catch {
+        // 静默忽略
+      }
+    }, 8000)
     const interval = setInterval(check, 30000)
     return () => {
       window.clearTimeout(startupTimer)
+      window.clearTimeout(fastUpdateTimer)
       clearInterval(interval)
     }
   }, [syncUpdateStatus, fetchOffersBadge])
@@ -1099,6 +1143,40 @@ export default function Sidebar({
                 </div>
               )}
             </Link>
+          </Tooltip>
+        </div>
+      )}
+
+      {/* 3.5 新版本醒目提示条（发现新版本时常驻底栏上方，替代难以察觉的 6px 小圆点） */}
+      {updateStatus?.updateAvailable && updateStatus.latestVersion && (
+        <div className={collapsed ? 'shrink-0 px-2 pb-2' : 'shrink-0 px-3 pb-2.5'}>
+          <Tooltip
+            side="right"
+            asBlock
+            content={`发现新版本 ${formatVersionTag(updateStatus.latestVersion)} · 点击查看更新内容并升级`}
+          >
+            <button
+              type="button"
+              onClick={openChangelog}
+              aria-label={`发现新版本 ${formatVersionTag(updateStatus.latestVersion)}，点击查看更新`}
+              className={`group flex w-full items-center rounded-xl border border-primary/35 bg-primary/10 text-primary hover:bg-primary/15 transition-colors cursor-pointer ${
+                collapsed ? 'justify-center h-9' : 'justify-between gap-2 px-2.5 py-2'
+              }`}
+            >
+              <span className="inline-flex items-center gap-1.5 min-w-0">
+                <ArrowUpCircle className="h-3.5 w-3.5 shrink-0" />
+                {!collapsed && (
+                  <span className="truncate text-[11.5px] font-semibold leading-tight">
+                    发现新版本 {formatVersionTag(updateStatus.latestVersion)}
+                  </span>
+                )}
+              </span>
+              {!collapsed && (
+                <span className="shrink-0 rounded-md bg-primary/15 px-1.5 py-0.5 text-[10px] font-semibold leading-none group-hover:bg-primary group-hover:text-primary-foreground transition-colors">
+                  去更新
+                </span>
+              )}
+            </button>
           </Tooltip>
         </div>
       )}
