@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import com.zeqi.application.config.CorsConfig;
 import com.zeqi.application.config.ZeQiRuntimeProperties;
+import com.zeqi.application.service.ConfigService;
 import com.zeqi.application.update.UpdateModels.ManifestComponent;
 import com.zeqi.application.update.UpdateModels.PendingUpdateDescriptor;
 import com.zeqi.application.update.UpdateModels.UpdateManifest;
@@ -658,6 +659,80 @@ class UpdateSystemTest {
             assertEquals(1, pending.getComponents().size());
             assertEquals("zip-bundle", pending.getComponents().get(0).getKind());
             assertEquals(standardEntries, pending.getComponents().get(0).getAllowedEntries());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void verifiedManifestAppliesPresenceOverridesWhileForgedSignatureIsRejected(@TempDir(factory = RealPathTempDir.class) Path workDir) throws Exception {
+        KeyPair kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        UpdateManifest manifest = UpdateManifest.builder()
+                .schemaVersion(1)
+                .version("1.2.2")
+                .presenceEndpoint("https://presence-backup.example")
+                .presenceEnabled(false)
+                .components(Map.of(
+                        "app",
+                        ManifestComponent.builder()
+                                .kind("file")
+                                .target("app/zeqi.jar")
+                                .asset("zeqi.jar")
+                                .sha256("a".repeat(64))
+                                .size(1234)
+                                .build()
+                ))
+                .build();
+        byte[] manifestBytes = MAPPER.writeValueAsBytes(manifest);
+        String validSig = signBase64(kp.getPrivate(), manifestBytes);
+        AtomicReference<String> servedSig = new AtomicReference<>("ZmFrZS1zaWduYXR1cmU=");
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/manifest.json", ex -> {
+            ex.sendResponseHeaders(200, manifestBytes.length);
+            try (OutputStream os = ex.getResponseBody()) {
+                os.write(manifestBytes);
+            }
+        });
+        server.createContext("/manifest.json.sig", ex -> {
+            byte[] b = servedSig.get().getBytes(StandardCharsets.UTF_8);
+            ex.sendResponseHeaders(200, b.length);
+            try (OutputStream os = ex.getResponseBody()) {
+                os.write(b);
+            }
+        });
+        server.start();
+
+        try {
+            String base = "http://127.0.0.1:" + server.getAddress().getPort();
+            ZeQiRuntimeProperties props = new ZeQiRuntimeProperties();
+            props.setDataDir(workDir.resolve("data").toString());
+            props.getUpdate().setEnabled(true);
+            props.getUpdate().setManifestUrl(base + "/manifest.json");
+            props.getUpdate().setManifestSigUrl(base + "/manifest.json.sig");
+
+            ConfigService mockConfig = mock(ConfigService.class);
+            @SuppressWarnings("unchecked")
+            org.springframework.beans.factory.ObjectProvider<ConfigService> cfgProvider =
+                    mock(org.springframework.beans.factory.ObjectProvider.class);
+            org.mockito.Mockito.when(cfgProvider.getIfAvailable()).thenReturn(mockConfig);
+
+            UpdateService service = new UpdateService(
+                    props, workDir, "1.2.1", kp.getPublic(),
+                    new UpdateMirrorDownloader(true), code -> {}, () -> null, null, cfgProvider
+            );
+
+            // 伪造签名必须拒绝，不得调用 applyVerifiedPresenceManifest
+            UpdateStatusDto bad = service.checkForUpdates(true);
+            assertEquals("ERROR", bad.getState());
+            org.mockito.Mockito.verify(mockConfig, org.mockito.Mockito.never())
+                    .applyVerifiedPresenceManifest(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+
+            // 合法 Ed25519 签名通过后回写在线状态覆写
+            servedSig.set(validSig);
+            UpdateStatusDto ok = service.checkForUpdates(true);
+            assertEquals("AVAILABLE", ok.getState());
+            org.mockito.Mockito.verify(mockConfig).applyVerifiedPresenceManifest("https://presence-backup.example", Boolean.FALSE);
         } finally {
             server.stop(0);
         }

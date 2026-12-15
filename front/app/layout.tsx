@@ -7,6 +7,7 @@ import DesktopThemeSync from "./components/DesktopThemeSync";
 import DesktopCloseGuard from "./components/DesktopCloseGuard";
 import { AuthLockProvider } from "./components/AuthLockProvider";
 import { DisclaimerProvider } from "./components/DisclaimerGate";
+import PresenceUpgradeNoticeCard from "./components/PresenceUpgradeNoticeCard";
 import { WhaleEasterEggLayer } from "./components/WhaleThemeArt";
 import { PrivacyProvider } from "./components/PrivacyProvider";
 import FeedbackReasonToast from "./components/FeedbackReasonToast";
@@ -68,6 +69,7 @@ export default function RootLayout({
                       {children}
                     </ContentArea>
                   </div>
+                  <PresenceUpgradeNoticeCard />
                   <FeedbackReasonToast />
                 </DisclaimerProvider>
               </AuthLockProvider>

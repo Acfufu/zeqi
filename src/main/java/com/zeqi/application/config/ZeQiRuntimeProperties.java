@@ -67,6 +67,8 @@ public class ZeQiRuntimeProperties {
 
     private AuthProperties auth = new AuthProperties();
 
+    private PresenceProperties presence = new PresenceProperties();
+
     @Data
     public static class BrowserProperties {
         /** 显式指定的浏览器可执行文件路径（最高优先级） */
@@ -136,6 +138,30 @@ public class ZeQiRuntimeProperties {
 
         /** 勾选「免重复输入」时的会话有效期（天，默认 7 天） */
         private int sessionTtlDays = 7;
+    }
+
+    @Data
+    public static class PresenceProperties {
+        /** 是否启用在线状态模块 */
+        private boolean enabled = true;
+
+        /** 默认采集端点（HTTPS 自定义域名，可被 ZEQI_PRESENCE_ENDPOINT 或 Ed25519 签名清单覆写） */
+        private String endpoint = "https://zeqi-presence.88888115.xyz";
+
+        /** 心跳基准间隔（分钟，实际发送带 ±30s 随机抖动） */
+        private int heartbeatIntervalMinutes = 10;
+
+        /** TCP+TLS 建连超时（毫秒） */
+        private int connectTimeoutMillis = 2000;
+
+        /** 单次心跳请求总超时（毫秒） */
+        private int timeoutMillis = 3000;
+
+        /** 优雅停机发送离场通知的硬超时（毫秒） */
+        private int leaveTimeoutMillis = 600;
+
+        /** DEV 开发运行模式默认跳过真实外发，避免调试期污染统计 */
+        private boolean allowInDevMode = false;
     }
 
     public RunMode getResolvedRunMode() {

@@ -30,6 +30,7 @@ import {
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import BrandLogo from '@/app/components/BrandLogo'
 import ChangelogModal from '@/app/components/ChangelogModal'
+import PresenceStatusBadge from '@/app/components/PresenceStatusBadge'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { useAuthLock } from '@/app/components/AuthLockProvider'
 import { ApronWhaleIcon } from '@/app/components/WhaleThemeArt'
@@ -526,48 +527,51 @@ export default function Sidebar({
         collapsed ? 'w-[72px]' : 'w-60'
       }`}
     >
-      {/* 1. 极简品牌头 + 一键折叠 */}
+      {/* 1. 极简品牌头 + 在线状态胶囊 + 一键折叠 */}
       <div
         className={`shrink-0 flex items-center border-b border-slate-200/75 dark:border-white/10 ${
-          collapsed ? 'flex-col gap-2 px-2 py-3.5' : 'justify-between gap-2 px-4 py-4'
+          collapsed ? 'flex-col gap-2 px-2 py-3.5' : 'justify-between gap-1.5 px-3.5 py-4'
         }`}
       >
-        <Tooltip content={collapsed ? `${BRAND.name} ${BRAND.englishName} · ${BRAND.slogan}` : undefined} side="right">
-          <Link
-            href="/"
-            prefetch={false}
-            aria-label={collapsed ? `${BRAND.name}主页` : undefined}
-            className="group flex items-center gap-2.5 min-w-0"
-          >
-            {collapsed ? (
-              <BrandLogo
-                size={36}
-                className="rounded-xl shadow-sm transition-transform duration-150 group-hover:scale-105"
-              />
-            ) : (
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <span className="celadon-serif truncate text-[19px] font-bold tracking-[0.2em] text-slate-900 dark:text-white leading-none">
-                    {BRAND.name}
-                  </span>
-                  <span
-                    aria-hidden="true"
-                    className="celadon-only-flex h-[17px] w-[17px] shrink-0 items-center justify-center rounded-[3px] bg-[#c84b37] text-[10px] font-bold text-[#fff8f6] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.28)] leading-none"
-                    style={{ fontFamily: '"Songti SC", "Noto Serif SC", "STSong", Georgia, serif' }}
-                  >
-                    栖
-                  </span>
-                  <span className="celadon-hide inline-flex items-center rounded-md bg-teal-500/12 px-1.5 py-0.5 text-[10px] font-semibold tracking-wider text-teal-700 dark:text-teal-300 leading-none">
-                    {BRAND.englishName}
-                  </span>
+        <div className={collapsed ? 'flex flex-col items-center gap-1.5' : 'flex items-center gap-2 min-w-0'}>
+          <Tooltip content={collapsed ? `${BRAND.name} ${BRAND.englishName} · ${BRAND.slogan}` : undefined} side="right">
+            <Link
+              href="/"
+              prefetch={false}
+              aria-label={collapsed ? `${BRAND.name}主页` : undefined}
+              className="group flex items-center gap-2.5 min-w-0"
+            >
+              {collapsed ? (
+                <BrandLogo
+                  size={36}
+                  className="rounded-xl shadow-sm transition-transform duration-150 group-hover:scale-105"
+                />
+              ) : (
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="celadon-serif truncate text-[19px] font-bold tracking-[0.2em] text-slate-900 dark:text-white leading-none">
+                      {BRAND.name}
+                    </span>
+                    <span
+                      aria-hidden="true"
+                      className="celadon-only-flex h-[17px] w-[17px] shrink-0 items-center justify-center rounded-[3px] bg-[#c84b37] text-[10px] font-bold text-[#fff8f6] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.28)] leading-none"
+                      style={{ fontFamily: '"Songti SC", "Noto Serif SC", "STSong", Georgia, serif' }}
+                    >
+                      栖
+                    </span>
+                    <span className="celadon-hide inline-flex items-center rounded-md bg-teal-500/12 px-1.5 py-0.5 text-[10px] font-semibold tracking-wider text-teal-700 dark:text-teal-300 leading-none">
+                      {BRAND.englishName}
+                    </span>
+                  </div>
+                  <div className="truncate text-[11px] tracking-wide text-slate-500 dark:text-slate-400 mt-1">
+                    {BRAND.slogan}
+                  </div>
                 </div>
-                <div className="truncate text-[11px] tracking-wide text-slate-500 dark:text-slate-400 mt-1">
-                  {BRAND.slogan}
-                </div>
-              </div>
-            )}
-          </Link>
-        </Tooltip>
+              )}
+            </Link>
+          </Tooltip>
+          <PresenceStatusBadge collapsed={collapsed} />
+        </div>
 
         {!collapsed && authStatus?.lockEnabled && authStatus?.authenticated && !onToggleCollapse && (
           <Tooltip content="立即锁屏：离开工位时一键锁定工作台" side="right">

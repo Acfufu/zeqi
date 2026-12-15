@@ -46,6 +46,10 @@ public final class UpdateModels {
         private String minShellVersion;
         private String releasePageUrl;
         private String fullPackageUrl;
+        /** 可选：经 Ed25519 验签的在线状态远端采集端点热覆写（仅接受 https://） */
+        private String presenceEndpoint;
+        /** 可选：经 Ed25519 验签的在线状态紧急熔断开关（false 时静默停发） */
+        private Boolean presenceEnabled;
         @Builder.Default
         private List<String> highlights = new ArrayList<>();
         @Builder.Default
@@ -187,6 +191,10 @@ public final class UpdateModels {
         private String publishedAt;
         private String releasePageUrl;
         private String fullPackageUrl;
+        /** 可选：经 Ed25519 验签的在线状态远端采集端点热覆写（仅接受 https://） */
+        private String presenceEndpoint;
+        /** 可选：经 Ed25519 验签的在线状态紧急熔断开关（false 时静默停发） */
+        private Boolean presenceEnabled;
         @Builder.Default
         private List<String> highlights = new ArrayList<>();
         @Builder.Default

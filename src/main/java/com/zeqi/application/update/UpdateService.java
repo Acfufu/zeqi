@@ -219,9 +219,24 @@ public class UpdateService {
             Supplier<String> busyReasonSupplierOverride,
             DataSource dataSource
     ) {
+        this(runtimeProperties, workDirOverride, currentVersion, trustPublicKey, downloader,
+                exitTrigger, busyReasonSupplierOverride, dataSource, null);
+    }
+
+    UpdateService(
+            ZeQiRuntimeProperties runtimeProperties,
+            Path workDirOverride,
+            String currentVersion,
+            PublicKey trustPublicKey,
+            UpdateMirrorDownloader downloader,
+            IntConsumer exitTrigger,
+            Supplier<String> busyReasonSupplierOverride,
+            DataSource dataSource,
+            ObjectProvider<ConfigService> configServiceProvider
+    ) {
         this.runtimeProperties = runtimeProperties;
         this.buildPropertiesProvider = null;
-        this.configServiceProvider = null;
+        this.configServiceProvider = configServiceProvider;
         this.monitorCoordinatorProvider = null;
         this.aiQueueServiceProvider = null;
         this.bossJobServiceProvider = null;
@@ -1011,6 +1026,7 @@ public class UpdateService {
                 }
                 UpdateManifest manifest = MAPPER.readValue(bytes, UpdateManifest.class);
                 validateManifest(manifest);
+                syncPresenceOverridesFromVerifiedManifest(manifest);
                 return new VerifiedManifest(bytes, signature, manifest);
             } catch (IOException e) {
                 if (Thread.currentThread().isInterrupted()) throw e;
@@ -1019,6 +1035,22 @@ public class UpdateService {
             }
         }
         throw new IOException("各更新源均未返回有效的签名清单", failure);
+    }
+
+    private void syncPresenceOverridesFromVerifiedManifest(UpdateManifest manifest) {
+        if (manifest == null) return;
+        if ((manifest.getPresenceEndpoint() == null || manifest.getPresenceEndpoint().isBlank())
+                && manifest.getPresenceEnabled() == null) {
+            return;
+        }
+        try {
+            ConfigService configService = configServiceProvider != null ? configServiceProvider.getIfAvailable() : null;
+            if (configService != null) {
+                configService.applyVerifiedPresenceManifest(manifest.getPresenceEndpoint(), manifest.getPresenceEnabled());
+            }
+        } catch (Exception e) {
+            log.debug("回写签名清单中的在线状态配置失败（忽略并保持现有配置）: {}", e.getMessage());
+        }
     }
 
     private List<String> buildAssetCandidateUrls(UpdateManifest manifest, ManifestComponent comp) {

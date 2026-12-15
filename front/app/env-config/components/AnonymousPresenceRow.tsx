@@ -1,0 +1,214 @@
+'use client'
+
+import { useCallback, useEffect, useState } from 'react'
+import { ChevronDown, RefreshCw } from 'lucide-react'
+import {
+  PRESENCE_STATUS_CHANGED_EVENT,
+  type PresenceStatusDto,
+  type PresenceUserMode,
+  describePresencePayload,
+  fetchPresenceStatus,
+  getPresenceBadgeDisplay,
+  refreshPresenceStatus,
+  updatePresenceMode,
+} from '@/lib/presence'
+
+const MODE_OPTIONS: ReadonlyArray<{ mode: PresenceUserMode; label: string }> = [
+  { mode: 'ONLINE', label: '在线' },
+  { mode: 'OFFLINE', label: '离线' },
+]
+
+export default function AnonymousPresenceRow({
+  variant = 'about',
+}: {
+  variant?: 'about' | 'privacy'
+}) {
+  const [status, setStatus] = useState<PresenceStatusDto | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
+  const [showPayload, setShowPayload] = useState(false)
+  const [errorMsg, setErrorMsg] = useState<string | null>(null)
+
+  const loadStatus = useCallback(async () => {
+    setErrorMsg(null)
+    const data = await fetchPresenceStatus()
+    setStatus(data)
+    setLoading(false)
+  }, [])
+
+  useEffect(() => {
+    void loadStatus()
+    const onChanged = (ev: Event) => {
+      const custom = ev as CustomEvent<PresenceStatusDto | null>
+      if (custom.detail) {
+        setStatus(custom.detail)
+        setLoading(false)
+      } else {
+        void loadStatus()
+      }
+    }
+    window.addEventListener(PRESENCE_STATUS_CHANGED_EVENT, onChanged)
+    return () => window.removeEventListener(PRESENCE_STATUS_CHANGED_EVENT, onChanged)
+  }, [loadStatus])
+
+  const handleSelect = async (nextMode: PresenceUserMode) => {
+    if (saving) return
+    const currentEffective: PresenceUserMode = status?.mode === 'ONLINE' ? 'ONLINE' : 'OFFLINE'
+    if (status && status.mode !== 'UNSET' && currentEffective === nextMode) return
+    setSaving(true)
+    setErrorMsg(null)
+    try {
+      const next = await updatePresenceMode(nextMode)
+      if (next) setStatus(next)
+      if (nextMode === 'ONLINE') {
+        window.setTimeout(() => void loadStatus(), 2400)
+      }
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : '保存失败，请稍后重试')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleRefresh = async () => {
+    if (refreshing || !status?.canRefresh) return
+    setRefreshing(true)
+    try {
+      const next = await refreshPresenceStatus()
+      if (next) setStatus(next)
+      window.setTimeout(() => void loadStatus(), 2200)
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
+  const display = getPresenceBadgeDisplay(status)
+  const payloadInfo = describePresencePayload(status?.previewPayloadJson)
+  const effectiveMode: PresenceUserMode = status?.mode === 'ONLINE' ? 'ONLINE' : 'OFFLINE'
+  const isPrivacy = variant === 'privacy'
+
+  return (
+    <div
+      className={
+        isPrivacy
+          ? 'rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.02] p-3.5 space-y-2.5'
+          : 'px-6 py-4 space-y-2.5'
+      }
+    >
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 flex-1 basis-64 space-y-1">
+          <div className="flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-slate-100">
+            <span>在线状态</span>
+            {!loading && status && (
+              <span
+                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+                  display.isGreen
+                    ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-slate-200/75 dark:bg-white/10 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    display.isGreen ? 'bg-emerald-500' : 'bg-slate-400 dark:bg-slate-500'
+                  }`}
+                />
+                {display.label}
+              </span>
+            )}
+          </div>
+          <p className="text-xs leading-5 text-slate-500 dark:text-slate-400">
+            {loading
+              ? '正在读取在线状态设置…'
+              : effectiveMode === 'ONLINE'
+              ? `${display.summary}。仅向公益统计服务器发送临时随机编号、版本号与系统类型，绝不上传简历或任何个人求职信息，随时可关闭。`
+              : '已关闭，不连接公益统计服务器；随时可开启，同步看到一起努力找工作的小伙伴人数。'}
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {effectiveMode === 'ONLINE' && status?.syncState === 'UNREACHABLE' && (
+            <button
+              type="button"
+              disabled={refreshing || !status.canRefresh}
+              onClick={() => void handleRefresh()}
+              className="inline-flex h-8 items-center gap-1 rounded-full border border-slate-200/90 dark:border-white/12 bg-white dark:bg-white/[0.05] px-3 text-xs font-medium text-slate-600 dark:text-slate-300 hover:border-primary/45 hover:text-primary disabled:opacity-55 transition-colors cursor-pointer"
+            >
+              <RefreshCw className={`h-3 w-3 ${refreshing ? 'animate-spin' : ''}`} />
+              <span>{status.refreshCooldownSeconds > 0 ? `${status.refreshCooldownSeconds}s` : '重试'}</span>
+            </button>
+          )}
+          <div
+            role="group"
+            aria-label="切换在线或离线状态"
+            className="inline-flex shrink-0 rounded-full border border-slate-200/90 bg-slate-50 p-0.5 dark:border-white/12 dark:bg-white/[0.05]"
+          >
+            {MODE_OPTIONS.map((opt) => {
+              const pressed = !loading && effectiveMode === opt.mode
+              return (
+                <button
+                  key={opt.mode}
+                  type="button"
+                  aria-pressed={pressed}
+                  disabled={loading || saving}
+                  onClick={() => void handleSelect(opt.mode)}
+                  className="h-8 cursor-pointer rounded-full px-3.5 text-xs font-medium text-slate-600 transition-colors hover:text-primary aria-pressed:bg-primary/10 aria-pressed:text-primary disabled:opacity-60 dark:text-slate-300 dark:aria-pressed:text-primary"
+                >
+                  {opt.label}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      </div>
+
+      {errorMsg && (
+        <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">
+          {errorMsg}
+        </p>
+      )}
+
+      <div>
+        <button
+          type="button"
+          onClick={() => setShowPayload((v) => !v)}
+          aria-expanded={showPayload}
+          className="inline-flex items-center gap-1 text-[11.5px] font-medium text-muted-foreground hover:text-primary transition-colors cursor-pointer"
+        >
+          <span>{showPayload ? '收起发送内容说明' : '会发送哪些信息？'}</span>
+          <ChevronDown className={`h-3.5 w-3.5 transition-transform ${showPayload ? 'rotate-180' : ''}`} />
+        </button>
+        {showPayload && (
+          <div className="mt-2 rounded-xl bg-muted/50 dark:bg-white/[0.04] px-3 py-2.5 space-y-2">
+            <ul className="space-y-1 text-[11.5px] leading-4 text-muted-foreground">
+              <li>
+                <span className="font-medium text-foreground/90">临时随机编号：</span>
+                每次打开随机生成，关闭即失效，不绑定账号或设备
+              </li>
+              <li>
+                <span className="font-medium text-foreground/90">择栖版本：</span>
+                {payloadInfo.versionLabel}
+              </li>
+              <li>
+                <span className="font-medium text-foreground/90">系统类型：</span>
+                {payloadInfo.systemLabel}
+              </li>
+              <li className="pt-0.5 text-[11px] text-primary/90">
+                仅向公益统计服务器统计在线人数，绝不包含简历、岗位、薪资或个人笔记。
+              </li>
+            </ul>
+            <details className="pt-1 border-t border-border/50">
+              <summary className="text-[10.5px] text-muted-foreground hover:text-foreground cursor-pointer select-none">
+                技术明细（原始数据格式）
+              </summary>
+              <pre className="mt-1.5 whitespace-pre-wrap break-all font-mono text-[10.5px] leading-4 text-foreground/80">
+                {status?.previewPayloadJson ||
+                  '{"sid":"00000000-0000-4000-8000-000000000000","v":"1.2.1","os":"win","arch":"x64","dist":"desktop"}'}
+              </pre>
+            </details>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
