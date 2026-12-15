@@ -9,9 +9,14 @@ import {
   describePresencePayload,
   fetchPresenceStatus,
   getPresenceBadgeDisplay,
+  hasPresenceStatusChanged,
+  notifyPresenceStatusChanged,
   refreshPresenceStatus,
   updatePresenceMode,
 } from '@/lib/presence'
+
+const PENDING_POLL_INTERVAL_MS = 1500
+const MAX_PENDING_POLLS = 18 // 27s：覆盖后端重启 15s 首次延迟 + 3s 默认超时 + 余量
 
 const MODE_OPTIONS: ReadonlyArray<{ mode: PresenceUserMode; label: string }> = [
   { mode: 'ONLINE', label: '在线' },
@@ -30,36 +35,36 @@ export default function AnonymousPresenceRow({
   const [saving, setSaving] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [cooldownLeft, setCooldownLeft] = useState(0)
+  const [pendingPollKey, setPendingPollKey] = useState(0)
+  const [pendingExhausted, setPendingExhausted] = useState(false)
   const [showPayload, setShowPayload] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
 
   const hadCooldownRef = useRef(false)
-  const timersRef = useRef<number[]>([])
-
-  const scheduleReload = useCallback((fn: () => void, delayMs: number) => {
-    const id = window.setTimeout(() => {
-      timersRef.current = timersRef.current.filter((t) => t !== id)
-      fn()
-    }, delayMs)
-    timersRef.current.push(id)
-  }, [])
+  const reqSeqRef = useRef(0)
+  const statusRef = useRef<PresenceStatusDto | null>(null)
+  const lastBroadcastRef = useRef<PresenceStatusDto | null>(null)
 
   useEffect(() => {
-    return () => {
-      for (const id of timersRef.current) {
-        window.clearTimeout(id)
-      }
-      timersRef.current = []
-    }
-  }, [])
+    statusRef.current = status
+  }, [status])
 
   const loadStatus = useCallback(async () => {
+    const seq = ++reqSeqRef.current
     setErrorMsg(null)
     const data = await fetchPresenceStatus()
+    if (seq !== reqSeqRef.current) return
     if (data) {
+      const changed = hasPresenceStatusChanged(statusRef.current, data)
+      statusRef.current = data
       setStatus(data)
       setLoadFailed(false)
+      if (changed) {
+        lastBroadcastRef.current = data
+        notifyPresenceStatusChanged(data)
+      }
     } else {
+      statusRef.current = null
       setStatus(null)
       setLoadFailed(true)
     }
@@ -71,6 +76,9 @@ export default function AnonymousPresenceRow({
     const onChanged = (ev: Event) => {
       const custom = ev as CustomEvent<PresenceStatusDto | null>
       if (custom.detail) {
+        if (custom.detail === lastBroadcastRef.current) return
+        reqSeqRef.current += 1
+        statusRef.current = custom.detail
         setStatus(custom.detail)
         setLoadFailed(false)
         setLoading(false)
@@ -81,6 +89,25 @@ export default function AnonymousPresenceRow({
     window.addEventListener(PRESENCE_STATUS_CHANGED_EVENT, onChanged)
     return () => window.removeEventListener(PRESENCE_STATUS_CHANGED_EVENT, onChanged)
   }, [loadStatus])
+
+  const isPendingSync = status?.mode === 'ONLINE' && status?.syncState === 'PENDING'
+  useEffect(() => {
+    if (!isPendingSync) {
+      setPendingExhausted(false)
+      return
+    }
+    setPendingExhausted(false)
+    let attempts = 0
+    const timer = window.setInterval(() => {
+      attempts += 1
+      void loadStatus()
+      if (attempts >= MAX_PENDING_POLLS) {
+        window.clearInterval(timer)
+        setPendingExhausted(true)
+      }
+    }, PENDING_POLL_INTERVAL_MS)
+    return () => window.clearInterval(timer)
+  }, [isPendingSync, pendingPollKey, loadStatus])
 
   useEffect(() => {
     const nextCooldown = Math.max(0, status?.refreshCooldownSeconds ?? 0)
@@ -107,6 +134,8 @@ export default function AnonymousPresenceRow({
   const handleReload = async () => {
     if (reloading) return
     setReloading(true)
+    setPendingExhausted(false)
+    setPendingPollKey((k) => k + 1)
     try {
       await loadStatus()
     } finally {
@@ -118,16 +147,18 @@ export default function AnonymousPresenceRow({
     if (saving || !status) return
     const currentEffective: PresenceUserMode = status.mode === 'ONLINE' ? 'ONLINE' : 'OFFLINE'
     if (status.mode !== 'UNSET' && currentEffective === nextMode) return
+    reqSeqRef.current += 1
     setSaving(true)
     setErrorMsg(null)
     try {
       const next = await updatePresenceMode(nextMode)
+      reqSeqRef.current += 1
       if (next) {
         setStatus(next)
         setLoadFailed(false)
       }
       if (nextMode === 'ONLINE') {
-        scheduleReload(() => void loadStatus(), 2400)
+        setPendingPollKey((k) => k + 1)
       }
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : '保存失败，请稍后重试')
@@ -145,15 +176,17 @@ export default function AnonymousPresenceRow({
 
   const handleRefresh = async () => {
     if (refreshing || !canClickRefresh) return
+    reqSeqRef.current += 1
     setRefreshing(true)
     setErrorMsg(null)
     try {
       const next = await refreshPresenceStatus()
+      reqSeqRef.current += 1
       if (next) {
         setStatus(next)
         setLoadFailed(false)
       }
-      scheduleReload(() => void loadStatus(), 2200)
+      setPendingPollKey((k) => k + 1)
     } finally {
       setRefreshing(false)
     }
@@ -221,6 +254,17 @@ export default function AnonymousPresenceRow({
             >
               <RefreshCw className={`h-3 w-3 ${reloading ? 'animate-spin' : ''}`} />
               <span>重新读取</span>
+            </button>
+          )}
+          {!isUnknown && isPendingSync && pendingExhausted && (
+            <button
+              type="button"
+              disabled={reloading}
+              onClick={() => void handleReload()}
+              className="inline-flex h-8 items-center gap-1 rounded-full border border-slate-200/90 dark:border-white/12 bg-white dark:bg-white/[0.05] px-3 text-xs font-medium text-slate-600 dark:text-slate-300 hover:border-primary/45 hover:text-primary disabled:opacity-55 transition-colors cursor-pointer"
+            >
+              <RefreshCw className={`h-3 w-3 ${reloading ? 'animate-spin' : ''}`} />
+              <span>刷新状态</span>
             </button>
           )}
           {!isUnknown && effectiveMode === 'ONLINE' && status?.syncState === 'UNREACHABLE' && (

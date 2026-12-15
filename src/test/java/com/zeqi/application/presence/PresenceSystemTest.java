@@ -639,4 +639,79 @@ class PresenceSystemTest {
             serverPool.shutdownNow();
         }
     }
+
+    @Test
+    void staleHeartbeatResponseDoesNotOverwriteNewerSessionState() throws Exception {
+        ExecutorService serverPool = Executors.newCachedThreadPool();
+        ExecutorService clientPool = Executors.newSingleThreadExecutor();
+        CountDownLatch firstRequestEntered = new CountDownLatch(1);
+        CountDownLatch releaseFirstFailure = new CountDownLatch(1);
+        AtomicInteger callSeq = new AtomicInteger(0);
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(serverPool);
+        server.createContext("/v1/heartbeat", ex -> {
+            int seq = callSeq.incrementAndGet();
+            ex.getRequestBody().readAllBytes();
+            if (seq == 1) {
+                firstRequestEntered.countDown();
+                try {
+                    releaseFirstFailure.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+                ex.sendResponseHeaders(500, -1);
+                ex.close();
+            } else {
+                byte[] resp = "{\"online\":17,\"windowMinutes\":22}".getBytes(StandardCharsets.UTF_8);
+                ex.getResponseHeaders().set("Content-Type", "application/json");
+                ex.sendResponseHeaders(200, resp.length);
+                try (OutputStream os = ex.getResponseBody()) {
+                    os.write(resp);
+                }
+            }
+        });
+        server.createContext("/v1/leave", ex -> {
+            ex.sendResponseHeaders(204, -1);
+            ex.close();
+        });
+        server.start();
+
+        try {
+            String base = "http://127.0.0.1:" + server.getAddress().getPort();
+            PresenceService service = new PresenceService(
+                    desktopProps(base),
+                    configService,
+                    new PresenceTransport(1000, 3000, 300, true),
+                    Clock.systemUTC(),
+                    "1.2.1", "win", "x64", "desktop", "", false
+            );
+
+            // 旧会话发起心跳并卡在远端
+            Future<PresenceStatusDto> firstOnline = clientPool.submit(() -> service.updateMode("ONLINE"));
+            assertTrue(firstRequestEntered.await(2, TimeUnit.SECONDS));
+
+            // 用户快速切离线再切回在线，新会话成功拿到 17 人在线
+            service.updateMode("OFFLINE");
+            PresenceStatusDto secondOnline = service.updateMode("ONLINE");
+            assertEquals("ONLINE", secondOnline.mode());
+            assertEquals("OK", secondOnline.syncState());
+            assertEquals(17, secondOnline.onlineCount());
+
+            // 放行旧会话的失败响应，等待旧线程结束
+            releaseFirstFailure.countDown();
+            firstOnline.get(5, TimeUnit.SECONDS);
+
+            // 新会话的 OK 与 17 人必须完好保留
+            PresenceStatusDto afterStaleFailure = service.getStatus();
+            assertEquals("ONLINE", afterStaleFailure.mode());
+            assertEquals("OK", afterStaleFailure.syncState());
+            assertEquals(17, afterStaleFailure.onlineCount());
+        } finally {
+            releaseFirstFailure.countDown();
+            clientPool.shutdownNow();
+            server.stop(0);
+            serverPool.shutdownNow();
+        }
+    }
 }

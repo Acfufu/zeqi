@@ -24,6 +24,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
@@ -81,6 +82,7 @@ public class PresenceService {
     private String modeUpdatedAt;
     private String activeSid;
     private long sidCreatedAtMs;
+    private long heartbeatGeneration;
     private SyncState syncState = SyncState.OFFLINE;
     private Integer onlineCount;
     private Integer windowMinutes;
@@ -266,6 +268,7 @@ public class PresenceService {
                 PresenceMode prev = this.mode;
                 this.mode = next;
                 this.modeUpdatedAt = nowIso;
+                this.heartbeatGeneration++;
 
                 if (next == PresenceMode.OFFLINE) {
                     if (prev == PresenceMode.ONLINE && this.activeSid != null) {
@@ -325,6 +328,7 @@ public class PresenceService {
                     lastManualRefreshMs = now;
                     consecutiveFailures = 0;
                     nextDueMs = 0L;
+                    heartbeatGeneration++;
                     syncState = SyncState.PENDING;
                     shouldRun = true;
                 }
@@ -375,6 +379,7 @@ public class PresenceService {
         long now = clock.millis();
         EndpointResolution endpointRes = resolveEffectiveEndpoint();
         PresencePayload payload;
+        long attemptGeneration;
 
         synchronized (stateLock) {
             if (mode != PresenceMode.ONLINE) {
@@ -386,13 +391,16 @@ public class PresenceService {
                 return;
             }
             payload = buildPayloadLocked(now, true);
+            attemptGeneration = ++this.heartbeatGeneration;
         }
 
         HeartbeatTransportResult result = transport.sendHeartbeat(endpointRes.endpoint(), payload);
         long finishedAt = clock.millis();
 
         synchronized (stateLock) {
-            if (mode != PresenceMode.ONLINE) {
+            if (mode != PresenceMode.ONLINE
+                    || !Objects.equals(this.activeSid, payload.sid())
+                    || this.heartbeatGeneration != attemptGeneration) {
                 return;
             }
             if (result.ok()) {

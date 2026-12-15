@@ -33,6 +33,21 @@ export function notifyPresenceStatusChanged(status: PresenceStatusDto) {
   window.dispatchEvent(new CustomEvent<PresenceStatusDto>(PRESENCE_STATUS_CHANGED_EVENT, { detail: status }))
 }
 
+export function hasPresenceStatusChanged(
+  prev: PresenceStatusDto | null,
+  next: PresenceStatusDto
+): boolean {
+  if (!prev) return true
+  return (
+    prev.mode !== next.mode ||
+    prev.syncState !== next.syncState ||
+    prev.onlineCount !== next.onlineCount ||
+    prev.canRefresh !== next.canRefresh ||
+    prev.refreshCooldownSeconds !== next.refreshCooldownSeconds ||
+    prev.lastSyncAt !== next.lastSyncAt
+  )
+}
+
 export function formatCompactOnlineCount(count: number): string {
   if (!Number.isFinite(count) || count < 0) return '0'
   if (count < 1000) return String(Math.floor(count))

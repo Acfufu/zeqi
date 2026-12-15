@@ -12,11 +12,15 @@ import {
   describePresencePayload,
   fetchPresenceStatus,
   getPresenceBadgeDisplay,
+  hasPresenceStatusChanged,
+  notifyPresenceStatusChanged,
   refreshPresenceStatus,
   updatePresenceMode,
 } from '@/lib/presence'
 
 const LOCAL_POLL_MS = 60_000
+const PENDING_POLL_INTERVAL_MS = 1500
+const MAX_PENDING_POLLS = 18 // 27s：覆盖后端重启 15s 首次延迟 + 3s 默认超时 + 余量
 
 export default function PresenceStatusBadge({ collapsed = false }: { collapsed?: boolean }) {
   const [status, setStatus] = useState<PresenceStatusDto | null>(null)
@@ -25,6 +29,8 @@ export default function PresenceStatusBadge({ collapsed = false }: { collapsed?:
   const [saving, setSaving] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [cooldownLeft, setCooldownLeft] = useState(0)
+  const [pendingPollKey, setPendingPollKey] = useState(0)
+  const [pendingExhausted, setPendingExhausted] = useState(false)
   const [showPayload, setShowPayload] = useState(false)
   const [errorTip, setErrorTip] = useState<string | null>(null)
   const [popoverPos, setPopoverPos] = useState<{ top: number; left: number } | null>(null)
@@ -32,27 +38,27 @@ export default function PresenceStatusBadge({ collapsed = false }: { collapsed?:
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const panelRef = useRef<HTMLDivElement | null>(null)
   const statusRef = useRef<PresenceStatusDto | null>(null)
+  const lastBroadcastRef = useRef<PresenceStatusDto | null>(null)
   const hadCooldownRef = useRef(false)
-  const timersRef = useRef<number[]>([])
+  const reqSeqRef = useRef(0)
 
   useEffect(() => {
     statusRef.current = status
   }, [status])
 
-  useEffect(() => {
-    return () => {
-      for (const id of timersRef.current) {
-        window.clearTimeout(id)
-      }
-      timersRef.current = []
-    }
-  }, [])
-
   const loadLocalStatus = useCallback(async () => {
+    const seq = ++reqSeqRef.current
     const data = await fetchPresenceStatus()
+    if (seq !== reqSeqRef.current) return
     if (data) {
+      const changed = hasPresenceStatusChanged(statusRef.current, data)
+      statusRef.current = data
       setStatus(data)
       setLoadFailed(false)
+      if (changed) {
+        lastBroadcastRef.current = data
+        notifyPresenceStatusChanged(data)
+      }
     } else if (!statusRef.current) {
       setLoadFailed(true)
     }
@@ -63,6 +69,9 @@ export default function PresenceStatusBadge({ collapsed = false }: { collapsed?:
     const onChanged = (ev: Event) => {
       const custom = ev as CustomEvent<PresenceStatusDto | null>
       if (custom.detail) {
+        if (custom.detail === lastBroadcastRef.current) return
+        reqSeqRef.current += 1
+        statusRef.current = custom.detail
         setStatus(custom.detail)
         setLoadFailed(false)
       } else {
@@ -105,14 +114,25 @@ export default function PresenceStatusBadge({ collapsed = false }: { collapsed?:
     }
   }, [cooldownLeft, loadLocalStatus])
 
-  // 当刚切换到 ONLINE 且处于 PENDING 时，2.5 秒后补拉一次本机状态以尽快显示人数
+  // 当处于 ONLINE + PENDING 时，每 1.5 秒有限轮询直至拿到明确结果（覆盖重启 15s 延迟 + 3s 超时）
+  const isPendingSync = status?.mode === 'ONLINE' && status?.syncState === 'PENDING'
   useEffect(() => {
-    if (status?.mode !== 'ONLINE' || status.syncState !== 'PENDING') return
-    const timer = window.setTimeout(() => {
+    if (!isPendingSync) {
+      setPendingExhausted(false)
+      return
+    }
+    setPendingExhausted(false)
+    let attempts = 0
+    const timer = window.setInterval(() => {
+      attempts += 1
       void loadLocalStatus()
-    }, 2500)
-    return () => window.clearTimeout(timer)
-  }, [status?.mode, status?.syncState, loadLocalStatus])
+      if (attempts >= MAX_PENDING_POLLS) {
+        window.clearInterval(timer)
+        setPendingExhausted(true)
+      }
+    }, PENDING_POLL_INTERVAL_MS)
+    return () => window.clearInterval(timer)
+  }, [isPendingSync, pendingPollKey, loadLocalStatus])
 
   const updatePosition = useCallback(() => {
     const rect = triggerRef.current?.getBoundingClientRect()
@@ -149,11 +169,19 @@ export default function PresenceStatusBadge({ collapsed = false }: { collapsed?:
 
   const handleSelectMode = async (nextMode: PresenceUserMode) => {
     if (saving || status?.mode === nextMode) return
+    reqSeqRef.current += 1
     setSaving(true)
     setErrorTip(null)
     try {
       const next = await updatePresenceMode(nextMode)
-      if (next) setStatus(next)
+      reqSeqRef.current += 1
+      if (next) {
+        setStatus(next)
+        setLoadFailed(false)
+      }
+      if (nextMode === 'ONLINE') {
+        setPendingPollKey((k) => k + 1)
+      }
     } catch (e) {
       setErrorTip(e instanceof Error ? e.message : '切换失败，请稍后重试')
     } finally {
@@ -170,9 +198,11 @@ export default function PresenceStatusBadge({ collapsed = false }: { collapsed?:
 
   const handleManualRefresh = async () => {
     if (refreshing) return
-    if (loadFailed && !status) {
+    if ((loadFailed && !status) || (isPendingSync && pendingExhausted)) {
       setRefreshing(true)
       setErrorTip(null)
+      setPendingExhausted(false)
+      setPendingPollKey((k) => k + 1)
       try {
         await loadLocalStatus()
       } finally {
@@ -181,19 +211,17 @@ export default function PresenceStatusBadge({ collapsed = false }: { collapsed?:
       return
     }
     if (!canClickRefresh) return
+    reqSeqRef.current += 1
     setRefreshing(true)
     setErrorTip(null)
     try {
       const next = await refreshPresenceStatus()
+      reqSeqRef.current += 1
       if (next) {
         setStatus(next)
         setLoadFailed(false)
       }
-      const id = window.setTimeout(() => {
-        timersRef.current = timersRef.current.filter((t) => t !== id)
-        void loadLocalStatus()
-      }, 2200)
-      timersRef.current.push(id)
+      setPendingPollKey((k) => k + 1)
     } finally {
       setRefreshing(false)
     }
@@ -280,16 +308,22 @@ export default function PresenceStatusBadge({ collapsed = false }: { collapsed?:
                 </div>
                 <p className="text-[11px] leading-4 text-muted-foreground">{display.summary}</p>
               </div>
-              {(isUnknown || (isOnlineSelected && status?.syncState === 'UNREACHABLE')) && (
+              {(isUnknown ||
+                (isPendingSync && pendingExhausted) ||
+                (isOnlineSelected && status?.syncState === 'UNREACHABLE')) && (
                 <button
                   type="button"
-                  disabled={refreshing || (!isUnknown && !canClickRefresh)}
+                  disabled={refreshing || (!isUnknown && !(isPendingSync && pendingExhausted) && !canClickRefresh)}
                   onClick={() => void handleManualRefresh()}
                   className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-border/80 bg-muted/40 px-2 text-[10.5px] font-medium text-foreground hover:border-primary/45 hover:text-primary disabled:opacity-50 transition-colors cursor-pointer"
                 >
                   <RefreshCw className={`h-3 w-3 ${refreshing ? 'animate-spin' : ''}`} />
                   <span className="tabular-nums">
-                    {!isUnknown && cooldownLeft > 0 ? `${cooldownLeft}s` : '重试'}
+                    {isPendingSync && pendingExhausted
+                      ? '刷新'
+                      : !isUnknown && cooldownLeft > 0
+                      ? `${cooldownLeft}s`
+                      : '重试'}
                   </span>
                 </button>
               )}
@@ -377,7 +411,9 @@ export default function PresenceStatusBadge({ collapsed = false }: { collapsed?:
                     {payloadInfo.systemLabel}
                   </li>
                   <li className="pt-0.5 text-[10px] text-primary/90">
-                    {isOnlineSelected
+                    {isUnknown
+                      ? '暂未读取到当前开关状态；上方为开启在线状态后会发送的内容。'
+                      : isOnlineSelected
                       ? '仅向公益服务器统计在线人数，不含任何简历或个人求职数据。'
                       : '当前已关闭，不连接公益统计服务器；上方为开启后发送的内容。'}
                   </li>
