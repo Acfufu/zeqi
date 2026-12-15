@@ -19,6 +19,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Switch } from '@/components/ui/switch'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
+import AccessLockSettingsCard from './AccessLockSettingsCard'
 import BrowserEngineSettingsCard from './BrowserEngineSettingsCard'
 import { API_BASE } from '@/lib/api'
 import {
@@ -488,6 +489,9 @@ export default function AppearancePrivacyPanel() {
           </div>
         </CardContent>
       </Card>
+
+      {/* 2.5 全端访问密码锁 */}
+      <AccessLockSettingsCard />
 
       {/* 3. 桌面窗口关闭行为 */}
       <Card>

@@ -16,6 +16,7 @@ import {
   Globe,
   LayoutDashboard,
   Loader2,
+  Lock,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
@@ -30,6 +31,7 @@ import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import BrandLogo from '@/app/components/BrandLogo'
 import ChangelogModal from '@/app/components/ChangelogModal'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
+import { useAuthLock } from '@/app/components/AuthLockProvider'
 import { ApronWhaleIcon } from '@/app/components/WhaleThemeArt'
 import { Tooltip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
@@ -100,6 +102,7 @@ export default function Sidebar({
   const pathname = usePathname()
   const { theme, setTheme } = useTheme()
   const { privacyMode, togglePrivacyMode } = usePrivacy()
+  const { status: authStatus, lockNow } = useAuthLock()
   const [mounted, setMounted] = useState(false)
 
   // 服务健康状态：up / degraded / down / unknown
@@ -566,17 +569,44 @@ export default function Sidebar({
           </Link>
         </Tooltip>
 
-        {onToggleCollapse && (
-          <Tooltip content={collapsed ? '展开导航栏' : '折叠导航栏（扩大表格/地图视野）'} side="right">
+        {!collapsed && authStatus?.lockEnabled && authStatus?.authenticated && !onToggleCollapse && (
+          <Tooltip content="立即锁屏：离开工位时一键锁定工作台" side="right">
             <button
               type="button"
-              onClick={onToggleCollapse}
-              aria-label={collapsed ? '展开导航栏' : '折叠导航栏'}
-              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-white/10 hover:text-slate-700 dark:hover:text-slate-200 transition-colors"
+              onClick={() => void lockNow()}
+              aria-label="立即锁定工作台"
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-white/10 hover:text-slate-700 dark:hover:text-slate-200 transition-colors cursor-pointer"
             >
-              {collapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
+              <Lock className="h-3.5 w-3.5" />
             </button>
           </Tooltip>
+        )}
+
+        {onToggleCollapse && (
+          <div className={collapsed ? 'flex flex-col items-center gap-1 shrink-0' : 'flex items-center gap-0.5 shrink-0'}>
+            {!collapsed && authStatus?.lockEnabled && authStatus?.authenticated && (
+              <Tooltip content="立即锁屏：离开工位时一键锁定工作台" side="right">
+                <button
+                  type="button"
+                  onClick={() => void lockNow()}
+                  aria-label="立即锁定工作台"
+                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-white/10 hover:text-slate-700 dark:hover:text-slate-200 transition-colors cursor-pointer"
+                >
+                  <Lock className="h-3.5 w-3.5" />
+                </button>
+              </Tooltip>
+            )}
+            <Tooltip content={collapsed ? '展开导航栏' : '折叠导航栏（扩大表格/地图视野）'} side="right">
+              <button
+                type="button"
+                onClick={onToggleCollapse}
+                aria-label={collapsed ? '展开导航栏' : '折叠导航栏'}
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-white/10 hover:text-slate-700 dark:hover:text-slate-200 transition-colors"
+              >
+                {collapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
+              </button>
+            </Tooltip>
+          </div>
         )}
       </div>
 
@@ -1194,6 +1224,22 @@ export default function Sidebar({
                   {privacyMode ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                 </button>
               </Tooltip>
+
+              {collapsed && authStatus?.lockEnabled && authStatus?.authenticated && (
+                <Tooltip
+                  content="立即锁屏：离开工位时一键锁定工作台，再次进入需输入访问密码"
+                  side="right"
+                >
+                  <button
+                    type="button"
+                    onClick={() => void lockNow()}
+                    aria-label="立即锁定工作台"
+                    className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-200/80 dark:border-white/10 bg-slate-50/80 dark:bg-white/5 text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-white/10 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"
+                  >
+                    <Lock className="h-3.5 w-3.5" />
+                  </button>
+                </Tooltip>
+              )}
 
               <div ref={themeMenuRef} className="relative shrink-0">
                 <Tooltip

@@ -161,7 +161,7 @@ public class DiagnosticsController {
      */
     @GetMapping("/echo-headers")
     public ResponseEntity<Map<String, Object>> echoHeaders(HttpServletRequest request) {
-        LocalAccessGuard.requireLocalAccess(request, "请求头回显仅允许本机回环调用");
+        LocalAccessGuard.requireLoopbackOnly(request, "请求头回显仅允许本机回环调用");
         Map<String, String> echoed = new LinkedHashMap<>();
         for (String name : ECHO_HEADER_ALLOWLIST) {
             String value = request.getHeader(name);

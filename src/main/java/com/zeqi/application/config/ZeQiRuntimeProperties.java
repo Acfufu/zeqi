@@ -65,6 +65,8 @@ public class ZeQiRuntimeProperties {
 
     private UpdateProperties update = new UpdateProperties();
 
+    private AuthProperties auth = new AuthProperties();
+
     @Data
     public static class BrowserProperties {
         /** 显式指定的浏览器可执行文件路径（最高优先级） */
@@ -111,6 +113,29 @@ public class ZeQiRuntimeProperties {
 
         /** 由支持停机交接的桌面壳注入。缺失时只提供检查和手动下载。 */
         private int updaterProtocol;
+    }
+
+    @Data
+    public static class AuthProperties {
+        /**
+         * 访问密码锁模式（对应 ZEQI_AUTH_MODE）：
+         * 留空/auto：SERVER 模式默认强制开启，DEV/DESKTOP 默认关闭（可在界面手动开启）；
+         * required/on：任意模式强制开启；
+         * off/disabled：显式关闭内置密码锁（用于前置反代自管鉴权）。
+         */
+        private String mode = "";
+
+        /** 启动期预置/覆写访问密码（对应 ZEQI_ACCESS_PASSWORD，配合指纹仅在变化时生效） */
+        private String accessPassword = "";
+
+        /** 启动期重置访问密码开关（对应 ZEQI_RESET_PASSWORD=true） */
+        private boolean resetPassword = false;
+
+        /** 是否信任反向代理转发的 X-Forwarded-For 作为限流来源 IP（对应 ZEQI_TRUST_PROXY） */
+        private boolean trustProxy = false;
+
+        /** 勾选「免重复输入」时的会话有效期（天，默认 7 天） */
+        private int sessionTtlDays = 7;
     }
 
     public RunMode getResolvedRunMode() {
@@ -197,6 +222,32 @@ public class ZeQiRuntimeProperties {
             return logParent.resolve("launcher.log").toAbsolutePath().normalize();
         }
         return resolveDataRoot().resolve("logs").resolve("launcher.log").toAbsolutePath().normalize();
+    }
+
+    /** 访问密码锁独立配置与哈希凭证路径（与 SQLite 业务库解耦，支持本地直接删除无损重置） */
+    public Path resolveAuthLockFile() {
+        if (hasExplicitDataDir()) {
+            return resolveDataRoot().resolve("auth-lock.json").toAbsolutePath().normalize();
+        }
+        return resolveWorkDir().resolve("data").resolve("auth-lock.json").toAbsolutePath().normalize();
+    }
+
+    /** 访问密码锁持久化会话哈希表路径（仅存 Token SHA-256，重启不掉 7 天登录态） */
+    public Path resolveAuthSessionsFile() {
+        Path parent = resolveAuthLockFile().getParent();
+        return (parent != null ? parent : resolveDataRoot()).resolve(".auth-sessions.json").toAbsolutePath().normalize();
+    }
+
+    /** 本地零命令行重置密码触发文件路径（启动读取生效后自动删除，不留明文） */
+    public Path resolveAuthResetFile() {
+        Path parent = resolveAuthLockFile().getParent();
+        return (parent != null ? parent : resolveDataRoot()).resolve("reset-password.txt").toAbsolutePath().normalize();
+    }
+
+    /** 服务端首次设密一次性初始化口令文件路径（仅 SERVER 待设密态存在，设密完成后自动销毁） */
+    public Path resolveAuthSetupTokenFile() {
+        Path parent = resolveAuthLockFile().getParent();
+        return (parent != null ? parent : resolveDataRoot()).resolve("setup-token.txt").toAbsolutePath().normalize();
     }
 
     /**

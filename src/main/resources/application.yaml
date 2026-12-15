@@ -55,6 +55,12 @@ zeqi:
     manifest-sig-url: ${ZEQI_UPDATE_MANIFEST_SIG_URL:https://github.com/banbanzhige/zeqi/releases/latest/download/update-manifest.json.sig}
     shell-version: ${ZEQI_SHELL_VERSION:}
     updater-protocol: ${ZEQI_UPDATER_PROTOCOL:0}
+  auth:
+    mode: ${ZEQI_AUTH_MODE:}
+    access-password: ${ZEQI_ACCESS_PASSWORD:}
+    reset-password: ${ZEQI_RESET_PASSWORD:false}
+    trust-proxy: ${ZEQI_TRUST_PROXY:false}
+    session-ttl-days: ${ZEQI_AUTH_SESSION_TTL_DAYS:7}
 
 # 日志配置
 logging:
